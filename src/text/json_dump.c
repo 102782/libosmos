@@ -171,23 +171,65 @@ void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style)
   case JSON_OBJECT:
     break;
   }
-  size_t stack[64], *order = j->n <= 64 ? stack : malloc(j->n * sizeof *order);
-  if (!order)
+  size_t stack[64], *order = NULL;
+  if (style.sort_keys && j->type == JSON_OBJECT && j->n > 1)
   {
-    b->oom = true;
-    return;
-  }
-  for (size_t i = 0; i < j->n; i++) /* an insertion sort: stable, as Python's sorted */
-  {
-    size_t k = i;
-    for (; style.sort_keys && j->type == JSON_OBJECT && k > 0 && key_cmp(j, order[k - 1], i) > 0; k--)
-      order[k] = order[k - 1];
-    order[k] = i;
+    order = j->n <= 64 ? stack : malloc(j->n * sizeof *order);
+    if (!order)
+    {
+      b->oom = true;
+      return;
+    }
+    if (j->n <= 32)
+    {
+      for (size_t i = 0; i < j->n; i++) /* insertion sort: stable, as Python's sorted */
+      {
+        size_t k = i;
+        for (; k > 0 && key_cmp(j, order[k - 1], i) > 0; k--)
+          order[k] = order[k - 1];
+        order[k] = i;
+      }
+    }
+    else
+    {
+      size_t *tmp = malloc(j->n * sizeof *tmp);
+      if (!tmp)
+      {
+        if (order != stack)
+          free(order);
+        b->oom = true;
+        return;
+      }
+      for (size_t i = 0; i < j->n; i++)
+        order[i] = i;
+      /* bottom-up stable merge sort: O(N log N), preserves original order on equal keys */
+      size_t *src = order, *dst = tmp;
+      for (size_t width = 1; width < j->n; width *= 2)
+      {
+        for (size_t lo = 0; lo < j->n; lo += 2 * width)
+        {
+          const size_t mid = lo + width < j->n ? lo + width : j->n;
+          const size_t hi = lo + 2 * width < j->n ? lo + 2 * width : j->n;
+          size_t a = lo, c = mid, w = lo;
+          while (a < mid && c < hi)
+            dst[w++] = key_cmp(j, src[a], src[c]) <= 0 ? src[a++] : src[c++];
+          while (a < mid)
+            dst[w++] = src[a++];
+          while (c < hi)
+            dst[w++] = src[c++];
+        }
+        size_t *sw = src;
+        src = dst, dst = sw;
+      }
+      if (src != order)
+        memcpy(order, src, j->n * sizeof *order);
+      free(tmp);
+    }
   }
   json_puts(b, j->type == JSON_ARRAY ? "[" : "{");
   for (size_t k = 0; k < j->n; k++)
   {
-    const size_t i = order[k];
+    const size_t i = order ? order[k] : k;
     if (k)
       json_puts(b, style.compact ? "," : ", ");
     if (j->type == JSON_OBJECT)
@@ -195,7 +237,7 @@ void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style)
     json_dump_with(b, j->item[i], style);
   }
   json_puts(b, j->type == JSON_ARRAY ? "]" : "}");
-  if (order != stack)
+  if (order && order != stack)
     free(order);
 }
 

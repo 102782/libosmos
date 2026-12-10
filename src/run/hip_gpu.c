@@ -5,11 +5,11 @@
 #include "osmos/run/gpu.h"
 
 /* a sleeping wait: polled for its first 50 us (a short wait - an LSA window's copy back - woken no later than the
-   runtime's blocking sync woke it), then a backoff from 50 us doubling to 1 ms (test_sleep_gpu: ~1-3% of a core on a
-   300 ms wait, a wake at most 1 ms late) */
+   runtime's blocking sync woke it), then a backoff from 50 us doubling to 250 us (test_sleep_gpu: ~1% of a core on a
+   300 ms wait, a wake at most 250 us late) */
 #define GPU_WAIT_SPIN_NS 50000L
 #define GPU_WAIT_MIN_NS 50000L
-#define GPU_WAIT_MAX_NS 1000000L
+#define GPU_WAIT_MAX_NS 250000L
 
 bool gpu_sleep_on_waits(void) { return hipSetDeviceFlags(hipDeviceScheduleBlockingSync) == hipSuccess; }
 

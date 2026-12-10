@@ -89,6 +89,7 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
   const uint32_t total = (uint32_t)total64;
   hipStream_t s = (hipStream_t)h->stream;
   const bool f16 = df_ring_f16(g);
+  const bool th_x16 = f16 && h->x16 && h->overflow && h->mat_n && total <= MM_MAX_TOKENS;
   bool ok = true;
   if (!f16)
   {
@@ -101,12 +102,23 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
          hipEventRecord((hipEvent_t)d->seed_ev, s) == hipSuccess;
   }
   ok = ok && h->mat(h->ctx, df->fc, D, T, taps, T, total, d->th, D) &&
-       ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s);
+       (th_x16 ? ops_rms_x16(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, h->x16, h->overflow, s)
+               : ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s));
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     const Q4xDflashLayer *L = &df->layer[l];
-    ok = f16 ? mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->th, D, total)
-             : keys(h, df, L, d, d->th, total, d->spos);
+    if (f16)
+    {
+      const GgufTensor *ts[2] = {L->k, L->v};
+      const uint32_t rs[2] = {kv, kv};
+      float *const ys[2] = {d->k, d->v};
+      ok = th_x16 ? h->mat_n(h->ctx, ts, rs, ys, rs, 2, D, d->th, D, total, true)
+                  : mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->th, D, total);
+    }
+    else
+    {
+      ok = keys(h, df, L, d, d->th, total, d->spos);
+    }
     for (uint32_t i0 = 0, t0 = 0; ok && i0 < lanes; i0 += Q4X_DF_RING_RUNS)
     {
       Q4xDfRingRun rr[Q4X_DF_RING_RUNS];
@@ -264,12 +276,19 @@ static bool spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t
                          ops_argmax(lrow, V, lanes, lstride, prow, d->amax, s));
   }
   const uint8_t *cpw = h->dev(h->ctx, cp);
+  const float *bias_dev = f32(h, df->conf_bias);
+  if (ok && d->conf_bias_dev != bias_dev)
+  {
+    if (hipMemcpy(&d->conf_bias, bias_dev, DF_F, hipMemcpyDeviceToHost) == hipSuccess)
+      d->conf_bias_dev = bias_dev;
+    else
+      ok = false;
+  }
   ok = ok && mv_strided(cp->type, cpw, 1, D, d->hn, D, n_rows, d->c1, 1, s) &&
        mv_strided(cp->type, cpw + cp_value * D, 1, R, d->mrow, R, most * lanes, d->c2, 1, s) &&
        hipMemcpyAsync(d->pin_path, d->path, (uint64_t)most * lanes * 4, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_c1, d->c1, (uint64_t)n_rows * DF_F, hipMemcpyDeviceToHost, s) == hipSuccess &&
        hipMemcpyAsync(d->pin_c2, d->c2, (uint64_t)most * lanes * DF_F, hipMemcpyDeviceToHost, s) == hipSuccess &&
-       hipMemcpyAsync(d->pin_bias, f32(h, df->conf_bias), DF_F, hipMemcpyDeviceToHost, s) == hipSuccess &&
        (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (a draft)");
@@ -285,7 +304,7 @@ static bool spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t
       if (pick < 0)
         break;
       const float p = 1.0f / (1.0f + expf(-(d->pin_c1[(uint64_t)j * B + kept] +
-                                            d->pin_c2[(uint64_t)kept * lanes + j] + *d->pin_bias)));
+                                            d->pin_c2[(uint64_t)kept * lanes + j] + d->conf_bias)));
       if (!draft_accept(p, conf_min, cum_min, &cum))
         break;
       drafts[(uint64_t)j * stride + kept] = pick, conf[(uint64_t)j * stride + kept] = p;
@@ -338,8 +357,10 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
                ? kept
                : -1;
   }
-  /* the block's places after the anchor: the norm, the head, the selector (only the n requested rows) */
-  ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, B, d->hn, D, s);
+  /* the block's places after the anchor: the norm, the head, the selector (only the n requested rows unless probed) */
+  const uint64_t norm_off = h->seen ? 0 : D;
+  const uint32_t norm_n = h->seen ? B : n;
+  ok = ok && ops_rms(d->h + norm_off, D, D, f32(h, df->output_norm), g->eps, norm_n, d->hn + norm_off, D, s);
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)B * D);
   ok = ok && h->head(h->ctx, d->hn + D, D, n, d->logits);

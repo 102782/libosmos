@@ -49,14 +49,53 @@ static int cmp_u64(const void *a, const void *b)
 
 uint32_t moe_q8_entries(const MoeRoute *r, uint32_t chunk, const bool *keep, bool want, MoeEntry *out)
 {
+  if (!chunk)
+    return 0;
   uint32_t ne = 0;
-  for (uint32_t c = chunk; c >= 1; c--)
-    for (uint32_t j = 0; j < r->runs; j++)
-      if (!keep || keep[j] == want)
-        for (uint32_t off = 0; off < r->count[j]; off += chunk)
-          if ((r->count[j] - off < chunk ? r->count[j] - off : chunk) == c)
-            out[ne++] = (MoeEntry){j, off, c};
-  return ne;
+  /* Pass 1: full chunks (count == chunk) in ascending run, ascending offset order */
+  for (uint32_t j = 0; j < r->runs; j++)
+    if (!keep || keep[j] == want)
+      for (uint32_t off = 0; off + chunk <= r->count[j]; off += chunk)
+        out[ne++] = (MoeEntry){j, off, chunk};
+  if (chunk == 1)
+    return ne;
+  /* Pass 2: remainder chunks (1 <= rem < chunk) grouped in descending rem, ascending run order via O(runs + chunk) buckets */
+  uint32_t stk[256];
+  uint32_t *pos = chunk <= 256 ? stk : calloc(chunk, sizeof *pos);
+  if (!pos)
+  {
+    for (uint32_t c = chunk - 1; c >= 1; c--)
+      for (uint32_t j = 0; j < r->runs; j++)
+        if ((!keep || keep[j] == want) && r->count[j] % chunk == c)
+          out[ne++] = (MoeEntry){j, r->count[j] - c, c};
+    return ne;
+  }
+  if (pos == stk)
+    memset(stk, 0, chunk * sizeof *stk);
+  for (uint32_t j = 0; j < r->runs; j++)
+    if (!keep || keep[j] == want)
+    {
+      const uint32_t rem = r->count[j] % chunk;
+      if (rem)
+        pos[rem]++;
+    }
+  uint32_t base = ne;
+  for (uint32_t c = chunk - 1; c >= 1; c--)
+  {
+    const uint32_t cnt = pos[c];
+    pos[c] = base;
+    base += cnt;
+  }
+  for (uint32_t j = 0; j < r->runs; j++)
+    if (!keep || keep[j] == want)
+    {
+      const uint32_t rem = r->count[j] % chunk;
+      if (rem)
+        out[pos[rem]++] = (MoeEntry){j, r->count[j] - rem, rem};
+    }
+  if (pos != stk)
+    free(pos);
+  return base;
 }
 
 bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint64_t *key, uint32_t *n)

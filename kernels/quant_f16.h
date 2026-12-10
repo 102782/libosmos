@@ -324,6 +324,51 @@ template <> __device__ inline h8 decode_h<kIQ2_S>(const uint8_t* b, int k) {
   return grid_h(grid, db, kSignMasks8.m[b[34 + k]]);
 }
 
+// IQ1's values as f16: a value is dl (g + delta), g of {-1, 0, 1}, so a chunk holds three values alone - each the
+// exact F32 product (g + delta: k/8, 4 bits; dl: an f16 times an odd 1..15, 15 bits) rounded once, as decode<T> rounds
+// it. the three made once, then each value's f16 bits copied by byte permutes: a grid byte c (0x00, 0x01, 0xFF) gives
+// its half's byte offset (c << 1) & 6 - 0: g 0 (s1's low half), 2: g 1 (s1's high), 6: g -1 (s0's high) - a pair's
+// selector one permute and an or, its halves a second permute. decode<T>'s bits, fewer VALU a value. IQ1_M the same
+// math, but no model here holds it (no reference to check): it keeps the generic path until one is checked
+struct Iq1Halves {
+  uint32_t s0, s1;  // the permutes' sources: s0 = hm << 16, s1 = hz | hp << 16
+};
+__device__ inline Iq1Halves iq1_halves(float dl, float delta) {
+  float z = mul(dl, 0.0f + delta), p = mul(dl, 1.0f + delta), m = mul(dl, -1.0f + delta);
+  osmos_keep3(z, p, m);  // decode_h's: each product, then f16 - not a fused v_fma_mixlo_f16
+  const _Float16 hz = (_Float16) z, hp = (_Float16) p, hm = (_Float16) m;
+  return {(uint32_t) __builtin_bit_cast(uint16_t, hm) << 16,
+          (uint32_t) __builtin_bit_cast(uint16_t, hz) | (uint32_t) __builtin_bit_cast(uint16_t, hp) << 16};
+}
+// a chunk's 8 f16s picked from the halves by permutes: each grid byte's value index as a byte offset 0, 2, 4 (IQ1's
+// grid bytes hold it in bits 0-1: << 1; IQ2's magnitude byte 8 / 25 / 43 in bits 4-5 after its sign: >> 3)
+template <bool IQ1> __device__ inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
+  u4 out;
+  for (int w = 0; w < 2; w++) {
+    const uint32_t g = (uint32_t) (grid >> (32 * w));
+    const uint32_t base = (IQ1 ? g << 1 : g >> 3) & 0x06060606u; /* the 4 values' byte offsets */
+    /* a pair's selector: its two offsets each twice (bytes 0, 0, 1, 1 of base), the high byte of each half +1 */
+    const uint32_t sel0 = osmos_perm(0, base, 0x01010000u) | 0x01000100u;
+    const uint32_t sel1 = osmos_perm(0, base, 0x03030202u) | 0x01000100u;
+    out[2 * w] = osmos_perm(v.s0, v.s1, sel0), out[2 * w + 1] = osmos_perm(v.s0, v.s1, sel1);
+  }
+  return out;
+}
+__device__ inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return __builtin_bit_cast(h8, grid_pick<true>(grid, v)); }
+__device__ inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
+
+// the IQ2 grids' |values| are 8, 25 and 43 alone: a scale's three f16 products made once, a chunk's halves picked by
+// permutes (grid_pick's, a byte's offset (c >> 3) & 6: 0 for 8, 2 for 25, 4 for 43) - each value the product's f16,
+// grid_h's bits (the product exact in F32: 16 bits by 6)
+__device__ inline Iq1Halves iq2_mags(float db) {
+  float x = mul(db, 8.0f), y = mul(db, 25.0f), z = mul(db, 43.0f);
+  osmos_keep3(x, y, z);  // grid_h's: the product, then f16 - not a fused v_fma_mixlo_f16 (a -0's +0)
+  const _Float16 a = (_Float16) x, b = (_Float16) y, c = (_Float16) z;
+  return {(uint32_t) __builtin_bit_cast(uint16_t, c),
+          (uint32_t) __builtin_bit_cast(uint16_t, a) | (uint32_t) __builtin_bit_cast(uint16_t, b) << 16};
+}
+__device__ inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
+
 // N chunks k .. k + N - 1 of one block as f16 (decode_h's each): one at a time, but Q4_K's group's scales once
 // (N chunks of one 32-value group: k a multiple of N, k % 4 + N <= 4)
 template <Type T, int N>
@@ -415,7 +460,7 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       out[i] = grid_h_abs(kIq3sGrid[(w & 0xFFu) | (h & 1u) << 8], kIq3sGrid[((w >> 8) & 0xFFu) | (h & 2u) << 7], a, ds,
                           kSignMasks8.m[(sg >> (8 * i)) & 0xFFu]);
     }
-  } else if constexpr (T == kIQ2_S && N > 1) {  // the group's d, scales, high bits, indices, and signs once
+  } else if constexpr (T == kIQ2_S && N > 1) {  // the group's d, scales, high bits, indices, and signs once (3-mul permute)
     static_assert(N == 2 || N == 4, "a run within one group");
     const float d = f16(ld16(b));
     const uint32_t sc = b[74 + k / 4];
@@ -423,42 +468,41 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     const uint32_t qh = b[66 + k / 4] >> (2 * (k % 4));
     const uint32_t qs = N == 4 ? ld32(b + 2 + k) : ld16(b + 2 + k);
     const uint32_t sg = N == 4 ? ld32(b + 34 + k) : ld16(b + 34 + k);
-    const float a0 = __builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f));
-    const float a1 = N == 4 ? __builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f)) : a0;
+    const Iq1Halves v0 = iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
+    const Iq1Halves v1 = N == 4 ? iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
     #pragma unroll
     for (int i = 0; i < N; i++) {
       const uint64_t grid = kIq2sGrid[((qs >> (8 * i)) & 0xFFu) | ((qh >> (2 * i)) & 0x03u) << 8];
-      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), i < 2 ? a0 : a1, ds,
-                          kSignMasks8.m[(sg >> (8 * i)) & 0xFFu]);
+      const u4 m = *(const u4*) kSignMasks8.m[(sg >> (8 * i)) & 0xFFu] ^ (u4){ds, ds, ds, ds};
+      out[i] = __builtin_bit_cast(h8, iq2_pick(grid, i < 2 ? v0 : v1) ^ m);
     }
-  } else if constexpr (T == kIQ2_XXS && N > 1) {  // a group's d, aux word, and index bytes once
+  } else if constexpr (T == kIQ2_XXS && N > 1) {  // a group's d, aux word, and index bytes once (3-mul permute)
     static_assert(N == 2 || N == 4, "a run within one group");
     const uint8_t* q = b + 2 + (k / 4) * 8;
     const uint32_t qw = ld32(q), aux = ld32(q + 4);
     const float db = mul(mul(f16(ld16(b)), 0.5f + (float) (aux >> 28)), 0.25f);
-    const float a = __builtin_fabsf(db);
+    const Iq1Halves v = iq2_mags(__builtin_fabsf(db));
     const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
     #pragma unroll
     for (int i = 0; i < N; i++) {
-      const uint64_t grid = kIq2xxsGrid[(qw >> (8 * ((k + i) % 4))) & 0xFFu];
-      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), a, ds,
-                          kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F]);
+      const u4 m = *(const u4*) kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F] ^ (u4){ds, ds, ds, ds};
+      out[i] = __builtin_bit_cast(h8, iq2_pick(kIq2xxsGrid[(qw >> (8 * ((k + i) % 4))) & 0xFFu], v) ^ m);
     }
-  } else if constexpr (T == kIQ2_XS && N > 1) {  // the group's d, scales, and index words once
+  } else if constexpr (T == kIQ2_XS && N > 1) {  // the group's d, scales, and index words once (3-mul permute)
     static_assert(N == 2 || N == 4, "a run within one group");
     const float d = f16(ld16(b));
     const uint32_t sc = b[66 + k / 4];
     const uint32_t ds = __float_as_uint(d) >> 31 ? 0x80008000u : 0u;
-    const float a0 = __builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f));
-    const float a1 = N == 4 ? __builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f)) : a0;
+    const Iq1Halves v0 = iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
+    const Iq1Halves v1 = N == 4 ? iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
     uint32_t qw[N / 2];
     #pragma unroll
     for (int i = 0; i < N / 2; i++) qw[i] = ld32(b + 2 + 2 * k + 4 * i);
     #pragma unroll
     for (int i = 0; i < N; i++) {
       const uint32_t q = (qw[i / 2] >> (16 * (i % 2))) & 0xFFFFu;
-      const uint64_t grid = kIq2xsGrid[q & 511];
-      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), i < 2 ? a0 : a1, ds, kSignMasks.m[q >> 9]);
+      const u4 m = *(const u4*) kSignMasks.m[q >> 9] ^ (u4){ds, ds, ds, ds};
+      out[i] = __builtin_bit_cast(h8, iq2_pick(kIq2xsGrid[q & 511], i < 2 ? v0 : v1) ^ m);
     }
   } else if constexpr (T == kIQ4_NL && N > 1) {  // the block's d and its 16 code bytes once
     static_assert(N == 2 || N == 4, "a run within one block");
@@ -513,39 +557,6 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
   }
 }
 
-// IQ1's values as f16: a value is dl (g + delta), g of {-1, 0, 1}, so a chunk holds three values alone - each the
-// exact F32 product (g + delta: k/8, 4 bits; dl: an f16 times an odd 1..15, 15 bits) rounded once, as decode<T> rounds
-// it. the three made once, then each value's f16 bits copied by byte permutes: a grid byte c (0x00, 0x01, 0xFF) gives
-// its half's byte offset (c << 1) & 6 - 0: g 0 (s1's low half), 2: g 1 (s1's high), 6: g -1 (s0's high) - a pair's
-// selector one permute and an or, its halves a second permute. decode<T>'s bits, fewer VALU a value. IQ1_M the same
-// math, but no model here holds it (no reference to check): it keeps the generic path until one is checked
-struct Iq1Halves {
-  uint32_t s0, s1;  // the permutes' sources: s0 = hm << 16, s1 = hz | hp << 16
-};
-__device__ inline Iq1Halves iq1_halves(float dl, float delta) {
-  float z = mul(dl, 0.0f + delta), p = mul(dl, 1.0f + delta), m = mul(dl, -1.0f + delta);
-  osmos_keep3(z, p, m);  // decode_h's: each product, then f16 - not a fused v_fma_mixlo_f16
-  const _Float16 hz = (_Float16) z, hp = (_Float16) p, hm = (_Float16) m;
-  return {(uint32_t) __builtin_bit_cast(uint16_t, hm) << 16,
-          (uint32_t) __builtin_bit_cast(uint16_t, hz) | (uint32_t) __builtin_bit_cast(uint16_t, hp) << 16};
-}
-// a chunk's 8 f16s picked from the halves by permutes: each grid byte's value index as a byte offset 0, 2, 4 (IQ1's
-// grid bytes hold it in bits 0-1: << 1; IQ2's magnitude byte 8 / 25 / 43 in bits 4-5 after its sign: >> 3)
-template <bool IQ1> __device__ inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
-  u4 out;
-  for (int w = 0; w < 2; w++) {
-    const uint32_t g = (uint32_t) (grid >> (32 * w));
-    const uint32_t base = (IQ1 ? g << 1 : g >> 3) & 0x06060606u; /* the 4 values' byte offsets */
-    /* a pair's selector: its two offsets each twice (bytes 0, 0, 1, 1 of base), the high byte of each half +1 */
-    const uint32_t sel0 = osmos_perm(0, base, 0x01010000u) | 0x01000100u;
-    const uint32_t sel1 = osmos_perm(0, base, 0x03030202u) | 0x01000100u;
-    out[2 * w] = osmos_perm(v.s0, v.s1, sel0), out[2 * w + 1] = osmos_perm(v.s0, v.s1, sel1);
-  }
-  return out;
-}
-__device__ inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return __builtin_bit_cast(h8, grid_pick<true>(grid, v)); }
-__device__ inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
-
 // IQ1_S's 32-value group (4 chunks) from its fields - the block's d, the group's qh word h, its 4 qs bytes - each
 // chunk decode_h's, the group's three f16s made once (mm.h's one-tile kernel, its fields read by wide loads)
 __device__ inline void iq1s_group_h(uint32_t d, uint32_t h, uint32_t qs, h8* out) {
@@ -554,18 +565,6 @@ __device__ inline void iq1s_group_h(uint32_t d, uint32_t h, uint32_t qs, h8* out
 #pragma unroll
   for (int j = 0; j < 4; j++) out[j] = iq1_pick(kIq1sGrid[((qs >> (8 * j)) & 0xFF) | ((h >> (3 * j)) & 0x07) << 8], v);
 }
-
-// the IQ2 grids' |values| are 8, 25 and 43 alone: a scale's three f16 products made once, a chunk's halves picked by
-// permutes (grid_pick's, a byte's offset (c >> 3) & 6: 0 for 8, 2 for 25, 4 for 43) - each value the product's f16,
-// grid_h's bits (the product exact in F32: 16 bits by 6)
-__device__ inline Iq1Halves iq2_mags(float db) {
-  float x = mul(db, 8.0f), y = mul(db, 25.0f), z = mul(db, 43.0f);
-  osmos_keep3(x, y, z);  // grid_h's: the product, then f16 - not a fused v_fma_mixlo_f16 (a -0's +0)
-  const _Float16 a = (_Float16) x, b = (_Float16) y, c = (_Float16) z;
-  return {(uint32_t) __builtin_bit_cast(uint16_t, c),
-          (uint32_t) __builtin_bit_cast(uint16_t, a) | (uint32_t) __builtin_bit_cast(uint16_t, b) << 16};
-}
-__device__ inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
 
 // IQ2_XXS's group g from its fields - the block's d, the group's 8 bytes (4 grid indices, then aux: 4 7-bit signs
 // and the scale) - grid_h's each chunk: |db|'s products, the signs' masks and db's sign one xor

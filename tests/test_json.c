@@ -201,6 +201,30 @@ int main(void)
     free(conv), free(tiny);
     printf("  a tree's budget: a 1 MiB conversation within it, a body of tiny values refused, a string its own bytes\n");
   }
+  /* sort_keys on > 64 keys exercises the O(N log N) stable merge sort path in json_dump_with */
+  {
+    const int N = 150;
+    char *in_s = malloc((size_t)N * 24 + 16), *w = in_s;
+    assert(in_s);
+    *w++ = '{';
+    for (int i = 0; i < N; i++)
+      w += sprintf(w, "%s\"k%03d\":%d", i ? "," : "", (i * 73 + 19) % N, i);
+    *w++ = '}', *w = 0;
+    Json *j = json_parse(in_s, (size_t)(w - in_s), err);
+    assert(j && j->type == JSON_OBJECT && j->n == (size_t)N);
+    JsonBuf b = {0};
+    json_dump_with(&b, j, (JsonStyle){.sort_keys = true, .compact = true});
+    assert(!b.oom && b.p);
+    Json *sorted = json_parse(b.p, b.n, err);
+    assert(sorted && sorted->type == JSON_OBJECT && sorted->n == (size_t)N);
+    for (int i = 0; i < N; i++)
+    {
+      char want[16];
+      snprintf(want, sizeof want, "k%03d", i);
+      assert(strcmp(sorted->key[i], want) == 0);
+    }
+    json_free(sorted), free(b.p), json_free(j), free(in_s);
+  }
   printf("[test_json] ok\n");
   return 0;
 }

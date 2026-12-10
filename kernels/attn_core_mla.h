@@ -246,8 +246,11 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
 }
 #endif  // !defined(__CUDACC__)
 
-inline uint64_t scratch_floats(uint32_t heads) {
-  return (uint64_t) kTokChunk * heads * kMaxSplits * (HY4_MLA_MAX_LATENT + 2);
+inline uint64_t scratch_floats(uint32_t heads, uint32_t latent = HY4_MLA_MAX_LATENT,
+                               uint32_t max_keys = HY4_MLA_MAX_KEYS, uint32_t window = 0) {
+  const uint32_t eff_keys = window ? window : (max_keys ? max_keys : HY4_MLA_MAX_KEYS);
+  const uint32_t splits = (eff_keys + kSplitKeys - 1) / kSplitKeys;
+  return (uint64_t) kTokChunk * heads * (splits ? splits : 1u) * (latent + 2);
 }
 
 // Unified MLA decode/verify: flattens up to kTokChunk (16) tokens across one or many sequences into one
@@ -435,23 +438,31 @@ __global__ __launch_bounds__(kMergeThreads) void mla_merge_many_kernel(
     uint32_t cap_splits) {
   __shared__ float2 sml[kMaxSplits];
   __shared__ float ws[kMaxSplits];
-  __shared__ float s_l;
+  __shared__ float wmax[kMergeThreads / 32];
+  __shared__ float s_m, s_l;
   const uint32_t h = blockIdx.x, ti = blockIdx.y, tid = threadIdx.x;
   const MlaTok& tk = b.t[ti];
   const Keys keys = keys_of(0, tk.pos, window, tk.sel, tk.n_sel, tk.sel_cap, pool, 0);
   const uint32_t splits = (keys.n + kSplitKeys - 1) / kSplitKeys;
   const uint64_t base = ((uint64_t) ti * heads + h) * cap_splits;
-  for (uint32_t s = tid; s < splits; s += kMergeThreads) sml[s] = part_ml[base + s];
+  float tm = tid == 0 ? sinks[h] : -INFINITY;
+  for (uint32_t s = tid; s < splits; s += kMergeThreads) {
+    const float2 p = part_ml[base + s];
+    sml[s] = p;
+    tm = fmaxf(tm, p.x);
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) tm = fmaxf(tm, __shfl_xor(tm, o, 32));
+  if ((tid & 31u) == 0) wmax[tid >> 5] = tm;
+  __syncthreads();
+  if (tid == 0) s_m = fmaxf(fmaxf(wmax[0], wmax[1]), fmaxf(wmax[2], wmax[3]));
+  __syncthreads();
+  const float m = s_m;
+  for (uint32_t s = tid; s < splits; s += kMergeThreads) ws[s] = expf(sml[s].x - m);
   __syncthreads();
   if (tid == 0) {
-    float m = sinks[h];
-    for (uint32_t s = 0; s < splits; s++) m = fmaxf(m, sml[s].x);
     float l = expf(sinks[h] - m);
-    for (uint32_t s = 0; s < splits; s++) {
-      const float w = expf(sml[s].x - m);
-      ws[s] = w;
-      l += sml[s].y * w;
-    }
+    for (uint32_t s = 0; s < splits; s++) l += sml[s].y * ws[s];
     s_l = l;
   }
   __syncthreads();
@@ -506,7 +517,8 @@ inline bool launch_many_n(const MlaTok* toks, uint32_t nt, uint32_t splits, uint
 inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, const float* sinks, uint32_t heads,
                 uint32_t latent, uint32_t rope_dim, uint32_t window, const int32_t* sel, const int32_t* n_sel,
                 uint32_t sel_cap, uint32_t pool, float scale, const int32_t* pos, uint32_t n_tok, float* o_lat,
-                float* scratch, bool read, void* stream, const int32_t* pages = nullptr, uint32_t page_shift = 0) {
+                float* scratch, bool read, void* stream, const int32_t* pages = nullptr, uint32_t page_shift = 0,
+                uint32_t max_keys = HY4_MLA_MAX_KEYS) {
   if (!qa || !cache || !sinks || !pos || !o_lat || !scratch || !heads || !latent || latent > HY4_MLA_MAX_LATENT ||
       !rope_dim || rope_dim > kMaxRope || !n_tok || (window && window > HY4_MLA_MAX_KEYS) || latent % 4 ||
       rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 ||
@@ -546,7 +558,10 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
   (void) read;
 #endif
   const uint32_t row = latent + rope_dim;
-  const uint32_t max_k = window ? window : sel ? sel_cap * pool : HY4_MLA_MAX_KEYS;
+  const uint32_t cap_k = max_keys && max_keys < HY4_MLA_MAX_KEYS ? max_keys : HY4_MLA_MAX_KEYS;
+  const uint32_t max_k = window ? (window < cap_k ? window : cap_k)
+                                : sel ? (sel_cap * pool < cap_k ? sel_cap * pool : cap_k)
+                                      : cap_k;
   const uint32_t splits = (max_k + kSplitKeys - 1) / kSplitKeys;
   MlaTok buf[kTokChunk];
   for (uint32_t t0 = 0; t0 < n_tok; t0 += kTokChunk) {
@@ -595,11 +610,15 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     m = 0, max_k = 0;
     return r;
   };
+  const uint32_t cap_k = d.max_keys && d.max_keys < HY4_MLA_MAX_KEYS ? d.max_keys : HY4_MLA_MAX_KEYS;
   for (uint32_t i = 0; i < n_steps; i++) {
     const AttnStep& stp = steps[i];
     const AttnKeys& k = stp.keys;
     if ((uintptr_t) k.k % 16 || (uintptr_t) stp.q % 16) return false;
-    const uint32_t sk = d.window ? d.window : k.sel ? k.stride * d.ratio : HY4_MLA_MAX_KEYS;
+    const uint32_t step_cap = k.n_keys && k.n_keys < cap_k ? k.n_keys : cap_k;
+    const uint32_t sk = d.window ? (d.window < step_cap ? d.window : step_cap)
+                                 : k.sel ? (k.stride * d.ratio < step_cap ? k.stride * d.ratio : step_cap)
+                                         : step_cap;
     for (uint32_t t = 0; t < stp.n_tok; t++) {
       if (m == kTokChunk && !flush()) return false;
       buf[m++] = {stp.q + (uint64_t) t * d.heads * row,

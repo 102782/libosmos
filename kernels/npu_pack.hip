@@ -19,10 +19,30 @@ using launches::st;
 
 constexpr uint32_t kPiece = 64 * 128 * 9 / 8; // a 64 x 128 piece's bytes
 
-// x's value (row, column): f32 rows, or mm's tiled f16 activations (mm::x16_at - the experts' x16, as WMMA reads it)
-__device__ inline float at(const float* x, int32_t row, uint32_t c, uint32_t K) { return x[(uint64_t) row * K + c]; }
-__device__ inline float at(const _Float16* x, int32_t row, uint32_t c, uint32_t K) {
-  return (float) x[mm::x16_at((uint32_t) row, c, K)];
+// load 8 contiguous values from row of x at column kb*8 (128-bit coalesced vector loads when 16-byte aligned)
+__device__ inline void load8(const float* x, int32_t row, uint32_t c0, uint32_t K, float (&v)[8]) {
+  if (((uintptr_t) x & 15u) == 0) {
+    const float4* xp = (const float4*) (x + (uint64_t) row * K + c0);
+    const float4 a = xp[0], b = xp[1];
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
+    v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = x[(uint64_t) row * K + c0 + j];
+  }
+}
+__device__ inline void load8(const _Float16* x, int32_t row, uint32_t c0, uint32_t K, float (&v)[8]) {
+  // c0 = kb * 8 is a multiple of 8 and kTile == 16: the 8 halves lie contiguously in one half-row of a 16x16 x16 tile
+  const uint64_t off = mm::x16_at((uint32_t) row, c0, K);
+  if (((uintptr_t) x & 15u) == 0) {
+    __attribute__((aligned(16))) _Float16 h[8];
+    *(uint4*) h = *(const uint4*) (x + off);
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = (float) h[j];
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = (float) x[off + j];
+  }
 }
 
 // quantize 8 values to bfp16ebs8: shared 8-bit exponent + 8 signed int8 mantissas (carry past 127 raises e once)
@@ -57,7 +77,12 @@ __global__ void pack_kernel(const T* x, uint32_t K, const int32_t* rows, uint32_
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb % NPU_TOKENS), p = (uint32_t) (id / nb / NPU_TOKENS);
   const int32_t row = rows[p * NPU_TOKENS + m];
   float v[8];
-  for (int j = 0; j < 8; j++) v[j] = row < 0 ? 0.0f : at(x, row, kb * 8 + j, K);
+  if (row < 0) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = 0.0f;
+  } else {
+    load8(x, row, kb * 8, K, v);
+  }
   const uint32_t s = kb / 32, kq = kb % 32 / 16, sx = kb % 16, h = m / 64, sy = m % 64 / 8, i = m % 8;
   const uint32_t piece = halves ? (kb / 16) * 2 + h : (s * 2 + h) * 2 + kq;
   uint8_t* o = dst + (uint64_t) p * NPU_TOKENS * K * 9 / 8 + piece * (uint64_t) kPiece + ((sy * 16 + sx) * 8 + i) * 9;
@@ -184,7 +209,12 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
   if (id >= (uint64_t) m_pad * nb) return;
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb);
   float v[8];
-  for (int j = 0; j < 8; j++) v[j] = m < n ? x[(uint64_t) m * K + kb * 8 + j] : 0.0f;
+  if (m < n) {
+    load8(x, (int32_t) m, kb * 8, K, v);
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = 0.0f;
+  }
   const uint32_t slice = m / 256u, mr = m % 256u;
   const uint32_t ch = mr / m_tile, mc = mr % m_tile;
   const uint32_t z = mc / 8u, r = mc % 8u;

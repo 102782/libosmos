@@ -14,17 +14,43 @@ using launches::st;
 constexpr uint32_t kT = RECUR_THREADS, kTile = RECUR_TILE;
 static_assert(kT == launches::kThreads, "the bridges' block is the house's");
 
-// xin[t][off + c d + i] = (x[t][c d + i] / rms) w[c d + i], rms the row-stream's: grid (hc, n)
-__global__ __launch_bounds__(kT) void norm_kernel(const float* x, const float* w, uint32_t hc, uint32_t d,
-                                                  float* xin, uint32_t in, uint32_t off) {
-  __shared__ float lds[kT];
-  const uint32_t c = blockIdx.x, t = blockIdx.y;
-  const float* xs = x + ((uint64_t) t * hc + c) * d;
+constexpr uint32_t kNormRegs = 24;  // caches rows up to d == 6144 in registers
+
+// norm one row-stream xs -> o, optionally storing recur_rms(xs) into *rms_out
+__device__ inline void norm_row(const float* xs, const float* ws, uint32_t d, float* o, float* lds,
+                                float* rms_out = nullptr) {
   float acc = 0.0f;
+  if (d <= kNormRegs * kT) {
+    float xv[kNormRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < d) {
+        const float v = xs[i];
+        xv[j] = v;
+        acc = fmaf(v, v, acc);
+      }
+    }
+    const float rms = recur_rms(block_sum<kT>(acc, lds), d);
+    if (rms_out && threadIdx.x == 0) *rms_out = rms;
+    const float inv = 1.0f / rms;
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < d) {
+#ifdef RECUR_BREAK_FOR_TEST
+        o[i] = xv[j] * inv, (void) ws;
+#else
+        o[i] = xv[j] * inv * ws[i];
+#endif
+      }
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < d; i += kT) acc = fmaf(xs[i], xs[i], acc);
-  const float inv = 1.0f / recur_rms(block_sum<kT>(acc, lds), d);
-  float* o = xin + (uint64_t) t * in + off + (uint64_t) c * d;
-  const float* ws = w + (uint64_t) c * d;
+  const float rms = recur_rms(block_sum<kT>(acc, lds), d);
+  if (rms_out && threadIdx.x == 0) *rms_out = rms;
+  const float inv = 1.0f / rms;
   for (uint32_t i = threadIdx.x; i < d; i += kT) {
 #ifdef RECUR_BREAK_FOR_TEST
     o[i] = xs[i] * inv, (void) ws; /* deliberately wrong (the parity tests must see it): the norm's weight left out */
@@ -32,6 +58,28 @@ __global__ __launch_bounds__(kT) void norm_kernel(const float* x, const float* w
     o[i] = xs[i] * inv * ws[i];
 #endif
   }
+}
+
+// xin[t][off + c d + i] = (x[t][c d + i] / rms) w[c d + i], rms the row-stream's: grid (hc, n)
+__global__ __launch_bounds__(kT) void norm_kernel(const float* x, const float* w, uint32_t hc, uint32_t d,
+                                                  float* xin, uint32_t in, uint32_t off) {
+  __shared__ float lds[kT];
+  const uint32_t c = blockIdx.x, t = blockIdx.y;
+  norm_row(x + ((uint64_t) t * hc + c) * d, w + (uint64_t) c * d, d,
+           xin + (uint64_t) t * in + off + (uint64_t) c * d, lds);
+}
+
+// fused entry norms for s (blockIdx.x < hc) and anchor (blockIdx.x >= hc), saving anchor's rms in ra_out[t * hc + c]
+__global__ __launch_bounds__(kT) void entry_norm_kernel(const float* s, const float* anchor, const float* w1,
+                                                        const float* w2, uint32_t hc, uint32_t d, float* xin,
+                                                        float* ra_out) {
+  __shared__ float lds[kT];
+  const bool is_a = blockIdx.x >= hc;
+  const uint32_t c = is_a ? blockIdx.x - hc : blockIdx.x, t = blockIdx.y, D = hc * d;
+  const uint64_t at = ((uint64_t) t * hc + c) * d;
+  norm_row((is_a ? anchor : s) + at, (is_a ? w2 : w1) + (uint64_t) c * d, d,
+           xin + (uint64_t) t * 2 * D + (is_a ? D : 0u) + (uint64_t) c * d, lds,
+           is_a ? ra_out + (uint64_t) t * hc + c : nullptr);
 }
 
 // parts[c][t][r]: chunk c's sum for row t, rank value r - part p's fmaf run over i = c CHUNK + p, + parts, ..., then
@@ -62,21 +110,18 @@ __global__ __launch_bounds__(kT) void part_kernel(const float* xin, uint32_t in,
   }
 }
 
-// mid[t][r] = the chunks' parts in chunk order
-__global__ void mid_kernel(const float* parts, uint32_t chunks, uint32_t rank, uint32_t n, float* mid) {
-  const uint64_t o = (uint64_t) blockIdx.x * kT + threadIdx.x;
-  if (o >= (uint64_t) n * rank) return;
-  float s = 0.0f;
-  for (uint32_t c = 0; c < chunks; c++) s += parts[(uint64_t) c * n * rank + o];
-  mid[o] = s;
-}
-
-// delta[t][o] = an fmaf run over r of mid[t][r] b[r][o]. grid (out / kT, tiles); b's columns read once a tile
-__global__ __launch_bounds__(kT) void b_kernel(const float* mid, const float* b, uint32_t rank, uint32_t out,
-                                               uint32_t n, float* delta) {
+// delta[t][o] = an fmaf run over r of mid[t][r] b[r][o], reducing parts[0..chunks-1] into LDS directly (fuses mid_kernel).
+// grid (out / kT, tiles); b's columns read once a tile
+__global__ __launch_bounds__(kT) void b_kernel(const float* parts, uint32_t chunks, const float* b, uint32_t rank,
+                                               uint32_t out, uint32_t n, float* delta) {
   __shared__ float m[kTile * RECUR_THREADS];
   const uint32_t o = blockIdx.x * kT + threadIdx.x, t0 = blockIdx.y * kTile, nt = min(kTile, n - t0);
-  for (uint32_t k = threadIdx.x; k < nt * rank; k += kT) m[k] = mid[(uint64_t) t0 * rank + k];
+  for (uint32_t k = threadIdx.x; k < nt * rank; k += kT) {
+    const uint32_t t = k / rank, r = k % rank;
+    float s = 0.0f;
+    for (uint32_t c = 0; c < chunks; c++) s += parts[((uint64_t) c * n + t0 + t) * rank + r];
+    m[k] = s;
+  }
   __syncthreads();
   if (o >= out) return;
   float acc[kTile];
@@ -98,17 +143,50 @@ __device__ inline float sumsq(const float* v, uint32_t d, float* lds) {
   return block_sum<kT>(acc, lds);
 }
 
-// out = (a + g1 (s_hat - a)) + g2 delta': grid (hc, n). ns: xin's first half
+// out = (a + g1 (s_hat - a)) + g2 delta': grid (hc, n). ns: xin's first half; ra_buf: precomputed rms(anchor)
 __global__ __launch_bounds__(kT) void entry_kernel(RecurGatedDev e, const float* anchor, const float* xin,
-                                                   const float* delta, float* out) {
+                                                   const float* delta, const float* ra_buf, float* out) {
   __shared__ float lds[kT];
   const uint32_t c = blockIdx.x, t = blockIdx.y, D = e.hc * e.d;
   const uint64_t at = (uint64_t) t * D + (uint64_t) c * e.d;
   const float *a = anchor + at, *ns = xin + (uint64_t) t * 2 * D + (uint64_t) c * e.d, *dl = delta + at;
-  const float ra = recur_rms(sumsq(a, e.d, lds), e.d);
+  const float ra = ra_buf[(uint64_t) t * e.hc + c];
+  const float *g1 = e.g1 + (uint64_t) c * e.d, *g2 = e.g2 + (uint64_t) c * e.d;
+  if (e.d <= kNormRegs * kT && (e.s_hat_rms || e.delta_rms)) {
+    float nsv[kNormRegs], dlv[kNormRegs];
+    float sns = 0.0f, sdl = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < e.d) {
+        if (e.s_hat_rms) {
+          const float v = ns[i];
+          nsv[j] = v;
+          sns = fmaf(v, v, sns);
+        }
+        if (e.delta_rms) {
+          const float v = dl[i];
+          dlv[j] = v;
+          sdl = fmaf(v, v, sdl);
+        }
+      }
+    }
+    const float ks = e.s_hat_rms ? ra / recur_rms(block_sum<kT>(sns, lds), e.d) : ra;
+    const float kd = e.delta_rms ? ra / recur_rms(block_sum<kT>(sdl, lds), e.d) : 1.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < e.d) {
+        const float av = a[i];
+        const float nv = e.s_hat_rms ? nsv[j] : ns[i];
+        const float dv = e.delta_rms ? dlv[j] * kd : dl[i];
+        out[at + i] = av + g1[i] * (nv * ks - av) + g2[i] * dv;
+      }
+    }
+    return;
+  }
   const float ks = e.s_hat_rms ? ra / recur_rms(sumsq(ns, e.d, lds), e.d) : ra;
   const float kd = e.delta_rms ? ra / recur_rms(sumsq(dl, e.d, lds), e.d) : 1.0f;
-  const float *g1 = e.g1 + (uint64_t) c * e.d, *g2 = e.g2 + (uint64_t) c * e.d;
   for (uint32_t i = threadIdx.x; i < e.d; i += kT) {
     const float av = a[i], dv = e.delta_rms ? dl[i] * kd : dl[i];
     out[at + i] = av + g1[i] * (ns[i] * ks - av) + g2[i] * dv;
@@ -121,8 +199,31 @@ __global__ __launch_bounds__(kT) void mixer_kernel(RecurGatedDev m, const float*
   const uint32_t c = blockIdx.x, t = blockIdx.y;
   const uint64_t at = (uint64_t) t * m.hc * m.d + (uint64_t) c * m.d;
   const float *xs = x + at, *dl = delta + at;
-  const float kd = m.delta_rms ? recur_rms(sumsq(xs, m.d, lds), m.d) / recur_rms(sumsq(dl, m.d, lds), m.d) : 1.0f;
   const float *g1 = m.g1 + (uint64_t) c * m.d, *g2 = m.g2 + (uint64_t) c * m.d;
+  if (m.delta_rms && m.d <= kNormRegs * kT) {
+    float xv[kNormRegs], dlv[kNormRegs];
+    float sx = 0.0f, sd = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < m.d) {
+        const float a = xs[i], b = dl[i];
+        xv[j] = a, dlv[j] = b;
+        sx = fmaf(a, a, sx), sd = fmaf(b, b, sd);
+      }
+    }
+    const float kd = recur_rms(block_sum<kT>(sx, lds), m.d) / recur_rms(block_sum<kT>(sd, lds), m.d);
+#pragma unroll
+    for (uint32_t j = 0; j < kNormRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < m.d) {
+        const float a = xv[j], dv = dlv[j] * kd;
+        out[at + i] = a + g1[i] * a + g2[i] * dv;
+      }
+    }
+    return;
+  }
+  const float kd = m.delta_rms ? recur_rms(sumsq(xs, m.d, lds), m.d) / recur_rms(sumsq(dl, m.d, lds), m.d) : 1.0f;
   for (uint32_t i = threadIdx.x; i < m.d; i += kT) {
     const float xv = xs[i], dv = m.delta_rms ? dl[i] * kd : dl[i];
     out[at + i] = xv + g1[i] * xv + g2[i] * dv;
@@ -297,11 +398,10 @@ bool lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint
   if (fast) return fast > 0;
   const uint32_t tiles = (n + kTile - 1) / kTile;
   if (tiles > launches::kMaxGridY) return false;
-  part_kernel<<<dim3(chunks(in), tiles), kT, 0, stream>>>(xin, in, a, rank, n, s.parts);
+  const uint32_t nc = chunks(in);
+  part_kernel<<<dim3(nc, tiles), kT, 0, stream>>>(xin, in, a, rank, n, s.parts);
   if (!ok()) return false;
-  mid_kernel<<<(unsigned) (((uint64_t) n * rank + kT - 1) / kT), kT, 0, stream>>>(s.parts, chunks(in), rank, n, s.mid);
-  if (!ok()) return false;
-  b_kernel<<<dim3((out + kT - 1) / kT, tiles), kT, 0, stream>>>(s.mid, b, rank, out, n, s.delta);
+  b_kernel<<<dim3((out + kT - 1) / kT, tiles), kT, 0, stream>>>(s.parts, nc, b, rank, out, n, s.delta);
   return ok();
 }
 
@@ -317,12 +417,10 @@ extern "C" bool recur_v3_entry(const RecurGatedDev* e, const float* anchor, cons
   if (!shape_ok(e, n) || !e->norm2 || !anchor || !s || !scratch || !out) return false;
   const uint32_t D = e->hc * e->d, in = 2 * D;
   const recur::Scratch sc = recur::carve(scratch, n, e->hc, e->d, in, e->rank);
-  norm_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(s, e->norm1, e->hc, e->d, sc.xin, in, 0);
-  if (!ok()) return false;
-  norm_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(anchor, e->norm2, e->hc, e->d, sc.xin, in, D);
+  entry_norm_kernel<<<dim3(2 * e->hc, n), kT, 0, st(stream)>>>(s, anchor, e->norm1, e->norm2, e->hc, e->d, sc.xin, sc.s);
   if (!ok()) return false;
   if (!recur::lowrank(sc.xin, in, e->a, e->b, e->rank, D, n, sc, st(stream))) return false;
-  entry_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(*e, anchor, sc.xin, sc.delta, out);
+  entry_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(*e, anchor, sc.xin, sc.delta, sc.s, out);
   return ok();
 }
 

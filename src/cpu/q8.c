@@ -173,24 +173,17 @@ AVX512 static INLINE void pair_iq1_s(const uint8_t *b, int j, Pair *p)
    the block's word (its 4 patterns, then s); both halves 2 (2s + 1) - its quarter as the contract's eighth */
 AVX512 static INLINE void pair_iq3_xxs(const uint8_t *b, int j, Pair *p)
 {
-  uint64_t g[8], neg = 0;
-  uint32_t s21 = 0;
-  for (int blk = 0; blk < 2; blk++)
-  {
-    const uint8_t *q = b + 2 + 8 * (j + blk);
-    const uint32_t aux = ld32(b + 66 + 4 * (j + blk));
+  const uint8_t *q0 = b + 2 + 8 * j, *q1 = q0 + 8;
+  const uint32_t a0 = ld32(b + 66 + 4 * j), a1 = ld32(b + 70 + 4 * j);
+  uint64_t g[8];
 #pragma GCC unroll 4
-    for (int k = 0; k < 4; k++)
-    {
-      g[4 * blk + k] = (uint64_t)kIq3xxsGrid[q[2 * k]] | (uint64_t)kIq3xxsGrid[q[2 * k + 1]] << 32;
-      neg |= (uint64_t)kKsigns[(aux >> (7 * k)) & 0x7F] << (8 * (4 * blk + k));
-    }
-    s21 |= (uint32_t)(2 * (2 * (aux >> 28) + 1)) * 0x0101u << (16 * blk);
+  for (int k = 0; k < 4; k++)
+  {
+    g[k] = (uint64_t)kIq3xxsGrid[q0[2 * k]] | (uint64_t)kIq3xxsGrid[q0[2 * k + 1]] << 32;
+    g[4 + k] = (uint64_t)kIq3xxsGrid[q1[2 * k]] | (uint64_t)kIq3xxsGrid[q1[2 * k + 1]] << 32;
   }
-  p->mag = _mm512_set_epi64((long long)g[7], (long long)g[6], (long long)g[5], (long long)g[4], (long long)g[3],
-                            (long long)g[2], (long long)g[1], (long long)g[0]);
-  p->neg = _cvtu64_mask64(neg);
-  p->s21 = s21;
+  signed_grid(p, g, (uint64_t)(a0 & IQ2_XXS_SIGNS) | (uint64_t)(a1 & IQ2_XXS_SIGNS) << 28);
+  p->s21 = (2 * (2 * (a0 >> 28) + 1)) * 0x0101u | (2 * (2 * (a1 >> 28) + 1)) * 0x01010000u;
   p->d = f16(ld16(b));
 }
 

@@ -18,7 +18,9 @@ typedef struct
   float *ik, *cent; /* pinned: the blocks' index vectors in, their centroids out */
   int32_t *mem;     /* pinned: their members out */
   int32_t *pages;   /* host copy of k physical page indices when paged */
-  hipEvent_t copied; /* after the index vectors' copy, on the queuing stream */
+  hipEvent_t copied;   /* after the index vectors' copy, on the queuing stream */
+  hipEvent_t uploaded; /* after this slot's previous H2D bucket upload, on c->st */
+  bool upload_pending; /* true while c->st may still be reading s->cent / s->mem */
   /* the job (valid while queued or running) */
   uint32_t b0, k;
   bool paged;
@@ -66,6 +68,12 @@ static bool run(LsaCloser *c, Slot *s)
 {
   if (!gpu_event_wait(s->copied, false))
     return false;
+  if (s->upload_pending)
+  {
+    if (!gpu_event_wait(s->uploaded, false))
+      return false;
+    s->upload_pending = false;
+  }
   if (s->k > 1)
   {
     ClosePar p = {s->ik, s->cent, s->mem, s->b0, false};
@@ -80,26 +88,54 @@ static bool run(LsaCloser *c, Slot *s)
                      s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP))
         return false;
   }
+  bool any_up = false;
   if (s->paged)
   {
     for (uint32_t i = 0; i < s->k; i++)
     {
       if (s->pages[i] < 0)
+      {
+        if (any_up)
+          s->upload_pending = true;
         return false;
+      }
       const uint64_t p = (uint32_t)s->pages[i];
       if (hipMemcpyAsync(s->dev_cent + p * LSA_BUCKETS * LSA_DIM, s->cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
-                         (uint64_t)LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) != hipSuccess ||
-          hipMemcpyAsync(s->dev_mem + p * LSA_BUCKETS * LSA_CAP, s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
-                         (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) != hipSuccess)
+                         (uint64_t)LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) != hipSuccess)
+      {
+        if (any_up)
+          s->upload_pending = true;
         return false;
+      }
+      any_up = true;
+      if (hipMemcpyAsync(s->dev_mem + p * LSA_BUCKETS * LSA_CAP, s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
+                         (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) != hipSuccess)
+      {
+        s->upload_pending = true;
+        return false;
+      }
     }
-    return gpu_stream_drain(c->st);
   }
-  return hipMemcpyAsync(s->dev_cent, s->cent, (uint64_t)s->k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) ==
-             hipSuccess &&
-         hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) ==
-             hipSuccess &&
-         gpu_stream_drain(c->st);
+  else
+  {
+    if (hipMemcpyAsync(s->dev_cent, s->cent, (uint64_t)s->k * LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) !=
+        hipSuccess)
+      return false;
+    any_up = true;
+    if (hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) !=
+        hipSuccess)
+    {
+      s->upload_pending = true;
+      return false;
+    }
+  }
+  if (hipEventRecord(s->uploaded, c->st) != hipSuccess)
+  {
+    s->upload_pending = true;
+    return false;
+  }
+  s->upload_pending = true;
+  return true;
 }
 
 static void *work(void *arg)
@@ -147,7 +183,8 @@ LsaCloser *lsa_closer_create(OsmosLedger *l, uint32_t slots, uint32_t blocks_max
          gpu_bufs_host(&c->bufs, l, &s->cent, (uint64_t)blocks_max * LSA_BUCKETS * LSA_DIM * F) &&
          gpu_bufs_host(&c->bufs, l, &s->mem, (uint64_t)blocks_max * LSA_BUCKETS * LSA_CAP * 4) &&
          (s->pages = calloc(blocks_max, sizeof *s->pages)) != NULL &&
-         hipEventCreateWithFlags(&s->copied, hipEventDisableTiming) == hipSuccess;
+         hipEventCreateWithFlags(&s->copied, hipEventDisableTiming) == hipSuccess &&
+         hipEventCreateWithFlags(&s->uploaded, hipEventDisableTiming) == hipSuccess;
     c->free_slot[i] = ok;
   }
   ok = ok && pthread_create(&c->th, NULL, work, c) == 0;
@@ -164,14 +201,27 @@ bool lsa_closer_join(LsaCloser *c)
   pthread_mutex_lock(&c->mu);
   while (c->busy)
     pthread_cond_wait(&c->done, &c->mu);
-  bool ok = true;
+  bool ok = true, need_drain = false;
   for (uint32_t i = 0; i < c->n_slots; i++)
+    if (c->slot[i].upload_pending)
+      need_drain = true;
+  if (need_drain && !gpu_stream_drain(c->st))
+  {
+    ok = false;
+    for (uint32_t i = 0; i < c->n_slots; i++)
+      if (c->slot[i].upload_pending && c->slot[i].broken)
+        *c->slot[i].broken = true;
+  }
+  for (uint32_t i = 0; i < c->n_slots; i++)
+  {
+    c->slot[i].upload_pending = false;
     if (c->slot[i].failed)
     {
       if (c->slot[i].broken)
         *c->slot[i].broken = true;
       c->slot[i].failed = false, c->free_slot[i] = true, ok = false;
     }
+  }
   pthread_mutex_unlock(&c->mu);
   return ok;
 }
@@ -193,6 +243,8 @@ void lsa_closer_destroy(LsaCloser *c)
   {
     if (c->slot[i].copied)
       hipEventDestroy(c->slot[i].copied);
+    if (c->slot[i].uploaded)
+      hipEventDestroy(c->slot[i].uploaded);
     free(c->slot[i].pages);
   }
   if (c->st)

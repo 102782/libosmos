@@ -45,6 +45,11 @@ bool recur_fold_pass(const RecurSpec *ad, int bridge, int T, int pass, RecurPass
    runtime skips it (Titus's 342) */
 bool recur_fold_lora(const RecurSpec *ad, int lora, const RecurModel *m, int T, int pass, RecurLoraHost *out,
                      bool *zero, char err[OSMOS_ERR]);
+/* all passes of one alesha-v3 LoRA folded from a single read of its tensors: a shared across passes (NULL if *zero),
+   b[p] populated for pass 0 (coda) or 1 .. T - 1 (core) and NULL elsewhere; caller frees *a and each b[p] */
+bool recur_fold_lora_all(const RecurSpec *ad, int lora, const RecurModel *m, int T, float **a,
+                         float *b[RECUR_PASSES_MAX], uint32_t *in, uint32_t *out_dim, uint32_t *rank, float *scale,
+                         bool *zero, char err[OSMOS_ERR]);
 void recur_bridge_host_free(RecurBridgeHost *h);
 void recur_pass_host_free(RecurPassHost *p);
 void recur_lora_host_free(RecurLoraHost *l);

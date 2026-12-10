@@ -24,23 +24,36 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
   const uint64_t amax_b = ops_argmax_scratch((uint32_t)B), mk_b = q4x_df_markov_scratch((uint32_t)B);
   const uint64_t amax_bytes = amax_b > mk_b ? amax_b : mk_b;
   const GpuWant want[] = {
-      {&d->th, rows * D * DF_F},   {&d->k, rows * kv * DF_F},  {&d->v, rows * kv * DF_F},   {&d->h, B * D * DF_F},
-      {&d->x, B * D * DF_F},       {&d->xc, B * D * DF_F},     {&d->dyn, B * dyn * DF_F},   {&d->q, B * q * DF_F},
-      {&d->att, B * q * DF_F},     {&d->a, B * D * DF_F},      {&d->gate, B * ff * DF_F},   {&d->up, B * ff * DF_F},
-      {&d->hn, B * D * DF_F},      {&d->logits, B * V * DF_F}, {&d->hp, B * R * DF_F},      {&d->val, B * k * DF_F},
-      {&d->idx, B * k * 4},        {&d->top_p, B * DF_F},      {&d->top_part, q4x_top_scratch((uint32_t)B)},
-      {&d->path, B * 4},           {&d->top_id, B * 4},        {&d->tok, B * 4},            {&d->iota, iota * 4},
-      {&d->mrow, B * R * DF_F},    {&d->mlog, B * V * DF_F},   {&d->c1, B * DF_F},          {&d->c2, B * DF_F},
-      {&d->amax, amax_bytes},      {&d->lpos, B * 4},          {&d->yl, B * 4},             {&d->spos, rows * 4},
+      {&d->th, rows * D * DF_F},  {&d->k, rows * kv * DF_F}, {&d->v, rows * kv * DF_F},  {&d->h, B * D * DF_F},
+      {&d->x, B * D * DF_F},      {&d->q, B * q * DF_F},     {&d->att, B * q * DF_F},    {&d->a, B * D * DF_F},
+      {&d->gate, B * ff * DF_F},  {&d->up, B * ff * DF_F},   {&d->hn, B * D * DF_F},     {&d->logits, B * V * DF_F},
+      {&d->path, B * 4},          {&d->tok, B * 4},          {&d->iota, iota * 4},       {&d->spos, rows * 4},
+  };
+  const GpuWant conv_want[] = {
+      {&d->xc, B * D * DF_F}, {&d->dyn, B * dyn * DF_F},
+  };
+  const GpuWant spark_want[] = {
+      {&d->mrow, B * R * DF_F}, {&d->mlog, B * V * DF_F}, {&d->c1, B * DF_F}, {&d->c2, B * DF_F},
+      {&d->amax, amax_bytes},   {&d->lpos, B * 4},        {&d->yl, B * 4},
+  };
+  const GpuWant dflash_want[] = {
+      {&d->hp, B * R * DF_F},   {&d->val, B * k * DF_F}, {&d->idx, B * k * 4},
+      {&d->top_p, B * DF_F},    {&d->top_part, q4x_top_scratch((uint32_t)B)}, {&d->top_id, B * 4},
   };
   d->seed_cap = (uint32_t)rows;
-  d->mlog_floats = B * V;
-  bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) && gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * DF_F) && gpu_bufs_host(&d->bufs, l, &d->pin_p, B * DF_F) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_c1, B * DF_F) && gpu_bufs_host(&d->bufs, l, &d->pin_c2, B * DF_F) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_bias, DF_F) && gpu_bufs_host(&d->bufs, l, &d->pin_lpos, B * 4) &&
-            gpu_bufs_host(&d->bufs, l, &d->pin_yl, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_spos, rows * 4);
+  d->mlog_floats = g->confidence ? B * V : 0;
+  bool ok = gpu_bufs_alloc(&d->bufs, l, want, sizeof want / sizeof *want) &&
+            (!g->conv_group || gpu_bufs_alloc(&d->bufs, l, conv_want, sizeof conv_want / sizeof *conv_want)) &&
+            (g->confidence ? gpu_bufs_alloc(&d->bufs, l, spark_want, sizeof spark_want / sizeof *spark_want)
+                           : gpu_bufs_alloc(&d->bufs, l, dflash_want, sizeof dflash_want / sizeof *dflash_want)) &&
+            gpu_bufs_host(&d->bufs, l, &d->pin_tok, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_path, B * 4) &&
+            gpu_bufs_host(&d->bufs, l, &d->pin_spos, rows * 4) &&
+            (g->confidence
+                 ? gpu_bufs_host(&d->bufs, l, &d->pin_c1, B * DF_F) && gpu_bufs_host(&d->bufs, l, &d->pin_c2, B * DF_F) &&
+                       gpu_bufs_host(&d->bufs, l, &d->pin_lpos, B * 4) && gpu_bufs_host(&d->bufs, l, &d->pin_yl, B * 4)
+                 : gpu_bufs_host(&d->bufs, l, &d->pin_idx, B * k * 4) &&
+                       gpu_bufs_host(&d->bufs, l, &d->pin_val, B * k * DF_F) &&
+                       gpu_bufs_host(&d->bufs, l, &d->pin_p, B * DF_F));
   int32_t *h = ok ? malloc(iota * 4) : NULL;
   for (uint64_t i = 0; h && i < iota; i++)
     h[i] = (int32_t)i;

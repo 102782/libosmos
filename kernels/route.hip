@@ -160,13 +160,11 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
     int32_t* xrow, const void** wptr, int32_t* fault, uint32_t* picks) {
   __shared__ int32_t idx_s[kRouteThreads];
   __shared__ float wtok_s[kRouteThreads];
-  const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u, nk = n * k;
+  const uint32_t tid = threadIdx.x, wave = tid >> 5, nk = n * k;
   const bool use_lds = nk <= kRouteThreads;
-  for (uint32_t t = wave; t < n; t += kRouteThreads / 32u) {
-    router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr);
-    if (use_lds && !lane)
-      for (uint32_t s = 0; s < k; s++) wtok_s[t * k + s] = wtok[t * k + s];
-  }
+  for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
+    router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
+                                 use_lds ? wtok_s : nullptr);
   if (!use_lds) __threadfence();
   __syncthreads();
   route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr,

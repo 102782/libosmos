@@ -98,12 +98,19 @@ static AttnCoreDesc mla_desc(const Hy4Forward *f, int l)
                         .max_tokens = f->max_tokens, .max_keys = HY4_MLA_MAX_KEYS,
                         .page_size = sw ? 0 : KV_PAGE_TOKENS};
 }
-/* the cores' scratch: the most heads' (every layer's core borrows it, a step's alone) */
+/* the cores' scratch: the largest layer's (every layer's core borrows it, a step's alone) */
 static uint64_t mla_scratch(const Hy4Forward *f, uint32_t heads)
 {
-  AttnCoreDesc d = mla_desc(f, 0);
-  d.heads = heads;
-  return attn_core_scratch(&d);
+  uint64_t best = 0;
+  for (int l = 0; l < f->w->geo.n_layers; l++)
+  {
+    AttnCoreDesc d = mla_desc(f, l);
+    d.heads = heads;
+    const uint64_t need = attn_core_scratch(&d);
+    if (need > best)
+      best = need;
+  }
+  return best;
 }
 
 static bool head_tables(Hy4Forward *f)

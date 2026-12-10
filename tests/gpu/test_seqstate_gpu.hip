@@ -339,10 +339,23 @@ int main() {
     const std::string t = tmp;
     CHECK(symlink((ddir + "/dspark.bin").c_str(), (t + "/dspark.bin").c_str()) == 0);
     std::FILE* in = std::fopen((ddir + "/dspark.json").c_str(), "rb");
+    CHECK(in);
+    std::string body;
+    for (int c; (c = std::fgetc(in)) != EOF;) body.push_back((char) c);
+    std::fclose(in);
+    const std::string key = "\"target_layers\"";
+    const size_t pos = body.find(key);
+    if (pos != std::string::npos) {
+      const size_t lb = body.find('[', pos), rb = body.find(']', lb);
+      CHECK(lb != std::string::npos && rb != std::string::npos);
+      body.replace(lb, rb - lb + 1, "[36, 38, 39]");
+    } else {
+      CHECK(!body.empty() && body[0] == '{');
+      body.insert(1, "\"target_layers\": [36, 38, 39], ");
+    }
     std::FILE* out = std::fopen((t + "/dspark.json").c_str(), "wb");
-    CHECK(in && out && std::fputs("{\"target_layers\": [36, 38, 39], ", out) >= 0 && std::fgetc(in) == '{');
-    for (int c; (c = std::fgetc(in)) != EOF;) std::fputc(c, out);
-    std::fclose(in), std::fclose(out);
+    CHECK(out && std::fwrite(body.data(), 1, body.size(), out) == body.size());
+    std::fclose(out);
     osmos_clear(g_err);
     ForwardOptions other = o;
     other.drafter = t.c_str();

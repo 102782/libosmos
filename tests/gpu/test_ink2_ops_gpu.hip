@@ -419,7 +419,7 @@ int main() {
       AttnCoreDesc d{};
       d.heads = H, d.kv_heads = KV, d.dk = d.dv = D, d.k_rows = kr, d.v_rows = vr, d.window = full ? 0u : 1024u;
       d.scaling = 0.08838834764831845f, d.term = ATTN_TERM_REL, d.d_rel = d_rel ? d_rel : R, d.extent = (uint32_t) rp.ne[0];
-      d.sink = ATTN_SINK_TOKEN, d.gate = ATTN_GATE_VALUE, d.block = ATTN_BLOCK_TOKENS, d.max_tokens = n, d.max_keys = n;
+      d.sink = ATTN_SINK_TOKEN, d.gate = g ? ATTN_GATE_VALUE : ATTN_GATE_NONE, d.block = ATTN_BLOCK_TOKENS, d.max_tokens = n, d.max_keys = n;
       const uint64_t sb = attn_core_scratch(&d);
       void* sc = dev_alloc<uint8_t>(sb);
       char e[OSMOS_ERR] = "";

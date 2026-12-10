@@ -178,7 +178,7 @@ static uint8_t *room(Pool *p, const Slot *s, Reach r)
     return dev;
   if (p->bytes + s->size <= p->budget && (dev = p->slots.alloc(s->size, p->slots.ctx)))
     return p->bytes += s->size, dev;
-  if (p->n_spare && p->bytes - p->spare_bytes + s->size <= p->budget)
+  if (p->n_spare && p->bytes + s->size > p->budget && p->bytes - p->spare_bytes + s->size <= p->budget)
   {
     while (p->n_spare && p->bytes + s->size > p->budget)
       drop_spare(p);

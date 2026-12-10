@@ -7,11 +7,16 @@
 
 #define BYTE_CPS 324 /* bytes_to_unicode's code points: 0 .. 255 and 256 + the 68 bytes not printable as themselves */
 
+typedef struct MapEntry
+{
+  const char *key;
+  uint32_t len;
+  int32_t val;
+} MapEntry;
+
 typedef struct Map /* text -> int, open addressing, keys borrowed from the arena */
 {
-  const char **key;
-  uint32_t *len;
-  int32_t *val;
+  MapEntry *ent;
   size_t mask;
 } Map;
 
@@ -53,31 +58,48 @@ static bool map_init(Map *m, size_t n)
   while (cap < 2 * n + 2)
     cap <<= 1;
   m->mask = cap - 1;
-  m->key = calloc(cap, sizeof *m->key), m->len = calloc(cap, sizeof *m->len), m->val = calloc(cap, sizeof *m->val);
-  return m->key && m->len && m->val;
+  m->ent = calloc(cap, sizeof *m->ent);
+  return m->ent != NULL;
 }
 
-static void map_free(Map *m) { free(m->key), free(m->len), free(m->val); }
+static void map_free(Map *m) { free(m->ent); }
 
 static void map_put(Map *m, const char *k, size_t n, int32_t v) /* the first of a text kept (a later duplicate not) */
 {
   for (size_t i = hash(k, n) & m->mask;; i = (i + 1) & m->mask)
   {
-    if (!m->key[i])
+    if (!m->ent[i].key)
     {
-      m->key[i] = k, m->len[i] = (uint32_t)n, m->val[i] = v;
+      m->ent[i] = (MapEntry){k, (uint32_t)n, v};
       return;
     }
-    if (m->len[i] == n && memcmp(m->key[i], k, n) == 0)
+    if (m->ent[i].len == n && memcmp(m->ent[i].key, k, n) == 0)
       return;
   }
 }
 
 static int32_t map_get(const Map *m, const char *k, size_t n)
 {
-  for (size_t i = hash(k, n) & m->mask; m->key[i]; i = (i + 1) & m->mask)
-    if (m->len[i] == n && memcmp(m->key[i], k, n) == 0)
-      return m->val[i];
+  for (size_t i = hash(k, n) & m->mask; m->ent[i].key; i = (i + 1) & m->mask)
+    if (m->ent[i].len == n && memcmp(m->ent[i].key, k, n) == 0)
+      return m->ent[i].val;
+  return -1;
+}
+
+/* lookup "a b" directly without concatenating into a scratch buffer */
+static int32_t map_get_pair(const Map *m, const char *a, size_t alen, const char *b, size_t blen)
+{
+  uint64_t h = 1469598103934665603ull;
+  for (size_t i = 0; i < alen; i++)
+    h = (h ^ (unsigned char)a[i]) * 1099511628211ull;
+  h = (h ^ (unsigned char)' ') * 1099511628211ull;
+  for (size_t i = 0; i < blen; i++)
+    h = (h ^ (unsigned char)b[i]) * 1099511628211ull;
+  const size_t n = alen + 1 + blen;
+  for (size_t i = h & m->mask; m->ent[i].key; i = (i + 1) & m->mask)
+    if (m->ent[i].len == n && m->ent[i].key[alen] == ' ' && memcmp(m->ent[i].key, a, alen) == 0 &&
+        memcmp(m->ent[i].key + alen + 1, b, blen) == 0)
+      return m->ent[i].val;
   return -1;
 }
 
@@ -172,15 +194,12 @@ static Pair heap_pop(Pair *h, size_t *n)
 }
 
 /* the pair (i, j) queued if it is a merge */
-static void queue(const Bpe *b, const char *buf, const size_t *start, const size_t *size, char *key, long i, long j,
-                  Pair *h, size_t *n)
+static void queue(const Bpe *b, const char *buf, const size_t *start, const size_t *size, long i, long j, Pair *h,
+                  size_t *n)
 {
   if (i < 0 || j < 0)
     return;
-  memcpy(key, buf + start[i], size[i]);
-  key[size[i]] = ' ';
-  memcpy(key + size[i] + 1, buf + start[j], size[j]);
-  const int32_t r = map_get(&b->merge, key, size[i] + 1 + size[j]);
+  const int32_t r = map_get_pair(&b->merge, buf + start[i], size[i], buf + start[j], size[j]);
   if (r >= 0)
     heap_push(h, n, (Pair){r, i, j, size[i], size[j]});
 }
@@ -210,20 +229,20 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
   Pair s_heap[3 * SMALL + 1];
   size_t s_start[SMALL], s_size[SMALL];
   long s_next[SMALL], s_prev[SMALL];
-  char s_buf[2 * SMALL + 1], s_key[4 * SMALL + 2];
+  char s_buf[2 * SMALL + 1];
   void *arena = NULL;
   Pair *heap = s_heap;
   size_t *start = s_start, *size = s_size;
   long *next = s_next, *prev = s_prev;
-  char *buf = s_buf, *key = s_key;
+  char *buf = s_buf;
   if (len > SMALL)
   {
     const size_t n_heap = 3 * len + 1;
-    const size_t per = 3 * sizeof *heap + 2 * sizeof *start + 2 * sizeof *next + 6;
-    if (len > (SIZE_MAX - sizeof *heap - 3) / per)
+    const size_t per = 3 * sizeof *heap + 2 * sizeof *start + 2 * sizeof *next + 2;
+    if (len > (SIZE_MAX - sizeof *heap - 1) / per)
       return -1;
     const size_t b_heap = n_heap * sizeof *heap, b_sz = len * sizeof *start, b_ln = len * sizeof *next;
-    arena = malloc(b_heap + 2 * b_sz + 2 * b_ln + (2 * len + 1) + (4 * len + 2));
+    arena = malloc(b_heap + 2 * b_sz + 2 * b_ln + (2 * len + 1));
     if (!arena)
       return -1;
     uint8_t *p = arena;
@@ -232,8 +251,7 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
     size = (size_t *)p, p += b_sz;
     next = (long *)p, p += b_ln;
     prev = (long *)p, p += b_ln;
-    buf = (char *)p, p += 2 * len + 1;
-    key = (char *)p;
+    buf = (char *)p;
   }
   size_t at = 0, nh = 0;
   for (size_t i = 0; i < len; i++) /* a symbol a byte: its stand-in's UTF-8, the symbols adjacent in buf */
@@ -242,7 +260,7 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
     next[i] = i + 1 < len ? (long)(i + 1) : -1, prev[i] = (long)i - 1;
   }
   for (size_t i = 0; i + 1 < len; i++)
-    queue(b, buf, start, size, key, (long)i, (long)i + 1, heap, &nh);
+    queue(b, buf, start, size, (long)i, (long)i + 1, heap, &nh);
   /* the lowest-ranked pair merged, the leftmost among equals, until no pair is a merge - llama.cpp's queue: each
      merge's new pairs queued, a stale one skipped */
   while (nh)
@@ -254,8 +272,8 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
     if (next[p.right] >= 0)
       prev[next[p.right]] = p.left;
     size[p.right] = 0; /* gone: a pair still queued with it on either side is stale */
-    queue(b, buf, start, size, key, prev[p.left], p.left, heap, &nh);
-    queue(b, buf, start, size, key, p.left, next[p.left], heap, &nh);
+    queue(b, buf, start, size, prev[p.left], p.left, heap, &nh);
+    queue(b, buf, start, size, p.left, next[p.left], heap, &nh);
   }
   size_t n = 0;
   for (long i = 0; i >= 0; i = next[i])

@@ -14,4 +14,9 @@ __device__ inline void x16_side(const Q4xX16& side, uint64_t i, float v) {
                 side.overflow);
 }
 
+// element (row_off, col) directly without 64-bit div/mod
+__device__ inline void x16_side_rc(const Q4xX16& side, uint32_t row_off, uint32_t col, float v) {
+  if (side.x16) mm::x16_put((_Float16*) side.x16, side.row0 + row_off, col, side.cols, v, side.overflow);
+}
+
 inline Q4xX16 side_of(const Q4xX16* s) { return s ? *s : Q4xX16{nullptr, nullptr, 1, 0}; }

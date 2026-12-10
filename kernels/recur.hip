@@ -387,16 +387,42 @@ __global__ void lowrank_add_kernel(const float* mid, const float* b, uint32_t ra
 // a row's rms(anchor), rms(s), rms(s / rms(s)): the reference's _rms, sqrt(mean(x^2) + eps)
 __global__ __launch_bounds__(kThreads) void entry_rms_kernel(const float* anchor, const float* s, uint32_t d,
                                                              float* scal) {
+  constexpr uint32_t kRecurRegs = 24;  // caches x up to d == 6144 in registers
   __shared__ float lds[kThreads];
   const float *a = anchor + (uint64_t) blockIdx.x * d, *x = s + (uint64_t) blockIdx.x * d;
   float sa = 0.0f, ss = 0.0f;
-  for (uint32_t i = threadIdx.x; i < d; i += kThreads) sa = fmaf(a[i], a[i], sa), ss = fmaf(x[i], x[i], ss);
+  float xv[kRecurRegs];
+  const bool cached = d <= kRecurRegs * kThreads;
+  if (cached) {
+#pragma unroll
+    for (uint32_t j = 0; j < kRecurRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float av = a[i], xi = x[i];
+        xv[j] = xi;
+        sa = fmaf(av, av, sa), ss = fmaf(xi, xi, ss);
+      }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < d; i += kThreads) sa = fmaf(a[i], a[i], sa), ss = fmaf(x[i], x[i], ss);
+  }
   sa = block_sum<kThreads>(sa, lds), ss = block_sum<kThreads>(ss, lds);
   const float ra = sqrtf(sa / (float) d + RECUR_EPS), rs = sqrtf(ss / (float) d + RECUR_EPS);
   float sn = 0.0f;
-  for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
-    const float v = x[i] / rs;
-    sn = fmaf(v, v, sn);
+  if (cached) {
+#pragma unroll
+    for (uint32_t j = 0; j < kRecurRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float v = xv[j] / rs;
+        sn = fmaf(v, v, sn);
+      }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
+      const float v = x[i] / rs;
+      sn = fmaf(v, v, sn);
+    }
   }
   sn = block_sum<kThreads>(sn, lds);
   if (threadIdx.x == 0) {
@@ -526,12 +552,33 @@ __global__ __launch_bounds__(kThreads) void entry_out_tiled_kernel(const float* 
   }
 }
 
-// pushed = fin + omega (fin - ref), out = pushed rms(fin) / rms(pushed): a block a row
+// pushed = fin + omega (fin - ref), out = pushed rms(fin) / rms(pushed): a block a row (register-cached <= 6144)
 __global__ __launch_bounds__(kThreads) void cd_kernel(const float* fin, const float* ref, float omega, uint32_t d,
                                                       float* out) {
+  constexpr uint32_t kCdRegs = 24;
   __shared__ float lds[kThreads];
   const uint64_t r0 = (uint64_t) blockIdx.x * d;
   float sf = 0.0f, sp = 0.0f;
+  if (d <= kCdRegs * kThreads) {
+    float pv[kCdRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kCdRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float m = fin[r0 + i], p = m + omega * (m - ref[r0 + i]);
+        pv[j] = p;
+        sf = fmaf(m, m, sf), sp = fmaf(p, p, sp);
+      }
+    }
+    sf = block_sum<kThreads>(sf, lds), sp = block_sum<kThreads>(sp, lds);
+    const float k = sqrtf(sf / (float) d + RECUR_EPS) / sqrtf(sp / (float) d + RECUR_EPS);
+#pragma unroll
+    for (uint32_t j = 0; j < kCdRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) out[r0 + i] = pv[j] * k;
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
     const float m = fin[r0 + i], p = m + omega * (m - ref[r0 + i]);
     sf = fmaf(m, m, sf), sp = fmaf(p, p, sp);

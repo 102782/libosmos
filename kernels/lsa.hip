@@ -32,21 +32,31 @@ __device__ inline uint64_t phys_bucket(uint32_t b, const int32_t* bt) {
   return bt ? (uint64_t) (uint32_t) bt[b / LSA_BUCKETS] * LSA_BUCKETS + (b % LSA_BUCKETS) : (uint64_t) b;
 }
 
-// an exclusive scan of v over the block (kThreads), the total into *total
+// an exclusive scan of v over the block (kThreads = 1024 = 32 waves of 32), 2-barrier wave-prefix scan, total into *total
 __device__ uint32_t block_scan(uint32_t v, uint32_t* lds, uint32_t* total) {
-  const uint32_t t = threadIdx.x;
-  lds[t] = v;
-  __syncthreads();
-  for (uint32_t o = 1; o < kThreads; o <<= 1) {
-    const uint32_t x = t >= o ? lds[t - o] : 0;
-    __syncthreads();
-    lds[t] += x;
-    __syncthreads();
+  const uint32_t t = threadIdx.x, lane = t & 31u, wave = t >> 5;
+  uint32_t s = v;
+#pragma unroll
+  for (uint32_t o = 1; o < 32; o <<= 1) {
+    const uint32_t x = __shfl_up(s, o, 32);
+    if (lane >= o) s += x;
   }
-  const uint32_t incl = lds[t];
-  *total = lds[kThreads - 1];
+  if (lane == 31) lds[wave] = s;
   __syncthreads();
-  return incl - v;
+  if (wave == 0) {
+    uint32_t ws = lds[lane];
+#pragma unroll
+    for (uint32_t o = 1; o < 32; o <<= 1) {
+      const uint32_t x = __shfl_up(ws, o, 32);
+      if (lane >= o) ws += x;
+    }
+    lds[lane] = ws;
+  }
+  __syncthreads();
+  const uint32_t base = wave ? lds[wave - 1] : 0u;
+  *total = lds[31];
+  __syncthreads();
+  return base + s - v;
 }
 
 __device__ inline float bf16_round(float v) {  // to nearest, ties to even (src/lsa's)
@@ -55,9 +65,14 @@ __device__ inline float bf16_round(float v) {  // to nearest, ties to even (src/
   return __uint_as_float(u & 0xFFFF0000u);
 }
 
+struct IndexRunDev {
+  LsaIndexRun r;
+  uint32_t page_shift;
+};
+
 template <uint32_t N>
 struct IndexBatch {
-  LsaIndexRun r[N];
+  IndexRunDev r[N];
 };
 
 template <uint32_t N>
@@ -67,7 +82,8 @@ __global__ __launch_bounds__(LSA_DIM) void index_runs_kernel(IndexBatch<N> b, ui
   __shared__ float x[LSA_IN_MAX];
   __shared__ double y[LSA_DIM];
   __shared__ double norm;
-  const LsaIndexRun& run = b.r[blockIdx.y];
+  const LsaIndexRun& run = b.r[blockIdx.y].r;
+  const uint32_t psh = b.r[blockIdx.y].page_shift;
   const uint32_t t = blockIdx.x, d = threadIdx.x;
   if (t >= run.n) return;
   const uint32_t n0 = dims.hi0 - dims.lo0, free = n0 + (dims.hi1 - dims.lo1);
@@ -91,10 +107,10 @@ __global__ __launch_bounds__(LSA_DIM) void index_runs_kernel(IndexBatch<N> b, ui
   }
   __syncthreads();
   const float v = (float) (y[d] / norm);
+  const uint32_t pos = run.pos0 + t;
   const uint64_t out_row =
       run.block_table
-          ? (uint64_t) (uint32_t) run.block_table[(run.pos0 + t) / run.page_size] * run.page_size +
-                ((run.pos0 + t) & (run.page_size - 1u))
+          ? ((uint64_t) (uint32_t) run.block_table[pos >> psh] << psh) + (pos & (run.page_size - 1u))
           : (uint64_t) t;
   run.out[out_row * LSA_DIM + d] = bf16 ? bf16_round(v) : v;
 }
@@ -125,14 +141,16 @@ __global__ __launch_bounds__(LSA_DIM) void scores_runs_kernel(ReadBatch<N> b, ui
 }
 
 // per-token exact 64-bit radix select, bitonic sort, and gather across m independent reads (1 block per read):
+// gathers surviving candidates into LDS once bin_n <= kCandCap (47.3 KB static LDS <= 48 KB) to eliminate DRAM passes;
 // identical picks, tie-breaking (lowest bucket), order, and output list to lsa_read_gpu / host lsa_read
 template <uint32_t N>
 __global__ __launch_bounds__(kThreads) void select_runs_kernel(ReadBatch<N> b, const uint64_t* __restrict__ keys,
                                                                uint32_t stride) {
-  __shared__ uint32_t hist[256], lds[kThreads], sb[kThreads];
-  __shared__ uint64_t sk[kThreads];
+  constexpr uint32_t kCandCap = 2816;
+  __shared__ uint32_t hist[256], lds[32], sb[kThreads], cb[kCandCap];
+  __shared__ uint64_t sk[kThreads], ck[kCandCap];
   __shared__ uint64_t s_prefix;
-  __shared__ uint32_t s_want, s_above, s_ties;
+  __shared__ uint32_t s_want, s_above, s_cand_n, s_bin_n;
   const LsaReadRun& run = b.r[blockIdx.x];
   const uint32_t tid = threadIdx.x, p = run.p;
   const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
@@ -148,16 +166,26 @@ __global__ __launch_bounds__(kThreads) void select_runs_kernel(ReadBatch<N> b, c
       sb[tid] = b_id, sk[tid] = b_id != UINT32_MAX ? key[b_id] : 0;
       __syncthreads();
     } else {
-      if (tid == 0) s_prefix = 0, s_want = LSA_TOP_P;
+      if (tid == 0) s_prefix = 0, s_want = LSA_TOP_P, s_above = 0, s_cand_n = 0, s_bin_n = 0;
+      sb[tid] = UINT32_MAX, sk[tid] = 0;
       __syncthreads();
       uint64_t mask = 0;
+      bool in_lds = false, done = false;
       for (int shift = 56; shift >= 0; shift -= 8) {
         if (tid < 256) hist[tid] = 0;
         __syncthreads();
         const uint64_t prefix = s_prefix;
-        for (uint32_t i = tid; i < nb; i += kThreads) {
-          const uint64_t k = key[i];
-          if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        if (!in_lds) {
+          for (uint32_t i = tid; i < nb; i += kThreads) {
+            const uint64_t k = key[i];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+          }
+        } else {
+          const uint32_t cn = s_cand_n;
+          for (uint32_t i = tid; i < cn; i += kThreads) {
+            const uint64_t k = ck[i];
+            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+          }
         }
         __syncthreads();
         if (tid == 0) {
@@ -165,30 +193,76 @@ __global__ __launch_bounds__(kThreads) void select_runs_kernel(ReadBatch<N> b, c
           int bin = 255;
           for (; bin > 0 && above + hist[bin] < s_want; bin--) above += hist[bin];
           s_want -= above;
+          s_bin_n = hist[bin];
           s_prefix = prefix | ((uint64_t) bin << shift);
         }
         __syncthreads();
         mask |= 255ull << shift;
-      }
-      const uint64_t thr = s_prefix;
-      const uint32_t ties = s_want, above_n = LSA_TOP_P - ties;
-      if (tid == 0) s_above = 0, s_ties = 0;
-      sb[tid] = UINT32_MAX, sk[tid] = 0;
-      __syncthreads();
-      for (uint32_t base = 0; base < nb; base += kThreads) {
-        const uint32_t b_id = base + tid;
-        const uint64_t k = b_id < nb ? key[b_id] : 0;
-        const bool gt = b_id < nb && k > thr, eq = b_id < nb && k == thr;
-        if (gt) {
-          const uint32_t at = atomicAdd(&s_above, 1u);
-          sb[at] = b_id, sk[at] = k;
+        if (s_bin_n == s_want) {
+          const uint64_t new_prefix = s_prefix;
+          if (!in_lds) {
+            for (uint32_t i = tid; i < nb; i += kThreads) {
+              const uint64_t k = key[i];
+              if ((k & mask) >= new_prefix) {
+                const uint32_t at = atomicAdd(&s_above, 1u);
+                sb[at] = i, sk[at] = k;
+              }
+            }
+          } else {
+            const uint32_t cn = s_cand_n;
+            for (uint32_t i = tid; i < cn; i += kThreads) {
+              const uint64_t k = ck[i];
+              if ((k & mask) >= new_prefix) {
+                const uint32_t at = atomicAdd(&s_above, 1u);
+                sb[at] = cb[i], sk[at] = k;
+              }
+            }
+          }
+          __syncthreads();
+          done = true;
+          break;
         }
-        uint32_t total = 0;
-        const uint32_t rank = block_scan(eq ? 1u : 0u, lds, &total);
-        const uint32_t taken = s_ties;
-        if (eq && taken + rank < ties) sb[above_n + taken + rank] = b_id, sk[above_n + taken + rank] = k;
-        __syncthreads();
-        if (tid == 0) s_ties = taken + total;
+        if (!in_lds && shift > 0 && s_bin_n <= kCandCap) {
+          const uint64_t new_prefix = s_prefix;
+          uint32_t cn = 0;
+          for (uint32_t base = 0; base < nb; base += kThreads) {
+            const uint32_t b_id = base + tid;
+            const uint64_t k = b_id < nb ? key[b_id] : 0;
+            const uint64_t km = k & mask;
+            const bool gt = b_id < nb && km > new_prefix, eq = b_id < nb && km == new_prefix;
+            if (gt) {
+              const uint32_t at = atomicAdd(&s_above, 1u);
+              sb[at] = b_id, sk[at] = k;
+            }
+            uint32_t total = 0;
+            const uint32_t rank = block_scan(eq ? 1u : 0u, lds, &total);
+            if (eq) ck[cn + rank] = k, cb[cn + rank] = b_id;
+            cn += total;
+          }
+          if (tid == 0) s_cand_n = cn;
+          __syncthreads();
+          in_lds = true;
+        }
+      }
+      if (!done) {
+        const uint64_t thr = s_prefix;
+        const uint32_t ties = s_want, above_n = LSA_TOP_P - ties;
+        uint32_t taken = 0;
+        const uint32_t lim = in_lds ? s_cand_n : nb;
+        for (uint32_t base = 0; base < lim; base += kThreads) {
+          const uint32_t idx = base + tid;
+          const uint64_t k = idx < lim ? (in_lds ? ck[idx] : key[idx]) : 0;
+          const uint32_t b_id = idx < lim ? (in_lds ? cb[idx] : idx) : UINT32_MAX;
+          const bool gt = idx < lim && k > thr, eq = idx < lim && k == thr;
+          if (gt) {
+            const uint32_t at = atomicAdd(&s_above, 1u);
+            sb[at] = b_id, sk[at] = k;
+          }
+          uint32_t total = 0;
+          const uint32_t rank = block_scan(eq ? 1u : 0u, lds, &total);
+          if (eq && taken + rank < ties) sb[above_n + taken + rank] = b_id, sk[above_n + taken + rank] = k;
+          taken += total;
+        }
         __syncthreads();
       }
     }
@@ -236,8 +310,9 @@ bool launch_index_runs(const LsaIndexRun* runs, uint32_t m, uint32_t row_stride,
   IndexBatch<N> b{};
   uint32_t max_n = 0;
   for (uint32_t i = 0; i < m; i++) {
-    b.r[i] = runs[i];
-    if (b.r[i].n > max_n) max_n = b.r[i].n;
+    b.r[i].r = runs[i];
+    b.r[i].page_shift = runs[i].block_table ? (uint32_t) __builtin_ctz(runs[i].page_size) : 0u;
+    if (runs[i].n > max_n) max_n = runs[i].n;
   }
   index_runs_kernel<N><<<dim3(max_n, m), LSA_DIM, 0, st>>>(b, row_stride, kv_heads, group, head_dim, dims, in, W, bf16);
   return launches::ok();
@@ -427,60 +502,122 @@ __global__ __launch_bounds__(kThreads) void batch_select_kernel(const float* __r
                                                                 const int32_t* __restrict__ bt,
                                                                 uint32_t* __restrict__ lists,
                                                                 int32_t* __restrict__ counts) {
-  __shared__ uint32_t hist[256], lds[kThreads];
+  constexpr uint32_t kCandCap32 = 4096;  // 4096 * 8 = 32 KB + ~9.4 KB = 42.1 KB <= 48 KB static LDS
+  __shared__ uint32_t hist[256], lds[32], ck[kCandCap32], cb[kCandCap32];
   __shared__ uint64_t key[kThreads];
-  __shared__ uint32_t s_prefix, s_want, s_above, s_ties;
+  __shared__ uint32_t s_prefix, s_want, s_above, s_cand_n, s_bin_n;
   const uint32_t t = blockIdx.x, tid = threadIdx.x, p = p0 + t;
   const float* row = sc + (uint64_t) t * stride;
   const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
   uint32_t nb = p / LSA_WINDOW;
   nb = (nb < blocks ? nb : blocks) * LSA_BUCKETS;
-  // the threshold: the LSA_TOP_P-th largest key, a byte at a time from the top
-  if (tid == 0) s_prefix = 0, s_want = LSA_TOP_P;
-  __syncthreads();
-  const bool all = nb <= LSA_TOP_P;
-  uint32_t mask = 0;
-  for (int shift = 24; !all && shift >= 0; shift -= 8) {
-    if (tid < 256) hist[tid] = 0;
-    __syncthreads();
-    const uint32_t prefix = s_prefix;
-    for (uint32_t b = tid; b < nb; b += kThreads) {
-      const uint32_t k = ordered32(row[b]);
-      if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-      uint32_t want = s_want, d = 255;
-      for (;; d--) {
-        if (hist[d] >= want || d == 0) break;
-        want -= hist[d];
-      }
-      s_prefix = prefix | (d << shift), s_want = want;
-    }
-    __syncthreads();
-    mask |= 255u << shift;
-  }
-  const uint32_t thr = s_prefix, ties = all ? 0 : s_want;  // ties: the threshold's keys taken, the lowest buckets
-  // the picks: every key above the threshold, then the ties in bucket order (a block's scan a round of kThreads)
-  if (tid == 0) s_above = 0, s_ties = 0;
+  // the threshold: the LSA_TOP_P-th largest key, a byte at a time from the top (gathers into LDS once <= kCandCap32)
+  if (tid == 0) s_prefix = 0, s_want = LSA_TOP_P, s_above = 0, s_cand_n = 0, s_bin_n = 0;
   key[tid] = ~0ull;
   __syncthreads();
-  const uint32_t above_n = all ? nb : LSA_TOP_P - ties;
-  for (uint32_t base = 0; base < nb; base += kThreads) {
-    const uint32_t b = base + tid;
-    const uint32_t k = b < nb ? ordered32(row[b]) : 0;
-    const bool gt = b < nb && (all || k > thr), eq = b < nb && !all && k == thr;
-    if (gt) {
-      const uint32_t at = atomicAdd(&s_above, 1u);
-      key[at] = ((uint64_t) (~k) << 32) | b;  // ascending: score descending, then the lower bucket
+  const bool all = nb <= LSA_TOP_P;
+  if (all) {
+    if (tid < nb) {
+      const uint32_t k = ordered32(row[tid]);
+      key[tid] = ((uint64_t) (~k) << 32) | tid;
     }
-    uint32_t total;
-    const uint32_t r = block_scan(eq ? 1u : 0u, lds, &total);
-    const uint32_t taken = s_ties;
-    if (eq && taken + r < ties) key[above_n + taken + r] = ((uint64_t) (~k) << 32) | b;
     __syncthreads();
-    if (tid == 0) s_ties = taken + total;
-    __syncthreads();
+  } else {
+    uint32_t mask = 0;
+    bool in_lds = false, done = false;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      if (tid < 256) hist[tid] = 0;
+      __syncthreads();
+      const uint32_t prefix = s_prefix;
+      if (!in_lds) {
+        for (uint32_t b = tid; b < nb; b += kThreads) {
+          const uint32_t k = ordered32(row[b]);
+          if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1u);
+        }
+      } else {
+        const uint32_t cn = s_cand_n;
+        for (uint32_t i = tid; i < cn; i += kThreads) {
+          const uint32_t k = ck[i];
+          if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1u);
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t want = s_want, d = 255;
+        for (;; d--) {
+          if (hist[d] >= want || d == 0) break;
+          want -= hist[d];
+        }
+        s_prefix = prefix | (d << shift), s_want = want, s_bin_n = hist[d];
+      }
+      __syncthreads();
+      mask |= 255u << shift;
+      if (s_bin_n == s_want) {
+        const uint32_t new_prefix = s_prefix;
+        if (!in_lds) {
+          for (uint32_t b = tid; b < nb; b += kThreads) {
+            const uint32_t k = ordered32(row[b]);
+            if ((k & mask) >= new_prefix) {
+              const uint32_t at = atomicAdd(&s_above, 1u);
+              key[at] = ((uint64_t) (~k) << 32) | b;
+            }
+          }
+        } else {
+          const uint32_t cn = s_cand_n;
+          for (uint32_t i = tid; i < cn; i += kThreads) {
+            const uint32_t k = ck[i];
+            if ((k & mask) >= new_prefix) {
+              const uint32_t at = atomicAdd(&s_above, 1u);
+              key[at] = ((uint64_t) (~k) << 32) | cb[i];
+            }
+          }
+        }
+        __syncthreads();
+        done = true;
+        break;
+      }
+      if (!in_lds && shift > 0 && s_bin_n <= kCandCap32) {
+        const uint32_t new_prefix = s_prefix;
+        uint32_t cn = 0;
+        for (uint32_t base = 0; base < nb; base += kThreads) {
+          const uint32_t b = base + tid;
+          const uint32_t k = b < nb ? ordered32(row[b]) : 0;
+          const uint32_t km = k & mask;
+          const bool gt = b < nb && km > new_prefix, eq = b < nb && km == new_prefix;
+          if (gt) {
+            const uint32_t at = atomicAdd(&s_above, 1u);
+            key[at] = ((uint64_t) (~k) << 32) | b;
+          }
+          uint32_t total = 0;
+          const uint32_t r = block_scan(eq ? 1u : 0u, lds, &total);
+          if (eq) ck[cn + r] = k, cb[cn + r] = b;
+          cn += total;
+        }
+        if (tid == 0) s_cand_n = cn;
+        __syncthreads();
+        in_lds = true;
+      }
+    }
+    if (!done) {
+      const uint32_t thr = s_prefix, ties = s_want, above_n = LSA_TOP_P - ties;
+      uint32_t taken = 0;
+      const uint32_t lim = in_lds ? s_cand_n : nb;
+      for (uint32_t base = 0; base < lim; base += kThreads) {
+        const uint32_t idx = base + tid;
+        const uint32_t k = idx < lim ? (in_lds ? ck[idx] : ordered32(row[idx])) : 0;
+        const uint32_t b = idx < lim ? (in_lds ? cb[idx] : idx) : 0;
+        const bool gt = idx < lim && k > thr, eq = idx < lim && k == thr;
+        if (gt) {
+          const uint32_t at = atomicAdd(&s_above, 1u);
+          key[at] = ((uint64_t) (~k) << 32) | b;  // ascending: score descending, then the lower bucket
+        }
+        uint32_t total = 0;
+        const uint32_t r = block_scan(eq ? 1u : 0u, lds, &total);
+        if (eq && taken + r < ties) key[above_n + taken + r] = ((uint64_t) (~k) << 32) | b;
+        taken += total;
+      }
+      __syncthreads();
+    }
   }
   // sort ascending (bitonic, kThreads in LDS; the empties ~0 last)
   for (uint32_t size = 2; size <= kThreads; size <<= 1)

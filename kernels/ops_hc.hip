@@ -191,10 +191,43 @@ __device__ void hc_pre_rms_token(uint32_t t, const float* h, const float* pre, u
   }
   const float* ht = h + (uint64_t) t * hc * dim;
   float* xt = x + (uint64_t) t * dim;
+  float pk[OPS_MAX_HC];
+  for (uint32_t k = 0; k < hc; k++) pk[k] = pre[t * hc + k];
   float ss = 0;
+  constexpr uint32_t kPreRegs = 8;  // covers dim <= 8192 at kWide == 1024 without DRAM write+reload of xt
+  if (dim <= kPreRegs * kWide) {
+    float reg[kPreRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kPreRegs; j++) {
+      const uint32_t d = threadIdx.x + j * kWide;
+      if (d < dim) {
+        float v = pk[0] * ht[d];
+        for (uint32_t k = 1; k < hc; k++) v += pk[k] * ht[(uint64_t) k * dim + d];
+        reg[j] = v;
+        ss += v * v;
+      }
+    }
+    const float r = 1.0f / sqrtf(block_sum<kWide>(ss, lds) / (float) dim + eps);
+#pragma unroll
+    for (uint32_t j = 0; j < kPreRegs; j++) {
+      const uint32_t d = threadIdx.x + j * kWide;
+      if (d < dim) {
+        const float v = (reg[j] * r) * w[d];
+        xt[d] = v;
+        if (x16) mm::x16_put(x16, t, d, dim, v, overflow);
+        if (q8) {
+          float a = fabsf(v);
+          for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
+          q8[(uint64_t) t * dim + d] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
+          if (d % LANE_Q8_VALUES == 0) q8d[(uint64_t) t * (dim / LANE_Q8_VALUES) + d / LANE_Q8_VALUES] = lane_q8_scale(a);
+        }
+      }
+    }
+    return;
+  }
   for (uint32_t d = threadIdx.x; d < dim; d += kWide) {
-    float v = pre[t * hc] * ht[d];
-    for (uint32_t k = 1; k < hc; k++) v += pre[t * hc + k] * ht[(uint64_t) k * dim + d];
+    float v = pk[0] * ht[d];
+    for (uint32_t k = 1; k < hc; k++) v += pk[k] * ht[(uint64_t) k * dim + d];
     xt[d] = v;
     ss += v * v;
   }

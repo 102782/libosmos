@@ -214,9 +214,10 @@ bool mla_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
       (k.sel && (!k.npick || !k.stride || (uint64_t) k.stride * d.ratio > d.max_keys)) || s.x16 || !s.n_tok ||
       s.n_tok > d.max_tokens || (k.block_table != nullptr) != (d.page_size != 0))
     return false;
+  const uint32_t mk = k.n_keys && k.n_keys < d.max_keys ? k.n_keys : d.max_keys;
   return attn_hy4::run(s.q, k.k, d.slots, d.k_rows == ATTN_ROWS_MLA_Q8, s.sink, d.heads, d.dv, d.dk - d.dv, d.window,
                        k.sel, k.npick, k.stride, d.ratio, d.scaling, s.pos, s.n_tok, s.out, c.part, s.read, stream,
-                       k.block_table, log2_u32(d.page_size));
+                       k.block_table, log2_u32(d.page_size), mk);
 }
 
 // a latent's rows (DeepSeek's: one row a key, its value the same row, for every head)
@@ -407,7 +408,8 @@ extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
   if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's / DSpark's spans' partials; DFlash2's in its LDS
     return is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys)
                        : d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads) : 0;
-  if (d->block == ATTN_BLOCK_HEADS && is_mla(*d)) return attn_hy4::scratch_floats(d->heads) * sizeof(float);
+  if (d->block == ATTN_BLOCK_HEADS && is_mla(*d))
+    return attn_hy4::scratch_floats(d->heads, d->dv, d->max_keys, d->window) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS && is_latent(*d))
     return OPS_ATTN_SCRATCH(d->max_tokens, d->heads, (uint64_t) d->window + d->max_sel) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS) {  // the prompt's (q4x_attn's) and, apart, the decode's (q35_attn's): one at a time

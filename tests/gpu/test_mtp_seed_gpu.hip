@@ -65,7 +65,9 @@ int main() {
   CHECK(w);
   Q4xMtp* mtp = q4x_mtp_create(mg, w, werr);
   CHECK(mtp);
-  Q4xForward* f = q4x_forward_create(w, mtp, kCtx, kStep, ferr);
+  Q4xOptions o{};
+  o.max_ctx = kCtx, o.max_tokens = kStep, o.no_draft_depth = true;
+  Q4xForward* f = q4x_forward_create_with(w, mtp, &o, ferr);
   if (!f) std::fprintf(stderr, "  forward: %s\n", ferr);
   CHECK(f);
 

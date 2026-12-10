@@ -10,6 +10,8 @@
 
 static uint8_t case_of(uint32_t c)
 {
+  if (c < 128)
+    return (c >= 'A' && c <= 'Z') ? UC_CASE_UPPER : (c >= 'a' && c <= 'z') ? UC_CASE_LOWER : 0;
   size_t lo = 0, hi = UC_CASE_RANGES;
   while (hi - lo > 1)
   {

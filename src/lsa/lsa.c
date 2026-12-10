@@ -99,8 +99,11 @@ static bool ward(LsaWork *w, int *label)
   for (int i = 0; i < POOLS; i++)
     an[i] = sqrt(fmax(g[i][i], 0));
   for (int i = 0; i < POOLS; i++)
-    for (int j = 0; j < POOLS; j++)
-      cc[i][j] = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+    for (int j = i + 1; j < POOLS; j++)
+    {
+      const double c = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+      cc[i][j] = cc[j][i] = c;
+    }
   int left = POOLS;
   for (int round = 0; round < 256 && left > LSA_BUCKETS; round++)
   {
@@ -138,22 +141,26 @@ static bool ward(LsaWork *w, int *label)
         sums[i][d] += sums[j][d];
       sz[i] += sz[j], alive[j] = false, parent[j] = i, left--, moved[i] = true;
     }
-    for (int i = 0; i < POOLS; i++) /* a merged pool's dots with every pool alive, its sums as they now are */
+    for (int i = 0; i < POOLS; i++) /* a merged pool's dots with every pool alive (skipping j < i already moved) */
       if (moved[i])
       {
         int n = 0;
         for (int j = 0; j < POOLS; j++)
-          if (alive[j])
+          if (alive[j] && !(j < i && moved[j]))
             js[n++] = j;
         dots_row(sums, g, i, js, n);
       }
-    for (int i = 0; i < POOLS; i++) /* its norm, then its costs (cost(i, j) and cost(j, i) each its own expression) */
+    for (int i = 0; i < POOLS; i++) /* its norm, then its symmetric costs (addition commutes bit-exact) */
       if (moved[i])
         an[i] = sqrt(fmax(g[i][i], 0));
     for (int i = 0; i < POOLS; i++)
-      for (int j = 0; j < POOLS; j++)
-        if ((moved[i] || moved[j]) && alive[i] && alive[j])
-          cc[i][j] = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+      if (alive[i])
+        for (int j = i + 1; j < POOLS; j++)
+          if (alive[j] && (moved[i] || moved[j]))
+          {
+            const double c = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+            cc[i][j] = cc[j][i] = c;
+          }
   }
   if (left != LSA_BUCKETS)
     return false;

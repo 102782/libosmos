@@ -18,7 +18,7 @@ inline bool attn_core_call(uint32_t heads, uint32_t kv_heads, uint32_t head_dim,
   AttnCoreDesc d{};
   d.heads = heads, d.kv_heads = kv_heads, d.dk = d.dv = head_dim, d.k_rows = k_rows, d.v_rows = v_rows;
   d.window = window, d.scaling = scaling, d.term = ATTN_TERM_REL, d.d_rel = d_rel, d.extent = extent, d.sink = ATTN_SINK_TOKEN;
-  d.gate = ATTN_GATE_VALUE, d.block = ATTN_BLOCK_TOKENS, d.max_tokens = n_tok, d.max_keys = key0 + n_keys;
+  d.gate = gate ? ATTN_GATE_VALUE : ATTN_GATE_NONE, d.block = ATTN_BLOCK_TOKENS, d.max_tokens = n_tok, d.max_keys = key0 + n_keys;
   const uint64_t need = attn_core_scratch(&d);
   if (need > have) {
     if (scratch) (void) hipFree(scratch);

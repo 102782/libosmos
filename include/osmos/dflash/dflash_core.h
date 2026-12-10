@@ -33,7 +33,9 @@ typedef struct DfBuf
   int32_t *spos, *pin_spos; /* batched seed positions (seed_cap entries) */
   uint32_t seed_cap;
   uint64_t mlog_floats; /* d->mlog capacity in floats (B * V) */
-  float *pin_c1, *pin_c2, *pin_bias;
+  float *pin_c1, *pin_c2;
+  const float *conf_bias_dev; /* device address cached in conf_bias (uploaded once at load) */
+  float conf_bias;
   void *top_part;           /* q4x_top_fast's scratch */
   int32_t *idx, *path, *top_id;
   int32_t *tok, *iota; /* device: the block's tokens (y, then masks); 0 .. max_ctx + block (a run's positions) */

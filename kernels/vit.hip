@@ -849,17 +849,40 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
 
   if (!active) return;
   const uint32_t n16 = whole(n, kTile);
+  if (qt * kTile >= n16) return;
   bool bad = false;
+  if ((hd & 7u) == 0 && ((uintptr_t) x16 & 15u) == 0) {
+    // stage each 16x16 output tile through free wave-private LDS (lds.kp.ps[wave]) for coalesced uint4 stores
+    _Float16* pw = lds.kp.ps[wave];
+    const uint32_t lane = threadIdx.x & 31u, rr = lane >> 1, h8 = (lane & 1u) * 8u;
 #pragma unroll
-  for (int dt = 0; dt < DT; dt++)
+    for (int dt = 0; dt < DT; dt++) {
 #pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const uint32_t row = qt * kTile + osmos_acc_row(j), d = dt * kTile + osmos_acc_col(j);
-      if (row >= n16 || d >= hd) continue;
-      const float v = row < n ? o[dt][j] / l[osmos_slot(j)] : 0.0f;
-      bad |= !(fabsf(v) <= mm::kF16Max);
-      x16[mm::x16_at(row, head * hd + d, xts)] = (_Float16) v;
+      for (int j = 0; j < 8; j++) {
+        const uint32_t r16 = osmos_acc_row(j), c16 = osmos_acc_col(j);
+        const uint32_t row = qt * kTile + r16, d = (uint32_t) dt * kTile + c16;
+        const float v = (row < n && d < hd) ? o[dt][j] / l[osmos_slot(j)] : 0.0f;
+        bad |= (d < hd) && !(fabsf(v) <= mm::kF16Max);
+        pw[r16 * kTile + c16] = (_Float16) v;
+      }
+      osmos_wave_barrier();
+      const uint32_t d = (uint32_t) dt * kTile + h8;
+      if (d < hd)
+        *(uint4*) (x16 + mm::x16_at(qt * kTile + rr, head * hd + d, xts)) = *(const uint4*) (pw + rr * kTile + h8);
+      osmos_wave_barrier();
     }
+  } else {
+#pragma unroll
+    for (int dt = 0; dt < DT; dt++)
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const uint32_t row = qt * kTile + osmos_acc_row(j), d = dt * kTile + osmos_acc_col(j);
+        if (row >= n16 || d >= hd) continue;
+        const float v = row < n ? o[dt][j] / l[osmos_slot(j)] : 0.0f;
+        bad |= !(fabsf(v) <= mm::kF16Max);
+        x16[mm::x16_at(row, head * hd + d, xts)] = (_Float16) v;
+      }
+  }
   if (bad) atomicOr(overflow, 1);
 }
 

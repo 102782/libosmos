@@ -147,7 +147,7 @@ static void *work(void *arg)
     {
       pthread_mutex_lock(&q->mu);
       q->ahead_out -= j->r.bytes;
-      if (q->jobs->len)
+      if (q->ahead_limit && q->jobs->len)
         pthread_cond_broadcast(&q->cv); /* a worker that left a read ahead for the bound may take it now */
       pthread_mutex_unlock(&q->mu);
     }

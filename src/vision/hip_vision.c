@@ -173,13 +173,23 @@ static bool scratch(OsmosVision *v, char *err)
       {&v->vt16, head},      {&v->x16, (uint64_t)whole((uint32_t)n, VIT_TILE) * x16_cols * 2},
       {&v->x16_lo, (uint64_t)whole((uint32_t)n, VIT_TILE) * v->ffp * 2},
   };
-  v->pin_bytes = n * k * F + n * 4 * 4 + n * 4 * F + 2 * tables;
+  v->pin_bytes = n * k * F + n * 4 * 4 + n * 4 * F;
   const uint64_t out_pin = out + 4; /* rows + trailing 4-byte D2H overflow flag */
   v->pin_bytes = v->pin_bytes > out_pin ? v->pin_bytes : out_pin;
-  return (gpu_bufs_alloc(&v->bufs, v->ledger, want, sizeof want / sizeof *want) &&
-          gpu_bufs_host(&v->bufs, v->ledger, &v->pin, v->pin_bytes)) ||
-         osmos_fail(err, "the scratch for %u patches: GPU memory refused%s%s", v->max_n,
-                    ledger_why(v->ledger)[0] ? ": " : "", ledger_why(v->ledger));
+  if (!gpu_bufs_alloc(&v->bufs, v->ledger, want, sizeof want / sizeof *want) ||
+      !gpu_bufs_host(&v->bufs, v->ledger, &v->pin, v->pin_bytes))
+    return osmos_fail(err, "the scratch for %u patches: GPU memory refused%s%s", v->max_n,
+                      ledger_why(v->ledger)[0] ? ": " : "", ledger_why(v->ledger));
+  /* precompute static rotary tables up to max_pos once (row p is independent of image dimensions) */
+  float *rtmp = malloc(2 * tables);
+  if (!rtmp)
+    return osmos_fail(err, "the rotary tables: out of memory");
+  float *hsin = (float *)((uint8_t *)rtmp + tables);
+  qwen3vl_rope_tables(s->head_dim, MMPROJ_ROPE_THETA, v->max_pos, rtmp, hsin);
+  const bool rok = osmos_hip(hipMemcpy(v->cos_t, rtmp, tables, hipMemcpyHostToDevice), err, "the rotary") &&
+                   osmos_hip(hipMemcpy(v->sin_t, hsin, tables, hipMemcpyHostToDevice), err, "the rotary");
+  free(rtmp);
+  return rok;
 }
 
 OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -320,33 +330,29 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
   if (!v)
     return osmos_fail(err, "vision: no encoder");
   const MmprojShape *s = &v->s;
-  const uint32_t n = gh * gw, mg = s->merge, e = s->n_embd, wide = mg * mg * e, quarter = s->head_dim / 4;
+  const uint32_t n = gh * gw, mg = s->merge, e = s->n_embd, wide = mg * mg * e;
   if (!patches || !out || !gh || !gw || gh % mg || gw % mg || (uint64_t)gh * gw > v->max_n ||
       gh > v->max_pos || gw > v->max_pos)
     return osmos_fail(err, "vision: a %ux%u patch grid (whole %u-blocks, %u patches / side %u at most)", gw, gh, mg,
                       v->max_n, v->max_pos);
-  const uint32_t m = n / (mg * mg), n_pos = gh > gw ? gh : gw;
-  const uint64_t k = 3ull * s->patch * s->patch, px = (uint64_t)n * k * F, tb = (uint64_t)n_pos * quarter * F;
+  const uint32_t m = n / (mg * mg);
+  const uint64_t k = 3ull * s->patch * s->patch, px = (uint64_t)n * k * F;
   float *rows = malloc((uint64_t)m * s->proj_dim * F);
   if (!rows)
     return osmos_fail(err, "vision: the rows' memory");
-  /* the inputs through the pinned buffer: the patches, the position taps, the rotary tables */
+  /* the inputs through the pinned buffer: the patches and the position taps (rotary tables are static on device) */
   uint8_t *p = v->pin;
-  float *ppx = (float *)p, *pwt = (float *)(p + px + (uint64_t)n * 16), *pcos = (float *)(p + px + (uint64_t)n * 32);
+  float *ppx = (float *)p, *pwt = (float *)(p + px + (uint64_t)n * 16);
   int32_t *ptaps = (int32_t *)(p + px);
   if (patches != ppx)
     memcpy(ppx, patches, px);
   qwen3vl_pos_taps(gh, gw, mg, s->pos_side, ptaps, pwt);
-  qwen3vl_rope_tables(s->head_dim, MMPROJ_ROPE_THETA, n_pos, pcos, (float *)((uint8_t *)pcos + tb));
   bool ok = osmos_hip(hipMemsetAsync(v->overflow, 0, 4, v->stream), err, "the overflow flag") &&
             osmos_hip(hipMemcpyAsync(v->px, ppx, px, hipMemcpyHostToDevice, v->stream), err, "the patches") &&
             osmos_hip(hipMemcpyAsync(v->taps, ptaps, (uint64_t)n * 16, hipMemcpyHostToDevice, v->stream), err,
                       "the position taps") &&
             osmos_hip(hipMemcpyAsync(v->wts, pwt, (uint64_t)n * 16, hipMemcpyHostToDevice, v->stream), err,
-                      "the position weights") &&
-            osmos_hip(hipMemcpyAsync(v->cos_t, pcos, tb, hipMemcpyHostToDevice, v->stream), err, "the rotary") &&
-            osmos_hip(hipMemcpyAsync(v->sin_t, (uint8_t *)pcos + tb, tb, hipMemcpyHostToDevice, v->stream), err,
-                      "the rotary");
+                      "the position weights");
   RUN(vit_patch_embed(v->px, n, (uint32_t)k, v->patch_w, v->patch_b, e, v->taps, v->wts, v->pos, v->h, v->stream),
       "patch embedding");
   ok = ok && tap(v, taps ? taps->embed : NULL, v->h, (uint64_t)n * e * F, err);

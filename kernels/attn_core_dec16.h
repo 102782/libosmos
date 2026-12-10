@@ -69,12 +69,16 @@ __device__ inline uint64_t phys_row16(uint32_t kb, const int32_t* pages, uint32_
   return ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
 }
 
-// --- 1-wave single-token kernel (plain decode & tail chunks of drafted verify): zero barriers, 6 KB LDS ---
+// --- 1-wave/2-wave single-token kernel (plain decode & tail chunks of drafted verify): zero merge when nc == 1 ---
 struct DecOne {
   const float* q;
   const uint8_t *kc, *vc;
   const int32_t* pages;
-  uint32_t pos, c0, n_ch, chunk_base, nc, pad;
+  const float* gate;
+  float* out;
+  void* x16;
+  int32_t* overflow;
+  uint32_t pos, c0, n_ch, chunk_base, nc, x16_row;
 };
 template <uint32_t N>
 struct DecOneBatch {
@@ -84,10 +88,12 @@ struct DecOneBatch {
 // --- 2-wave K/V split single-token kernel (plain decode & tail chunks of drafted verify):
 // Wave 0 holds qa[0..7] + o[0..3], loads+dequants K (cross-half packed-f16, 4 blocks pipelined) -> 8 QK WMMAs -> softmax
 // Wave 1 holds o[4..7] (zero qa pressure), software-pipelines V loads + packed-f16 dequant into shared vt (6 KB / 2 waves)
-// Both waves execute 4 PV WMMAs in parallel -> 0-ULP identical to 1-wave baseline, ~1.2-2.2x faster!
+// Both waves execute 4 PV WMMAs in parallel -> 0-ULP identical to 1-wave baseline.
+// When nc == 1 && out != NULL, fuses o / l * sigmoid(gate) + x16 directly (skips ml/po DRAM round-trip & merge launch).
 template <uint32_t N>
 __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                          uint32_t page_shift, float scale, float* ml, float* po) {
+                                                          uint32_t page_shift, uint32_t gate_span, float scale,
+                                                          float* ml, float* po) {
   const DecOne& it = b.t[blockIdx.z];
   if (blockIdx.y >= it.n_ch) return;
   const uint32_t chunk = it.c0 + blockIdx.y, kvh = blockIdx.x;
@@ -230,6 +236,28 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, uint
     }
     __syncthreads();
   }
+  if (it.nc == 1u && it.out) {
+    if (wave == 0 && !hf) alpha_s[hrow] = l;
+    __syncthreads();
+    const float lv = alpha_s[hrow];
+    const uint32_t oh = kvh * kTile + hrow;
+    const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+    const float g_head = gate_span != 1u ? sigmoid(it.gate[oh]) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      const uint32_t dbase = (wave * 4u + (uint32_t) c) * kTile + hf;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const uint32_t dim = dbase + (uint32_t) j * 2u;
+        const uint32_t hi = oh * kHead + dim;
+        const float val = o[c][j] / lv;
+        const float out_v = val * (gate_span == 1u ? sigmoid(it.gate[hi]) : g_head);
+        it.out[hi] = out_v;
+        if (it.x16) x16_side_rc(side, 0u, hi, out_v);
+      }
+    }
+    return;
+  }
   const uint32_t cb = (uint32_t) osmos_readfirstlane((int) it.chunk_base);
   const uint32_t nch = (uint32_t) osmos_readfirstlane((int) it.nc);
   const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
@@ -365,9 +393,9 @@ __global__ __launch_bounds__(32) void fa_dec16_merge_kernel(DecMergeBatch<N> b, 
   const uint64_t cslot0 = (uint64_t) it.chunk_base * kv_heads + (uint64_t) kvh * nc;
   const float2* ml_g = (const float2*) ml + cslot0 * kTile;
   const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) dim * kTile + hrow;
-  float val;
+  float val = 0.0f;
   if (nc == 1) {
-    val = po_g[0] / ml_g[hrow].y;
+    if (!hf) val = po_g[0] / ml_g[hrow].y;
   } else {
     float mx = -INFINITY;
     for (uint32_t c = hf; c < nc; c += 2u) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
@@ -391,10 +419,12 @@ __global__ __launch_bounds__(32) void fa_dec16_merge_kernel(DecMergeBatch<N> b, 
       const float s1o = osmos_other_half(s1), a1o = osmos_other_half(a1);
       const float s2o = osmos_other_half(s2), a2o = osmos_other_half(a2);
       const float s3o = osmos_other_half(s3), a3o = osmos_other_half(a3);
-      sum += s0, sum += s0o, acc += a0, acc += a0o;
-      sum += s1, sum += s1o, acc += a1, acc += a1o;
-      sum += s2, sum += s2o, acc += a2, acc += a2o;
-      sum += s3, sum += s3o, acc += a3, acc += a3o;
+      if (!hf) {
+        sum += s0, sum += s0o, acc += a0, acc += a0o;
+        sum += s1, sum += s1o, acc += a1, acc += a1o;
+        sum += s2, sum += s2o, acc += a2, acc += a2o;
+        sum += s3, sum += s3o, acc += a3, acc += a3o;
+      }
     }
     for (; c + 2u <= nc; c += 2u) {
       const float2 p0 = ml_g[(uint64_t) (c + hf) * kTile + hrow];
@@ -402,7 +432,7 @@ __global__ __launch_bounds__(32) void fa_dec16_merge_kernel(DecMergeBatch<N> b, 
       const float w0 = osmos_exp2f(p0.x - mx);
       const float s0 = p0.y * w0, a0 = v0 * w0;
       const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
-      sum += s0, sum += s0o, acc += a0, acc += a0o;
+      if (!hf) sum += s0, sum += s0o, acc += a0, acc += a0o;
     }
     if (c < nc && !hf) {
       const float2 p = ml_g[(uint64_t) c * kTile + hrow];
@@ -410,26 +440,26 @@ __global__ __launch_bounds__(32) void fa_dec16_merge_kernel(DecMergeBatch<N> b, 
       sum += p.y * w;
       acc += po_g[(uint64_t) c * (kHead * kTile)] * w;
     }
-    val = acc / sum;
+    if (!hf) val = acc / sum;
   }
   if (!hf) {
     const uint32_t oh = kvh * kTile + hrow;
-    const uint64_t hi = (uint64_t) oh * kHead + dim;
-    const float out_v = val * sigmoid(it.gate[hi / gate_span]);
+    const uint32_t hi = oh * kHead + dim;
+    const float out_v = val * sigmoid(it.gate[gate_span == 1u ? hi : oh]);
     it.out[hi] = out_v;
     if (it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
-      x16_side(side, hi, out_v);
+      x16_side_rc(side, 0u, hi, out_v);
     }
   }
 }
 
 template <uint32_t N>
 inline bool launch_ones(const DecOne* items, uint32_t n, uint32_t max_ch, uint32_t heads, uint32_t kv_heads,
-                        uint32_t psh, float scale, float* ml, float* po, hipStream_t stream) {
+                        uint32_t psh, uint32_t gate_span, float scale, float* ml, float* po, hipStream_t stream) {
   DecOneBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_dec16_one_kernel<N><<<dim3(kv_heads, max_ch, n), 64, 0, stream>>>(b, heads, kv_heads, psh, scale, ml, po);
+  fa_dec16_one_kernel<N><<<dim3(kv_heads, max_ch, n), 64, 0, stream>>>(b, heads, kv_heads, psh, gate_span, scale, ml, po);
   return ok();
 }
 
@@ -471,7 +501,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   uint64_t used_chunks = 0;
 
   auto flush = [&]() -> bool {
-    if (!n_mrg) return true;
+    if (!n_one && !n_grp && !n_mrg) return true;
     float* ml = scratch;
     float* po = scratch + used_chunks * d.heads * 2;
     if (n_grp) {
@@ -481,13 +511,16 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       if (!r) return false;
     }
     if (n_one) {
-      const bool r = n_one <= 8
-                         ? launch_ones<8>(ones, n_one, max_one_ch, d.heads, d.kv_heads, psh, scale, ml, po, stream)
-                         : launch_ones<kOneBatch>(ones, n_one, max_one_ch, d.heads, d.kv_heads, psh, scale, ml, po, stream);
+      const bool r =
+          n_one <= 8
+              ? launch_ones<8>(ones, n_one, max_one_ch, d.heads, d.kv_heads, psh, span, scale, ml, po, stream)
+              : launch_ones<kOneBatch>(ones, n_one, max_one_ch, d.heads, d.kv_heads, psh, span, scale, ml, po, stream);
       if (!r) return false;
     }
-    const bool rm = n_mrg <= 8 ? launch_merges<8>(merges, n_mrg, ml, po, d.heads, d.kv_heads, span, stream)
-                               : launch_merges<kMergeBatch>(merges, n_mrg, ml, po, d.heads, d.kv_heads, span, stream);
+    bool rm = true;
+    if (n_mrg)
+      rm = n_mrg <= 8 ? launch_merges<8>(merges, n_mrg, ml, po, d.heads, d.kv_heads, span, stream)
+                      : launch_merges<kMergeBatch>(merges, n_mrg, ml, po, d.heads, d.kv_heads, span, stream);
     n_one = n_grp = n_mrg = max_one_ch = max_whole = 0;
     used_chunks = 0;
     return rm;
@@ -501,10 +534,11 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       const uint32_t pos0 = stp.pos0 + t0;
       const uint32_t whole = nt >= 2 ? whole_for_len(pos0 + 1) : 0u;
       uint64_t need_chunks = 0;
-      uint32_t need_ones = 0;
+      uint32_t need_ones = 0, need_mrgs = 0;
       for (uint32_t j = 0; j < nt; j++) {
         const uint32_t nc = chunks_for_pos(pos0 + j);
-        need_chunks += nc;
+        const bool fused1 = nc == 1u && whole == 0u;
+        if (!fused1) need_chunks += nc, need_mrgs++;
         if (nc > whole) need_ones++;
       }
       if (need_chunks > cap_chunks) {
@@ -512,23 +546,39 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
         if (nt > 1) {
           for (uint32_t j = 0; j < nt; j++) {
             const uint32_t pos = pos0 + j, nc = chunks_for_pos(pos);
-            if (nc > cap_chunks) return false;
-            if (n_mrg && (used_chunks + nc > cap_chunks || n_one == kOneBatch || n_mrg == kMergeBatch))
+            const bool fused1 = nc == 1u;
+            if (!fused1 && nc > cap_chunks) return false;
+            if ((n_one || n_mrg) &&
+                ((!fused1 && used_chunks + nc > cap_chunks) || n_one == kOneBatch || (!fused1 && n_mrg == kMergeBatch)))
               if (!flush()) return false;
             const uint32_t cb = (uint32_t) used_chunks;
-            used_chunks += nc;
-            ones[n_one++] = {stp.q + (t0 + j) * qs, (const uint8_t*) k.k, (const uint8_t*) k.v, k.block_table,
-                             pos, 0u, nc, cb, nc, 0u};
+            if (!fused1) used_chunks += nc;
+            ones[n_one++] = {stp.q + (t0 + j) * qs,
+                             (const uint8_t*) k.k,
+                             (const uint8_t*) k.v,
+                             k.block_table,
+                             fused1 ? stp.gate + (t0 + j) * gs : nullptr,
+                             fused1 ? stp.out + (t0 + j) * os : nullptr,
+                             fused1 ? stp.x16 : nullptr,
+                             fused1 ? stp.overflow : nullptr,
+                             pos,
+                             0u,
+                             nc,
+                             cb,
+                             nc,
+                             stp.x16_row0 + t0 + j};
             if (nc > max_one_ch) max_one_ch = nc;
-            merges[n_mrg++] = {stp.gate + (t0 + j) * gs, stp.out + (t0 + j) * os, stp.x16, stp.overflow,
-                               cb, nc, stp.x16_row0 + t0 + j, 0u};
+            if (!fused1)
+              merges[n_mrg++] = {stp.gate + (t0 + j) * gs, stp.out + (t0 + j) * os, stp.x16, stp.overflow,
+                                 cb, nc, stp.x16_row0 + t0 + j, 0u};
           }
           continue;
         }
         return false;
       }
-      if (n_mrg && (used_chunks + need_chunks > cap_chunks || (whole && n_grp == kGrpBatch) ||
-                    n_one + need_ones > kOneBatch || n_mrg + nt > kMergeBatch)) {
+      if ((n_one || n_grp || n_mrg) &&
+          (used_chunks + need_chunks > cap_chunks || (whole && n_grp == kGrpBatch) ||
+           n_one + need_ones > kOneBatch || n_mrg + need_mrgs > kMergeBatch)) {
         if (!flush()) return false;
       }
       DecGrp gr{};
@@ -542,17 +592,31 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       }
       for (uint32_t j = 0; j < nt; j++) {
         const uint32_t pos = pos0 + j, nc = chunks_for_pos(pos);
+        const bool fused1 = nc == 1u && whole == 0u;
         const uint32_t cb = (uint32_t) used_chunks;
-        used_chunks += nc;
+        if (!fused1) used_chunks += nc;
         if (whole) gr.chunk_base[j] = cb, gr.nc[j] = nc;
         if (nc > whole) {
           const uint32_t tail = nc - whole;
-          ones[n_one++] = {stp.q + (t0 + j) * qs, (const uint8_t*) k.k, (const uint8_t*) k.v, k.block_table,
-                           pos, whole, tail, cb, nc, 0u};
+          ones[n_one++] = {stp.q + (t0 + j) * qs,
+                           (const uint8_t*) k.k,
+                           (const uint8_t*) k.v,
+                           k.block_table,
+                           fused1 ? stp.gate + (t0 + j) * gs : nullptr,
+                           fused1 ? stp.out + (t0 + j) * os : nullptr,
+                           fused1 ? stp.x16 : nullptr,
+                           fused1 ? stp.overflow : nullptr,
+                           pos,
+                           whole,
+                           tail,
+                           cb,
+                           nc,
+                           stp.x16_row0 + t0 + j};
           if (tail > max_one_ch) max_one_ch = tail;
         }
-        merges[n_mrg++] = {stp.gate + (t0 + j) * gs, stp.out + (t0 + j) * os, stp.x16, stp.overflow,
-                           cb, nc, stp.x16_row0 + t0 + j, 0u};
+        if (!fused1)
+          merges[n_mrg++] = {stp.gate + (t0 + j) * gs, stp.out + (t0 + j) * os, stp.x16, stp.overflow,
+                             cb, nc, stp.x16_row0 + t0 + j, 0u};
       }
       if (whole) {
         grps[n_grp++] = gr;
