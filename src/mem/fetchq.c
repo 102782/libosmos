@@ -224,13 +224,16 @@ void fetchq_destroy(Fetchq *q)
 bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *const dst[POOL_PARTS], bool split,
                  uint64_t need)
 {
-  if (!q || !parts || n < 0 || unit >= q->n_units)
+  if (!q || !parts || n < 0 || n > POOL_PARTS || unit >= q->n_units || (n > 0 && !dst))
     return false;
-  n = n < POOL_PARTS ? n : POOL_PARTS;
   const uint64_t chunk = split ? FETCHQ_CHUNK : UINT64_MAX;
   int chunks = 0;
   for (int k = 0; k < n; k++)
+  {
+    if (parts[k].bytes > 0 && !dst[k])
+      return false;
     chunks += (int)(chunk == UINT64_MAX ? parts[k].bytes > 0 : (parts[k].bytes + chunk - 1) / chunk);
+  }
   if (!chunks) /* nothing to read: done, ok */
   {
     q->done(unit, true, q->done_arg);

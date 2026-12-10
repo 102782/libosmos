@@ -58,6 +58,15 @@ static void test_refusals(void)
   assert(fetchq_create(65, N, done, NULL) == NULL);
   assert(fetchq_create(4, N, NULL, NULL) == NULL);
   assert(fetchq_create(4, 0, done, NULL) == NULL);
+  {
+    Fetchq *q = fetchq_create(1, N, done, NULL);
+    assert(q);
+    const PoolRange r = {0, 0, 16};
+    void *const dst[POOL_PARTS] = {NULL};
+    assert(!fetchq_read(q, 0, &r, POOL_PARTS + 1, dst, false, 0)); /* n > POOL_PARTS refused */
+    assert(!fetchq_read(q, 0, &r, 1, NULL, false, 0));              /* NULL dst with n > 0 refused */
+    fetchq_destroy(q);
+  }
   fetchq_destroy(NULL);
   printf("  refusals: 0 or 65 workers, no done, no units\n");
 }

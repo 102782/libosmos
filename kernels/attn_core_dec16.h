@@ -26,10 +26,12 @@ using attn_g16::kKeyLds;
 using attn_g16::kRowLds;
 using attn_g16::kStep;
 using attn_g16::kTile;
+#if !defined(__CUDACC__)
 using attn_g16::load_q16;
 using attn_g16::merge_partial16;
 using attn_g16::pv_accum16;
 using attn_g16::store_partial16;
+#endif
 
 static_assert(kHead == Q4X_QK_HEAD_NARROW && kTile == Q4X_GQA_MAX, "GQA-16 HD=128 geometry");
 constexpr int kLoad = 8;                     // 8 int8s/item for W = 8 loader
@@ -55,6 +57,7 @@ inline uint32_t whole_for_len(uint32_t len) {
   return len <= kSmallEnd ? (len / kSmallChunk) : (kSmallCnt + (len - kSmallEnd) / kBigChunk);
 }
 
+#if !defined(__CUDACC__)
 __device__ inline osmos_fb softmax_pack16(f8 s0, uint32_t rem, uint32_t hf, float scale, float& m, float& l,
                                           float& alpha) {
   return attn_g16::softmax_pack16(s0, 0u, rem, hf, scale, m, l, alpha);
@@ -451,12 +454,16 @@ inline bool launch_merges(const DecMergeItem* items, uint32_t n, const float* ml
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
                      uint64_t scratch_bytes, hipStream_t stream) {
-  if (!scratch || d.dk != kHead || d.heads / d.kv_heads != kTile || d.slots) return false;
+  if (!scratch || d.dk != kHead || !d.kv_heads || d.heads % d.kv_heads || d.heads / d.kv_heads != kTile || d.slots)
+    return false;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
   const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * kHead, os = qs, gs = qs / span;
   const uint64_t cap_chunks = (scratch_bytes / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
-  const float scale = d.scaling > 0.0f ? d.scaling : 1.0f / sqrtf((float) kHead);
+  const float scale = d.scaling;
+  for (uint32_t s = 0; s < n_steps; s++)
+    for (uint32_t t = 0; t < steps[s].n_tok; t++)
+      if (chunks_for_pos(steps[s].pos0 + t) > cap_chunks) return false;
 
   DecOne ones[kOneBatch];
   DecGrp grps[kGrpBatch];
@@ -556,5 +563,8 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   }
   return flush();
 }
+#else
+inline bool run_many(const AttnCoreDesc&, const AttnStep*, uint32_t, float*, uint64_t, hipStream_t) { return false; }
+#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_dec16

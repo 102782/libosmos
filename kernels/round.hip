@@ -44,6 +44,8 @@ __global__ void fp8_kernel(float* x, uint64_t blocks, uint8_t* packed, uint32_t 
   }
 }
 
+constexpr uint32_t kUe8m0Nan = 0xFF;
+
 // a block of `block` values (at most a wave's: a lane a value); packed: rows of dim, two codes a byte (the even
 // value's the low nibble), a block's scale after the row's codes - its E4M3 code (e4m3_scale) or its UE8M0
 __global__ void fp4_kernel(float* x, uint64_t blocks, uint32_t block, bool e4m3_scale, uint8_t* packed,
@@ -53,7 +55,22 @@ __global__ void fp4_kernel(float* x, uint64_t blocks, uint32_t block, bool e4m3_
   float* v = x + b * block;
   const uint32_t lane = threadIdx.x % kWave;
   float amax = 0;
-  for (uint32_t j = lane; j < block; j += kWave) amax = fmaxf(amax, fabsf(v[j]));
+  bool nan_lane = false;
+  for (uint32_t j = lane; j < block; j += kWave) {
+    const float vj = v[j];
+    nan_lane |= isnan(vj);
+    amax = fmaxf(amax, fabsf(vj));
+  }
+  if (__any(nan_lane)) {
+    for (uint32_t j = lane; j < block; j += kWave) v[j] = __builtin_nanf("");
+    if (!packed) return;
+    const uint64_t i = b * block + lane;
+    uint8_t* row = packed + i / dim * kv_row_bytes(e4m3_scale ? KV_FP4_E4M3 : KV_FP4_POW2, dim);
+    const uint32_t j = (uint32_t) (i % dim);
+    if (lane < block && lane % 2 == 0) row[j / 2] = 0;
+    if (lane == 0) row[dim / 2 + j / block] = (uint8_t) (e4m3_scale ? kE4m3Nan : kUe8m0Nan);
+    return;
+  }
   amax = wave_amax(amax);
   float s;
   if (e4m3_scale)
@@ -81,7 +98,6 @@ __global__ void fp4_kernel(float* x, uint64_t blocks, uint32_t block, bool e4m3_
 // oracle's) packed so each reads back as itself: a wave a block (at most 32: a lane a value), the block's scale the
 // largest whose every value is its code's value times it, exactly - E4M3's 126 finite scales, or a power of two's
 // 254. a block with none (not on the grid) packs NaN's code (E4M3's 0x7F, UE8M0's 0xFF): its values read back NaN
-constexpr uint32_t kUe8m0Nan = 0xFF;
 __global__ void pack_kernel(uint32_t fmt, const float* src, uint64_t blocks, uint32_t block, uint32_t dim,
                             uint8_t* dst) {
   const uint64_t b = (uint64_t) blockIdx.x * kWaves + threadIdx.x / kWave;
@@ -144,7 +160,7 @@ static bool rows_ok(uint64_t n, uint32_t dim, uint32_t block) {
 
 extern "C" bool ops_fp4_round(float* x, uint64_t n, uint32_t block, bool e4m3_scale, void* packed, uint32_t dim,
                               void* stream) {
-  if (!n || !block || n % block) return false;
+  if (!x || !n || !block || n % block) return false;
   if (packed && (!rows_ok(n, dim, block) || block != (e4m3_scale ? KV_FP4_E4M3_BLOCK : KV_FP4_POW2_BLOCK)))
     return false;
   fp4_kernel<<<wave_grid(n / block), kThreads, 0, st(stream)>>>(x, n / block, block, e4m3_scale, (uint8_t*) packed,
@@ -153,13 +169,14 @@ extern "C" bool ops_fp4_round(float* x, uint64_t n, uint32_t block, bool e4m3_sc
 }
 
 extern "C" bool ops_fp8_round(float* x, uint64_t n, void* packed, uint32_t dim, void* stream) {
-  if (!n || n % kFp8Block || (packed && !rows_ok(n, dim, kFp8Block))) return false;
+  if (!x || !n || n % kFp8Block || (packed && !rows_ok(n, dim, kFp8Block))) return false;
   fp8_kernel<<<wave_grid(n / kFp8Block), kThreads, 0, st(stream)>>>(x, n / kFp8Block, (uint8_t*) packed, dim);
   return ok();
 }
 
 extern "C" bool ops_kv_pack(uint32_t fmt, const float* src, uint64_t rows, uint32_t dim, void* dst, void* stream) {
-  if (fmt < KV_FP8 || fmt > KV_FP4_POW2 || !rows || !rows_ok(rows * dim, dim, kv_block((KvFmt) fmt))) return false;
+  if (!src || !dst || fmt < KV_FP8 || fmt > KV_FP4_POW2 || !rows || !rows_ok(rows * dim, dim, kv_block((KvFmt) fmt)))
+    return false;
   const uint32_t block = kv_block((KvFmt) fmt);
   const uint64_t blocks = rows * dim / block;
   pack_kernel<<<wave_grid(blocks), kThreads, 0, st(stream)>>>(fmt, src, blocks, block, dim, (uint8_t*) dst);
@@ -182,7 +199,7 @@ extern "C" bool ops_kv_unpack(uint32_t fmt, const void* src, uint64_t rows, uint
 }
 
 extern "C" bool ops_round_bf16(float* x, uint64_t n, void* stream) {
-  if (!n) return false;
+  if (!x || !n) return false;
   bf16_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n);
   return ok();
 }

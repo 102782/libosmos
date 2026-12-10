@@ -40,12 +40,15 @@ typedef struct JsonBuf /* text written: grown as needed; oom set (and nothing mo
 } JsonBuf;
 
 Json *json_parse(const char *text, size_t len, char err[OSMOS_ERR]);
+/* json_parse rejecting duplicate keys in any object (for file headers/manifests like safetensors and dspark.json) */
+Json *json_parse_unique(const char *text, size_t len, char err[OSMOS_ERR]);
 /* json_parse within a tree of budget bytes at most (every node, string and slot it allocates counted; *used, if
    asked, what it took): past it NULL, "past its memory budget" - for an untrusted body */
 Json *json_parse_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR]);
 void json_free(Json *j);
 const Json *json_get(const Json *obj, const char *key);
 const char *json_str(const Json *obj, const char *key);
+bool json_truthy(const Json *v);
 
 /* json.dumps' separators and sort_keys: (",", ":") for compact, (", ", ": ") else */
 typedef struct JsonStyle

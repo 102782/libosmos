@@ -185,8 +185,12 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
       e->draft_passes++;
       for (uint32_t m = 0; m < k; m++)
       {
+        if (got[m] < 0 || got[m] > OSMOS_MAX_BLOCK)
+          return osmos_fail(err, "hy4 drafter returned invalid count");
         counts[at[m]] = got[m];
-        memcpy(drafts[at[m]], d[m], sizeof d[m]), memcpy(conf[at[m]], c[m], sizeof c[m]);
+        if (got[m])
+          memcpy(drafts[at[m]], d[m], (size_t)got[m] * sizeof *drafts[at[m]]),
+              memcpy(conf[at[m]], c[m], (size_t)got[m] * sizeof *conf[at[m]]);
       }
     }
   }

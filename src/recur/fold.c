@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "osmos/model/qtype.h"
+#include "osmos/model/tensor.h"
 #include "osmos/recur/fold.h"
 
 bool recur_tensor_f32(const Gguf *f, const GgufTensor *t, float *out, char err[OSMOS_ERR])
@@ -18,7 +19,7 @@ bool recur_tensor_f32(const Gguf *f, const GgufTensor *t, float *out, char err[O
     return osmos_fail(err, "%s: cannot open", f->paths[t->file]);
   const uint64_t n = gguf_values(t);
   void *raw = t->type == QTYPE_F32 ? (void *)out : malloc(t->bytes);
-  bool ok = raw && pread(fd, raw, t->bytes, (off_t)t->offset) == (ssize_t)t->bytes;
+  bool ok = raw && tensor_read_fd(fd, t, raw);
   close(fd);
   if (ok && t->type == QTYPE_BF16)
     for (uint64_t i = 0; i < n; i++)

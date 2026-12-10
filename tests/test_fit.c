@@ -85,6 +85,7 @@ int main(void)
   assert(fit_room(50 * GIB, K - FIT_HEADROOM, K) == 0 && fit_room(50 * GIB, 0, K) == 0);
   /* --fill: another amount kept free - 0 the RAM's every byte (the headroom still), past what there is none */
   assert(fit_room(50 * GIB, 20 * GIB, 0) == 20 * GIB + FIT_HEADROOM);
+  assert(fit_room(50 * GIB, 0, 0) == 0); /* unreadable /proc/meminfo (0 available) fails closed even with --fill 0 */
   assert(fit_room(50 * GIB, 20 * GIB, 4 * GIB) == 16 * GIB + FIT_HEADROOM);
   assert(fit_room(50 * GIB, 20 * GIB, 1000 * GIB) == 0);
   assert(fit_room(50 * GIB, 20 * GIB, UINT64_MAX) == 0); /* no wrap */

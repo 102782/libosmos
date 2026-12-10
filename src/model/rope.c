@@ -5,9 +5,10 @@
 /* ref.py's freqs_cis, each step a float32 operation as torch's (the corrections in double, as python's math) */
 bool rope_freqs(const Rope *r, float *freqs)
 {
-  if (!r || !freqs || r->dim < 2 || r->dim % 2 || r->dim > ROPE_MAX_DIM || !(r->base > 1))
+  if (!r || !freqs || r->dim < 2 || r->dim % 2 || r->dim > ROPE_MAX_DIM || !isfinite(r->base) || !(r->base > 1))
     return false;
-  if (r->original > 0 && !(r->factor > 0 && r->beta_fast > 0 && r->beta_slow > 0))
+  if (r->original > 0 && !(isfinite(r->factor) && r->factor > 0 && isfinite(r->beta_fast) && r->beta_fast > 0 &&
+                           isfinite(r->beta_slow) && r->beta_slow > 0))
     return false;
   const int half = r->dim / 2;
   for (int i = 0; i < half; i++)

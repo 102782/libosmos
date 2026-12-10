@@ -92,6 +92,10 @@ int main(void)
           12, "overlap");
   refused("a dim 0", "{\"a\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}}", 0, "dims are 0");
   refused("no data_offsets", "{\"a\":{\"dtype\":\"F32\",\"shape\":[1]}}", 4, "without its dtype");
+  refused("duplicate tensor keys",
+          "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},"
+          "\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}",
+          8, "duplicate");
   remove(file("good.safetensors", "{}", 0));
   remove(file("bad.safetensors", "{}", 0));
   rmdir(dir);

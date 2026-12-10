@@ -104,12 +104,14 @@ static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, ptrdiff_t 
       json_put(&args, pv.p, pv.n); /* as written (decode_dsml_to_arguments) */
   }
   json_puts(&args, "}");
+  if (args.oom)
+    return free(args.p), free(nm), chat_fail(err, "a tool call", "out of memory");
   json_puts(out, "{\"type\": \"function\", \"function\": {\"name\": ");
   if (sep)
     json_dump_string(out, sep + 2, strlen(sep + 2));
   else
     json_dump_string(out, nm, strlen(nm));
-  json_puts(out, ", \"arguments\": "), json_dump_string(out, args.p, args.n), json_puts(out, "}");
+  json_puts(out, ", \"arguments\": "), json_dump_string(out, args.p ? args.p : "", args.n), json_puts(out, "}");
   if (sep)
     json_puts(out, ", \"namespace\": "), json_dump_string(out, nm, (size_t)(sep - nm));
   json_puts(out, "}");
@@ -179,7 +181,9 @@ bool chat_parse(const char *text, size_t len, ChatMode mode, JsonBuf *out, char 
 bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR])
 {
-  err[0] = 0;
+  osmos_clear(err);
+  if (!text || !shape || !out)
+    return chat_fail(err, "the completion", "no text, shape or output");
   const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
   text = shape;
   const char *start = CHAT_CALLS_START;
@@ -198,6 +202,8 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
     last = until(text, len, &i, eos, 1, &rest);
     if (rest.n)
       return free(tc.p), chat_fail(err, "the completion", "text after its tool calls");
+    if (last != 0)
+      return free(tc.p), chat_fail(err, "the completion", "no EOS");
   }
   else if (stop != 0)
     return chat_fail(err, "the completion", "no EOS");
@@ -220,6 +226,7 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
   else
     json_puts(out, "[]");
   json_puts(out, "}");
+  const bool oom = tc.oom || out->oom;
   free(tc.p);
-  return !out->oom || chat_fail(err, "the message", "out of memory");
+  return !oom || chat_fail(err, "the message", "out of memory");
 }

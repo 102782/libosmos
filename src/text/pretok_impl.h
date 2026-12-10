@@ -85,12 +85,12 @@ static inline size_t pt_match_cl100k(PretokText t, size_t i, bool with_marks, si
   return pt_whitespace(t, i);
 }
 
-static inline size_t pt_split(const uint32_t *cp, size_t n, size_t *cuts, size_t (*fn)(PretokText, size_t))
+static inline int64_t pt_split(const uint32_t *cp, size_t n, size_t *cuts, size_t (*fn)(PretokText, size_t))
 {
   const PretokText t = {cp, n};
   size_t k = 0;
   cuts[0] = 0;
   for (size_t i = 0; i < n; i = cuts[k])
     cuts[++k] = fn(t, i);
-  return k;
+  return (int64_t)k;
 }

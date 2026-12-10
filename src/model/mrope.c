@@ -2,7 +2,13 @@
 
 /* a sequence's rotary positions with images in it (osmos/model/mrope.h) */
 
-uint64_t mrope_rows(MropeGrid g) { return (uint64_t)g.t * g.h * g.w; }
+uint64_t mrope_rows(MropeGrid g)
+{
+  const uint64_t hw = (uint64_t)g.h * g.w;
+  if (!g.t || !hw)
+    return 0;
+  return g.t > UINT64_MAX / hw ? UINT64_MAX : g.t * hw;
+}
 
 bool mrope_fits(uint32_t block, uint32_t back) { return block >= 1 && block - 1 + back < MROPE_RING; }
 
@@ -27,7 +33,7 @@ static void grid_at(MropeGrid g, uint64_t row, int32_t *p)
 const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n, const MropeSpan *sp, uint32_t k,
                       MropePos *out)
 {
-  if (pos < 0 || back > (uint32_t)pos || back >= MROPE_RING || (k && !sp))
+  if (!r || (!out && (back || n)) || pos < 0 || back > (uint32_t)pos || back >= MROPE_RING || (k && !sp))
     return "positions: back past the sequence or the ring";
   for (uint32_t i = 0; i < back; i++)
   {
@@ -40,7 +46,7 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
   for (uint32_t s = 0; s <= k; s++)
   {
     const uint32_t end = s < k ? sp[s].at : n;
-    if (s < k && (sp[s].at < t || !sp[s].n || sp[s].n > n - sp[s].at))
+    if (s < k && (sp[s].at < t || sp[s].at >= n || !sp[s].n || sp[s].n > n - sp[s].at))
       return "an image span out of order, empty or past its run";
     for (; t < end; t++) /* text: the position after the cell before */
     {
@@ -51,9 +57,13 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
     if (s == k)
       break;
     const MropeSpan *q = &sp[s];
-    const bool flat = !mrope_rows(q->grid);
-    if (!flat && (uint64_t)q->from + q->n > mrope_rows(q->grid))
-      return "an image span's rows past its grid";
+    const bool flat = !q->grid.t && !q->grid.h && !q->grid.w;
+    if (!flat)
+    {
+      const uint64_t hw = (uint64_t)q->grid.h * q->grid.w;
+      if (!q->grid.t || !hw || q->grid.t > UINT64_MAX / hw || (uint64_t)q->from + q->n > q->grid.t * hw)
+        return "an image span's rows past its grid";
+    }
     int32_t origin = 0;
     if (q->from && !flat)
     { /* a continuation: the cell before is its image's row from - 1 */

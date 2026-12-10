@@ -154,7 +154,7 @@ __device__ inline void merge_body(const float* ml, const float* po, const float*
     sum += ml[(base + p) * 2 + 1] * w, acc += po[(base + p) * HD + d] * w;
   }
   const uint64_t i = (uint64_t) h_idx * HD + d;
-  out_tok[i] = acc / sum * sigmoid(gate_tok[i / gate_span]);
+  out_tok[i] = sum > 0.0f ? acc / sum * sigmoid(gate_tok[i / gate_span]) : 0.0f;
 }
 
 template <int HD>
@@ -174,7 +174,7 @@ inline uint64_t scratch_floats(uint32_t heads, uint32_t max_tokens) {
 template <int HD>
 inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_t n_tok, uint32_t heads,
                    uint32_t kv_heads, uint32_t pos0, uint32_t window, uint32_t slots, const int32_t* pages,
-                   uint32_t page_shift, uint32_t gate_span, const uint32_t* list, const uint32_t* list_len,
+                   uint32_t page_shift, uint32_t gate_span, float scale, const uint32_t* list, const uint32_t* list_len,
                    uint32_t len, const float* gate, float* scratch, float* out, hipStream_t s) {
   // keys a warp: at least 16, the parts at most Q35_ATTN_PARTS a (token, head) - each token's split its own
   // (part_keys), the grid the most parts any token of the call wants
@@ -191,7 +191,6 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
   float* ml = scratch;
   float* po = scratch + (uint64_t) n_tok * heads * parts * 2;
   const dim3 grid(kv_heads, blocks, n_tok);
-  const float scale = 1.0f / sqrtf((float) HD);
 #define Q35_DECODE(G)                                                                                              \
   decode_kernel<HD, G><<<grid, 32 * kWarps, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots, pages,        \
                                                      page_shift, scale, list_max, parts, list, list_len, ml, po)
@@ -210,13 +209,13 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
 }
 
 inline bool run(const float* q, const void* kc, const void* vc, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
-                uint32_t dim, const AttnShape* shape, uint32_t pos0, const uint32_t* list, const uint32_t* list_len,
-                uint32_t list_max, const float* gate, float* scratch, float* out, void* stream,
-                const int32_t* pages = nullptr, uint32_t page_shift = 0) {
+                uint32_t dim, const AttnShape* shape, uint32_t pos0, float scale, const uint32_t* list,
+                const uint32_t* list_len, uint32_t list_max, const float* gate, float* scratch, float* out,
+                void* stream, const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   const AttnShape sh = shape ? *shape : AttnShape{1, 0, 0};
   if (!q || !kc || !vc || !gate || !scratch || !out || !n_tok || n_tok > Q35_ATTN_DECODE_MAX || !kv_heads ||
-      heads % kv_heads || heads / kv_heads > kGMax || heads / kv_heads == 0 ||
-      (list && (n_tok != 1 || !list_len || !list_max || sh.window || sh.slots)) ||
+      heads % kv_heads || heads / kv_heads > kGMax || heads / kv_heads == 0 || !std::isfinite(scale) ||
+      !(scale > 0.0f) || (list && (n_tok != 1 || !list_len || !list_max || sh.window || sh.slots)) ||
       (dim != (uint32_t) kHeadWide && dim != (uint32_t) kHeadNarrow) || (sh.gate_span != 1 && sh.gate_span != dim) ||
       (sh.slots && (!sh.window || sh.slots < sh.window + n_tok - 1)))
     return false;
@@ -227,9 +226,9 @@ inline bool run(const float* q, const void* kc, const void* vc, uint32_t n_tok, 
   const uint8_t *k8 = (const uint8_t*) kc, *v8 = (const uint8_t*) vc;
   return dim == (uint32_t) kHeadWide
              ? launch<kHeadWide>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, pages, page_shift,
-                                 sh.gate_span, list, list_len, len, gate, scratch, out, s)
+                                 sh.gate_span, scale, list, list_len, len, gate, scratch, out, s)
              : launch<kHeadNarrow>(q, k8, v8, n_tok, heads, kv_heads, pos0, sh.window, sh.slots, pages, page_shift,
-                                   sh.gate_span, list, list_len, len, gate, scratch, out, s);
+                                   sh.gate_span, scale, list, list_len, len, gate, scratch, out, s);
 }
 
 constexpr uint32_t kManySmall = 8;    // common multi-lane decode batch (8 * 72B = 576B kernarg)
@@ -275,13 +274,12 @@ __global__ __launch_bounds__(HD) void merge_many_kernel(Q35Batch<N> b, const flo
 
 template <int HD, uint32_t N>
 inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, uint32_t kv_heads, uint32_t window,
-                          uint32_t slots, uint32_t page_shift, uint32_t gate_span, uint32_t parts, float* scratch,
-                          hipStream_t s) {
+                          uint32_t slots, uint32_t page_shift, uint32_t gate_span, float scale, uint32_t parts,
+                          float* scratch, hipStream_t s) {
   const uint32_t blocks = (parts + kWarps - 1) / kWarps;
   float* ml = scratch;
   float* po = scratch + (uint64_t) n_tok * heads * parts * 2;
   const dim3 grid(kv_heads, blocks, n_tok);
-  const float scale = 1.0f / sqrtf((float) HD);
 #define Q35_DECODE_MANY(G)                                                                                         \
   decode_many_kernel<HD, G, N><<<grid, 32 * kWarps, 0, s>>>(b, heads, kv_heads, window, slots, page_shift, scale,  \
                                                             parts, ml, po)
@@ -301,15 +299,15 @@ inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, 
 
 template <int HD>
 inline bool launch_many(const Q35Batch<kManyMaxTok>& b, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
-                        uint32_t window, uint32_t slots, uint32_t page_shift, uint32_t gate_span, uint32_t parts,
-                        float* scratch, hipStream_t s) {
+                        uint32_t window, uint32_t slots, uint32_t page_shift, uint32_t gate_span, float scale,
+                        uint32_t parts, float* scratch, hipStream_t s) {
   if (n_tok <= kManySmall) {
     Q35Batch<kManySmall> bs{};
     for (uint32_t i = 0; i < n_tok; i++) bs.tok[i] = b.tok[i];
-    return launch_many_n<HD, kManySmall>(bs, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, parts,
+    return launch_many_n<HD, kManySmall>(bs, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, scale, parts,
                                          scratch, s);
   }
-  return launch_many_n<HD, kManyMaxTok>(b, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, parts,
+  return launch_many_n<HD, kManyMaxTok>(b, n_tok, heads, kv_heads, window, slots, page_shift, gate_span, scale, parts,
                                         scratch, s);
 }
 
@@ -328,12 +326,18 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const auto fits = [&](uint32_t n_tok, uint32_t parts) -> bool {
     return (uint64_t) n_tok * d.heads * parts * (d.dk + 2) * sizeof(float) <= scratch_bytes;
   };
+  for (uint32_t r = 0; r < n_steps; r++) {
+    const AttnStep& st = steps[r];
+    const bool has_list = st.keys.lists != nullptr;
+    for (uint32_t t = 0; t < st.n_tok; t++)
+      if (!fits(1, parts_of(has_list ? 0u : st.pos0 + t, has_list, has_list ? st.keys.stride : 0u))) return false;
+  }
   const auto flush = [&](const Q35Batch<kManyMaxTok>& b, uint32_t m, uint32_t parts) -> bool {
     return d.dk == (uint32_t) kHeadWide
-               ? launch_many<kHeadWide>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, parts, scratch,
-                                        s)
-               : launch_many<kHeadNarrow>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, parts,
-                                          scratch, s);
+               ? launch_many<kHeadWide>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, d.scaling,
+                                        parts, scratch, s)
+               : launch_many<kHeadNarrow>(b, m, d.heads, d.kv_heads, d.window, d.slots, page_shift, span, d.scaling,
+                                          parts, scratch, s);
   };
   Q35Batch<kManyMaxTok> b{};
   uint32_t m = 0, chunk_parts = 0;

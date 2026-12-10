@@ -332,6 +332,15 @@ int main() {
   CHECK(tok_shapes > 0);
   std::printf("  %d shapes: matrices over their own 1 .. 8 tokens (mv_group_tok), each row the bits of its token "
               "alone\n", tok_shapes);
+  {  // zero-size refusals: rows == 0 (incl. n_tok > MV_MAX_TOKENS narrow path) and cols == 0 must fail closed
+    float* dummy = nullptr;
+    CHECK(hipMalloc(&dummy, 256 * 4) == hipSuccess);
+    CHECK(!mv_strided(0, dummy, 0, 256, dummy, 256, 16, dummy, 1, nullptr));
+    CHECK(!mv_strided(0, dummy, 4, 0, dummy, 256, 1, dummy, 4, nullptr));
+    CHECK(!mv_run(0, dummy, 0, 256, dummy, 1, dummy, nullptr));
+    CHECK(!mv_run(0, dummy, 4, 0, dummy, 1, dummy, nullptr));
+    CHECK(hipFree(dummy) == hipSuccess);
+  }
   std::printf("[test_mv_gpu] ok\n");
   return 0;
 }

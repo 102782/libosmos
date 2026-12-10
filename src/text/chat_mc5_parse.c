@@ -87,6 +87,8 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, ptrdiff_t off, c
       ok = e && (raw = unescape(real((Span){rest->p, (size_t)(e - rest->p)}, off), &u), *rest = past(*rest, (size_t)(e - rest->p)),
                  true);
     }
+    if (ok && u.oom)
+      return free(u.p), free(args.p), osmos_fail(err, "out of memory");
     if (ok)
     {
       *rest = past(*rest, 8);
@@ -113,8 +115,8 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, ptrdiff_t off, c
 bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR])
 {
-  if (!text || !shape)
-    return osmos_fail(err, "no completion");
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
   const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
   const size_t en = strlen(MCHAT_EOS);
   if (len < en || memcmp(shape + len - en, MCHAT_EOS, en))

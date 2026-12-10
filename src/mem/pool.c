@@ -250,6 +250,8 @@ static PoolRange part_read(const PoolRange *r, uint64_t align, uint64_t *head, u
 
 uint64_t pool_unit_bytes(const PoolUnit *u, uint64_t read_align)
 {
+  if (!u)
+    return 0;
   uint64_t b = 0, head, mem;
   for (int k = 0; k < u->n_parts && k < POOL_PARTS; k++)
     part_read(&u->part[k], read_align, &head, &mem), b += mem;
@@ -275,7 +277,18 @@ static bool check_unit(Slot *s, size_t i, uint64_t align, FdSize *cache, size_t 
       return false;
     }
     uint64_t head, mem;
+    const uint64_t a = align > POOL_ALIGN ? align : POOL_ALIGN;
+    if (r->bytes > UINT64_MAX - a - align)
+    {
+      osmos_fail(err, "unit %zu part %d: size overflow", i, k);
+      return false;
+    }
     const PoolRange rd = part_read(r, align, &head, &mem);
+    if (mem > UINT64_MAX - s->size)
+    {
+      osmos_fail(err, "unit %zu: size overflow", i);
+      return false;
+    }
     /* an aligned range may pass its file's end (a part that ends the file, the file not whole alignments): the part
        itself lies within it (checked above), and the readers end such a read at the end (fetchq.h) */
     s->read[k] = rd;
@@ -290,6 +303,8 @@ Pool *pool_create(const PoolUnit *units, size_t n_units, uint64_t budget, Slots 
                   uint64_t read_align, pool_event_fn on_event, void *event_arg, char err[OSMOS_ERR])
 {
   osmos_clear(err);
+  if ((n_units && (!units || !fetcher.fetch)) || !slots.alloc || !slots.free)
+    return osmos_fail(err, "pool: missing units, allocator or fetcher"), NULL;
   if (read_align & (read_align - 1))
     return osmos_fail(err, "a read alignment of %llu: not a power of two", (unsigned long long)read_align), NULL;
   Pool *p = calloc(1, sizeof *p);

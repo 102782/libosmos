@@ -49,29 +49,30 @@ bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, 
 }
 
 bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32_t K, uint32_t E, MoeHostScratch *sc,
-                     void *stream, void *wait_ev, bool drain, MoeRoute *rt)
+                     void *stream, void *wait_ev, bool drain, MoeRoute *rt, char err[OSMOS_ERR])
 {
   hipStream_t s = (hipStream_t)stream;
   if (hipMemcpyAsync(sc->pin_idx, d_idx, (size_t)nk * 4, hipMemcpyDeviceToHost, s) != hipSuccess ||
       hipMemcpyAsync(sc->pin_w, d_w, (size_t)nk * sizeof(float), hipMemcpyDeviceToHost, s) != hipSuccess ||
       !(drain ? gpu_stream_drain(stream) : gpu_stream_wait(wait_ev, stream, true)))
-    return false;
+    return osmos_fail(err, "moe stage: router picks copy/sync failed");
   for (uint32_t m = 0; m < nk; m++) /* duplicate expert pick within a token: router fault */
     for (uint32_t p = m - m % K; p < m; p++)
       if (sc->pin_idx[p] == sc->pin_idx[m])
-        return false;
+        return osmos_fail(err, "moe stage: duplicate expert pick within a token");
   *rt = (MoeRoute){sc->h_by, (uint32_t *)sc->h_sidx, sc->h_run, sc->h_run + E, sc->h_run + 2 * E, sc->h_run + 3 * E,
                    sc->h_rgidx, sc->h_rhidx, sc->h_estart, 0, 0};
-  return moe_route(sc->pin_idx, nk, K, E, MM_TILE, rt);
+  return moe_route(sc->pin_idx, nk, K, E, MM_TILE, rt) || osmos_fail(err, "moe stage: invalid router picks");
 }
 
 bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
                     uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
-                    uint32_t *entries, MoeReadTab *out)
+                    uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
 {
   uint32_t e_n = 0;
-  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n) ||
-      !moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, NULL))
+  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n))
+    return osmos_fail(err, "moe stage: failed to plan read entries");
+  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err))
     return false;
   MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
   int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
@@ -87,7 +88,7 @@ bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_
   int32_t *rgidx = moe_stage_carve(&st, (uint64_t)rt->slots * 4, (void **)&out->rgidx);
   int32_t *rhidx = moe_stage_carve(&st, (uint64_t)rt->slots * 4, (void **)&out->rhidx);
   if (!sidx || !wsel || !wg || !wu || !wd || !rcnt || !rx || !ry || !rxd || !ryd || !rgidx || !rhidx)
-    return false;
+    return osmos_fail(err, "moe stage: read table exceeded scratch capacity");
   memcpy(sidx, sc->h_sidx, (size_t)nk * 4);
   for (uint32_t q = 0; q < nk; q++)
     wsel[q] = sc->pin_w[rt->by[q]];
@@ -103,13 +104,15 @@ bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_
   memcpy(rhidx, sc->h_rhidx, (size_t)rt->slots * 4);
   *entries = e_n;
   memcpy(sc->moe_pin, sc->moe_build, st.used);
-  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess;
+  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess ||
+         osmos_fail(err, "moe stage: read table H2D upload failed");
 }
 
 bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
-                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out)
+                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out,
+                      char err[OSMOS_ERR])
 {
-  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, NULL))
+  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err))
     return false;
   const uint32_t ne = moe_q8_entries(rt, chunk, NULL, false, sc->h_ent);
   MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
@@ -122,7 +125,7 @@ bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint3
   const void **wu = moe_stage_carve(&st, (uint64_t)ne * sizeof(void *), (void **)&out->wu);
   const void **wd = moe_stage_carve(&st, (uint64_t)ne * sizeof(void *), (void **)&out->wd);
   if (!gidx || !sidx || !wsel || !cnt || !xrow || !wg || !wu || !wd)
-    return false;
+    return osmos_fail(err, "moe stage: decode table exceeded scratch capacity");
   memcpy(sidx, sc->h_sidx, (size_t)nk * 4);
   for (uint32_t q = 0; q < nk; q++)
     gidx[q] = (int32_t)(rt->by[q] / K), wsel[q] = sc->pin_w[rt->by[q]];
@@ -134,5 +137,6 @@ bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint3
   }
   out->ne = ne;
   memcpy(sc->moe_pin, sc->moe_build, st.used);
-  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess;
+  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess ||
+         osmos_fail(err, "moe stage: decode table H2D upload failed");
 }

@@ -1,5 +1,6 @@
 /* a safetensors file as a Gguf (osmos/model/safetensors.h): its JSON header's tensors, their bytes where the header
    puts them - read the way a GGUF's are (gguf_bytes, gpu_read_tensor), no metadata */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,13 @@ static bool uint_of(const Json *j, uint64_t *v)
   return errno == 0 && end == j->s + j->len;
 }
 
+static int cmp_st_offset(const void *a, const void *b, void *arg)
+{
+  const GgufTensor *t = arg;
+  const uint64_t oa = t[*(const size_t *)a].offset, ob = t[*(const size_t *)b].offset;
+  return (oa > ob) - (oa < ob);
+}
+
 Gguf *st_create(const char *path, char err[OSMOS_ERR])
 {
   osmos_clear(err);
@@ -76,12 +84,12 @@ Gguf *st_create(const char *path, char err[OSMOS_ERR])
   const bool got = head && fread(head, 1, hn, f) == hn;
   fclose(f);
   char jerr[OSMOS_ERR] = "";
-  Json *j = got ? json_parse(head, hn, jerr) : NULL;
+  Json *j = got ? json_parse_unique(head, hn, jerr) : NULL;
   free(head);
   if (!j || j->type != JSON_OBJECT)
   {
     json_free(j);
-    return fail(g, err, path, "its header not a JSON object");
+    return fail(g, err, path, jerr[0] ? jerr : "its header not a JSON object");
   }
   const uint64_t data = 8 + hn, room = g->sizes[0] - data;
   if (!(g->tensors = calloc(j->n ? j->n : 1, sizeof *g->tensors)))
@@ -142,12 +150,27 @@ Gguf *st_create(const char *path, char err[OSMOS_ERR])
     g->n_tensors++;
   }
   json_free(j);
-  for (size_t a = 0; !why && a < g->n_tensors; a++)
-    for (size_t b = a + 1; !why && b < g->n_tensors; b++)
+  if (!why && g->n_tensors > 1)
+  {
+    size_t *ord = malloc(g->n_tensors * sizeof *ord);
+    if (!ord)
+      why = "out of memory";
+    else
     {
-      const GgufTensor *p = &g->tensors[a], *q = &g->tensors[b];
-      if (p->offset < q->offset + q->bytes && q->offset < p->offset + p->bytes)
-        why = "two tensors' bytes overlap";
+      for (size_t i = 0; i < g->n_tensors; i++)
+        ord[i] = i;
+      qsort_r(ord, g->n_tensors, sizeof *ord, cmp_st_offset, g->tensors);
+      for (size_t k = 1; k < g->n_tensors; k++)
+      {
+        const GgufTensor *p = &g->tensors[ord[k - 1]], *q = &g->tensors[ord[k]];
+        if (q->offset < p->offset + p->bytes)
+        {
+          why = "two tensors' bytes overlap";
+          break;
+        }
+      }
+      free(ord);
     }
+  }
   return why ? fail(g, err, path, why) : g;
 }

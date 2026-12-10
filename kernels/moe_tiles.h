@@ -31,7 +31,10 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   __syncthreads();
   for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) {
     const int32_t e = ids[i];
-    if (e >= 0 && (uint32_t) e < n_exp && (!t.tab[0] || t.tab[0][e]))
+    bool ok_tab = e >= 0 && (uint32_t) e < n_exp;
+    for (int j = 0; ok_tab && j < Q4X_GROUP_TENSORS; j++)
+      if (t.tab[j] && !t.tab[j][e]) ok_tab = false;
+    if (ok_tab)
       atomicAdd(&count[e], 1);
     else {
       t.where[i] = 0;
@@ -85,7 +88,7 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     if (threadIdx.x < A) live[threadIdx.x] = carry[threadIdx.x];
   }
   __syncthreads();
-  if (t.max_live && threadIdx.x == 0) {
+  if (threadIdx.x == 0) {
     bool over = (uint32_t) live[1] > bd.slots;
     for (int r = 0; r < Q4X_TILE_RUNS; r++) over |= (uint32_t) live[2 + r] > bd.count[r];
     if (over) bad = 1;

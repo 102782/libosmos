@@ -104,10 +104,12 @@ bool qchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools,
 bool qchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
   const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
   text = shape;
   const size_t en = strlen(QCHAT_EOS);
-  if (!text || len < en || memcmp(text + len - en, QCHAT_EOS, en))
+  if (len < en || memcmp(text + len - en, QCHAT_EOS, en))
     return osmos_fail(err, "%s", "no end of turn (" QCHAT_EOS ")");
   Span body = {text, len - en}, reasoning = {"", 0};
   for (size_t i = 0; qchat_refused[i]; i++)

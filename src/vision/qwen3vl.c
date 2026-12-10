@@ -7,8 +7,9 @@
 bool qwen3vl_smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint64_t min_pixels, uint64_t max_pixels,
                           uint32_t *h, uint32_t *w, char err[OSMOS_ERR])
 {
-  if (!height || !width || !factor)
-    return osmos_fail(err, "smart_resize: %ux%u, factor %u", width, height, factor);
+  if (!height || !width || !factor || !max_pixels || min_pixels > max_pixels || !h || !w)
+    return osmos_fail(err, "smart_resize: %ux%u, factor %u, pixels %llu .. %llu", width, height, factor,
+                      (unsigned long long)min_pixels, (unsigned long long)max_pixels);
   const double hd = height, wd = width, f = factor;
   if ((hd > wd ? hd / wd : wd / hd) > QWEN3VL_ASPECT_MAX)
     return osmos_fail(err, "image %ux%u: aspect ratio past %.0f", width, height, QWEN3VL_ASPECT_MAX);

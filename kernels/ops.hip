@@ -59,7 +59,6 @@ __device__ inline void rms_row(const float* x, uint32_t n, uint32_t xs, const fl
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) mm::x16_put(x16, row, c0 + i, xts, 0.0f, overflow);
     return;
   }
-  const float* xr = x + (uint64_t) row * xs;
   float* yr = y ? y + (uint64_t) row * ys : nullptr;  // (NULL: the f16 alone - a reader of x16 only)
   // a thread's values kRmsRun at a time, their loads in flight together (a block a row: its latency), each sum's
   // adds and each value's ops in rms_kernel's order - y may be x, so a run's loads before its stores
@@ -108,6 +107,7 @@ __device__ inline void rms_row(const float* x, uint32_t n, uint32_t xs, const fl
     }
     return;
   }
+  const float* xr = x + (uint64_t) row * xs;
 #pragma unroll kRmsRun
   for (uint32_t i = threadIdx.x; i < n; i += kThreads) ss += xr[i] * xr[i];
   const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
@@ -1246,7 +1246,7 @@ __global__ __launch_bounds__(64) void samp_pick_kernel(const float* x, uint32_t 
 
 extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const int32_t* ids, uint32_t n_tok,
                           uint32_t hc, float* h, void* stream) {
-  if (!n_tok || !hc || dim % quant::kQK) return false;
+  if (!table || !ids || !h || !dim || !n_tok || !hc || dim % quant::kQK) return false;
   const uint8_t* tb = (const uint8_t*) table;
   switch (type) {
     case quant::kQ4_K: embed_kernel<quant::kQ4_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
@@ -1341,8 +1341,8 @@ extern "C" bool ops_rms_add_rms_x16(float* h, float* y, const float* w_post, con
 
 extern "C" bool ops_rms_add_rms_q8(float* h, float* y, const float* w_post, const float* w_next, float eps,
                                    uint32_t dim, uint32_t rows, float* xn, int8_t* xq, float* xqd, void* stream) {
-  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
-  if (!xq || !xqd) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
+  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads || (!xq) != (!xqd)) return false;
+  if (!xq) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
   if (!w_next || dim % LANE_Q8_VALUES) return false;
   rms_add_rms_kernel<false, true><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
                                                                      nullptr, xq, xqd);
@@ -1351,7 +1351,7 @@ extern "C" bool ops_rms_add_rms_q8(float* h, float* y, const float* w_post, cons
 
 extern "C" bool ops_rms(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows, float* y,
                         uint32_t ys, void* stream) {
-  if (!n || !rows) return false;
+  if (!x || !y || !n || !rows || (rows > 1 && (xs < n || ys < n))) return false;
   rms_kernel<<<rows, kThreads, 0, st(stream)>>>(x, n, xs, w, eps, y, ys, rows, nullptr, nullptr, n, 0);
   return ok();
 }
@@ -1377,7 +1377,9 @@ static uint32_t tiles(uint32_t n) { return (n + mm::kTile - 1) / mm::kTile * mm:
 
 extern "C" bool ops_rms_x16(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows,
                             float* y, uint32_t ys, void* x16, int32_t* overflow, void* stream) {
-  if (!n || n % mm::kTile || !rows || rows > MM_X16_ROWS_MAX || !x16 || !overflow) return false;  // (x16: rows' room the caller's)
+  if (!x || !n || n % mm::kTile || !rows || rows > MM_X16_ROWS_MAX || !x16 || !overflow ||
+      (rows > 1 && (xs < n || (y && ys < n))))
+    return false;  // (x16: rows' room the caller's)
   rms_kernel<<<tiles(rows), kThreads, 0, st(stream)>>>(x, n, xs, w, eps, y, ys, rows, (_Float16*) x16, overflow, n, 0);
   return ok();
 }
@@ -1391,7 +1393,7 @@ __global__ void rms_ctrl_kernel(OpsCtrl c, uint32_t n, const float* w, float eps
 extern "C" bool ops_rms_x16_ctrl(const OpsCtrl* c, uint32_t n, const float* w, float eps, uint32_t rows, float* y,
                                  uint32_t ys, void* x16, int32_t* overflow, void* stream) {
   if (!c || !c->x || !c->m || !c->gain || !c->forget || !y || !n || n % mm::kTile || !rows ||
-      rows > MM_X16_ROWS_MAX || !x16 || !overflow)
+      rows > MM_X16_ROWS_MAX || (rows > 1 && ys < n) || !x16 || !overflow)
     return false;
   rms_ctrl_kernel<<<tiles(rows), kThreads, 0, st(stream)>>>(*c, n, w, eps, y, ys, rows, (_Float16*) x16, overflow);
   return ok();
@@ -1400,7 +1402,8 @@ extern "C" bool ops_rms_x16_ctrl(const OpsCtrl* c, uint32_t n, const float* w, f
 extern "C" bool ops_rms_x16_at(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows,
                                float* y, uint32_t ys, void* x16, uint32_t xts, uint32_t c0, int32_t* overflow,
                                void* stream) {
-  if (!n || n % mm::kTile || c0 % mm::kTile || (uint64_t) c0 + n > xts || !rows || rows > MM_X16_ROWS_MAX || !x16 || !overflow)
+  if (!x || !n || n % mm::kTile || c0 % mm::kTile || xts % mm::kTile || (uint64_t) c0 + n > xts || !rows ||
+      rows > MM_X16_ROWS_MAX || (rows > 1 && (xs < n || (y && ys < n))) || !x16 || !overflow)
     return false;
   rms_kernel<<<tiles(rows), kThreads, 0, st(stream)>>>(x, n, xs, w, eps, y, ys, rows, (_Float16*) x16, overflow, xts,
                                                        c0);
@@ -1414,7 +1417,9 @@ extern "C" bool ops_rms_x16_many(const OpsRmsPart* parts, uint32_t count, uint32
   RmsParts p = {};
   for (uint32_t i = 0; i < count; i++) {  // (ops_rms_x16_at's refusals, each part)
     const OpsRmsPart& q = parts[i];
-    if (!q.x || !q.x16 || q.c0 % mm::kTile || (uint64_t) q.c0 + n > q.xts) return false;  // (y NULL: the f16 alone)
+    if (!q.x || !q.x16 || q.c0 % mm::kTile || q.xts % mm::kTile || (uint64_t) q.c0 + n > q.xts ||
+        (rows > 1 && (q.x_stride < n || (q.y && q.y_stride < n))))
+      return false;  // (y NULL: the f16 alone)
     p.x[i] = q.x, p.w[i] = q.w, p.y[i] = q.y, p.x16[i] = (_Float16*) q.x16;
     p.xs[i] = q.x_stride, p.ys[i] = q.y_stride, p.xts[i] = q.xts, p.c0[i] = q.c0;
   }
@@ -1431,7 +1436,9 @@ extern "C" bool ops_rms_x16_ctrl_many(const OpsCtrl* ctrls, const OpsRmsPart* pa
   for (uint32_t i = 0; i < count; i++) {
     const OpsCtrl& c = ctrls[i];
     const OpsRmsPart& q = parts[i];
-    if (!c.x || !c.m || !c.gain || !c.forget || !q.x16 || q.c0 % mm::kTile || (uint64_t) q.c0 + n > q.xts) return false;
+    if (!c.x || !c.m || !c.gain || !c.forget || !q.x16 || q.c0 % mm::kTile || q.xts % mm::kTile ||
+        (uint64_t) q.c0 + n > q.xts || (rows > 1 && q.y && q.y_stride < n))
+      return false;
     p.c[i] = c, p.w[i] = q.w, p.y[i] = q.y, p.x16[i] = (_Float16*) q.x16;
     p.ys[i] = q.y_stride, p.xts[i] = q.xts, p.c0[i] = q.c0;
   }
@@ -1442,8 +1449,8 @@ extern "C" bool ops_rms_x16_ctrl_many(const OpsCtrl* ctrls, const OpsRmsPart* pa
 extern "C" bool ops_kv_finish(float* kv, uint32_t head_dim, const float* w, float eps, uint32_t rope_dim,
                               const float* freqs, const int32_t* pos, void* ring, uint32_t slots, float* q,
                               uint32_t q_heads, uint32_t n_tok, void* stream) {
-  if (!kv || !w || !ring || !slots || !n_tok || !head_dim || head_dim > OPS_MAX_KV_DIM ||
-      head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || (q && !q_heads))
+  if (!kv || !w || !pos || (rope_dim && !freqs) || !ring || !slots || !n_tok || !head_dim ||
+      head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || (q && !q_heads))
     return false;
   kv_finish_kernel<<<n_tok, kThreads, 0, st(stream)>>>(kv, head_dim, w, eps, rope_dim, freqs, pos, (uint8_t*) ring,
                                                        slots, q, q_heads);
@@ -1453,8 +1460,8 @@ extern "C" bool ops_kv_finish(float* kv, uint32_t head_dim, const float* w, floa
 extern "C" bool ops_kv_finish_runs(const OpsKvFinishRun* runs, uint32_t n_runs, uint32_t head_dim, const float* w,
                                    float eps, uint32_t rope_dim, const float* freqs, uint32_t slots, uint32_t q_heads,
                                    void* stream) {
-  if (!runs || !n_runs || !w || !slots || !head_dim || head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block ||
-      rope_dim > head_dim || rope_dim % 2)
+  if (!runs || !n_runs || !w || (rope_dim && !freqs) || !slots || !head_dim || head_dim > OPS_MAX_KV_DIM ||
+      head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2)
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].kv || !runs[i].pos || !runs[i].ring || !runs[i].n_tok || (runs[i].q && !q_heads)) return false;
@@ -1485,8 +1492,10 @@ extern "C" bool ops_kv_finish_runs(const OpsKvFinishRun* runs, uint32_t n_runs, 
 
 extern "C" bool ops_hc_dot(const float* fn, const float* h, uint32_t hc, uint32_t dim, uint32_t n_tok, float* partial,
                            void* stream) {
+  if (!fn || !h || !partial || !hc || hc > OPS_MAX_HC || !dim || !n_tok || (uint64_t) hc * dim > UINT32_MAX)
+    return false;
   const uint32_t len = hc * dim;
-  if (!hc || hc > OPS_MAX_HC || !dim || !n_tok || len % kHcParts) return false;
+  if (len % kHcParts) return false;
   const hipStream_t s = st(stream);
   if (n_tok < (uint32_t) kHcTok) {  // not a tile's worth of tokens: a thread a sum
     const uint32_t sums = ((2 + hc) * hc + 1) * kHcParts;
@@ -1508,7 +1517,8 @@ extern "C" bool ops_hc_dot(const float* fn, const float* h, uint32_t hc, uint32_
 extern "C" bool ops_hc_mix(const float* partial, const float* scale, const float* base, uint32_t hc, uint32_t dim,
                            float eps, float hc_eps, uint32_t iters, uint32_t n_tok, float* pre, float* post,
                            float* comb, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || !iters || !n_tok) return false;
+  if (!partial || !scale || !base || !pre || !post || !comb || !hc || hc > OPS_MAX_HC || !dim || !iters || !n_tok)
+    return false;
   static_assert(OPS_MAX_HC == 8, "hc_mix instantiates 1 .. 8");
   const hipStream_t s = st(stream);
   switch (hc) {
@@ -1525,14 +1535,15 @@ extern "C" bool ops_hc_mix(const float* partial, const float* scale, const float
 
 extern "C" bool ops_hc_pre_rms(const float* h, const float* pre, uint32_t hc, uint32_t dim, const float* w, float eps,
                                uint32_t n_tok, float* x, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
+  if (!h || !pre || !w || !x || !hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
   hc_pre_rms_kernel<<<n_tok, kWide, 0, st(stream)>>>(h, pre, hc, dim, w, eps, x, n_tok, nullptr, nullptr);
   return ok();
 }
 
 extern "C" bool ops_hc_pre_rms_x16(const float* h, const float* pre, uint32_t hc, uint32_t dim, const float* w,
                                    float eps, uint32_t n_tok, float* x, void* x16, int32_t* overflow, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || dim % mm::kTile || !n_tok || n_tok > MM_MAX_TOKENS || !x16 || !overflow)
+  if (!h || !pre || !w || !x || !hc || hc > OPS_MAX_HC || !dim || dim % mm::kTile || !n_tok || n_tok > MM_MAX_TOKENS ||
+      !x16 || !overflow)
     return false;
   hc_pre_rms_kernel<<<tiles(n_tok), kWide, 0, st(stream)>>>(h, pre, hc, dim, w, eps, x, n_tok, (_Float16*) x16,
                                                              overflow);
@@ -1541,21 +1552,21 @@ extern "C" bool ops_hc_pre_rms_x16(const float* h, const float* pre, uint32_t hc
 
 extern "C" bool ops_hc_pre(const float* h, const float* pre, uint32_t hc, uint32_t dim, uint32_t n_tok, float* x,
                            void* stream) {
-  if (!hc || !dim || !n_tok) return false;
+  if (!h || !pre || !x || !hc || !dim || !n_tok) return false;
   hc_pre_kernel<<<grid((uint64_t) n_tok * dim), kThreads, 0, st(stream)>>>(h, pre, hc, dim, n_tok, x);
   return ok();
 }
 
 extern "C" bool ops_hc_mean(const float* h, uint32_t hc, uint32_t dim, uint32_t n_tok, float* out,
                             uint32_t out_stride, void* stream) {
-  if (!hc || !dim || !n_tok || out_stride < dim) return false;
+  if (!h || !out || !hc || !dim || !n_tok || out_stride < dim) return false;
   hc_mean_kernel<<<grid((uint64_t) n_tok * dim), kThreads, 0, st(stream)>>>(h, hc, dim, n_tok, out, out_stride);
   return ok();
 }
 
 extern "C" bool ops_hc_post(const float* y, const float* res, const float* post, const float* comb, uint32_t hc,
                             uint32_t dim, uint32_t n_tok, float* out, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
+  if (!y || !res || !post || !comb || !out || !hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
   static_assert(OPS_MAX_HC == 8, "hc_post instantiates 1 .. 8");
   const unsigned g = grid((uint64_t) n_tok * dim);
   const hipStream_t s = st(stream);
@@ -1572,7 +1583,9 @@ extern "C" bool ops_hc_post(const float* y, const float* res, const float* post,
 
 extern "C" bool ops_rope(float* x, uint32_t heads, uint32_t head_dim, uint32_t rope_dim, uint32_t stride,
                          const float* freqs, const int32_t* pos, bool inverse, uint32_t n_tok, void* stream) {
-  if (!heads || !rope_dim || rope_dim % 2 || rope_dim > head_dim || !n_tok) return false;
+  if (!x || !freqs || !pos || !heads || !rope_dim || rope_dim % 2 || rope_dim > head_dim || !n_tok ||
+      (n_tok > 1 && (uint64_t) stride < (uint64_t) heads * head_dim))
+    return false;
   rope_kernel<<<grid((uint64_t) n_tok * heads * (rope_dim / 2)), kThreads, 0, st(stream)>>>(
       x, heads, head_dim, rope_dim, stride, freqs, pos, inverse, n_tok);
   return ok();
@@ -1580,7 +1593,7 @@ extern "C" bool ops_rope(float* x, uint32_t heads, uint32_t head_dim, uint32_t r
 
 extern "C" bool ops_engram_gate(float* h, const float* kv, const float* gate, uint32_t hc, uint32_t dim, float eps,
                                 uint32_t n_tok, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || !n_tok || !gate) return false;
+  if (!h || !kv || !gate || !hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
   engram_gate_kernel<<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       h, kv, gate, n_tok, hc, dim, eps, (float) std::pow((double) dim, -0.5));
   return ok();
@@ -1588,7 +1601,9 @@ extern "C" bool ops_engram_gate(float* h, const float* kv, const float* gate, ui
 
 extern "C" bool ops_router_scored(const float* logits, const float* bias, uint32_t n_exp, uint32_t k, float scale,
                                   OpsScore score, uint32_t n_tok, int32_t* idx, float* w, void* stream) {
-  if (!n_exp || n_exp > OPS_MAX_EXPERTS || !k || k > OPS_MAX_TOPK || k > n_exp || !n_tok) return false;
+  if (!logits || !bias || !idx || !w || !n_exp || n_exp > OPS_MAX_EXPERTS || !k || k > OPS_MAX_TOPK || k > n_exp ||
+      !n_tok)
+    return false;
   if (score == OPS_SCORE_SIGMOID)
     router_kernel<OPS_SCORE_SIGMOID><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
   else if (score == OPS_SCORE_SQRT_SOFTPLUS)
@@ -1605,14 +1620,14 @@ extern "C" bool ops_router(const float* logits, const float* bias, uint32_t n_ex
 
 extern "C" bool ops_swiglu_lane(const float* g, const float* u, uint32_t n, float lim, const float* scale,
                                 uint32_t n_tok, float* h, void* stream) {
-  if (!n || !n_tok || !scale) return false;
+  if (!g || !u || !h || !n || !n_tok || !scale) return false;
   swiglu_lane_kernel<<<grid((uint64_t) n * n_tok), kThreads, 0, st(stream)>>>(g, u, n, lim, scale, n_tok, h);
   return ok();
 }
 
 extern "C" bool ops_swiglu(const float* g, const float* u, uint32_t n, float lim, const float* scale, uint32_t n_tok,
                            float* h, void* stream) {
-  if (!n || !n_tok) return false;
+  if (!g || !u || !h || !n || !n_tok) return false;
   swiglu_kernel<<<grid((uint64_t) n * n_tok), kThreads, 0, st(stream)>>>(g, u, n, lim, scale, n_tok, h, nullptr,
                                                                          nullptr);
   return ok();
@@ -1620,7 +1635,7 @@ extern "C" bool ops_swiglu(const float* g, const float* u, uint32_t n, float lim
 
 extern "C" bool ops_swiglu_x16(const float* g, const float* u, uint32_t n, float lim, const float* scale,
                                uint32_t n_tok, float* h, void* x16, int32_t* overflow, void* stream) {
-  if (!n || n % mm::kTile || !n_tok || n_tok > MM_X16_ROWS_MAX || !x16 || !overflow) return false;
+  if (!g || !u || !n || n % mm::kTile || !n_tok || n_tok > MM_X16_ROWS_MAX || !x16 || !overflow) return false;
   if (!h && (uintptr_t) g % 16 == 0 && (uintptr_t) u % 16 == 0) {
     const uint64_t runs = (uint64_t) tiles(n_tok) * n / kSwiRun;
     swiglu_x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
@@ -1645,14 +1660,14 @@ extern "C" bool ops_swiglu_x16_rows(const float* g, const float* u, uint32_t n, 
 
 extern "C" bool ops_gather_rows(float* dst, const float* src, const int32_t* idx, uint32_t n, uint32_t len,
                                 void* stream) {
-  if (!n || !len) return false;
+  if (!dst || !src || !idx || !n || !len) return false;
   gather_rows_kernel<<<grid((uint64_t) n * len), kThreads, 0, st(stream)>>>(dst, src, idx, n, len);
   return ok();
 }
 
 extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n, uint32_t dim,
                                void* stream) {
-  if (!m || !n || !dim) return false;
+  if (!y || !src || !idx || !m || !n || !dim) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0)
     gather_sum4_kernel<false><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
         (float4*) y, (const float4*) src, idx, m, n, dim / 4, nullptr);
@@ -1663,7 +1678,7 @@ extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, u
 
 extern "C" bool ops_gather_sum_add(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n,
                                    uint32_t dim, const float* add, void* stream) {
-  if (!m || !n || !dim || !add) return false;
+  if (!y || !src || !idx || !m || !n || !dim || !add) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0 && (uintptr_t) add % 16 == 0)
     gather_sum4_kernel<false><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
         (float4*) y, (const float4*) src, idx, m, n, dim / 4, (const float4*) add);
@@ -1674,7 +1689,7 @@ extern "C" bool ops_gather_sum_add(float* y, const float* src, const int32_t* id
 
 extern "C" bool ops_gather_sum_add_asc(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n,
                                        uint32_t dim, const float* add, void* stream) {
-  if (!m || m > OPS_MAX_TOPK || !n || !dim || !add) return false;
+  if (!y || !src || !idx || !m || m > OPS_MAX_TOPK || !n || !dim || !add) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0 && (uintptr_t) add % 16 == 0)
     gather_sum4_kernel<true><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
         (float4*) y, (const float4*) src, idx, m, n, dim / 4, (const float4*) add);
@@ -1696,7 +1711,7 @@ extern "C" bool ops_softcap(float* x, uint64_t n, float cap, void* stream) {
 }
 
 extern "C" bool ops_add(float* y, const float* a, uint64_t n, void* stream) {
-  if (!n) return false;
+  if (!y || !a || !n) return false;
   add_kernel<<<grid(n), kThreads, 0, st(stream)>>>(y, a, n);
   return ok();
 }
@@ -1736,8 +1751,11 @@ extern "C" bool ops_copy_rows(float* dst, const float* src, const int32_t* idx, 
 extern "C" bool ops_hc_post_dot(const float* y, const float* res, const float* post, const float* comb, uint32_t hc,
                                 uint32_t dim, uint32_t n_tok, float* out, const float* fn, float* partial,
                                 void* stream) {
+  if (!y || !res || !post || !comb || !out || !fn || !partial || !hc || hc > OPS_MAX_HC || !dim || !n_tok ||
+      (uint64_t) hc * dim > UINT32_MAX)
+    return false;
   const uint32_t len = hc * dim;
-  if (!hc || hc > OPS_MAX_HC || !dim || !n_tok || len % kHcParts) return false;
+  if (len % kHcParts) return false;
   if (n_tok >= (uint32_t) kHcTok)  // a tile's worth of tokens: the two launches (the tiled dot)
     return ops_hc_post(y, res, post, comb, hc, dim, n_tok, out, stream) &&
            ops_hc_dot(fn, out, hc, dim, n_tok, partial, stream);
@@ -1758,7 +1776,9 @@ extern "C" bool ops_hc_mix_pre_rms(const float* partial, const float* scale, con
                                    uint32_t dim, float eps, float hc_eps, uint32_t iters, uint32_t n_tok, float* mpre,
                                    float* post, float* comb, const float* h, const float* pre, const float* w,
                                    float* x, void* x16, int32_t* overflow, int8_t* q8, float* q8d, void* stream) {
-  if (!hc || hc > OPS_MAX_HC || !dim || !iters || !n_tok || !pre || !w || !x || (!x16) != (!overflow)) return false;
+  if (!partial || !scale || !base || !mpre || !post || !comb || !h || !hc || hc > OPS_MAX_HC || !dim || !iters ||
+      !n_tok || !pre || !w || !x || (!x16) != (!overflow))
+    return false;
   if (x16 && (dim % mm::kTile || n_tok > MM_MAX_TOKENS)) return false;
   if ((!q8) != (!q8d) || (q8 && dim % LANE_Q8_VALUES)) return false;  // a wave a block of the int8 contract
   const hipStream_t s = st(stream);
@@ -1840,26 +1860,41 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
     }
     const dim3 grid_b(kSampBlocks, nr);
     samp_max_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, sst);
+    if (!ok()) return false;
     samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, sst);
+    if (!ok()) return false;
     if (top_k && top_k < n) {
       samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 21u, 2048u, 0u, sst);
+      if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(21u, 2048u, temperature, top_p, sst);
+      if (!ok()) return false;
       samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 10u, 2048u, 0xFFE00000u, sst);
+      if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, 2048u, temperature, top_p, sst);
+      if (!ok()) return false;
       samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 0u, 1024u, 0xFFFFFC00u, sst);
+      if (!ok()) return false;
       samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, 1024u, temperature, top_p, sst);
+      if (!ok()) return false;
     }
     if (top_p < 1.0f) {
       samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 20u, 0u, mass_scale, sst);
+      if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(20u, top_p, sst);
+      if (!ok()) return false;
       samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 10u, ~0u << 20, mass_scale,
                                                                  sst);
+      if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, top_p, sst);
+      if (!ok()) return false;
       samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 0u, ~0u << 10, mass_scale,
                                                                  sst);
+      if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, top_p, sst);
+      if (!ok()) return false;
     }
     samp_sum_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, sst);
+    if (!ok()) return false;
     samp_pick_kernel<<<nr, 64, 0, s>>>(xr, n, stride, temperature, su, sst, orow);
     if (!ok()) return false;
   }

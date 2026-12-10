@@ -20,7 +20,7 @@ inline uint32_t chunks(uint32_t in) { return (in + RECUR_CHUNK - 1) / RECUR_CHUN
 inline bool rank_ok(uint32_t r) { return r && r <= RECUR_THREADS && !(r & (r - 1)); }
 
 // delta = B (A xin) for n rows: xin [n][in], a [in][rank], b [rank][out]
-void lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out, uint32_t n,
+bool lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out, uint32_t n,
              const Scratch& s, hipStream_t stream);
 
 }  // namespace recur

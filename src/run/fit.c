@@ -4,7 +4,10 @@
 
 uint64_t fit_room(uint64_t gpu_free, uint64_t ram_available, uint64_t ram_kept)
 {
-  const uint64_t ram = ram_available + FIT_HEADROOM > ram_kept ? ram_available + FIT_HEADROOM - ram_kept : 0;
+  if (!ram_available)
+    return 0;
+  const uint64_t ram_plus = ram_available > UINT64_MAX - FIT_HEADROOM ? UINT64_MAX : ram_available + FIT_HEADROOM;
+  const uint64_t ram = ram_plus > ram_kept ? ram_plus - ram_kept : 0;
   return ram < gpu_free ? ram : gpu_free;
 }
 
@@ -78,8 +81,16 @@ bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t head
         *budget = built;
         /* this start's own: its build (a capped one's: what it was given) at its room, the dense room moved alike
            (what the dense build takes is the build's, not the machine's) */
-        const int64_t moved = (int64_t)start_room - (int64_t)hint->start_room;
-        hint->dense_room = (int64_t)hint->dense_room + moved > 0 ? (uint64_t)((int64_t)hint->dense_room + moved) : 0;
+        if (start_room >= hint->start_room)
+        {
+          const uint64_t up = start_room - hint->start_room;
+          hint->dense_room = hint->dense_room > UINT64_MAX - up ? UINT64_MAX : hint->dense_room + up;
+        }
+        else
+        {
+          const uint64_t dn = hint->start_room - start_room;
+          hint->dense_room = hint->dense_room > dn ? hint->dense_room - dn : 0;
+        }
         *hint = (FitHint){hint->dense_room, capped ? want : built, start_room, room, capped};
         return true;
       }

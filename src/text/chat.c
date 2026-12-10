@@ -100,31 +100,6 @@ static long last_user(const Msg *ms, size_t n)
   return -1;
 }
 
-/* a value as Python's `if value:` reads it (encoding.py's tests): null, false, 0, 0.0, "" and an empty list or object
-   false */
-static bool truthy(const Json *v)
-{
-  if (!v)
-    return false;
-  switch (v->type)
-  {
-  case JSON_NULL:
-  case JSON_FALSE:
-    return false;
-  case JSON_INT:
-    return strcmp(v->s, "0") != 0;
-  case JSON_FLOAT:
-    return v->f != 0;
-  case JSON_STRING:
-    return v->len != 0;
-  case JSON_ARRAY:
-  case JSON_OBJECT:
-    return v->n != 0;
-  default:
-    return true;
-  }
-}
-
 static void put_blocks(JsonBuf *b, const Msg *m)
 {
   for (size_t k = 0; k < m->nb; k++)
@@ -186,7 +161,7 @@ static bool render(JsonBuf *b, const Msg *ms, size_t n, size_t i, ChatMode mode,
     json_put(b, m->content ? m->content : "", m->content ? m->clen : 0);
     if (tools && tools->type == JSON_ARRAY && tools->n && (json_puts(b, "\n\n"), !chat_tools(b, tools, err)))
       return false;
-    if (truthy(rf))
+    if (json_truthy(rf))
       json_puts(b, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"),
           json_dump(b, rf);
   }
@@ -213,12 +188,12 @@ static bool render(JsonBuf *b, const Msg *ms, size_t n, size_t i, ChatMode mode,
 
 bool chat_render(const Json *messages, ChatMode mode, int effort, JsonBuf *out, char err[OSMOS_ERR])
 {
-  err[0] = 0;
-  if (!messages || messages->type != JSON_ARRAY || !messages->n)
+  osmos_clear(err);
+  if (!messages || messages->type != JSON_ARRAY || !messages->n || !out)
     return chat_fail(err, "messages", "not a non-empty list");
   size_t n = 0;
   Msg *ms = chat_read(messages, &n, err);
-  bool ok = ms && !err[0], drop = true;
+  bool ok = ms != NULL, drop = true;
   for (size_t i = 0; i < messages->n; i++)
   {
     const Json *t = json_get(messages->item[i], "tools");

@@ -55,6 +55,7 @@ __device__ inline float wave_amax(float m) {
 // scale from its max, each value to E4M3 at it
 __device__ inline float fp8_block(float v) {
   static_assert(kFp8Block == kRndWave, "a lane a value");
+  if (__any(isnan(v))) return __builtin_nanf("");
   const float amax = wave_amax(fabsf(v));
   const float s = exp2f(ceilf(log2f(fmaxf(amax, kFp8Floor) / kFp8Max)));
   return e4m3(fminf(fmaxf(v / s, -kFp8Max), kFp8Max)) * s;
@@ -122,6 +123,10 @@ __device__ inline float ue8m0_value(uint32_t c) {
 
 // fp8_block, its code and its block's scale code too (the whole wave calls it)
 __device__ inline float fp8_block_coded(float v, uint32_t& code, uint32_t& scale) {
+  if (__any(isnan(v))) {
+    code = kE4m3Nan, scale = 0xFFu;
+    return __builtin_nanf("");
+  }
   const float amax = wave_amax(fabsf(v));
   const float s = exp2f(ceilf(log2f(fmaxf(amax, kFp8Floor) / kFp8Max)));
   const float q = e4m3(fminf(fmaxf(v / s, -kFp8Max), kFp8Max));

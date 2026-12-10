@@ -46,7 +46,7 @@ __device__ inline __attribute__((always_inline)) void route_body(
   __syncthreads();
   for (uint32_t m = tid; m < nk; m += kRouteThreads) {
     const int32_t e = idx[m];
-    bool b = e < 0 || (uint32_t) e >= E || !tab[e];
+    bool b = e < 0 || (uint32_t) e >= E || !tab[e] || !tab[(uint64_t) E + e] || !tab[(uint64_t) 2 * E + e];
     for (uint32_t s = m - m % k; !b && s < m; s++) b = idx[s] == e;
     if (b)
       bad = 1;

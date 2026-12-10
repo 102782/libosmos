@@ -218,7 +218,7 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
         return false;
     }
     else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, READ_PIECE, slot) ||
-             !gpu_bufs_adopt(&d->bufs, slot, t->bytes))
+             !gpu_bufs_adopt(&d->bufs, d->bufs.ledger, slot, t->bytes))
     {
       if (*slot) /* (read or not, never recorded) */
         ledger_free(d->bufs.ledger, *slot);

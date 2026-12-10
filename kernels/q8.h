@@ -758,7 +758,7 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
     }
   }
   __syncthreads();
-  if (wave < cm) {
+  if (wave < cm && wave < NT) {
     const float v = lds_h[wave][lane];
     float a = fabsf(v);
     for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
@@ -895,7 +895,7 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32(
     }
   }
   __syncthreads();
-  if (wave < cm) {
+  if (wave < cm && wave < NT) {
     const float v = lds_h[wave][lane];
     float a = fabsf(v);
     for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));

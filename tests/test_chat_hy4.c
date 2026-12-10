@@ -139,6 +139,20 @@ int main(void)
     printf("    %s\n", cerr);
     free(b.p), json_free(m);
   }
+  { /* tool schema keys with quotes/backslashes must be JSON-escaped in rendered tools block */
+    Json *m = json_parse("[{\"role\":\"user\",\"content\":\"x\"}]", 31, err);
+    const char *ts = "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"k\\\"x\":1,\"parameters\":{}}}]";
+    Json *tools = json_parse(ts, strlen(ts), err);
+    JsonBuf b = {0};
+    assert(m && tools && hchat_render(m, tools, NULL, -1, &t, &b, cerr));
+    const char *s = strstr(b.p, "<tools>\n");
+    const char *e = s ? strstr(s + 8, "\n</tools>") : NULL;
+    assert(s && e);
+    Json *rt = json_parse(s + 8, (size_t)(e - (s + 8)), err);
+    assert(rt && rt->type == JSON_OBJECT);
+    json_free(rt), free(b.p), json_free(tools), json_free(m);
+    assert(!hchat_parse_shaped(NULL, "x", 1, false, NULL, &t, &b, cerr)); /* NULL text with non-NULL shape refused */
+  }
   printf("[test_chat_hy4] ok\n");
   return 0;
 }

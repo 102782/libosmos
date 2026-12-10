@@ -514,8 +514,9 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_rm_kernel(const uint8_
                                                                      const uint32_t* __restrict__ yoff, uint32_t ys) {
   __shared__ __attribute__((aligned(32))) _Float16 lds[RmLds<S, RM>::kHalves];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
-  if (c0 >= (uint32_t) cnt[m]) return;  // a block past its matrix's tokens: nothing
-  tile_rm<T, S, CT, RM, PIPE>(w[m], blockIdx.x * kTile * RM, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cnt[m], y + yoff[m],
+  const int32_t cm = cnt[m];
+  if (cm <= 0 || c0 >= (uint32_t) cm) return;  // a block past its matrix's tokens: nothing
+  tile_rm<T, S, CT, RM, PIPE>(w[m], blockIdx.x * kTile * RM, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cm, y + yoff[m],
                         ys, lds);
 }
 
@@ -543,7 +544,10 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
   constexpr int RL = SP * SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;  // a thread's chunks a slab
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[ONE_BUF ? 1 : 2][BM * RL];
-  const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m];
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= 0) return;
+  const uint32_t n = (uint32_t) cm;
   const uint8_t* w = wt[m];
   const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
   float* y = ya + yoff[m];
@@ -898,8 +902,9 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_kernel(const uint8_t* 
                                                                   const uint32_t* __restrict__ yoff, uint32_t ys) {
   __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
-  if (c0 >= (uint32_t) cnt[m]) return;  // the whole block
-  tile<T, S, CT>(w[m], blockIdx.x * kTile, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cnt[m], y + yoff[m],
+  const int32_t cm = cnt[m];
+  if (cm <= 0 || c0 >= (uint32_t) cm) return;  // the whole block
+  tile<T, S, CT>(w[m], blockIdx.x * kTile, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cm, y + yoff[m],
                  ys, lds);
 }
 
@@ -913,9 +918,10 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_pair_kernel(
   __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
   const bool second = blockIdx.y >= n_mat;
   const uint32_t m = second ? blockIdx.y - n_mat : blockIdx.y, c0 = blockIdx.z * kTile * CT;
-  if (c0 >= (uint32_t) cnt[m]) return;
+  const int32_t cm = cnt[m];
+  if (cm <= 0 || c0 >= (uint32_t) cm) return;
   tile<T, S, CT>((second ? w1 : w0)[m], blockIdx.x * kTile, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0,
-                 (uint32_t) cnt[m], (second ? y1 : y0) + yoff[m], ys, lds);
+                 (uint32_t) cm, (second ? y1 : y0) + yoff[m], ys, lds);
 }
 
 // group_kernel's one column tile (1 .. 16 tokens a matrix) for the codebook types at 128-value slabs (kOneTile):
@@ -972,8 +978,10 @@ __global__ __launch_bounds__(kWave* W) void group_tile_kernel(const uint8_t* con
   _Float16* lds = lds_all + wave * kTile * kHalfRow;
   const uint32_t per = rows / kTile, total = per * n_mat, rb = cols / B::values * B::bytes;
   for (uint32_t t = blockIdx.x; t < total; t += gridDim.x) {
-    const uint32_t m = t / per, row0 = (t % per) * kTile, n = (uint32_t) cnt[m];
-    if (!n) continue;  // an entry of no tokens: its weights never read (a caller's table may hold none: NULL)
+    const uint32_t m = t / per, row0 = (t % per) * kTile;
+    const int32_t cm = cnt[m];
+    if (cm <= 0) continue;  // an entry of no tokens: its weights never read (a caller's table may hold none: NULL)
+    const uint32_t n = (uint32_t) cm;
     const __amdgpu_buffer_rsrc_t rs =
         __builtin_amdgcn_make_buffer_rsrc((void*) (w[m] + (uint64_t) row0 * rb), 0, (int) (kTile * rb), kBufWord3);
     const _Float16* xb = x16 + (xoff ? xoff[m] : 0u) + x16_at(col, 0, xts);
@@ -1030,8 +1038,10 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
   constexpr int kPartHalves2 = 2 * W * 8 * kWave * 2;
   constexpr int kLds = (CT == 1 && kRegAShape<T, S>) ? kPartHalves2 : (S::kLdsHalves > kPartHalves2 ? S::kLdsHalves : kPartHalves2);
   __shared__ __attribute__((aligned(32))) _Float16 lds_all[kLds];
-  const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m], c0 = blockIdx.z * kTile * CT;
-  if (c0 >= n) return;
+  const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
+  const int32_t cm = cnt[m];
+  if (cm <= 0 || c0 >= (uint32_t) cm) return;
+  const uint32_t n = (uint32_t) cm;
   const uint32_t row0 = blockIdx.x * kTile;
   const uint32_t slot0 = xoff[m] / cols, place0 = yoff[m] / rows;
   const int32_t* gm = gidx + slot0;
@@ -1150,7 +1160,10 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   constexpr int RL = SL, CPR = SL / quant::kChunk, NR = 4, RUNS = BM * CPR / NR / 256;
   static_assert(SL == 128 && (BM * CPR / NR) % 256 == 0, "128-value swizzled slabs");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
-  const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m];
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= 0) return;
+  const uint32_t n = (uint32_t) cm;
   const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
   if (row0 >= rows || c0 >= n) return;
   const uint8_t *wg = wgt[m], *wu = wut[m];

@@ -695,7 +695,7 @@ __global__ void merge_kernel(const float* score, uint32_t stride, const int32_t*
 
 extern "C" bool ops_compress(const float* kvc, const float* sc, uint32_t slots, const int32_t* pos, uint32_t ratio,
                              uint32_t dim, uint32_t n_tok, float* out, void* stream) {
-  if (!ratio || ratio > OPS_MAX_RATIO || slots < ratio || !dim || !n_tok) return false;
+  if (!kvc || !sc || !pos || !out || !ratio || ratio > OPS_MAX_RATIO || slots < ratio || !dim || !n_tok) return false;
   compress_kernel<<<dim3((dim + kThreads - 1) / kThreads, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       kvc, sc, slots, pos, ratio, dim, n_tok, out);
   return ok();
@@ -798,7 +798,9 @@ extern "C" bool ops_put_rows_runs(const OpsPutRun* runs, uint32_t n_runs, uint32
 extern "C" bool ops_index_score(const float* q, const void* keys, uint32_t keys_fmt, const float* w, const int32_t* pos,
                                 uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
                                 float* score, uint32_t stride, void* stream) {
-  if (!ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave || !head_dim || !n_tok) return false;
+  if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
+      !head_dim || !n_tok || (n_tok + kIxTok - 1) / kIxTok > launches::kMaxGridY)
+    return false;
   if (head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt)) return false;
   constexpr int threads = (kIxHeads * kIxTok / kIxR) * (kIxRows / kIxC);
   index_score_kernel<kIxTok, false><<<dim3((max_n + kIxRows - 1) / kIxRows, (n_tok + kIxTok - 1) / kIxTok), threads, 0,
@@ -811,7 +813,9 @@ extern "C" bool ops_index_score_fp4_paged(const float* q, const void* keys, cons
                                           uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim,
                                           uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
                                           const int32_t* block_table, uint32_t page_rows, void* stream) {
-  if (!ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave || !head_dim || !n_tok) return false;
+  if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
+      !head_dim || !n_tok || (n_tok + kIxTokFp4 - 1) / kIxTokFp4 > launches::kMaxGridY)
+    return false;
   if (head_dim % kIxStep || head_dim % kv_block(KV_FP4_POW2)) return false;
   if (block_table && !is_pow2(page_rows)) return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
@@ -847,8 +851,9 @@ extern "C" bool ops_index_score_dot4_paged(const float* q, const void* keys, con
                                            uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim,
                                            uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
                                            const int32_t* block_table, uint32_t page_rows, void* stream) {
-  if (!ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave || head_dim != (uint32_t) kDHd ||
-      !n_tok || (block_table && !is_pow2(page_rows)))
+  if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
+      head_dim != (uint32_t) kDHd || !n_tok || (n_tok + kDTok - 1) / kDTok > launches::kMaxGridY ||
+      (block_table && !is_pow2(page_rows)))
     return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   if (n_tok == 1 && !g_dot4_four) {  // decode's step: the one-token tile
@@ -877,7 +882,8 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
   uint32_t live = 0, last_live = 0;
   for (uint32_t i = 0; i < n_runs; i++) {
     if (!runs[i].q || !runs[i].keys || !runs[i].w || !runs[i].pos || !runs[i].score || !runs[i].n_tok ||
-        runs[i].max_n > stride || (runs[i].block_table && !is_pow2(runs[i].page_rows)))
+        (runs[i].n_tok + kDTok - 1) / kDTok > launches::kMaxGridY || runs[i].max_n > stride ||
+        (runs[i].block_table && !is_pow2(runs[i].page_rows)))
       return false;
     if (runs[i].max_n) live++, last_live = i;
   }
@@ -934,8 +940,9 @@ extern "C" bool ops_index_score_rows_paged(const float* q, const void* keys, uin
                                            const uint32_t* n_list, uint32_t list_stride, uint32_t block, uint32_t heads,
                                            uint32_t head_dim, uint32_t n_tok, float* score, uint32_t stride,
                                            const int32_t* block_table, uint32_t page_rows, void* stream) {
-  if (!ratio || !list || !n_list || !list_stride || !block || kIxRows % block || !heads || heads > (uint32_t) kWave ||
-      !head_dim || !n_tok || (block_table && !is_pow2(page_rows)))
+  if (!q || !keys || !w || !pos || !score || !stride || !ratio || !list || !n_list || !list_stride || !block ||
+      kIxRows % block || !heads || heads > (uint32_t) kWave || !head_dim || !n_tok || n_tok > launches::kMaxGridY ||
+      (block_table && !is_pow2(page_rows)))
     return false;
   if (head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt)) return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
@@ -964,11 +971,12 @@ extern "C" bool ops_index_score_rows_runs(const OpsIndexRun* runs, uint32_t n_ru
                                           uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t head_dim,
                                           uint32_t stride, void* stream) {
   if (!runs || !n_runs || !ratio || !list_stride || !block || kIxRows % block || !heads || heads > (uint32_t) kWave ||
-      !head_dim || head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt))
+      !head_dim || !stride || head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].q || !runs[i].keys || !runs[i].w || !runs[i].pos || !runs[i].list || !runs[i].n_list ||
-        !runs[i].score || !runs[i].n_tok || (runs[i].block_table && !is_pow2(runs[i].page_rows)))
+        !runs[i].score || !runs[i].n_tok || runs[i].n_tok > launches::kMaxGridY ||
+        (runs[i].block_table && !is_pow2(runs[i].page_rows)))
       return false;
   if (n_runs == 1)
     return ops_index_score_rows_paged(runs[0].q, runs[0].keys, keys_fmt, runs[0].w, runs[0].pos, ratio, runs[0].list,
@@ -1047,11 +1055,12 @@ extern "C" uint64_t ops_select_scratch(uint32_t n_tok, uint32_t k) {
 extern "C" bool ops_topk(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t k,
                          const uint32_t* keep, uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t* sel,
                          uint32_t sel_stride, int32_t* n_sel, void* scratch, uint64_t scratch_bytes, void* stream) {
-  if (!ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok ||
+  if (!score || !stride || !pos || !sel || !n_sel || !ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok ||
       (keep && (!block || keep_words < ((stride + block - 1) / block + 31) / 32)))  // (its blocks rounded up: the
                                                                                   // last part one)
     return false;
-  if (scratch && scratch_bytes >= chunk_words(n_tok, k) * sizeof(uint32_t) && chunked(n_tok, stride, k)) {
+  if (n_tok <= launches::kMaxGridY && scratch && scratch_bytes >= chunk_words(n_tok, k) * sizeof(uint32_t) &&
+      chunked(n_tok, stride, k)) {
     uint32_t* ck = (uint32_t*) scratch;
     uint32_t* ci = ck + (uint64_t) n_tok * kChunks * k;
     uint32_t* cc = ci + (uint64_t) n_tok * kChunks * k;
@@ -1071,7 +1080,8 @@ extern "C" bool ops_topk(const float* score, uint32_t stride, const int32_t* pos
 extern "C" bool ops_topk_rows(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t k,
                               const uint32_t* list, const uint32_t* n_list, uint32_t list_stride, uint32_t block,
                               uint32_t n_tok, int32_t* sel, uint32_t sel_stride, int32_t* n_sel, void* stream) {
-  if (!ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok || !list || !n_list || !list_stride || !block)
+  if (!score || !stride || !pos || !sel || !n_sel || !ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok ||
+      !list || !n_list || !list_stride || !block)
     return false;
   select_kernel<false><<<n_tok, kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, k, nullptr, block, 0, sel,
                                                                   sel_stride, n_sel, nullptr, list, n_list,
@@ -1105,7 +1115,8 @@ extern "C" bool ops_cand_blocks_max(const float* score, uint32_t stride, const i
                                     uint32_t block, uint32_t topk_blocks, uint32_t n_tok, uint32_t* keep,
                                     uint32_t keep_words, float* bmax, uint32_t bstride, void* scratch,
                                     uint64_t scratch_bytes, void* stream) {
-  if (!ratio || !block || !topk_blocks || !n_tok || !keep || keep_words < ((stride + block - 1) / block + 31) / 32)
+  if (!score || !stride || !pos || !ratio || !block || !topk_blocks || !n_tok || !keep ||
+      keep_words < ((stride + block - 1) / block + 31) / 32)
     return false;
   if (bmax && bstride < (stride + block - 1) / block) return false;
   if (bmax) {
@@ -1114,7 +1125,7 @@ extern "C" bool ops_cand_blocks_max(const float* score, uint32_t stride, const i
     if (!ok()) return false;
   }
   const uint32_t nb = (stride + block - 1) / block;
-  if (scratch && scratch_bytes >= chunk_words(n_tok, topk_blocks) * sizeof(uint32_t) &&
+  if (n_tok <= launches::kMaxGridY && scratch && scratch_bytes >= chunk_words(n_tok, topk_blocks) * sizeof(uint32_t) &&
       chunked(n_tok, nb, topk_blocks)) {
     uint32_t* ck = (uint32_t*) scratch;
     uint32_t* ci = ck + (uint64_t) n_tok * kChunks * topk_blocks;

@@ -169,6 +169,14 @@ static void test_split(void)
     osmos_clear(err);
     assert(gguf_create(po, err) == NULL && strstr(err, "-00001-of-00002"));
   }
+  /* a non-first shard with split.no > 0 and split.count == 1 (or missing): refused, not loaded as a complete model */
+  {
+    Buf orphan = model(three, 1, 0, 1, 1, NULL, 0);
+    const char *po = write_file("orphan-shard.gguf", &orphan);
+    osmos_clear(err);
+    assert(gguf_create(po, err) == NULL && err[0] != 0);
+    free(orphan.b);
+  }
   free(a.b);
   free(b.b);
   printf("  split: two shards as one model; a missing shard refused (\"%s\"); the first one's header alone read; a "

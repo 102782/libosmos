@@ -84,6 +84,8 @@ static bool run(LsaCloser *c, Slot *s)
   {
     for (uint32_t i = 0; i < s->k; i++)
     {
+      if (s->pages[i] < 0)
+        return false;
       const uint64_t p = (uint32_t)s->pages[i];
       if (hipMemcpyAsync(s->dev_cent + p * LSA_BUCKETS * LSA_DIM, s->cent + (uint64_t)i * LSA_BUCKETS * LSA_DIM,
                          (uint64_t)LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) != hipSuccess ||
@@ -231,6 +233,11 @@ bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k
     memcpy(s->pages, phys_pages, (size_t)k * sizeof *s->pages);
     for (uint32_t j = 0; copied && j < k; j++)
     {
+      if (phys_pages[j] < 0)
+      {
+        copied = false;
+        break;
+      }
       const uint64_t p = (uint32_t)phys_pages[j];
       copied = hipMemcpyAsync(s->ik + (uint64_t)j * LSA_WINDOW * LSA_DIM, dev_ik + p * LSA_WINDOW * LSA_DIM,
                               (uint64_t)LSA_WINDOW * LSA_DIM * F, hipMemcpyDeviceToHost, (hipStream_t)stream) == hipSuccess;

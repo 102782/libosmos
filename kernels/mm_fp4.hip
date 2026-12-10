@@ -9,6 +9,7 @@
 // the calls refuse (false) and the caller keeps W4A16
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 
 #include "launch.h"
@@ -106,13 +107,23 @@ __global__ void act_kernel(const T* __restrict__ x, uint32_t xs, uint32_t cols, 
 // a tensor's scale from its amax (amax / 6 / 448: its largest 16 at E4M3's top), on the device
 __global__ void amax_kernel(const uint16_t* __restrict__ x, uint64_t n, uint32_t* __restrict__ bits) {
   float m = 0.0f;
-  for (uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (uint64_t) gridDim.x * blockDim.x)
-    m = fmaxf(m, fabsf(load(x, i)));
+  bool has_nan = false;
+  for (uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (uint64_t) gridDim.x * blockDim.x) {
+    const float v = load(x, i);
+    has_nan |= isnan(v);
+    m = fmaxf(m, fabsf(v));
+  }
+  has_nan = __any(has_nan);
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o));
-  if (threadIdx.x % 32 == 0) atomicMax(bits, __float_as_uint(m));  // (non-negative floats order as their bits)
+  if (threadIdx.x % 32 == 0) atomicMax(bits, has_nan ? 0x7FC00000u : __float_as_uint(m));
 }
 __global__ void gs_kernel(const uint32_t* __restrict__ bits, float* __restrict__ gs) {
-  const float m = __uint_as_float(*bits);
+  const uint32_t b = *bits;
+  if ((b & 0x7FFFFFFFu) > 0x7F800000u) {
+    *gs = __uint_as_float(b);
+    return;
+  }
+  const float m = __uint_as_float(b);
   *gs = m > 0.0f ? m / (6.0f * 448.0f) : 1.0f;
 }
 
@@ -413,7 +424,9 @@ extern "C" bool mm_fp4_ok(void) {
 
 extern "C" bool mm_fp4_quant(const void* x, uint32_t bf16, uint32_t xs, uint32_t n, uint32_t cols, float gs,
                              const float* gs_dev, uint32_t sr_seed, void* q, void* sc, void* stream) {
-  if (!mm_fp4_ok() || !x || !q || !sc || !n || cols % 64 || (!gs_dev && !(gs > 0.0f))) return false;
+  if (!mm_fp4_ok() || !x || !q || !sc || !n || !cols || cols % 64 || (n > 1 && xs < cols) ||
+      (!gs_dev && (!std::isfinite(gs) || !(gs > 0.0f))))
+    return false;
   const hipStream_t st = launches::st(stream);
   if (bf16)
     act_kernel<uint16_t><<<n, 128, 0, st>>>((const uint16_t*) x, xs, cols, gs, gs_dev, sr_seed, (uint8_t*) q, (uint8_t*) sc);
@@ -440,7 +453,7 @@ extern "C" bool mm_fp4_amax(const void* x_bf16, uint64_t n, uint32_t* bits, floa
 
 extern "C" bool mm_fp4(const void* w, uint32_t rows, uint32_t cols, const void* q, const void* sc, uint32_t n,
                        float scale, float* y, uint32_t ys, void* stream) {
-  if (!mm_fp4_ok() || !w || !q || !sc || !y || !n || cols % 64 || rows % 8) return false;
+  if (!mm_fp4_ok() || !w || !q || !sc || !y || !n || !rows || !cols || cols % 64 || rows % 8) return false;
   const dim3 grid((rows + kBN - 1) / kBN, (n + kBM - 1) / kBM);
   mm_kernel<kGgml><<<grid, kTileThreads, 0, launches::st(stream)>>>((const uint8_t*) w, nullptr, rows, cols,
                                                                    (const uint8_t*) q, (const uint8_t*) sc, n, scale,
@@ -451,7 +464,8 @@ extern "C" bool mm_fp4(const void* w, uint32_t rows, uint32_t cols, const void* 
 extern "C" bool mm_fp4_mo(const void* packed, const void* wscale, uint32_t rows, uint32_t cols, const void* q,
                           const void* sc, uint32_t n, float scale, const float* scale_dev, uint32_t bf16, void* y,
                           uint32_t ys, void* stream) {
-  if (!mm_fp4_ok() || !packed || !wscale || !q || !sc || !y || !n || cols % 64 || rows % 8) return false;
+  if (!mm_fp4_ok() || !packed || !wscale || !q || !sc || !y || !n || !rows || !cols || cols % 64 || rows % 8)
+    return false;
   const dim3 grid((rows + kBN - 1) / kBN, (n + kBM - 1) / kBM);
   mm_kernel<kModelOpt><<<grid, kTileThreads, 0, launches::st(stream)>>>((const uint8_t*) packed, (const uint8_t*) wscale,
                                                                     rows, cols, (const uint8_t*) q, (const uint8_t*) sc,
@@ -463,8 +477,8 @@ extern "C" bool mm_2b_grouped(const void* codes, const void* wscale, const float
                               uint32_t rows, uint32_t cols, const uint32_t* offsets, uint32_t* tile_start,
                               const void* q, const void* sc, uint32_t n, float scale, const float* scale_dev,
                               uint32_t bf16, void* y, uint32_t ys, void* stream) {
-  if (!mm_fp4_ok() || !codes || !wscale || !gsw || !e || !offsets || !tile_start || !q || !sc || !y || !n ||
-      cols % 64 || rows % 8)
+  if (!mm_fp4_ok() || !codes || !wscale || !gsw || !e || !offsets || !tile_start || !q || !sc || !y || !n || !rows ||
+      !cols || cols % 64 || rows % 8)
     return false;
   const hipStream_t st = launches::st(stream);
   tiles_kernel<<<1, 1, 0, st>>>(offsets, e, tile_start);
@@ -482,8 +496,8 @@ extern "C" bool mm_w2a16_grouped(const void* codes, const void* wscale, const fl
                                  uint32_t* tile_start, const void* x, uint32_t xs, uint32_t n, uint32_t bf16, void* y,
                                  uint32_t ys, void* stream) {
   const uint32_t kdim = trans ? rows : cols, nout = trans ? cols : rows;
-  if (!mm_fp4_ok() || !codes || !wscale || !gsw || !e || !offsets || !tile_start || !x || !y || !n || kdim % kBK ||
-      nout % 16 || cols % 16 || xs % 8)
+  if (!mm_fp4_ok() || !codes || !wscale || !gsw || !e || !offsets || !tile_start || !x || !y || !n || !rows || !cols ||
+      kdim % kBK || nout % 16 || cols % 16 || xs % 8)
     return false;
   const hipStream_t st = launches::st(stream);
   tiles_kernel<<<1, 1, 0, st>>>(offsets, e, tile_start);

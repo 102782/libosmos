@@ -132,6 +132,20 @@ int main() {
   trip("FP8", KV_FP8, 512);
   trip("FP4 E4M3/16", KV_FP4_E4M3, 512);
   trip("FP4 pow2/32", KV_FP4_POW2, 128);
+  {  // NaN in FP8 and FP4 rounding must propagate NaN loudly, never silently clamp to finite -448*s / -6*s
+    std::vector<float> hx(64, 1.0f);
+    hx[5] = NAN;
+    hx[37] = NAN;
+    float* d8 = dev(hx);
+    float* d4 = dev(hx);
+    CHECK(ops_fp8_round(d8, 64, nullptr, 0, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    CHECK(ops_fp4_round(d4, 64, 16, true, nullptr, 0, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    auto r8 = host(d8, 64), r4 = host(d4, 64);
+    CHECK(std::isnan(r8[5]) && std::isnan(r8[37]));
+    CHECK(std::isnan(r4[5]) && std::isnan(r4[37]));
+    CHECK(hipFree(d8) == hipSuccess && hipFree(d4) == hipSuccess);
+    std::printf("  NaN propagation: FP8 and FP4 preserve NaN instead of clamping to finite bounds\n");
+  }
   std::printf("[test_kvfmt_gpu] ok\n");
   return 0;
 }

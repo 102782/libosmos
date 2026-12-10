@@ -82,6 +82,8 @@ static void smart_resize(void)
   uint32_t h, w;
   assert(!qwen3vl_smart_resize(0, 10, 32, 0, 1000000, &h, &w, err) && strstr(err, "smart_resize"));
   err[0] = 0;
+  assert(!qwen3vl_smart_resize(64, 64, 32, 0, 0, &h, &w, err) && err[0]); /* max_pixels == 0 must fail closed */
+  err[0] = 0;
   assert(!qwen3vl_smart_resize(17, 9000, 32, 65536, 16777216, &h, &w, err) && strstr(err, "aspect"));
   printf("  smart_resize: %zu sizes transformers' (an aspect past 200 and a side of 0 refused)\n",
          sizeof kResize / sizeof *kResize);

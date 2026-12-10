@@ -17,6 +17,7 @@ constexpr uint32_t kStep = kTile;     // 16 keys per WMMA step
 typedef osmos_f8 f8;
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
+#if !defined(__CUDACC__)
 // load one token's 16 query heads (G == 16) into B-operand fragments qa[0..7]
 __device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow, osmos_fa qa[kCols]) {
   const float4* qr = (const float4*) (q_tok + (uint64_t) (kvh * kTile + hrow) * kHead);
@@ -144,5 +145,6 @@ __device__ inline float merge_partial16(const float* ml, const float* po, uint32
   __syncthreads();
   return sw[di][hrow];
 }
+#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_g16

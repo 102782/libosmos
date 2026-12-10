@@ -190,7 +190,12 @@ int main(void)
   assert(chat_effort(e, cerr) == -1), json_free(e);
   JsonBuf b = {0};
   assert(!chat_parse("no eos", 6, CHAT_PLAIN, &b, cerr));
+  assert(!chat_parse("no eos", 6, CHAT_PLAIN, &b, NULL)); /* NULL err allowed (osmos/err.h) */
   assert(!chat_parse("x<｜end▁of▁sentence｜>", 25, CHAT_THINKING, &b, cerr)); /* thinking: no </think> */
+  { /* DSML tool call truncated before EOS must be refused */
+    const char *no_eos_tc = "<｜DSML｜function_calls><｜DSML｜invoke name=\"f\"></｜DSML｜invoke></｜DSML｜function_calls>";
+    assert(!chat_parse(no_eos_tc, strlen(no_eos_tc), CHAT_PLAIN, &b, cerr));
+  }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,
          refusals);

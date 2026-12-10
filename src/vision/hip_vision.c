@@ -213,13 +213,14 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
   v->o = *o, v->s = m->s, v->ledger = ledger;
   const uint64_t per = (uint64_t)m->s.patch * m->s.patch, unit = per * m->s.merge * m->s.merge;
   v->ffp = whole(m->s.n_ff, SLAB);
-  v->max_n = (uint32_t)(o->max_pixels / unit * (unit / per));
+  const uint64_t max_n = o->max_pixels / unit * (unit / per);
   const uint32_t side = (uint32_t)(VISION_IMAGE_SIDE_MAX / m->s.patch);
-  v->max_pos = v->max_n < side ? v->max_n : side;
-  bool ok = v->max_n && v->max_n <= MM_X16_ROWS_MAX
+  bool ok = max_n && max_n <= MM_X16_ROWS_MAX
                 ? true
-                : osmos_fail(err, "vision: max_pixels %llu: %u patches, past %u", (unsigned long long)o->max_pixels,
-                             v->max_n, MM_X16_ROWS_MAX);
+                : osmos_fail(err, "vision: max_pixels %llu: %llu patches, past %u", (unsigned long long)o->max_pixels,
+                             (unsigned long long)max_n, MM_X16_ROWS_MAX);
+  v->max_n = ok ? (uint32_t)max_n : 0;
+  v->max_pos = v->max_n < side ? v->max_n : side;
   ok = ok && shapes(v, err) &&
        (hipStreamCreateWithFlags(&v->stream, hipStreamNonBlocking) == hipSuccess ||
         osmos_fail(err, "vision: its stream not made")) &&
@@ -326,6 +327,8 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
 bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t gh, uint32_t gw,
                                  const OsmosVisionTaps *taps, OsmosVisionEmbeds *out, char err[OSMOS_ERR])
 {
+  if (!v)
+    return osmos_fail(err, "vision: no encoder");
   const MmprojShape *s = &v->s;
   const uint32_t n = gh * gw, mg = s->merge, e = s->n_embd, wide = mg * mg * e, quarter = s->head_dim / 4;
   if (!patches || !out || !gh || !gw || gh % mg || gw % mg || (uint64_t)gh * gw > v->max_n ||

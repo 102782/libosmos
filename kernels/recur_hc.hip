@@ -372,14 +372,17 @@ __global__ __launch_bounds__(kT) void mix_kernel(HistArgs a, const float* stats,
   }
 }
 
-bool fast_ok(const RecurHistDev* h, uint32_t K, uint32_t in) {
-  return h->d % kT == 0 && (K + 1) * kQ <= h->d && (uint64_t) h->hc * kScal <= (uint64_t) recur::chunks(in) * h->rank &&
+bool fast_ok(const RecurHistDev* h, uint32_t K, uint32_t in, uint32_t n) {
+  const uint32_t tiles = (n + 31) / 32;
+  return h->hc <= launches::kMaxGridY && (uint64_t) (K + 1) * tiles <= launches::kMaxGridY && h->d % kT == 0 &&
+         (K + 1) * kQ <= h->d && (uint64_t) h->hc * kScal <= (uint64_t) recur::chunks(in) * h->rank &&
          !((uintptr_t) h->q_proj & 15) && !((uintptr_t) h->k_proj & 15);
 }
 
-void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) {
+bool attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) {
   const uint32_t hc = a.h.hc, n = a.n, K = a.K;
   stats_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts);
+  if (!ok()) return false;
   if (n <= 4)  // (a decode row's projections read whole rows: fewer, wider blocks are the faster ones here)
     qk_kernel<64, 4><<<dim3(1, hc, K + 1), kT, 0, stream>>>(a, sc.parts, sc.delta, 1);
   else if (n <= 8)
@@ -390,7 +393,9 @@ void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) 
     const uint32_t tiles = (n + 31) / 32;
     qk_kernel<64, 32><<<dim3(1, hc, (K + 1) * tiles), kT, 0, stream>>>(a, sc.parts, sc.delta, tiles);
   }
+  if (!ok()) return false;
   mix_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts, sc.delta);
+  return ok();
 }
 
 }  // namespace
@@ -398,8 +403,8 @@ void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) 
 extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float* const* prev, uint32_t K, uint32_t n,
                            const int32_t* prompt, float* scratch, float* out, void* stream) {
   if (!h || !h->q_proj || !h->k_proj || !h->q_hor || !h->bias || !h->norm1 || !h->a || !h->b || !h->g1 || !h->g2 ||
-      !h->hc || !h->d || !recur::rank_ok(h->rank) || !base || !K || K > kK || (K > 1 && !prev) || !n ||
-      n > launches::kMaxGridY || !scratch || !out)
+      !h->hc || !h->d || (uint64_t) h->hc * h->d > UINT32_MAX / 2 || !recur::rank_ok(h->rank) || !base || !K ||
+      K > kK || (K > 1 && !prev) || !n || n > launches::kMaxGridY || !scratch || !out)
     return false;
   HistArgs a = {};
   a.h = *h, a.base = base, a.K = K, a.n = n;
@@ -411,11 +416,13 @@ extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float
   a.in = h->norm2 ? 2 * D : D;
   const recur::Scratch sc = recur::carve(scratch, n, h->hc, h->d, a.in, h->rank);
   a.s = sc.s, a.xin = sc.xin;
-  if (fast_ok(h, K, a.in))
-    attn_fast(a, sc, st(stream));
-  else
+  if (fast_ok(h, K, a.in, n)) {
+    if (!attn_fast(a, sc, st(stream))) return false;
+  } else {
     attn_kernel<<<dim3(h->hc, (n + kTile - 1) / kTile), kT, 0, st(stream)>>>(a);
-  recur::lowrank(sc.xin, a.in, h->a, h->b, h->rank, D, n, sc, st(stream));
+    if (!ok()) return false;
+  }
+  if (!recur::lowrank(sc.xin, a.in, h->a, h->b, h->rank, D, n, sc, st(stream))) return false;
   combine_kernel<<<dim3(h->hc, n), kT, 0, st(stream)>>>(*h, base, sc.s, sc.delta, prompt, out);
   return ok();
 }

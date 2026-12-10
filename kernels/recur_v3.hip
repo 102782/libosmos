@@ -251,28 +251,29 @@ void part_fast(const float* xin, uint32_t in, const float* a, uint32_t n, float*
     part_fast_kernel<NP, 64, 32><<<dim3(rank / 64, chunks, (n + 31) / 32), kT, 0, stream>>>(xin, in, a, n, parts);
 }
 
-bool lowrank_fast(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out,
-                  uint32_t n, const recur::Scratch& s, hipStream_t stream) {
+int lowrank_fast(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out,
+                 uint32_t n, const recur::Scratch& s, hipStream_t stream) {
+  const uint32_t chunks = recur::chunks(in);
   if (in % RECUR_CHUNK || (rank != 64 && rank != 128 && rank != 256) || ((uintptr_t) a & 15) || !out ||
-      (n + 31) / 32 > launches::kMaxGridY)
-    return false;
+      chunks > launches::kMaxGridY || (n + 31) / 32 > launches::kMaxGridY)
+    return 0;
   switch (rank) {
     case 64: part_fast<4>(xin, in, a, n, s.parts, stream); break;
     case 128: part_fast<2>(xin, in, a, n, s.parts, stream); break;
     default: part_fast<1>(xin, in, a, n, s.parts, stream); break;
   }
-  const uint32_t chunks = recur::chunks(in);
+  if (!ok()) return -1;
   if (n <= 8)
     b_fast_kernel<128, 8><<<dim3((out + 127) / 128, 1), 128, 0, stream>>>(s.parts, chunks, b, rank, out, n, s.delta);
   else
     b_fast_kernel<256, 32><<<dim3((out + 255) / 256, (n + 31) / 32), 256, 0, stream>>>(s.parts, chunks, b, rank, out,
                                                                                          n, s.delta);
-  return true;
+  return ok() ? 1 : -1;
 }
 
 bool shape_ok(const RecurGatedDev* g, uint32_t n) {
-  return g && g->norm1 && g->a && g->b && g->g1 && g->g2 && g->hc && g->d && recur::rank_ok(g->rank) && n &&
-         n <= launches::kMaxGridY;
+  return g && g->norm1 && g->a && g->b && g->g1 && g->g2 && g->hc && g->d &&
+         (uint64_t) g->hc * g->d <= UINT32_MAX / 2 && recur::rank_ok(g->rank) && n && n <= launches::kMaxGridY;
 }
 
 }  // namespace
@@ -290,13 +291,18 @@ Scratch carve(float* scratch, uint32_t n, uint32_t hc, uint32_t d, uint32_t in, 
   return s;
 }
 
-void lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out, uint32_t n,
+bool lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out, uint32_t n,
              const Scratch& s, hipStream_t stream) {
-  if (lowrank_fast(xin, in, a, b, rank, out, n, s, stream)) return;
+  const int fast = lowrank_fast(xin, in, a, b, rank, out, n, s, stream);
+  if (fast) return fast > 0;
   const uint32_t tiles = (n + kTile - 1) / kTile;
+  if (tiles > launches::kMaxGridY) return false;
   part_kernel<<<dim3(chunks(in), tiles), kT, 0, stream>>>(xin, in, a, rank, n, s.parts);
+  if (!ok()) return false;
   mid_kernel<<<(unsigned) (((uint64_t) n * rank + kT - 1) / kT), kT, 0, stream>>>(s.parts, chunks(in), rank, n, s.mid);
+  if (!ok()) return false;
   b_kernel<<<dim3((out + kT - 1) / kT, tiles), kT, 0, stream>>>(s.mid, b, rank, out, n, s.delta);
+  return ok();
 }
 
 }  // namespace recur
@@ -312,8 +318,10 @@ extern "C" bool recur_v3_entry(const RecurGatedDev* e, const float* anchor, cons
   const uint32_t D = e->hc * e->d, in = 2 * D;
   const recur::Scratch sc = recur::carve(scratch, n, e->hc, e->d, in, e->rank);
   norm_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(s, e->norm1, e->hc, e->d, sc.xin, in, 0);
+  if (!ok()) return false;
   norm_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(anchor, e->norm2, e->hc, e->d, sc.xin, in, D);
-  recur::lowrank(sc.xin, in, e->a, e->b, e->rank, D, n, sc, st(stream));
+  if (!ok()) return false;
+  if (!recur::lowrank(sc.xin, in, e->a, e->b, e->rank, D, n, sc, st(stream))) return false;
   entry_kernel<<<dim3(e->hc, n), kT, 0, st(stream)>>>(*e, anchor, sc.xin, sc.delta, out);
   return ok();
 }
@@ -324,7 +332,8 @@ extern "C" bool recur_v3_mixer(const RecurGatedDev* m, const float* x, const flo
   const uint32_t D = m->hc * m->d;
   const recur::Scratch sc = recur::carve(scratch, n, m->hc, m->d, D, m->rank);
   norm_kernel<<<dim3(m->hc, n), kT, 0, st(stream)>>>(m_prev, m->norm1, m->hc, m->d, sc.xin, D, 0);
-  recur::lowrank(sc.xin, D, m->a, m->b, m->rank, D, n, sc, st(stream));
+  if (!ok()) return false;
+  if (!recur::lowrank(sc.xin, D, m->a, m->b, m->rank, D, n, sc, st(stream))) return false;
   mixer_kernel<<<dim3(m->hc, n), kT, 0, st(stream)>>>(*m, x, sc.delta, out);
   return ok();
 }

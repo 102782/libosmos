@@ -50,6 +50,17 @@ static void test_malformed(void)
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 1024, [256, 72057594037927937]]]}", "dims wrapping 64 bits");
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 0, [0, 4]]]}", "a dim of 0");
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 4, [18446744073709551617]]]}", "a number past 64 bits");
+  refused("{\"tensors\": [[\"a\", \"Q8_0\", 0, 68, [4, 16]]]}", "ragged innermost dim not block-aligned");
+  refused("{\"tensors\": [[\"a\", \"F32\", 0, 16, [4]], [\"a\", \"F32\", 16, 16, [4]]]}", "duplicate tensor name");
+  refused("{\"tensors\": [[\"a\", \"F32\", 0, 16, [4]], [\"b\", \"F32\", 8, 16, [4]]]}", "overlapping tensor ranges");
+  /* a string value mentioning target_layers must not fool the JSON parser */
+  write("dspark.json", "{\"note\": \"\\\"target_layers\\\": [0]\", \"tensors\": [[\"b\", \"BF16\", 0, 8, [4]]]}", 0);
+  {
+    char serr[OSMOS_ERR] = "";
+    DsparkIndex *sx = dspark_index(dir, serr);
+    assert(sx && sx->n == 1 && sx->n_targets == 0);
+    dspark_index_destroy(sx);
+  }
   /* 1D tensor trailing dims[1..] must be zero-initialized even when heap memory is dirty */
   {
     void *dirty = malloc(256 * sizeof(DsparkTensor));

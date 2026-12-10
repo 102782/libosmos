@@ -274,7 +274,8 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
   }
   const char *line;
   size_t last;
-  bool ok = effort_line(mode, effort, &line, err);
+  bool ok = !sys.oom || osmos_fail(err, "out of memory");
+  ok = ok && effort_line(mode, effort, &line, err);
   if (ok)
     header(b, tools, (Span){sys.p ? sys.p : "", sys.n}, line);
   free(sys.p);
@@ -295,6 +296,8 @@ bool qchat_render(const Json *messages, const Json *tools, ChatMode mode, const 
 bool qchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, const char *effort,
                        bool preserve, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!out)
+    return osmos_fail(err, "no output");
   if (!branch || branch->type != JSON_ARRAY || !messages || messages->type != JSON_ARRAY || branch->n != messages->n)
     return osmos_fail(err, "a branch's messages not the messages' count");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)

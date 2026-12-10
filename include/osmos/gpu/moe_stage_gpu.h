@@ -54,15 +54,16 @@ bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, 
 
 /* copy router picks and weights D2H on stream, check for per-token duplicates, and group by expert via moe_route */
 bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32_t K, uint32_t E, MoeHostScratch *sc,
-                     void *stream, void *wait_ev, bool drain, MoeRoute *rt);
+                     void *stream, void *wait_ev, bool drain, MoeRoute *rt, char err[OSMOS_ERR]);
 
 /* acquire experts and pack prefill mm_group tables into one compact async H2D copy */
 bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
                     uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
-                    uint32_t *entries, MoeReadTab *out);
+                    uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR]);
 
 /* acquire experts and pack decode q8/mv_group_tok tables into one compact async H2D copy */
 bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
-                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out);
+                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out,
+                      char err[OSMOS_ERR]);
 
 #endif

@@ -44,9 +44,9 @@ static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t 
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   MoeHostScratch sc = host_scratch(f);
   MoeRoute rt;
-  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt) ||
+  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL) ||
       !moe_stage_read(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, (uint32_t)g->latent,
-                      (uint32_t)g->ff_exp, &rt, &sc, f->st, entries, out))
+                      (uint32_t)g->ff_exp, &rt, &sc, f->st, entries, out, NULL))
     return false;
   *slots = rt.slots;
   return true;
@@ -66,9 +66,9 @@ static bool decode_tables(Hy4Forward *f, int l, uint32_t n, uint32_t chunk, MoeD
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   MoeHostScratch sc = host_scratch(f);
   MoeRoute rt;
-  return moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt) &&
+  return moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL) &&
          moe_stage_decode(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, K, chunk, &rt, &sc, f->st,
-                          out);
+                          out, NULL);
 }
 
 /* under a probe, a read's experts seen: its picks, each pick's row, and the down's input by row in F32 (the read writes

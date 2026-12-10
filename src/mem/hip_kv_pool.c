@@ -4,6 +4,7 @@
 
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
+#include "osmos/run/gpu.h"
 
 bool kv_seq_pages_alloc(KvSeqPages *s, OsmosLedger *l, uint32_t cap_pages)
 {
@@ -51,23 +52,27 @@ bool kv_pool_reserve_gpu(KvPool *p, KvSeqPages *const *seqs, const uint64_t *tar
       free(old);
     return false;
   }
-  bool ok = true;
+  bool ok = true, queued = false;
+  for (uint32_t i = 0; i < n; i++)
+    if (seqs[i]->n_pages > old[i] && !seqs[i]->d_pages)
+    {
+      ok = false;
+      break;
+    }
   for (uint32_t i = 0; ok && i < n; i++)
   {
     KvSeqPages *s = seqs[i];
     if (s->n_pages <= old[i])
       continue;
-    if (!s->d_pages)
-    {
-      ok = false;
-      break;
-    }
     const uint32_t added = s->n_pages - old[i];
     ok = hipMemcpyAsync(s->d_pages + old[i], s->h_pages + old[i], (size_t)added * sizeof(int32_t),
                         hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess;
+    queued = queued || ok;
   }
   if (!ok)
   {
+    if (queued)
+      (void)gpu_stream_drain(stream); /* ensure no in-flight H2D DMA reads h_pages before rollback mutates it */
     for (uint32_t i = 0; i < n; i++)
       kv_pool_trim_pages(p, seqs[i], old[i]);
     if (old != stack_old)

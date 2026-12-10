@@ -31,7 +31,7 @@ __global__ void dequant_h_kernel(const uint8_t* __restrict__ src, uint64_t chunk
 
 template <quant::Type T>
 bool launch_h(const void* src, uint64_t values, void* dst, hipStream_t stream) {
-  if (values % quant::Block<T>::values) return false;
+  if (!src || !dst || !values || values % quant::Block<T>::values) return false;
   const uint64_t chunks = values / quant::kChunk;
   const uint64_t blocks = chunks / kThreads + 1 < kMaxBlocks ? chunks / kThreads + 1 : kMaxBlocks;
   dequant_h_kernel<T><<<(unsigned) blocks, kThreads, 0, stream>>>((const uint8_t*) src, chunks, (quant::h8*) dst);
@@ -40,7 +40,7 @@ bool launch_h(const void* src, uint64_t values, void* dst, hipStream_t stream) {
 
 template <quant::Type T>
 bool launch(const void* src, uint64_t values, float* dst, hipStream_t stream) {
-  if (values % quant::Block<T>::values) return false;
+  if (!src || !dst || !values || values % quant::Block<T>::values) return false;
   const uint64_t chunks = values / quant::kChunk;
   const uint64_t blocks = chunks / kThreads + 1 < kMaxBlocks ? chunks / kThreads + 1 : kMaxBlocks;
   dequant_kernel<T><<<(unsigned) blocks, kThreads, 0, stream>>>((const uint8_t*) src, chunks, dst);
@@ -101,7 +101,9 @@ __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __rest
 }  // namespace
 
 extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
-  if (!src || !dst || !rows || rows % 16 || cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
+  if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 || cols < 2048 ||
+      cols > 16384 || (cols & (cols - 1)))
+    return false;
   const uint32_t cpr = cols / quant::kChunk;
   const uint32_t blocks = rows < kMaxBlocks ? rows : (uint32_t) kMaxBlocks;
   repack_bf16r_kernel<<<blocks, kThreads, (size_t) cols * QTYPE_BF16_BYTES, (hipStream_t) stream>>>(

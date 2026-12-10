@@ -63,8 +63,10 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
   JsonBuf q = {0};
   if (!chat_tool_name(json_str(fn, "name"), ns && ns->type != JSON_NULL ? ns_name : NULL, &q, err))
     return free(q.p), false;
+  if (q.oom)
+    return free(q.p), chat_fail(err, "a tool", "out of memory");
   json_puts(b, "{");
-  bool first = true, had_desc = false;
+  bool first = true, had_desc = false, oom = false;
   for (size_t i = 0; i < fn->n; i++)
   {
     const char *k = fn->key[i];
@@ -80,7 +82,8 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
       json_puts(&d, ns_desc), json_puts(&d, "\n");
       if (fn->item[i]->type == JSON_STRING)
         json_put(&d, fn->item[i]->s, fn->item[i]->len);
-      json_dump_string(b, d.p, d.n), free(d.p), had_desc = true;
+      oom |= d.oom;
+      json_dump_string(b, d.p ? d.p : "", d.n), free(d.p), had_desc = true;
     }
     else
       json_dump(b, fn->item[i]);
@@ -89,11 +92,13 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
   {
     JsonBuf d = {0};
     json_puts(&d, ns_desc), json_puts(&d, "\n");
-    json_puts(b, first ? "" : ", "), json_puts(b, "\"description\": "), json_dump_string(b, d.p, d.n), free(d.p);
+    oom |= d.oom;
+    json_puts(b, first ? "" : ", "), json_puts(b, "\"description\": "), json_dump_string(b, d.p ? d.p : "", d.n),
+        free(d.p);
   }
   json_puts(b, "}");
   free(q.p);
-  return true;
+  return !oom || chat_fail(err, "a tool", "out of memory");
 }
 
 bool chat_tools(JsonBuf *b, const Json *tools, char *err)

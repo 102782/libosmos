@@ -53,12 +53,16 @@ bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_
 {
   void *pin = NULL;
   int *fds = g->n_files > 0 ? malloc((size_t)g->n_files * sizeof *fds) : NULL;
+  hipError_t pin_e = hipSuccess;
   if (!(*dev = calloc(g->n_tensors ? g->n_tensors : 1, sizeof **dev)) || (g->n_files > 0 && !fds) ||
-      ledger_host_malloc(l, &pin, piece, 0) != hipSuccess)
+      (pin_e = ledger_host_malloc(l, &pin, piece, 0)) != hipSuccess)
   {
     free(fds);
     if (err)
-      osmos_fail(err, "out of memory (the weights' table, or a pinned piece)");
+    {
+      const char *why = pin_e == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : NULL;
+      osmos_fail(err, "out of memory (the weights' table, or a pinned piece%s%s)", why ? ": " : "", why ? why : "");
+    }
     return false;
   }
   for (int f = 0; f < g->n_files; f++)

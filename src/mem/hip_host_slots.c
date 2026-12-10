@@ -29,8 +29,8 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
 {
   const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE), grain = page > ARENA_GRAIN ? page : ARENA_GRAIN;
   HostSlots *h = calloc(1, sizeof *h);
-  if (!h || !bytes)
-    return free(h), osmos_fail(err, "host slots: no memory, or none asked for"), NULL;
+  if (!h || !bytes || bytes > UINT64_MAX - (grain - 1))
+    return free(h), osmos_fail(err, "host slots: no memory, or invalid size"), NULL;
   h->bytes = (bytes + grain - 1) / grain * grain, h->ledger = l;
   if (!ledger_reserve(l, h->bytes))
   {
@@ -43,7 +43,7 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
      reads them, and the plain populated mapping below stays the default */
   const uint64_t huge = 2ull << 20;
   void *m = MAP_FAILED;
-  if (huge_pages && h->bytes >= huge)
+  if (huge_pages && h->bytes >= huge && h->bytes <= UINT64_MAX - huge)
   {
     void *raw = mmap(NULL, h->bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw != MAP_FAILED)

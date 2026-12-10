@@ -185,7 +185,10 @@ int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t dr
   OsmosSeq *const one[1] = {s};
   if (!oseq_draft_all(one, &y, 1, conf_min, cum_min, d, c, &count, err))
     return -1;
-  memcpy(drafts, d[0], (size_t)count * sizeof *drafts), memcpy(conf, c[0], (size_t)count * sizeof *conf);
+  if (count < 0 || count > OSMOS_MAX_BLOCK)
+    return osmos_fail(err, "drafter returned invalid count"), -1;
+  if (count)
+    memcpy(drafts, d[0], (size_t)count * sizeof *drafts), memcpy(conf, c[0], (size_t)count * sizeof *conf);
   return count;
 }
 
@@ -197,6 +200,7 @@ bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf
   if (!s || !y || !n || !drafts || !conf || !counts || !s[0] || !osmos_block(s[0]->e))
     return osmos_fail(err, "no sequences, room or drafter");
   Osmos *e = s[0]->e;
+  e->kv_refused = false;
   for (uint32_t i = 0; i < n; i++)
   {
     if (!s[i] || s[i]->e != e)
@@ -207,5 +211,7 @@ bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
   }
-  return engine_named(e->fam, err, e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err));
+  const bool ok = e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err);
+  e->kv_refused = !ok && e->fam->kv_full && e->fam->kv_full(e->impl);
+  return engine_named(e->fam, err, ok);
 }

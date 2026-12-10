@@ -895,8 +895,8 @@ extern "C" bool vit_layernorm(const float* x, uint32_t n, uint32_t dim, const fl
 
 extern "C" bool vit_bias_act(const float* y, uint32_t n, uint32_t cols, uint32_t ys, const float* b, VitAct act,
                              void* x16, void* x16_lo, uint32_t xts, int32_t* overflow, void* stream) {
-  if (!y || !n || !cols || ys < cols || !b || !x16 || xts < cols || xts % kTile || !overflow ||
-      (act != VIT_GELU_TANH && act != VIT_GELU_ERF))
+  if (!y || !n || !cols || ys < cols || !b || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
+      (act != VIT_GELU_TANH && act != VIT_GELU_ERF) || whole(n, kTile) > launches::kMaxGridY)
     return false;
   const uint32_t rows = whole(n, kTile);
   const uint32_t gx = (xts / kActVec + kThreads - 1) / kThreads;
@@ -909,8 +909,8 @@ extern "C" bool vit_bias_act(const float* y, uint32_t n, uint32_t cols, uint32_t
 extern "C" bool vit_residual(float* h, const float* y, const float* y2, const float* b, uint32_t n, uint32_t dim,
                              void* stream) {
   if (!h || !y || !n || !dim) return false;
-  if (dim % 4 == 0 && (uintptr_t) h % 16 == 0 && (uintptr_t) y % 16 == 0 && (!y2 || (uintptr_t) y2 % 16 == 0) &&
-      (!b || (uintptr_t) b % 16 == 0)) {
+  if (n <= launches::kMaxGridY && dim % 4 == 0 && (uintptr_t) h % 16 == 0 && (uintptr_t) y % 16 == 0 &&
+      (!y2 || (uintptr_t) y2 % 16 == 0) && (!b || (uintptr_t) b % 16 == 0)) {
     const uint32_t dim4 = dim / 4;
     residual_vec_kernel<<<dim3((dim4 + kThreads - 1) / kThreads, n), kThreads, 0, st(stream)>>>(h, y, y2, b, dim4);
     return ok();
@@ -922,8 +922,9 @@ extern "C" bool vit_residual(float* h, const float* y, const float* y2, const fl
 
 extern "C" bool vit_out_residual(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
                                  const float* b, float* h, void* stream) {
-  if (!w || !x16 || !h || !n || !rows || !cols || rows % kTile || cols % 64) return false;
+  if (!w || !x16 || !h || !n || !rows || !cols || rows % kTile || cols % 64 || cols >= 2048u) return false;
   constexpr uint32_t kBm = 64, kBn = 256;
+  if ((n + kBn - 1) / kBn > launches::kMaxGridY) return false;
   out_residual_kernel<<<dim3((rows + kBm - 1) / kBm, (n + kBn - 1) / kBn), 256, 0, st(stream)>>>(
       (const uint8_t*) w, rows, cols, (const _Float16*) x16, n, b, h);
   return ok();
@@ -932,11 +933,13 @@ extern "C" bool vit_out_residual(const void* w, uint32_t rows, uint32_t cols, co
 extern "C" bool vit_up_bias_act(const void* w, uint32_t rows, uint32_t cols, const void* x16_in, uint32_t n,
                                 const float* b, VitAct act, void* x16_out, void* x16_lo, uint32_t xts,
                                 int32_t* overflow, void* stream) {
-  if (!w || !x16_in || !x16_out || x16_in == x16_out || !b || !overflow || !n || !rows || !cols || rows % kTile ||
-      cols % 64 || xts < rows || xts % kTile || (act != VIT_GELU_TANH && act != VIT_GELU_ERF))
+  if (!w || !x16_in || !x16_out || x16_in == x16_out || (x16_lo && (x16_lo == x16_in || x16_lo == x16_out)) || !b ||
+      !overflow || !n || !rows || !cols || rows % kTile || cols % 64 || cols >= 2048u || xts < rows || xts % kTile ||
+      (act != VIT_GELU_TANH && act != VIT_GELU_ERF))
     return false;
   constexpr uint32_t kBm = 64, kBn = 256;
   const uint32_t n16 = whole(n, kTile);
+  if ((n16 + kBn - 1) / kBn > launches::kMaxGridY) return false;
   up_bias_act_kernel<<<dim3((xts + kBm - 1) / kBm, (n16 + kBn - 1) / kBn), 256, 0, st(stream)>>>(
       (const uint8_t*) w, rows, cols, (const _Float16*) x16_in, n, b, act, (_Float16*) x16_out, (_Float16*) x16_lo,
       xts, overflow);
@@ -947,6 +950,7 @@ extern "C" bool vit_down_residual(const void* w, uint32_t rows, uint32_t cols, c
                                   uint32_t n, const float* b, float* h, void* stream) {
   if (!w || !x16 || !x16_lo || !h || !n || !rows || !cols || rows % kTile || cols % 128) return false;
   constexpr uint32_t kBm = 64, kBn = 128;
+  if ((n + kBn - 1) / kBn > launches::kMaxGridY) return false;
   down_dual_residual_kernel<<<dim3((rows + kBm - 1) / kBm, (n + kBn - 1) / kBn), 256, 0, st(stream)>>>(
       (const uint8_t*) w, rows, cols, (const _Float16*) x16, (const _Float16*) x16_lo, n, b, h);
   return ok();
@@ -954,7 +958,7 @@ extern "C" bool vit_down_residual(const void* w, uint32_t rows, uint32_t cols, c
 
 extern "C" bool vit_bias(float* y, const float* b, uint32_t n, uint32_t dim, void* stream) {
   if (!y || !b || !n || !dim) return false;
-  if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) b % 16 == 0) {
+  if (n <= launches::kMaxGridY && dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) b % 16 == 0) {
     const uint32_t dim4 = dim / 4;
     bias_vec_kernel<<<dim3((dim4 + kThreads - 1) / kThreads, n), kThreads, 0, st(stream)>>>(y, b, dim4);
     return ok();
@@ -967,8 +971,9 @@ extern "C" bool vit_bias(float* y, const float* b, uint32_t n, uint32_t dim, voi
 extern "C" bool vit_qkv_rope(const float* qkv, const float* b, uint32_t n, uint32_t n_pad, uint32_t heads,
                              uint32_t head_dim, uint32_t gw, uint32_t merge, const float* cos_t, const float* sin_t,
                              void* q16, void* k16, void* vt16, int32_t* overflow, void* stream) {
-  if (!qkv || !b || !n || n_pad < n || n_pad % VIT_QUERIES || !heads || !head_dim || head_dim % 4 ||
-      head_dim > VIT_HEAD_MAX || !gw || !merge || gw % merge || !cos_t || !sin_t || !q16 || !k16 || !vt16 || !overflow)
+  if (!qkv || !b || !n || n_pad < n || n_pad % VIT_QUERIES || n_pad / kTile > launches::kMaxGridY || !heads ||
+      !head_dim || head_dim % 4 || head_dim > VIT_HEAD_MAX || !gw || !merge || gw % merge || !cos_t || !sin_t || !q16 ||
+      !k16 || !vt16 || !overflow)
     return false;
   qkv_rope_tile_kernel<<<dim3(heads, n_pad / kTile), kThreads, 0, st(stream)>>>(
       qkv, b, n, n_pad, heads, head_dim, gw, merge, cos_t, sin_t, (_Float16*) q16, (_Float16*) k16,
@@ -978,8 +983,9 @@ extern "C" bool vit_qkv_rope(const float* qkv, const float* b, uint32_t n, uint3
 
 extern "C" bool vit_attn(const void* q16, const void* k16, const void* vt16, uint32_t n, uint32_t n_pad,
                          uint32_t heads, uint32_t head_dim, float scale, void* x16, int32_t* overflow, void* stream) {
-  if (!q16 || !k16 || !vt16 || !n || n_pad < n || n_pad % VIT_QUERIES || !heads || !head_dim ||
-      head_dim > VIT_HEAD_MAX || (heads * head_dim) % kTile || !x16 || !overflow)
+  if (!q16 || !k16 || !vt16 || !n || n_pad < n || n_pad % VIT_QUERIES || !heads || heads > launches::kMaxGridY ||
+      !head_dim || head_dim > VIT_HEAD_MAX || (heads * head_dim) % kTile || !std::isfinite(scale) || !(scale > 0.0f) ||
+      !x16 || !overflow)
     return false;
   const hipStream_t s = st(stream);
   switch (whole(head_dim, kTile) / kTile) {

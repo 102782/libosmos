@@ -74,9 +74,14 @@ constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a t
 
 // the device's CUs (0: not read)
 static uint32_t cus() {
-  static int n = -1;
-  if (n < 0 && hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, 0) != hipSuccess) n = 0;
-  return (uint32_t) n;
+  static const uint32_t n = [] {
+    int dev = 0, c = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&c, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || c < 0)
+      return 0u;
+    return (uint32_t) c;
+  }();
+  return n;
 }
 
 // an F32 matrix too short for a block of 8 waves on every CU (Inkling's sink, 48 x 6144, 6 blocks on 40 CUs): a wave
@@ -117,6 +122,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
 template <quant::Type T>
 bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                uint32_t ys, hipStream_t s) {
+  if (!w || !x || !y || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && (xs < cols || ys < rows)) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
@@ -178,6 +184,7 @@ bool launch_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, u
 template <quant::Type T>
 bool by_tokens_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
                      const mv::JointOut& out, hipStream_t s) {
+  if (!w || !x || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
@@ -215,7 +222,9 @@ static_assert(mv::kJointMax == MV_JOINT_MAX, "JointOut capacity matches MV_JOINT
 template <quant::Type T>
 bool group(const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x, uint32_t x_mat,
            uint32_t x_div, float* y, hipStream_t s) {
-  if (cols % quant::Block<T>::values || cols % quant::kChunk || x_mat % quant::kChunk || !x_div) return false;
+  if (!w || !x || !y || !rows || !cols || (uintptr_t) x % 16 || cols % quant::Block<T>::values ||
+      cols % quant::kChunk || x_mat % quant::kChunk || !x_div)
+    return false;
   constexpr Tune k = tune(T, 1);
   return mv::group_launch<T, k.r, k.u>(w, n, rows, cols, x, x_mat, x_div, y, s);
 }
@@ -278,7 +287,9 @@ bool group_tok_nt(const void* const* w, const int32_t* cnt, const int32_t* xrow,
 template <quant::Type T>
 bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n, uint32_t max_cnt,
                uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys, hipStream_t s) {
-  if (cols % quant::Block<T>::values || cols % quant::kChunk || xs < cols || xs % quant::kChunk) return false;
+  if (!w || !cnt || !xrow || !x || !y || !rows || !cols || (uintptr_t) x % 16 || cols % quant::Block<T>::values ||
+      cols % quant::kChunk || xs < cols || xs % quant::kChunk || ys < rows)
+    return false;
   if (max_cnt == 1) return group_tok_nt<T, 1, false>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
   if (max_cnt > MV_MAX_TOKENS) return false;
   bool ok = true;
@@ -292,7 +303,9 @@ bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, ui
 extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n,
                              uint32_t max_cnt, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,
                              uint32_t ys, void* stream) {
-  if (!n || n > MV_MAX_GROUP || !rows || !max_cnt || max_cnt > MV_MAX_TOKENS) return false;
+  if (!w || !cnt || !xrow || !x || !y || !n || n > MV_MAX_GROUP || !rows || !cols || !max_cnt ||
+      max_cnt > MV_MAX_TOKENS)
+    return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kQ8_0: return group_tok<quant::kQ8_0>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
@@ -323,7 +336,7 @@ extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t*
 
 extern "C" bool mv_group(uint32_t type, const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x,
                          uint32_t x_mat, uint32_t x_div, float* y, void* stream) {
-  if (!n || n > MV_MAX_GROUP || !rows) return false;
+  if (!w || !x || !y || !n || n > MV_MAX_GROUP || !rows || !cols) return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kF32: return group<quant::kF32>(w, n, rows, cols, x, x_mat, x_div, y, s);
@@ -362,6 +375,7 @@ extern "C" bool mv_run(uint32_t type, const void* w, uint32_t rows, uint32_t col
 
 extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
                            uint32_t n_tok, float* y, uint32_t ys, void* stream) {
+  if (!w || !x || !y || !rows || !cols || !n_tok) return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kF32: return by_tokens<quant::kF32>(w, rows, cols, x, xs, n_tok, y, ys, s);

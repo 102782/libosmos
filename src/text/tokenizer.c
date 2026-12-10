@@ -25,7 +25,7 @@ struct Tokenizer
   uint8_t lead_mask[256]; /* 1 iff at least one non-empty special token begins with byte b */
   bool has_single_lead;   /* true iff all non-empty special tokens share single_lead (fast memchr path) */
   unsigned char single_lead;
-  size_t (*split)(const uint32_t *cp, size_t n, size_t *cuts); /* the pre-tokenizer's (pretok.h) */
+  int64_t (*split)(const uint32_t *cp, size_t n, size_t *cuts); /* the pre-tokenizer's (pretok.h) */
   bool ignore_merges; /* a pre-token the vocabulary holds whole taken so (lfm2: its tokenizer.json's ignore_merges) */
 };
 
@@ -89,7 +89,7 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   {
     int64_t ty;
     unsigned char piece[TOKENIZER_PIECE_MAX];
-    ok = gguf_int(typ, (size_t)i, &ty) && (t->text[i] = strdup(texts[i])) &&
+    ok = gguf_int(typ, (size_t)i, &ty) && ty >= 0 && ty <= UINT8_MAX && (t->text[i] = strdup(texts[i])) &&
          strlen(texts[i]) < TOKENIZER_PIECE_MAX;
     t->type[i] = ok ? (uint8_t)ty : 0;
     if (ok && (ty == TYPE_CONTROL || ty == TYPE_USER || ty == TYPE_UNKNOWN))
@@ -283,8 +283,10 @@ static int64_t raw(const Tokenizer *t, const unsigned char *s, size_t len, int32
     return free(cp), free(cuts), free(word), -1;
   for (size_t i = 0, used; i < len; i += used)
     cp[m++] = pretok_utf8(s + i, len - i, &used);
-  const size_t k = t->split(cp, m, cuts);
-  for (size_t p = 0; p < k; p++)
+  const int64_t k = t->split(cp, m, cuts);
+  if (k < 0)
+    return free(cp), free(cuts), free(word), -1;
+  for (size_t p = 0; p < (size_t)k; p++)
   {
     size_t w = 0; /* the piece's code points as UTF-8 again (U+FFFD's three bytes for an invalid byte) */
     for (size_t i = cuts[p]; i < cuts[p + 1]; i++)

@@ -102,6 +102,8 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *br, const Json *
   }
   else if (ok)
     put(b, c);
+  if (ok && (joined.oom || bjoined.oom || defs.oom))
+    ok = osmos_fail(err, "out of memory");
   json_puts(b, MCHAT_EOS "\n");
   free(joined.p), free(bjoined.p), free(defs.p);
   return ok;
@@ -118,6 +120,8 @@ static bool param(JsonBuf *b, const char *key, size_t klen, const Json *v, const
   Span bs = s;
   if (bv && bv != v)
     bs = bv->type == JSON_STRING ? (Span){bv->s, bv->len} : (json_dump(&bj, bv), (Span){bj.p ? bj.p : "", bj.n});
+  if (j.oom || bj.oom)
+    return free(j.p), free(bj.p), osmos_fail(err, "out of memory");
   const bool cdata = memchr(bs.p, '<', bs.n) || memchr(bs.p, '&', bs.n) || memchr(bs.p, '\n', bs.n);
   if (cdata && has(bs, "]]>"))
     return free(j.p), free(bj.p), osmos_fail(err, "a tool call's argument value holds ]]> where it would be CDATA (the section's end)");
@@ -195,6 +199,8 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, char *err)
     json_puts(b, "<think>\n\n</think>\n\n"), put(b, lstrip_nl(content));
   else
     put(b, content);
+  if (ok && (joined.oom || bjoined.oom))
+    ok = osmos_fail(err, "out of memory");
   const Json *tc = json_get(m, "tool_calls"), *btc = json_get(bm, "tool_calls");
   if (ok && tc && tc->type == JSON_ARRAY && tc->n)
     ok = calls(b, tc, btc ? btc : tc, content.n > 0, err);
@@ -236,6 +242,8 @@ static bool turns(const Json *ms, const Json *br, JsonBuf *b, char *err)
     }
     else if (!is(role, "system"))
       ok = osmos_fail(err, "a message's role: system, user, assistant or tool (the template renders no other)");
+    if (ok && joined.oom)
+      ok = osmos_fail(err, "out of memory");
     free(joined.p);
   }
   return ok;
@@ -244,6 +252,8 @@ static bool turns(const Json *ms, const Json *br, JsonBuf *b, char *err)
 bool mchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR])
 {
+  if (!out)
+    return osmos_fail(err, "no output");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)
     return osmos_fail(err, "No messages provided.");
   if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))

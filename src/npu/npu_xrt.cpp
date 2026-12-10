@@ -44,7 +44,7 @@ double now_us() {
 }
 
 void say(char* err, const char* what, const char* why) {
-  if (err) std::snprintf(err, OSMOS_ERR, "npu: %s%s%s", what, why ? ": " : "", why ? why : "");
+  (void) osmos_fail(err, "npu: %s%s%s", what, why ? ": " : "", why ? why : "");
 }
 
 }  // namespace
@@ -116,6 +116,7 @@ static const struct {
 
 extern "C" Npu* npu_open(OsmosLedger* l, const char* dir, uint32_t D, uint32_t FF, uint32_t max_parts,
                          char err[OSMOS_ERR]) {
+  if (!dir || !max_parts) return say(err, "open", "no kernel dir or max_parts"), nullptr;
   Npu* n = nullptr;
   try {
     n = new Npu();
@@ -191,6 +192,7 @@ extern "C" void npu_close(Npu* n) {
 }
 
 extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR]) {
+  if (!n || !dev) return say(err, "GPU memory's import", "no handle or pointer"), false;
   Dma o;
   if (hsa_amd_portable_export_dmabuf(dev, bytes, &o.fd, &o.off) != HSA_STATUS_SUCCESS) {
     if (o.fd >= 0) (void) hsa_amd_portable_close_dmabuf(o.fd);
@@ -205,16 +207,17 @@ extern "C" bool npu_device(Npu* n, void* dev, uint64_t bytes, char err[OSMOS_ERR
     }
     // flush any dirty CPU cachelines (e.g. kernel-zeroed fresh hipMalloc pages) before non-coherent NPU DMA
     if (bytes) o.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (size_t) bytes, (size_t) o.off);
+    n->devs.push_back(std::move(o));
   } catch (const std::exception& e) {
     o.bo = xrt::bo();
-    (void) hsa_amd_portable_close_dmabuf(o.fd);
+    if (o.fd >= 0) (void) hsa_amd_portable_close_dmabuf(o.fd);
     return say(err, "GPU memory's import", e.what()), false;
   }
-  n->devs.push_back(std::move(o));
   return true;
 }
 
 extern "C" bool npu_region(Npu* n, void* base, uint64_t bytes, char err[OSMOS_ERR]) {
+  if (!n || (!base && bytes)) return say(err, "a region", "no handle or base"), false;
   try {
     xrt::bo bo(n->dev, base, bytes, xrt::bo::flags::host_only, n->kern[0].k.group_id(3));
     if (bytes) bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -225,7 +228,7 @@ extern "C" bool npu_region(Npu* n, void* base, uint64_t bytes, char err[OSMOS_ER
   }
 }
 
-extern "C" void* npu_a(const Npu* n) { return n->a.d; }
+extern "C" void* npu_a(const Npu* n) { return n ? n->a.d : nullptr; }
 extern "C" NpuStats npu_stats(const Npu* n) { return n ? n->st : NpuStats{}; }
 
 // x's view in the GPU memory imported that holds all of its bytes
@@ -286,13 +289,15 @@ extern "C" bool npu_submit(Npu* n, NpuKind kind, uint32_t qtype, uint32_t parts,
   if (n->wedged) return say(err, "a run outlived its error drain (the NPU context wedged)", nullptr), false;
   if (n->inflight) return say(err, "already in flight (call npu_wait first)", nullptr), false;
   if (parts > n->max_parts) return say(err, "more parts than its buffers", nullptr), false;
+  const bool dual = kind == NPU_GATE_UP || kind == NPU_DENSE_GU;
+  if (parts && (!w0 || !c0 || (dual && (!w1 || !c1))))
+    return say(err, "missing weight or output pointers", nullptr), false;
   Kern* kn = kern(n, kind, qtype);
   if (!kn) return say(err, "no kernel for the kind and format", nullptr), false;
   const double t0 = now_us();
   const uint64_t cb = n->c_bytes[kind];
   try {
     n->prep.clear();
-    const bool dual = kind == NPU_GATE_UP || kind == NPU_DENSE_GU;
     for (uint32_t p = 0; p < parts; p++) {
       Prepared pr;
       if (!view(n, w0[p], w_bytes, pr.x) || (dual && !view(n, w1[p], w_bytes, pr.y)))

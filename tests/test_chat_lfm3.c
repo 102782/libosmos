@@ -123,6 +123,17 @@ int main(void)
     assert(i == 3 ? ok : !ok && strstr(cerr, "name")); /* a value is a string's text: defused as any (reply.c) */
     free(b.p), json_free(m);
   }
+  { /* defer_loading: 0 and 0.0 are falsy, so the tool must be rendered, not silently dropped */
+    char jerr[OSMOS_ERR], cerr[OSMOS_ERR] = "";
+    Json *m = json_parse("[{\"role\":\"user\",\"content\":\"x\"}]", 31, jerr);
+    const char *ts = "[{\"type\":\"function\",\"defer_loading\":0,\"function\":{\"name\":\"tool_int_zero\"}},"
+                     "{\"type\":\"function\",\"defer_loading\":0.0,\"function\":{\"name\":\"tool_flt_zero\"}}]";
+    Json *tools = json_parse(ts, strlen(ts), jerr);
+    JsonBuf b = {0};
+    assert(m && tools && lchat_render(m, tools, CHAT_PLAIN, false, &b, cerr));
+    assert(strstr(b.p, "tool_int_zero") && strstr(b.p, "tool_flt_zero"));
+    free(b.p), json_free(tools), json_free(m);
+  }
   printf("  a call's name or argument key holding '<' or a newline refused; a value holding it rendered\n");
   printf("[test_chat_lfm3] ok\n");
   return 0;

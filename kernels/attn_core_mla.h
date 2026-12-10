@@ -60,8 +60,18 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
   k.lo = window && p >= (int32_t) window ? p - (int32_t) window + 1 : 0;
   k.gs = sel ? sel + (uint64_t) t * sel_cap : nullptr, k.pool = pool, k.slots = slots;
   k.pages = pages, k.page_shift = page_shift;
-  const uint32_t groups = sel ? (uint32_t) n_sel[t] : 0;
-  k.n = sel ? (groups - 1) * pool + (uint32_t) (p - k.gs[groups - 1] * (int32_t) pool + 1) : (uint32_t) (p - k.lo + 1);
+  const int32_t groups_i = sel ? n_sel[t] : 0;
+  if (sel) {
+    if (groups_i <= 0) {
+      k.n = 0;
+    } else {
+      const uint32_t groups = (uint32_t) groups_i;
+      const int64_t tail = (int64_t) p - (int64_t) k.gs[groups - 1] * (int64_t) pool + 1;
+      k.n = (groups - 1) * pool + (tail > 0 ? (uint32_t) tail : 0u);
+    }
+  } else {
+    k.n = (int64_t) p >= k.lo ? (uint32_t) ((int64_t) p - k.lo + 1) : 0u;
+  }
   return k;
 }
 
@@ -73,6 +83,7 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
 // a decode's and a verify's steps (not a read) stay on mla_split_kernel (their bits the reference-checked); a read's
 // at any size on this one (its bits a prompt's however it is split)
 constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the LDS a 2-group block fits)
+#if !defined(__CUDACC__)
 constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys;
 template <uint32_t G>  // head groups a block (each 16 heads, 4 waves): the key tile loaded once for all
 __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const uint8_t* cache, uint32_t slots,
@@ -233,6 +244,7 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
     }
   }
 }
+#endif  // !defined(__CUDACC__)
 
 inline uint64_t scratch_floats(uint32_t heads) {
   return (uint64_t) kTokChunk * heads * kMaxSplits * (HY4_MLA_MAX_LATENT + 2);
@@ -503,6 +515,7 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
   if (sel && (!n_sel || window || !pool || !sel_cap || (uint64_t) sel_cap * pool > HY4_MLA_MAX_KEYS)) return false;
   if (slots && slots < window) return false;
   const hipStream_t s = st(stream);
+#if !defined(__CUDACC__)
   if (read && heads % 16 == 0 && latent % 64 == 0 && (latent + rope_dim) % 16 == 0 &&
       latent + rope_dim <= kMlaRow && rope_dim <= 64) {
     const uint32_t row = latent + rope_dim;
@@ -529,6 +542,9 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
     }
     return true;
   }
+#else
+  (void) read;
+#endif
   const uint32_t row = latent + rope_dim;
   const uint32_t max_k = window ? window : sel ? sel_cap * pool : HY4_MLA_MAX_KEYS;
   const uint32_t splits = (max_k + kSplitKeys - 1) / kSplitKeys;
@@ -559,6 +575,8 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch, hipStream_t s) {
   if (!scratch) return false;
+  for (uint32_t i = 0; i < n_steps; i++)
+    if ((uintptr_t) steps[i].keys.k % 16 || (uintptr_t) steps[i].q % 16) return false;
   const uint32_t row = d.dk, lat = d.dv, rope_dim = d.dk - d.dv;
   const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const bool q8 = d.k_rows == ATTN_ROWS_MLA_Q8;

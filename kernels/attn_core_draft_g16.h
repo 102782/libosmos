@@ -26,11 +26,13 @@ using attn_g16::kKeyLds;
 using attn_g16::kRowLds;
 using attn_g16::kStep;
 using attn_g16::kTile;
+#if !defined(__CUDACC__)
 using attn_g16::load_q16;
 using attn_g16::merge_partial16;
 using attn_g16::pv_accum16;
 using attn_g16::softmax_pack16;
 using attn_g16::store_partial16;
+#endif
 
 static_assert(kHead == Q4X_DF_HEAD, "DF16 HD=128 geometry");
 #ifndef DF16_CHUNK
@@ -42,6 +44,12 @@ constexpr uint32_t kGrpMax = 8;        // waves/block: covers DSpark B = 7 in on
 constexpr uint32_t kGrpBatch = 16;     // lane groups per launch
 constexpr uint32_t kMergeBatch = 64;   // merged query tokens per launch
 
+inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {
+  const uint64_t nc = (max_keys + kChunk - 1) / kChunk;
+  return nc * max_tokens * heads * (kHead + 2) * sizeof(float);
+}
+
+#if !defined(__CUDACC__)
 struct DfGrp {
   const float *q, *kb, *vb;
   const void *kr, *vr;
@@ -187,11 +195,6 @@ __global__ __launch_bounds__(256) void fa_df16_merge_kernel(DfMergeBatch<N> b, c
   }
 }
 
-inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {
-  const uint64_t nc = (max_keys + kChunk - 1) / kChunk;
-  return nc * max_tokens * heads * (kHead + 2) * sizeof(float);
-}
-
 template <uint32_t N, bool F16>
 inline bool launch_parts(const DfGrp* items, uint32_t n, uint32_t max_nc, uint32_t heads, uint32_t kv_heads,
                          uint32_t ring_rows, uint32_t window, float scale, float* ml, float* po, hipStream_t stream) {
@@ -213,11 +216,27 @@ inline bool launch_merges(const DfMergeItem* items, uint32_t n, const float* ml,
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
                      uint64_t scratch_avail, hipStream_t stream) {
-  if (!scratch || d.dk != kHead || d.heads / d.kv_heads != kTile || !d.slots || !d.window) return false;
+  if (!scratch || d.dk != kHead || !d.kv_heads || d.heads % d.kv_heads || d.heads / d.kv_heads != kTile || !d.slots ||
+      !d.window)
+    return false;
   const bool f16 = d.k_rows == ATTN_ROWS_F16;
   const uint64_t qs = (uint64_t) d.heads * kHead;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
-  const float scale = d.scaling > 0.0f ? d.scaling : 1.0f / sqrtf((float) kHead);
+  const float scale = d.scaling;
+  for (uint32_t s = 0; s < n_steps; s++) {
+    const AttnStep& stp = steps[s];
+    const int32_t pos0 = (int32_t) stp.pos0, ctx_from = (int32_t) stp.keys.key0;
+    if (ctx_from < 0 || ctx_from > pos0 || ctx_from < pos0 - (int32_t) d.slots || stp.n_tok > d.window) return false;
+    for (uint32_t q0 = 0; q0 < stp.n_tok; q0 += kGrpMax) {
+      const uint32_t nq = stp.n_tok - q0 < kGrpMax ? stp.n_tok - q0 : kGrpMax;
+      const int32_t qp0 = pos0 + (int32_t) q0;
+      const int32_t lo0 = ctx_from > qp0 - (int32_t) d.window + 1 ? ctx_from : qp0 - (int32_t) d.window + 1;
+      const uint32_t nctx = pos0 > lo0 ? (uint32_t) (pos0 - lo0) : 0u;
+      const uint32_t nk = nctx + stp.n_tok;
+      const uint32_t nc = (nk + kChunk - 1) / kChunk;
+      if ((uint64_t) nq * nc > cap_chunks) return false;
+    }
+  }
 
   DfGrp grps[kGrpBatch];
   DfMergeItem merges[kMergeBatch];
@@ -293,5 +312,8 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   }
   return flush();
 }
+#else
+inline bool run_many(const AttnCoreDesc&, const AttnStep*, uint32_t, float*, uint64_t, hipStream_t) { return false; }
+#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_df16

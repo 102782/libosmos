@@ -150,7 +150,9 @@ __global__ void select_static_kernel(int32_t* cnt, uint32_t entries, const int32
 __global__ void copy_tail_kernel(const NpuTailCopy* copies, uint32_t cols) {
   const NpuTailCopy cp = copies[blockIdx.x];
   const uint64_t total = (uint64_t) cp.rows * cols;
-  if (cols % 4 == 0) {
+  const bool vec = (cols % 4 == 0) &&
+                   (((uintptr_t) cp.src0 | (uintptr_t) cp.dst0 | (uintptr_t) cp.src1 | (uintptr_t) cp.dst1) & 15u) == 0u;
+  if (vec) {
     const uint64_t n4 = total / 4;
     const float4* s0 = (const float4*) cp.src0;
     float4* d0 = (float4*) cp.dst0;
@@ -210,14 +212,14 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
 }  // namespace
 
 extern "C" bool npu_pack_a(const float* x, uint32_t K, const int32_t* tok, uint32_t parts, uint8_t* dst, void* stream) {
-  if (!parts || !K || K % 256) return false;
+  if (!x || !tok || !dst || !parts || !K || K % 256) return false;
   pack_kernel<float><<<grid((uint64_t) parts * NPU_TOKENS * (K / 8)), kThreads, 0, st(stream)>>>(x, K, tok, parts, false, dst);
   return ok();
 }
 
 extern "C" bool npu_pack_a_x16(const void* x16, uint32_t K, const int32_t* rows, uint32_t parts, bool halves,
                                uint8_t* dst, void* stream) {
-  if (!parts || !K || K % (halves ? 128 : 256)) return false;
+  if (!x16 || !rows || !dst || !parts || !K || K % (halves ? 128 : 256)) return false;
   pack_kernel<_Float16><<<grid((uint64_t) parts * NPU_TOKENS * (K / 8)), kThreads, 0, st(stream)>>>(
       (const _Float16*) x16, K, rows, parts, halves, dst);
   return ok();
@@ -227,7 +229,9 @@ extern "C" bool npu_select_q4x(int32_t* cnt, uint32_t first, uint32_t count, uin
                                uint32_t entries, const uint32_t* xg, const uint32_t* yg, const uint32_t* xd,
                                const uint32_t* yd, const int32_t* gidx, uint32_t D, uint32_t ff, NpuPart* sel,
                                uint32_t* n_sel, int32_t* tok, int32_t* slot, void* stream) {
-  if (want > NPU_SELECT_MAX || !D || !ff) return false;
+  if (!cnt || !ptr || !xg || !yg || !xd || !yd || !gidx || !sel || !n_sel || !tok || !slot || first > entries ||
+      count > entries - first || want > NPU_SELECT_MAX || !D || !ff)
+    return false;
   select_kernel<<<1, kThreads, 0, st(stream)>>>(cnt, first, count, want, ptr, entries, xg, yg, xd, yd, gidx, D, ff, sel,
                                                 n_sel, tok, slot);
   return ok();
@@ -238,7 +242,9 @@ extern "C" bool npu_select_q4x_static(int32_t* cnt, uint32_t entries, const int3
                                       const uint32_t* yg, const uint32_t* xd, const uint32_t* yd, const int32_t* gidx,
                                       uint32_t D, uint32_t ff, NpuPart* sel, uint32_t* n_sel, int32_t* tok,
                                       int32_t* slot, void* stream) {
-  if (!entries || !off || !n_exp || !cap || cap > NPU_SELECT_MAX || !D || !ff) return false;
+  if (!cnt || !entries || !off || !n_exp || !cap || cap > NPU_SELECT_MAX || !ptr || !xg || !yg || !xd || !yd || !gidx ||
+      !D || !ff || !sel || !n_sel || !tok || !slot)
+    return false;
   select_static_kernel<<<1, kThreads, 0, st(stream)>>>(cnt, entries, off, n_exp, k, pad_parts, cap, ptr, xg, yg, xd, yd,
                                                        gidx, D, ff, sel, n_sel, tok, slot);
   return ok();

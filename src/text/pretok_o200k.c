@@ -92,4 +92,4 @@ static size_t match_o200k(PretokText t, size_t i)
   return pt_whitespace(t, i);
 }
 
-size_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts) { return pt_split(cp, n, cuts, match_o200k); }
+int64_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts) { return pt_split(cp, n, cuts, match_o200k); }

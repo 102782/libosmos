@@ -62,6 +62,8 @@ static bool special_in(const char *p, size_t n)
 
 bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
   const size_t ne = strlen(ICHAT_EOS), nm = strlen(ICHAT_MODEL);
   if (len < ne || memcmp(shape + len - ne, ICHAT_EOS, ne))
     return osmos_fail(err, "no end of turn");

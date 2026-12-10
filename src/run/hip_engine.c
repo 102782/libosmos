@@ -230,9 +230,12 @@ static const char *spans_bad(const Osmos *e, OsmosSeq *const *seqs, uint32_t n, 
       return "an image span over two sequences' tokens";
     if (!im || !im->data || !im->rows || im->embd != e->embd)
       return "an image's rows missing or not the model's embedding width";
-    const uint64_t grid = (uint64_t)im->t * im->h * im->w;
-    if ((grid && grid != im->rows) || (!grid && (im->t || im->h || im->w)))
-      return "an image's grid not its rows (t h w)";
+    if (im->t || im->h || im->w)
+    {
+      const uint64_t hw = (uint64_t)im->h * im->w;
+      if (!im->t || !hw || im->t > UINT64_MAX / hw || im->t * hw != im->rows)
+        return "an image's grid not its rows (t h w)";
+    }
     if ((uint64_t)s->from + s->n > im->rows)
       return "an image span's rows past its image's";
   }
@@ -343,6 +346,13 @@ bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err
   return !why || osmos_fail(err, "%s", why);
 }
 
+static bool sample_wait(const KeptView *k, hipStream_t st)
+{
+  if (k && k->settle)
+    return k->settle(k->settle_ctx);
+  return gpu_stream_drain(st);
+}
+
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
@@ -352,7 +362,7 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
   const float *dev = kept_row(&k, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
-  if (!gpu_stream_drain(k.stream) ||
+  if (!sample_wait(&k, (hipStream_t)k.stream) ||
       hipMemcpy(e->row, dev, (size_t)e->vocab * sizeof *e->row, hipMemcpyDeviceToHost) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's logits)");
   *id = answer_best(e->row, e->vocab, except, n);
@@ -360,13 +370,6 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
 }
 
 bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature) && s->temperature > 0; }
-
-static bool sample_wait(const KeptView *k, hipStream_t st)
-{
-  if (k && k->settle)
-    return k->settle(k->settle_ctx);
-  return gpu_stream_drain(st);
-}
 
 static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
                        const OsmosSampling *s, uint64_t pos0, int32_t *ids, char err[OSMOS_ERR])

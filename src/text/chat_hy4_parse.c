@@ -100,10 +100,10 @@ bool hchat_parse(const char *text, size_t len, bool thinking, const Json *tools,
 bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool thinking, const Json *tools,
                         const HchatTokens *t, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!text || !shape || !t || !out)
+    return osmos_fail(err, "no completion, tokens or output");
   const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
   text = shape;
-  if (!text || !t || !out)
-    return osmos_fail(err, "no completion, tokens or output");
   const size_t en = strlen(t->end);
   if (len < en || memcmp(text + len - en, t->end, en))
     return osmos_fail(err, "no end of turn");

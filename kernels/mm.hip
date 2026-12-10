@@ -332,8 +332,8 @@ template <quant::Type T>
 bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
                   uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                   uint32_t ys, hipStream_t s) {
-  if (rows % mm::kTile || cols % quant::Block<T>::values || xts < cols || xts % mm::kTile || !max_cnt ||
-      max_cnt > MM_MAX_TOKENS)
+  if (!w || !cnt || !x16 || !y || !yoff || !rows || !cols || rows % mm::kTile || cols % quant::Block<T>::values ||
+      xts < cols || xts % mm::kTile || !max_cnt || max_cnt > MM_MAX_TOKENS)
     return false;
   if (odd<T>(cols)) {
     using OS = typename Odd<T>::S;
@@ -543,7 +543,8 @@ bool batch(mm::Parts p, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s
     if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
   uint32_t total_tiles = 0;
   for (uint32_t i = 0; i < count; i++) {  // launch()'s refusals, each part
-    if (!p.rows[i] || p.rows[i] % mm::kTile || (n > 1 && p.ys[i] < p.rows[i]) || !p.w[i] || !p.x16[i]) return false;
+    if (!p.rows[i] || p.rows[i] % mm::kTile || (n > 1 && p.ys[i] < p.rows[i]) || !p.w[i] || !p.x16[i] || !p.y[i])
+      return false;
     total_tiles += p.rows[i] / mm::kTile;
     p.tile_end[i] = total_tiles;
   }
@@ -558,7 +559,9 @@ bool batch(mm::Parts p, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s
 }
 
 bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
-  if (!n || n > MM_MAX_TOKENS || !m.rows[0] || (m.w[1] && !m.rows[1])) return false;
+  if (!m.w[0] || !m.y[0] || !x16 || !cols || !n || n > MM_MAX_TOKENS || !m.rows[0] ||
+      (m.w[1] && (!m.rows[1] || !m.y[1])))
+    return false;
   switch (type) {
     case quant::kQ8_0: return launch<quant::kQ8_0>(m, cols, x16, n, s);
     case quant::kQ5_K: return launch<quant::kQ5_K>(m, cols, x16, n, s);
@@ -655,7 +658,8 @@ extern "C" uint32_t mm_col_tiles(uint32_t type, uint32_t n) {
 
 extern "C" bool mm_x16(const float* x, uint32_t xs, uint32_t n, uint32_t cols, void* x16, int32_t* overflow,
                        void* stream) {
-  if (!n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols)) return false;
+  if (!x || !x16 || !overflow || !n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols))
+    return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;  // whole tiles: past n, zero
   if ((uintptr_t) x % 16 == 0 && xs % 4 == 0 && (uintptr_t) x16 % 16 == 0) {
     const uint64_t blocks = (work / kX16Vec + kThreads - 1) / kThreads;
@@ -675,8 +679,9 @@ extern "C" bool mm_x16_attn(const float* x, uint32_t xs, uint32_t n, uint32_t co
                             uint32_t rope_dim, const float* freqs, const int32_t* pos, void* x16, int32_t* overflow,
                             void* stream) {
   const uint32_t blk = rnd::kFp8Block;
-  if (!n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols) || !head_dim || cols % head_dim ||
-      head_dim % blk || rope_dim > head_dim || rope_dim % 2 || (head_dim - rope_dim) % blk)
+  if (!x || !x16 || !overflow || (rope_dim && (!freqs || !pos)) || !n || n > MM_MAX_TOKENS || !cols ||
+      cols % mm::kTile || (n > 1 && xs < cols) || !head_dim || cols % head_dim || head_dim % blk ||
+      rope_dim > head_dim || rope_dim % 2 || (head_dim - rope_dim) % blk)
     return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;
   x16_attn_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
@@ -700,7 +705,8 @@ bool x16_launch(const void* w, uint32_t rows, uint32_t cols, const void* x16, ui
 
 extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
                            float* y, uint32_t ys, void* x16_out, int32_t* overflow, void* stream) {
-  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows) return false;
+  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
+    return false;
   const mm::Silu ep = {1.0f, (_Float16*) x16_out, overflow, rows, true};
   switch (type) {
     case quant::kBF16: return x16_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
@@ -712,7 +718,8 @@ extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t
 
 extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
                             float* y, uint32_t ys, float scale, void* x16_out, int32_t* overflow, void* stream) {
-  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows) return false;
+  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
+    return false;
   const mm::Silu ep = {scale, (_Float16*) x16_out, overflow, rows, false};
   switch (type) {
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
@@ -798,7 +805,7 @@ extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uin
                                   const void* x16, uint32_t n, const float* xn, float* out, void* out16, uint32_t row0,
                                   int32_t* overflow, void* stream) {
   if (!w || !x16 || !xn || !out || out16 == x16 || (out16 && !overflow) || !n || n > MM_MAX_TOKENS || !hc ||
-      hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile)
+      hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile || !cols)
     return false;
   const mm::GatedMean gm = {xn, out, (_Float16*) out16, overflow, row0, hc, dim};
   switch (type) {
@@ -817,7 +824,7 @@ extern "C" bool mm_run(uint32_t type, const void* w, uint32_t rows, uint32_t col
 extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint32_t count, uint32_t n,
                          void* stream) {
   static_assert(MM_BATCH_MAX == mm::kBatch && MM_BATCH_TOKENS == kGemmMinTokens, "mm.h's batch: its parts, its counts");
-  if (!parts || !count || count > MM_BATCH_MAX || !n || n > MM_MAX_TOKENS) return false;
+  if (!parts || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_MAX_TOKENS) return false;
   const hipStream_t s = (hipStream_t) stream;
   if (n > kGemmMinTokens) {  // (the gemm's counts: each part its own launch, the gemm where it takes it)
     bool ok = true;
@@ -852,7 +859,8 @@ extern "C" bool mm_tokens_scaled(uint32_t type, const void* w0, uint32_t rows0, 
                                  const void* w1, uint32_t rows1, float* y1, uint32_t ys1, float s1, uint32_t cols,
                                  const float* x, uint32_t xs, uint32_t n, void* x16, int32_t* overflow, bool ready,
                                  void* stream) {
-  if (!w0) return false;
+  if (!w0 || !y0 || (w1 && !y1) || !n || !cols || !x16 || ((!ready || n > MM_MAX_TOKENS) && (!x || !overflow)))
+    return false;
   bool ok = true;
   for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {
     const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
@@ -867,7 +875,7 @@ extern "C" bool mm_tokens_scaled(uint32_t type, const void* w0, uint32_t rows0, 
 
 extern "C" bool mm_x16_whole(const float* x, uint32_t xs, uint32_t n, uint32_t cols, void* x16, int32_t* overflow,
                              void* stream) {
-  if (!x || !x16 || !n || n > MM_X16_ROWS_MAX) return false;
+  if (!x || !x16 || !overflow || !n || n > MM_X16_ROWS_MAX) return false;
   bool ok = true;
   for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {
     const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
@@ -879,7 +887,7 @@ extern "C" bool mm_x16_whole(const float* x, uint32_t xs, uint32_t n, uint32_t c
 extern "C" bool mm_tokens_x16(uint32_t type, const void* w0, uint32_t rows0, float* y0, uint32_t ys0, const void* w1,
                               uint32_t rows1, float* y1, uint32_t ys1, uint32_t cols, const void* x16, uint32_t n,
                               void* stream) {
-  if (!w0 || !x16 || !n || n > MM_X16_ROWS_MAX || !cols || cols % mm::kTile) return false;
+  if (!w0 || !y0 || (w1 && !y1) || !x16 || !n || n > MM_X16_ROWS_MAX || !cols || cols % mm::kTile) return false;
   bool ok = true;
   for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {  // (k0 a whole tile: a slice x16 + k0 cols)
     const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
@@ -926,8 +934,8 @@ __global__ void x16_heads_kernel(const float* x, uint32_t xs, uint32_t n, uint32
 
 extern "C" bool mm_x16_heads(const float* x, uint32_t xs, uint32_t n, uint32_t heads, uint32_t hs, uint32_t cols,
                              void* x16, int32_t* overflow, void* stream) {
-  if (!n || n > MM_MAX_TOKENS || !heads || !cols || cols % mm::kTile || hs % 4 || xs % 4 || (uintptr_t) x % 16 ||
-      (uintptr_t) x16 % 16 || (heads - 1) * (uint64_t) hs + cols > xs)
+  if (!x || !x16 || !overflow || !n || n > MM_MAX_TOKENS || !heads || !cols || cols % mm::kTile || hs % 4 || xs % 4 ||
+      (uintptr_t) x % 16 || (uintptr_t) x16 % 16 || (heads - 1) * (uint64_t) hs + cols > xs)
     return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * heads * (cols / kX16Vec);
   const uint64_t blocks = (work + kThreads - 1) / kThreads;
@@ -940,7 +948,9 @@ extern "C" bool mm_x16_heads(const float* x, uint32_t xs, uint32_t n, uint32_t h
 extern "C" bool mm_x16_rows(const float* x, uint32_t xs, const int32_t* idx, uint32_t slots, uint32_t cols, void* x16,
                             int32_t* overflow, void* stream) {
   // a run's two float4 loads: x's rows 16-byte aligned (hipMalloc's, a stride of 4s)
-  if (!slots || !cols || cols % mm::kTile || xs < cols || xs % 4 || (uintptr_t) x % 16) return false;
+  if (!x || !idx || !x16 || !overflow || !slots || !cols || cols % mm::kTile || xs < cols || xs % 4 ||
+      (uintptr_t) x % 16)
+    return false;
   const uint64_t runs = (uint64_t) (slots + mm::kTile - 1) / mm::kTile * mm::kTile * cols / kRun;
   x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
       x, xs, idx, slots, cols, (_Float16*) x16, overflow);
@@ -950,7 +960,7 @@ extern "C" bool mm_x16_rows(const float* x, uint32_t xs, const int32_t* idx, uin
 extern "C" bool mm_group(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
                          uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y,
                          const uint32_t* yoff, uint32_t ys, void* stream) {
-  if (!n_mat || n_mat > MM_MAX_GROUP) return false;
+  if (!w || !cnt || !x16 || !y || !yoff || !n_mat || n_mat > MM_MAX_GROUP) return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
 #define GROUP(t)                                                                                                     \
@@ -968,8 +978,9 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
                               uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
                               const uint32_t* xoff, uint32_t xts, float* y0, float* y1, const uint32_t* yoff,
                               uint32_t ys, void* stream) {
-  if (type == quant::kFP8_128 && n_mat && n_mat * 2u <= MM_MAX_GROUP && max_cnt && max_cnt <= mm::kTile &&
-      !(rows % mm::kTile) && !(cols % quant::Block<quant::kFP8_128>::values) && xts >= cols && !(xts % mm::kTile)) {
+  if (type == quant::kFP8_128 && w0 && w1 && cnt && x16 && y0 && y1 && yoff && n_mat && n_mat * 2u <= MM_MAX_GROUP &&
+      max_cnt && max_cnt <= mm::kTile && rows && !(rows % mm::kTile) && cols &&
+      !(cols % quant::Block<quant::kFP8_128>::values) && xts >= cols && !(xts % mm::kTile)) {
     const hipStream_t s = (hipStream_t) stream;
     if (cols < kShortCols) {
       using SS = typename Short<quant::kFP8_128>::S;

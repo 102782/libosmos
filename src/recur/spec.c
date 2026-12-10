@@ -38,7 +38,7 @@ static int sidecar_format(const char *path, char *err)
 {
   const size_t n = strlen(path), ext = strlen(".safetensors");
   if (n >= RECUR_PATH_MAX)
-    return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1);
+    return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1), -1;
   if (n <= ext || strcmp(path + n - ext, ".safetensors"))
     return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES), -1;
   char dir[RECUR_PATH_MAX], name[RECUR_PATH_MAX];

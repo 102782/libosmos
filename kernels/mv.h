@@ -361,18 +361,20 @@ bool narrow_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, 
 template <quant::Type T, int R, int NW>
 bool wide_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                  uint32_t ys, hipStream_t s) {
-  const uint32_t per_block = kWavesPerBlock * R;
-  wide_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, (n_tok + NW - 1) / NW), kWave * kWavesPerBlock, 0,
-                          s>>>((const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
+  const uint32_t per_block = kWavesPerBlock * R, gy = (n_tok + NW - 1) / NW;
+  if (!gy || gy > 65535u) return false;
+  wide_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, gy), kWave * kWavesPerBlock, 0, s>>>(
+      (const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
   return hipGetLastError() == hipSuccess;
 }
 
 template <quant::Type T, int R, int NW>
 bool wide_joint_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
                        const JointOut& out, hipStream_t s) {
-  const uint32_t per_block = kWavesPerBlock * R;
-  wide_joint_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, (n_tok + NW - 1) / NW), kWave * kWavesPerBlock,
-                                0, s>>>((const uint8_t*) w, rows, cols, x, xs, n_tok, out);
+  const uint32_t per_block = kWavesPerBlock * R, gy = (n_tok + NW - 1) / NW;
+  if (!gy || gy > 65535u) return false;
+  wide_joint_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, gy), kWave * kWavesPerBlock, 0, s>>>(
+      (const uint8_t*) w, rows, cols, x, xs, n_tok, out);
   return hipGetLastError() == hipSuccess;
 }
 
@@ -400,7 +402,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void group_tok_kernel(const 
                                                                            const float* __restrict__ x, uint32_t xs,
                                                                            float* __restrict__ y, uint32_t ys) {
   const uint32_t m = blockIdx.y;
-  if (!cnt[m]) return;  // an entry past a table's live ones (q4x_expert_groups' bound)
+  if (cnt[m] <= 0 || xrow[m] < 0) return;  // an entry past a table's live ones (q4x_expert_groups' bound)
   const uint64_t r0 = (uint64_t) xrow[m];
   rows_of<T, NT, R, U>(w[m], rows, cols, x + r0 * xs, xs, y + r0 * ys, ys, (uint32_t) cnt[m]);
 }
@@ -417,7 +419,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void group_tok_exact_kernel(
                                                                                  const float* __restrict__ x, uint32_t xs,
                                                                                  float* __restrict__ y, uint32_t ys) {
   const uint32_t m = blockIdx.y;
-  if (cnt[m] != NT) return;
+  if (cnt[m] != NT || xrow[m] < 0) return;
   const uint64_t r0 = (uint64_t) xrow[m];
   rows_of<T, NT, R, U>(w[m], rows, cols, x + r0 * xs, xs, y + r0 * ys, ys, (uint32_t) NT);
 }
@@ -443,6 +445,7 @@ bool joint_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, u
 template <quant::Type T, int R, int U>
 bool group_launch(const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x, uint32_t x_mat,
                   uint32_t x_div, float* y, hipStream_t s) {
+  if (!n || n > 65535u) return false;
   const uint32_t per_block = kWavesPerBlock * R;
   group_kernel<T, R, U><<<dim3((rows + per_block - 1) / per_block, n), kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t* const*) w, rows, cols, x, x_mat, x_div, y);

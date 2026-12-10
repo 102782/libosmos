@@ -76,9 +76,9 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   {
     MoeHostScratch sc = host_scratch(f);
     MoeRoute rt;
-    if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt) ||
+    if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL) ||
         !moe_stage_decode(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, K, chunk, &rt, &sc, f->st,
-                          &dt))
+                          &dt, NULL))
       return false;
   }
   *sidx = dt.sidx;
@@ -142,9 +142,9 @@ static bool read_experts(Mc5Forward *f, int l, uint32_t n, bool x16_ready, const
   MoeRoute rt;
   MoeReadTab tab = {0};
   uint32_t e_n = 0;
-  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt) ||
+  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL) ||
       !moe_stage_read(f->ex.mem, f->whole, f->h_tab, (uint32_t)(l - g->n_dense), E, nk, D, ffe, &rt, &sc, f->st, &e_n,
-                      &tab))
+                      &tab, NULL))
     return false;
   *sidx = tab.sidx;
   return mm_x16_rows(f->xn, D, tab.rgidx, rt.slots, D, f->xe16, f->overflow, f->st) &&

@@ -21,8 +21,9 @@ constexpr int kThreads = 1024;
 static_assert(LSA_TOP_P == kThreads, "a pick a thread: the sort and the gather one block");
 static_assert(LSA_DIM == LSA_BUCKETS, "a scores block spans exactly one LSA block (1 physical page)");
 
-// a double's bits in an order whose ascending is the value's
+// a double's bits in an order whose ascending is the value's (NaN sinks to 0)
 __device__ inline uint64_t ordered(double v) {
+  if (isnan(v)) return 0ull;
   const uint64_t u = (uint64_t) __double_as_longlong(v);
   return u >> 63 ? ~u : u | (1ull << 63);
 }
@@ -521,9 +522,11 @@ extern "C" bool lsa_read_paged_gpu(const float* iq, uint32_t p, const float* cen
                                    uint32_t* n, void* stream) {
   const hipStream_t st = launches::st(stream);
   const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
-  uint32_t nb = p / LSA_WINDOW * LSA_BUCKETS;
-  nb = nb < blocks * LSA_BUCKETS ? nb : blocks * LSA_BUCKETS;
-  if (!s || nb > s->max || !out || !n) return false;
+  uint64_t nb64 = (uint64_t) (p / LSA_WINDOW) * LSA_BUCKETS;
+  const uint64_t bmax64 = (uint64_t) blocks * LSA_BUCKETS;
+  if (bmax64 < nb64) nb64 = bmax64;
+  if (!s || !iq || !out || !n || nb64 > s->max || (nb64 && (!cent || !members))) return false;
+  const uint32_t nb = (uint32_t) nb64;
   const bool all = nb <= LSA_TOP_P;
   if (nb) {
     scores_kernel<<<(nb + LSA_DIM - 1) / LSA_DIM, LSA_DIM, 0, st>>>(cent, block_table, iq, nb, s->key);
@@ -569,8 +572,9 @@ extern "C" bool lsa_read_runs_gpu(const LsaReadRun* runs, uint32_t n_runs, uint6
   if (!runs || !n_runs || !keys_scratch || !cap) return false;
   for (uint32_t r = 0; r < n_runs; r++) {
     if (!runs[r].iq || !runs[r].out || !runs[r].n) return false;
-    uint32_t nb = runs[r].p / LSA_WINDOW * LSA_BUCKETS;
-    nb = nb < runs[r].blocks * LSA_BUCKETS ? nb : runs[r].blocks * LSA_BUCKETS;
+    uint64_t nb = (uint64_t) (runs[r].p / LSA_WINDOW) * LSA_BUCKETS;
+    const uint64_t bmax = (uint64_t) runs[r].blocks * LSA_BUCKETS;
+    if (bmax < nb) nb = bmax;
     if (nb > max_buckets) return false;
     if (nb && (!runs[r].cent || !runs[r].members)) return false;
   }
@@ -633,8 +637,9 @@ __global__ __launch_bounds__(256) void batch_scores_kernel(const float* __restri
   }
 }
 
-// a float's bits in an order whose ascending is the value's
+// a float's bits in an order whose ascending is the value's (NaN sinks to 0)
 __device__ inline uint32_t ordered32(float v) {
+  if (isnan(v)) return 0u;
   const uint32_t u = __float_as_uint(v);
   return u & 0x80000000u ? ~u : u | 0x80000000u;
 }
@@ -747,8 +752,10 @@ extern "C" bool lsa_read_batch_paged_gpu(const float* iq, uint32_t n, uint32_t p
                                          const int32_t* members, uint32_t blocks, const int32_t* block_table,
                                          float* scratch, uint32_t n_sub, uint32_t max_buckets, uint32_t* lists,
                                          int32_t* counts, void* stream) {
+  const uint32_t max_m = n < n_sub ? n : n_sub;
   if (!iq || !n || !scratch || !n_sub || !lists || !counts || (blocks && (!cent || !members)) ||
-      (uint64_t) blocks * LSA_BUCKETS > max_buckets)
+      (uint64_t) blocks * LSA_BUCKETS > max_buckets || (uint64_t) p0 + n - 1 > UINT32_MAX ||
+      (max_m + kBt - 1) / kBt > launches::kMaxGridY)
     return false;
   const hipStream_t st = (hipStream_t) stream;
   const uint32_t stride = max_buckets ? max_buckets : 1;

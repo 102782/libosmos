@@ -58,7 +58,7 @@ __device__ inline float fa_row_sum(float v) {
 // prompt's kernel and a split decode's fold the same units in the same order with this, so the same bits
 __device__ inline void fa_fold_coef(float& gm, float& gl, float m, float l, float& a, float& b) {
   const float M = fmaxf(gm, m);
-  a = expf(gm - M), b = m == -INFINITY ? 0.0f : expf(m - M);
+  a = gm == -INFINITY ? 0.0f : expf(gm - M), b = m == -INFINITY ? 0.0f : expf(m - M);
   gl = gl * a + l * b, gm = M;
 }
 
@@ -424,6 +424,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
           fa_fold_coef(fgm, fgl, m[j], l[j], ca, cb);
           osmos_wave_barrier();
           if (col == 0) gm(j) = fgm, gl(j) = fgl;
+          osmos_wave_barrier();
           const uint32_t t = rtok(2 * j + half);
           for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
             if (t < n_tok) out[out_at(t, nt)] = out[out_at(t, nt)] * ca + o[nt][j] * cb;
