@@ -1,14 +1,11 @@
 #include <fcntl.h>
-#include <hip/hip_runtime_api.h>
-#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
-#include <string.h>
 #include "engine_impl.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/hy4/forward.h"
-#include "osmos/run/fit.h"
 #include "osmos/model/gguf.h"
 
 /* Tencent's Hy4-flash (hy_v4_flash) behind the engine: every weight resident but the Engram table (its rows read from

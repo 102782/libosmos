@@ -6,7 +6,6 @@
 #include "osmos/mc5/forward.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/model/gguf.h"
-#include "osmos/run/fit.h"
 
 /* OpenBMB's MiniCPM5 (minicpm5_moe) behind the engine: the dense weights resident, the routed experts through the
    membrane (every one resident at the packs' sizes), mc5's sequence - its pages its whole state. a batch is a

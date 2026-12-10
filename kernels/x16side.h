@@ -1,7 +1,7 @@
 // an op's output written beside as mm's f16 activations (q4x_ops.h's Q4xX16): x16_put's rounding and layout, so the
 // bits mm_x16 would make of it
 #pragma once
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/q4x_ops.h"

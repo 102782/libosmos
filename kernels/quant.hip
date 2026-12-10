@@ -1,5 +1,5 @@
 // quant_dequant (include/osmos/gpu/quant.h): a thread an 8-value chunk
-#include "quant.h"
+#include "quant_f16.h"
 
 extern "C" {
 #include "osmos/gpu/quant.h"

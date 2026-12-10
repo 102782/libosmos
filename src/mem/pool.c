@@ -198,10 +198,7 @@ static uint8_t *room(Pool *p, const Slot *s, Reach r)
       continue;
     }
     Slot *v = furthest(p, r, 0); /* one exists: kept() counted every unit that cannot go */
-    uint8_t *freed = unpin(p, v);
-    if (v->size == s->size)
-      return freed;
-    release_memory(p, freed, v->size);
+    release_memory(p, unpin(p, v), v->size);
   }
   for (;;) /* the allocator refusing with the budget's room made (its memory in pieces: an arena's): more room made, the
               spares then the units furthest, until it fits or nothing more can go */

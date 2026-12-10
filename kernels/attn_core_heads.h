@@ -298,6 +298,7 @@ static_assert(kWholeItems<Q4X_HEAD_DIM> * kWholeWaves * 32 * kLoad == kTile * Q4
 #define WHOLE_CHUNKS 4
 #endif
 constexpr uint32_t kWholeChunks = WHOLE_CHUNKS;
+#if defined(__CUDACC__)
 template <int HD>
 __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float* q, const uint8_t* kc,
                                                                     const uint8_t* vc, uint32_t n_tok, uint32_t heads,
@@ -423,6 +424,7 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
     }
   }
 }
+#endif  // defined(__CUDACC__)
 
 // a block a (token, q head), a thread a dim: its row's chunks merged in order, the gate - out[t][h][d]. the chunks a
 // row reads: those up to its own position, whatever its batch computed
@@ -1759,7 +1761,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       if (!ok()) return false;
     }
     return true;
-  }
+  } else {
   if constexpr (HD == Q4X_QK_HEAD_NARROW)
   if (!pick && !sh.window && !sh.slots) {  // LFM3's dense prompt: by spans
     const uint32_t G = heads / kv_heads, W = span_waves(G), tt = W * kTile / G;
@@ -1826,7 +1828,9 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     float *ml = scratch, *po = scratch + (uint64_t) 2 * chunks * kv_heads * rows;
     const uint64_t at = (uint64_t) t0 * heads * HD;
     // dense keys from 0: the chunks whole for a group's first token the group's (fa_whole_kernel), its tokens' rest
-    // their own - not under a window (a token's keys start at its own place) or a ring
+    // their own - not under a window (a token's keys start at its own place) or a ring. On HIP, dense non-window
+    // HD=128 runs fa_span_kernel above and HD=256 runs fa256_d4 above, so fa_whole_kernel is CUDA-only.
+#if defined(__CUDACC__)
     const uint32_t tt = pick || sh.window ? 0 : kWholeRows / (heads / kv_heads);
     if (tt && (p0 + n) / kChunk) {  // some group's first token past a whole chunk (fa_kernel skips them all the same)
       fa_whole_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ((p0 + n) / kChunk + kWholeChunks - 1) / kWholeChunks),
@@ -1835,6 +1839,9 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
                                                                po);
       if (!ok()) return false;
     }
+#else
+    const uint32_t tt = 0;
+#endif
     fa_kernel<HD><<<dim3(n, kv_heads, chunks), kWaves * 32, 0, st(stream)>>>(
         q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, ppk, tt, sh.window, sh.slots, pages,
         page_shift, scale, ml, po);
@@ -1845,6 +1852,9 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     if (!ok()) return false;
   }
   return true;
+#if !defined(__CUDACC__)
+  }
+#endif
 }
 
 // Multi-sequence batched decode/verify for ATTN_BLOCK_HEADS (HD == Q4X_HEAD_DIM): each flattened token carries its own
@@ -1956,13 +1966,16 @@ inline bool launch_many_n(const ManyTok* toks, uint32_t nt, uint32_t chunks, uin
     if (!ok()) return false;
     fa256_merge_many_kernel<N><<<nt * heads, HD, 0, stream>>>(b, ml, po, nt, heads, kv_heads, ratio, window, gate_span);
     return ok();
-  }
+  } else {
 #endif
   fa_many_kernel<HD, N><<<dim3(nt, kv_heads, chunks), kWaves * 32, 0, stream>>>(b, nt, heads, kv_heads, ratio, window,
                                                                                 slots, page_shift, scale, ml, po);
   if (!ok()) return false;
   fa_merge_many_kernel<HD, N><<<nt * heads, HD, 0, stream>>>(b, ml, po, nt, heads, kv_heads, ratio, window, gate_span);
   return ok();
+#if !defined(__CUDACC__)
+  }
+#endif
 }
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,

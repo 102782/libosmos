@@ -5,7 +5,7 @@
 
 #include "block.h"
 #include "launch.h"
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/attn_core.h"

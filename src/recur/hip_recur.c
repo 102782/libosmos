@@ -364,11 +364,6 @@ bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const Rec
          recur_lora_add_cap(d, x->x, x->xs, x->x16, n, stream && r->mid2 ? r->mid2 : r->mid, r->mid_cap, y, ys, stream);
 }
 
-bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y, uint32_t ys)
-{
-  return recur_lora_at(r, v, site, x, n, y, ys, NULL);
-}
-
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }
 
 uint64_t recur_device_bytes(const Recur *r) { return r ? r->bufs.bytes : 0; }

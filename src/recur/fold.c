@@ -1,10 +1,8 @@
 /* an adapter's values into the kernels' layouts (osmos/recur/fold.h): read from its file, transposed, gated per pass,
    Gated DeltaNet value heads moved to the GGUF's order */
-#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "osmos/model/qtype.h"
 #include "osmos/model/tensor.h"
@@ -14,13 +12,9 @@ bool recur_tensor_f32(const Gguf *f, const GgufTensor *t, float *out, char err[O
 {
   if (t->type != QTYPE_F32 && t->type != QTYPE_BF16)
     return osmos_fail(err, "%s: F32 or BF16", t->name);
-  const int fd = open(f->paths[t->file], O_RDONLY);
-  if (fd < 0)
-    return osmos_fail(err, "%s: cannot open", f->paths[t->file]);
   const uint64_t n = gguf_values(t);
   void *raw = t->type == QTYPE_F32 ? (void *)out : malloc(t->bytes);
-  bool ok = raw && tensor_read_fd(fd, t, raw);
-  close(fd);
+  const bool ok = raw && tensor_read(f, t, raw);
   if (ok && t->type == QTYPE_BF16)
     for (uint64_t i = 0; i < n; i++)
     {
@@ -145,7 +139,7 @@ bool recur_fold_pass(const RecurSpec *ad, int bi, int T, int pass, RecurPassHost
   return true;
 }
 
-uint32_t recur_perm_index(const RecurSite *s, uint32_t i)
+static uint32_t recur_perm_index(const RecurSite *s, uint32_t i)
 {
   if (s->perm == RECUR_PERM_NONE || i < s->perm_at || !s->perm_k || !s->perm_w || s->perm_v % s->perm_k)
     return i;

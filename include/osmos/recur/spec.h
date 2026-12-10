@@ -21,6 +21,8 @@
 #define RECUR_NAME_MAX 64
 #define RECUR_PATH_MAX 4096
 
+static inline bool recur_rank_ok(uint64_t r) { return r >= 1 && r <= RECUR_RANK_MAX && !(r & (r - 1)); }
+
 /* the on-disk formats a loader reads (2.1 of DESIGN.md's "the recur module"); one in-memory spec for all */
 typedef enum RecurFormat
 {

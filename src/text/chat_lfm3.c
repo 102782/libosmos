@@ -294,9 +294,10 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
       {
         JsonBuf body = {0};
         if (pend)
+        {
           json_put(&body, pending.p, pending.n);
-        if (pend)
           ok = tool_items(&body, c, &pend, err);
+        }
         else if (c && c->type == JSON_ARRAY)
         {
           size_t k = 0;

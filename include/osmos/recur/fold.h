@@ -16,8 +16,6 @@
 bool recur_tensor_f32(const Gguf *f, const GgufTensor *t, float *out, char err[OSMOS_ERR]);
 /* the GGUF (tiled) position of the checkpoint's (grouped) value head v: k_heads key heads, v_heads value heads */
 uint32_t recur_vhead_tiled(uint32_t v, uint32_t k_heads, uint32_t v_heads);
-/* the model's row (or input) of the checkpoint's index i of a site (its perm; i itself outside the permuted part) */
-uint32_t recur_perm_index(const RecurSite *s, uint32_t i);
 
 typedef struct RecurBridgeHost
 {

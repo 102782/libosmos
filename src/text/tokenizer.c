@@ -166,55 +166,64 @@ typedef struct Frag /* a stretch of the text: raw (id < 0) or a special token's 
   int32_t id;
 } Frag;
 
-/* mark every special token k that appears anywhere in s[0..len) via a single lead-byte scan */
-static void scan_present_specials(const Tokenizer *t, const char *s, size_t len, bool parse_special, uint8_t *present)
+/* match special tokens starting with lead byte at p[0..rem); if present != NULL mark all eligible matches,
+   otherwise return true on the first match */
+static inline bool match_lead(const Tokenizer *t, const char *p, size_t rem, uint32_t lo, uint32_t hi,
+                              bool parse_special, uint8_t *present)
+{
+  bool hit = false;
+  for (uint32_t j = lo; j < hi; j++)
+  {
+    const int32_t k = t->spec_by_lead[j];
+    if (present && present[k])
+      continue;
+    const int32_t id = t->special[k];
+    if (present && !parse_special && t->type[id] != TYPE_USER)
+      continue;
+    const size_t xl = t->special_len[k];
+    const char *x = t->text[id];
+    if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+    {
+      if (!present)
+        return true;
+      present[k] = 1, hit = true;
+    }
+  }
+  return hit;
+}
+
+/* single lead-byte scan over s[0..len): marks present[] when non-NULL, else returns whether any special token appears */
+static bool scan_specials(const Tokenizer *t, const char *s, size_t len, bool parse_special, uint8_t *present)
 {
   if (!t->n_special || !len)
-    return;
+    return false;
+  bool hit = false;
   if (t->has_single_lead)
   {
     const uint32_t lo = t->spec_off[t->single_lead], hi = t->spec_off[t->single_lead + 1];
     const char *end = s + len;
     for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
-    {
-      const size_t rem = (size_t)(end - p);
-      for (uint32_t j = lo; j < hi; j++)
+      if (match_lead(t, p, (size_t)(end - p), lo, hi, parse_special, present))
       {
-        const int32_t k = t->spec_by_lead[j];
-        if (present[k])
-          continue;
-        const int32_t id = t->special[k];
-        if (!parse_special && t->type[id] != TYPE_USER)
-          continue;
-        const size_t xl = t->special_len[k];
-        const char *x = t->text[id];
-        if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
-          present[k] = 1;
+        if (!present)
+          return true;
+        hit = true;
       }
-    }
-    return;
+    return hit;
   }
   for (size_t i = 0; i < len; i++)
   {
     const unsigned char b = (unsigned char)s[i];
     if (!t->lead_mask[b])
       continue;
-    const size_t rem = len - i;
-    const char *p = s + i;
-    for (uint32_t j = t->spec_off[b], hi = t->spec_off[b + 1]; j < hi; j++)
+    if (match_lead(t, s + i, len - i, t->spec_off[b], t->spec_off[b + 1], parse_special, present))
     {
-      const int32_t k = t->spec_by_lead[j];
-      if (present[k])
-        continue;
-      const int32_t id = t->special[k];
-      if (!parse_special && t->type[id] != TYPE_USER)
-        continue;
-      const size_t xl = t->special_len[k];
-      const char *x = t->text[id];
-      if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
-        present[k] = 1;
+      if (!present)
+        return true;
+      hit = true;
     }
   }
+  return hit;
 }
 
 /* the text's fragments: each eligible special token, the longest first, cut out of the raw ones left to right */
@@ -231,7 +240,7 @@ static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse
     return free(f), NULL;
   if (present == stk && t->n_special)
     memset(stk, 0, (size_t)t->n_special);
-  scan_present_specials(t, s, len, parse_special, present);
+  scan_specials(t, s, len, parse_special, present);
   for (int32_t k = 0; k < t->n_special; k++)
   {
     if (!present[k])
@@ -354,43 +363,7 @@ int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool 
 
 bool tokenizer_has_special(const Tokenizer *t, const char *s, size_t len)
 {
-  if (!t || !s || !len || !t->n_special)
-    return false;
-  if (t->has_single_lead)
-  {
-    const uint32_t lo = t->spec_off[t->single_lead], hi = t->spec_off[t->single_lead + 1];
-    const char *end = s + len;
-    for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
-    {
-      const size_t rem = (size_t)(end - p);
-      for (uint32_t j = lo; j < hi; j++)
-      {
-        const int32_t k = t->spec_by_lead[j];
-        const size_t xl = t->special_len[k];
-        const char *x = t->text[t->special[k]];
-        if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
-          return true;
-      }
-    }
-    return false;
-  }
-  for (size_t i = 0; i < len; i++)
-  {
-    const unsigned char b = (unsigned char)s[i];
-    if (!t->lead_mask[b])
-      continue;
-    const size_t rem = len - i;
-    const char *p = s + i;
-    for (uint32_t j = t->spec_off[b], hi = t->spec_off[b + 1]; j < hi; j++)
-    {
-      const int32_t k = t->spec_by_lead[j];
-      const size_t xl = t->special_len[k];
-      const char *x = t->text[t->special[k]];
-      if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
-        return true;
-    }
-  }
-  return false;
+  return t && s && scan_specials(t, s, len, true, NULL);
 }
 
 size_t tokenizer_defuse(const Tokenizer *t, char *s, size_t len)

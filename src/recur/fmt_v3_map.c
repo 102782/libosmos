@@ -121,8 +121,6 @@ static bool shaped(const GgufTensor *t, uint32_t n_dims, uint64_t d0, uint64_t d
          osmos_fail(err, "%s: %s, not %s (%s)", t->name, recur_shape_str(t, buf), want, what);
 }
 
-static bool pow2_rank(uint64_t r) { return r >= 1 && r <= RECUR_RANK_MAX && !(r & (r - 1)); }
-
 /* a bridge's parts: every one its kind has, shaped; rank from A, rows from the first pass part */
 static bool bridge(RecurSpec *a, const GgufTensor *const part[RECUR_PARTS], const char *const names[RECUR_PARTS],
                    const char *where, RecurBridgeKind kind, int layer, uint32_t *rows, char *err)
@@ -133,7 +131,7 @@ static bool bridge(RecurSpec *a, const GgufTensor *const part[RECUR_PARTS], cons
       return osmos_fail(err, "%s%s: missing", where, names[p]);
   const uint64_t rank = part[RECUR_A]->n_dims == 2 ? part[RECUR_A]->dims[1] : 0;
   const uint64_t in = kind == RECUR_ENTRY_GATED ? 2 * D : D;
-  if (!pow2_rank(rank))
+  if (!recur_rank_ok(rank))
     return osmos_fail(err, "%s%s: rank %llu: a power of two to %d", where, names[RECUR_A], (unsigned long long)rank,
                       RECUR_RANK_MAX);
   if (!shaped(part[RECUR_A], 2, rank, in, "rank, the bridge's input", err) ||
@@ -179,12 +177,12 @@ static bool lora(RecurSpec *a, const GgufTensor *const leaf[LEAVES], const Recur
     if (!leaf[f])
       return osmos_fail(err, "%s: its %s is missing", any->name, kLeaf[f]);
   const uint64_t rank = leaf[LEAF_A]->n_dims == 2 ? leaf[LEAF_A]->dims[1] : 0;
-  if (!pow2_rank(rank) || !shaped(leaf[LEAF_A], 2, rank, in, "[rank, the projection's input]", err) ||
+  if (!recur_rank_ok(rank) || !shaped(leaf[LEAF_A], 2, rank, in, "[rank, the projection's input]", err) ||
       !shaped(leaf[LEAF_B], 2, out, rank, "[the projection's output, rank]", err) ||
       (core && (!shaped(leaf[LEAF_PASS], 2, rows, rank, "[the pass rows, rank]", err) ||
                 !shaped(leaf[LEAF_REM], 2, rows, rank, "[the pass rows, rank]", err))))
-    return pow2_rank(rank) ? false : osmos_fail(err, "%s: rank %llu: a power of two to %d", any->name,
-                                                (unsigned long long)rank, RECUR_RANK_MAX);
+    return recur_rank_ok(rank) ? false : osmos_fail(err, "%s: rank %llu: a power of two to %d", any->name,
+                                                    (unsigned long long)rank, RECUR_RANK_MAX);
   const bool router = site == V3_ROUTER;
   const int64_t want = core ? (router ? c->router_rank : c->lora_rank) : (router ? c->coda_router_rank : c->coda_rank);
   if (want != V3_UNSET && (uint64_t)want != rank)

@@ -1,6 +1,5 @@
 /* osmos/vision/vision.h: the encoder on the GPU - the projector's weights and the scratch made once, an image's
    forward on its own stream */
-#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
@@ -15,6 +14,7 @@
 #include "osmos/gpu/vit_ops.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/qtype.h"
+#include "osmos/model/tensor.h"
 #include "osmos/vision/image.h"
 #include "osmos/vision/mmproj.h"
 #include "osmos/vision/qwen3vl.h"
@@ -56,17 +56,7 @@ static bool read_at(const Gguf *g, int *fds, const GgufTensor *t, void *dst, cha
   const int fd = fds[t->file];
   if (fd < 0)
     return osmos_fail(err, "%s: its file not opened", t->name);
-  uint64_t got = 0;
-  while (got < t->bytes)
-  {
-    const ssize_t k = pread(fd, (uint8_t *)dst + got, (size_t)(t->bytes - got), (off_t)(t->offset + got));
-    if (k < 0 && errno == EINTR)
-      continue;
-    if (k <= 0)
-      break;
-    got += (uint64_t)k;
-  }
-  return got == t->bytes || osmos_fail(err, "%s: its file's read failed", t->name);
+  return tensor_read_fd(fd, t, dst) || osmos_fail(err, "%s: its file's read failed", t->name);
 }
 
 static bool device(OsmosVision *v, void *p, uint64_t bytes, const char *what, char *err)

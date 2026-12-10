@@ -1,16 +1,8 @@
 /* the engine's sequences (osmos/run/engine.h): made, reset and destroyed; a prompt's end, rollback and reach;
    saved and loaded whole or streamed, a mark's; a drafter's seed and drafts - each its family's */
-#include <hip/hip_runtime_api.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "engine_impl.h"
-#include "osmos/gpu/ops.h"
-#include "osmos/model/gguf.h"
-#include "osmos/text/answer.h"
-#include "osmos/run/fit.h"
-#include "osmos/mem/ledger_hip.h"
-#include "osmos/err_hip.h"
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {

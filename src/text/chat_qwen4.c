@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -143,23 +144,6 @@ static void reasoning_to(const Json *r, JsonBuf *t)
   }
 }
 
-static bool param_object(JsonBuf *b, const Json *obj, char *err)
-{
-  for (size_t i = 0; i < obj->n; i++)
-  {
-    if (!qchat_name_ok(obj->key[i], obj->klen[i]))
-      return osmos_fail(err, "a tool call's argument name holds a newline or '<' (the format's own markup)");
-    json_puts(b, "<parameter="), json_put(b, obj->key[i], obj->klen[i]), json_puts(b, ">\n");
-    const Json *v = obj->item[i];
-    if (v->type == JSON_STRING)
-      json_put(b, v->s, v->len);
-    else
-      json_dump(b, v);
-    json_puts(b, "\n</parameter>\n");
-  }
-  return true;
-}
-
 static bool call_args(JsonBuf *b, const Json *args, const char *fn_name, char *err)
 {
   if (!args || args->type == JSON_NULL)
@@ -177,14 +161,14 @@ static bool call_args(JsonBuf *b, const Json *args, const char *fn_name, char *e
     return ok || osmos_fail(err, "Tool call arguments for function \"%s\" must be an object or list of objects.", fn_name);
   }
   if (args->type == JSON_OBJECT)
-    return param_object(b, args, err);
+    return qchat_emit_params(b, args, err);
   if (args->type == JSON_ARRAY)
   {
     for (size_t i = 0; i < args->n; i++)
     {
       if (args->item[i]->type != JSON_OBJECT)
         return osmos_fail(err, "Tool call list argument element for function \"%s\" must be an object.", fn_name);
-      if (!param_object(b, args->item[i], err))
+      if (!qchat_emit_params(b, args->item[i], err))
         return false;
     }
     return true;

@@ -18,7 +18,6 @@ typedef struct PretokText
 static inline bool pt_in(PretokText t, size_t i) { return i < t.n; }
 static inline bool pt_is(PretokText t, size_t i, uint16_t c) { return pt_in(t, i) && (pretok_flags(t.cp[i]) & c); }
 static inline bool pt_letter(PretokText t, size_t i) { return pt_is(t, i, UC_LETTER); }
-static inline bool pt_mark(PretokText t, size_t i) { return pt_is(t, i, UC_MARK); }
 static inline bool pt_number(PretokText t, size_t i) { return pt_is(t, i, UC_NUMBER); }
 static inline bool pt_space(PretokText t, size_t i) { return pt_in(t, i) && pretok_space(t.cp[i]); }
 static inline bool pt_nl(PretokText t, size_t i) { return pt_in(t, i) && (t.cp[i] == '\r' || t.cp[i] == '\n'); }

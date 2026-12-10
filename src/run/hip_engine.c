@@ -291,12 +291,6 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
   return step_with(e, seqs, tokens, n, true, spans, n_spans, err);
 }
 
-bool osmos_batch_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
-                       uint32_t n_spans, char err[OSMOS_ERR])
-{
-  return step_with(e, seqs, tokens, n, false, spans, n_spans, err);
-}
-
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 
 bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e->impl) : !e->streams); }
@@ -394,22 +388,6 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
         return osmos_fail(err, "a sampled row with a NaN or +inf (or every token excepted)");
   }
   return true;
-}
-
-bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR])
-{
-  osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (s && (!isfinite(s->temperature) || s->temperature < 0))
-    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
-  if (!osmos_sampled(s))
-    return osmos_greedy(e, row, 1, id, err);
-  if (!e || !id)
-    return osmos_fail(err, "no engine");
-  const KeptView k = kept_of(e);
-  const float *dev = kept_row(&k, row);
-  if (!dev)
-    return osmos_fail(err, "the row's logits not kept");
-  return draw_batch(e, dev, 1, e->vocab, &k, s, position, id, err);
 }
 
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,

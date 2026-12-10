@@ -104,13 +104,6 @@ void df_rings_free(OsmosLedger *l, float **dk, float **dv);
 bool df_seed_bounds_ok(uint64_t step_id, uint64_t f_steps, uint32_t step_n, int32_t step_pos0, int32_t pos,
                        int32_t from, int32_t to, char *err);
 
-/* DSpark GQA-16 HD=128 rings store f16 directly (fa_df16 casts every ring element to f16 on load: 0-ULP identical) */
-static inline bool df_ring_f16(const Q4xDflashGeometry *g)
-{
-  return g && g->confidence && !g->conv_group && g->head_dim == 128 && g->n_kv_heads > 0 &&
-         g->n_heads / g->n_kv_heads == 16;
-}
-
 static inline uint32_t df_ring_size(uint32_t window, uint32_t margin, uint32_t max_ctx)
 {
   const uint64_t want = (uint64_t)window + margin;

@@ -104,17 +104,9 @@ static bool sidecar(const Json *o, const RecurModel *m, const char *file, RecurS
   if (!recur_key_num(o, "loop_cd_omega", &have, &omega, file, err))
     return false;
   const Json *ml = json_get(o, "mixer_layers");
-  if (!ml || ml->type != JSON_ARRAY || !ml->n || ml->n > RECUR_CORE_MAX)
-    return osmos_fail(err, "%s: mixer_layers: a non-empty array of core layers", file);
-  for (size_t i = 0; i < ml->n; i++)
-  {
-    const Json *e = ml->item[i];
-    const int l = e->type == JSON_INT && strlen(e->s) < 10 ? (int)atoll(e->s) : -1;
-    if (l < cs || l >= ce || (i && l <= c->mixer[i - 1]))
-      return osmos_fail(err, "%s: mixer_layers: core layers ascending, each in %lld .. %lld", file, (long long)cs,
-                        (long long)ce - 1);
-    c->mixer[c->n_mixers++] = l;
-  }
+  if (!recur_jlayers_list(ml, (int)cs, (int)ce, false, "core layers", c->mixer, RECUR_CORE_MAX, &c->n_mixers, file,
+                          "mixer_layers", err))
+    return false;
   a->core_start = (int)cs, a->core_end = (int)ce, a->trained = (int)mt, a->slot_cap = (int)mt - 2;
   c->rows = mt - 1;
   a->cd = (RecurCd){.omega = have ? (float)omega : 0.0f, .ref_first = true, .rms = RECUR_CD_RMS_STREAM};
@@ -154,7 +146,7 @@ static bool bridge(RecurSpec *a, const L4Cfg *c, bool entry, int layer, int *cla
                      .rank = (uint32_t)rank, .rows = (uint32_t)c->rows, .s_hat_rms = false, .delta_rms = true,
                      .tanh_g1 = true, .tanh_g2 = true, .norm_offset = true};
   b->in = (entry ? 2 : 1) * a->hc * a->d, b->n_slots = 1;
-  if (rank & (rank - 1))
+  if (!recur_rank_ok((uint64_t)rank))
     return osmos_fail(err, "%s: %s_rank %lld: a power of two", file, entry ? "entry" : "mixer", (long long)rank);
   for (size_t k = 0; k < SIZE(kPart); k++)
   {

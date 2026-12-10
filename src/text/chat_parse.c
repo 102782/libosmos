@@ -4,16 +4,11 @@
 #include <string.h>
 
 #include "chat_impl.h"
+#include "chat_parse_impl.h"
 
 /* encoding.py's parse_message_from_completion_text and parse_tool_calls, step for step */
 
 #define MAX_PARAMS 64 /* a call's parameters read at most - more refused, not cut (a tool schema's are a handful) */
-
-typedef struct Span
-{
-  const char *p;
-  size_t n;
-} Span;
 
 /* _read_until_stop: from i, the text before the earliest of the stops; *i past it; the stop's index or -1 (to the
    end) */
@@ -31,9 +26,6 @@ static int until(const char *t, size_t len, size_t *i, const char *const *stops,
   *i = hit < 0 ? len : best + strlen(stops[hit]);
   return hit;
 }
-
-/* a span of the shape as the text's own bytes (the same offsets: the shape is the text defused) */
-static Span real(Span s, ptrdiff_t off) { return s.n ? (Span){s.p + off, s.n} : s; }
 
 static bool is(Span s, const char *lit) { return s.n == strlen(lit) && memcmp(s.p, lit, s.n) == 0; }
 
@@ -81,7 +73,7 @@ static bool param(Span s, Param *p)
 /* one DSML call into out (OpenAI's form): {"type": "function", "function": {"name", "arguments"}[, "namespace"]} */
 static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, ptrdiff_t off, char *err)
 {
-  name = real(name, off);
+  name = cspan_real(name, off);
   char *nm = strndup(name.p, name.n);
   if (!nm)
     return chat_fail(err, "a tool call", "out of memory");
@@ -96,7 +88,7 @@ static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, ptrdiff_t 
   for (size_t i = 0; i < np; i++)
   {
     json_puts(&args, i ? ", " : "");
-    const Span pn = real(ps[i].name, off), pv = real(ps[i].value, off);
+    const Span pn = cspan_real(ps[i].name, off), pv = cspan_real(ps[i].value, off);
     json_dump_string(&args, pn.p, pn.n), json_puts(&args, ": ");
     if (ps[i].string)
       json_dump_string(&args, pv.p, pv.n);
@@ -209,23 +201,15 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
     return chat_fail(err, "the completion", "no EOS");
   if (i != len || last > 0)
     return free(tc.p), chat_fail(err, "the completion", "text after its end");
-  for (int k = 0; chat_refused[k]; k++)
-    if (has(content, chat_refused[k]) || has(reasoning, chat_refused[k]))
-      return free(tc.p), chat_fail(err, "the completion", "a special token in its text");
-  content = real(content, off), reasoning = real(reasoning, off);
+  if (!cspan_clean(content, chat_refused) || !cspan_clean(reasoning, chat_refused))
+    return free(tc.p), chat_fail(err, "the completion", "a special token in its text");
+  content = cspan_real(content, off), reasoning = cspan_real(reasoning, off);
   /* the image placeholder's text (its token, or its text in plain pieces): encoding.py refuses it in a message's
      content and reasoning (chat_read's check, as its), so an answer holding it could never be sent back - refused
      here, the completion with the error */
   if (has(content, CHAT_IMAGE) || has(reasoning, CHAT_IMAGE))
     return free(tc.p), chat_fail(err, "the completion", "the image placeholder in its text");
-  json_puts(out, "{\"role\": \"assistant\", \"content\": "), json_dump_string(out, content.p, content.n);
-  json_puts(out, ", \"reasoning_content\": "), json_dump_string(out, reasoning.p, reasoning.n);
-  json_puts(out, ", \"tool_calls\": ");
-  if (tc.p)
-    json_put(out, tc.p, tc.n);
-  else
-    json_puts(out, "[]");
-  json_puts(out, "}");
+  chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, tc.p, tc.n);
   const bool oom = tc.oom || out->oom;
   free(tc.p);
   return !oom || chat_fail(err, "the message", "out of memory");

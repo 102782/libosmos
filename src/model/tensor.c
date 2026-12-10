@@ -56,24 +56,23 @@ typedef struct ToF32
 {
   const uint8_t *b;
   float *v;
-  uint32_t es, type;
+  uint32_t type;
 } ToF32;
 
 static void to_f32(void *ctx, uint64_t i0, uint64_t i1)
 {
   const ToF32 *c = ctx;
   for (uint64_t i = i0; i < i1; i++)
-    if (c->es == 4)
-      memcpy(&c->v[i], c->b + 4 * i, 4);
-    else
+  {
+    const uint16_t h = (uint16_t)(c->b[2 * i] | c->b[2 * i + 1] << 8);
+    if (c->type == QTYPE_BF16)
     {
-      const uint16_t h = (uint16_t)(c->b[2 * i] | c->b[2 * i + 1] << 8);
       const uint32_t u = (uint32_t)h << 16;
-      if (c->type == QTYPE_BF16)
-        memcpy(&c->v[i], &u, 4);
-      else
-        c->v[i] = half(h);
+      memcpy(&c->v[i], &u, 4);
     }
+    else
+      c->v[i] = half(h);
+  }
 }
 
 float *tensor_f32(const Gguf *g, const GgufTensor *t, uint64_t *n)
@@ -94,7 +93,7 @@ float *tensor_f32(const Gguf *g, const GgufTensor *t, uint64_t *n)
   uint8_t *b = malloc(t->bytes ? t->bytes : 1);
   if (!b || !tensor_read(g, t, b))
     return free(b), free(v), NULL;
-  cpu_par_rows(*n, 1u << 20, to_f32, &(ToF32){b, v, es, t->type}); /* (each value alone: the serial loop's) */
+  cpu_par_rows(*n, 1u << 20, to_f32, &(ToF32){b, v, t->type}); /* (each value alone: the serial loop's) */
   free(b);
   return v;
 }

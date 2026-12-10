@@ -42,14 +42,17 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     }
   }
   __syncthreads();
-  if (bad) {
+  auto fail_zero = [&]() {
     for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
       t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
     for (int r = 0; r < Q4X_TILE_RUNS; r++)
       for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
     for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
     for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) t.where[i] = 0;
-    if (threadIdx.x == 0) *t.fault = 1;
+    if (threadIdx.x == 0 && t.fault) *t.fault = 1;
+  };
+  if (bad) {
+    fail_zero();
     return;
   }
   auto own = [&](uint32_t e, int a) {  // expert e's own share of scan a
@@ -95,13 +98,7 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   }
   __syncthreads();
   if (bad) {
-    for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
-      t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
-    for (int r = 0; r < Q4X_TILE_RUNS; r++)
-      for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
-    for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
-    for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) t.where[i] = 0;
-    if (threadIdx.x == 0 && t.fault) *t.fault = 1;
+    fail_zero();
     return;
   }
   for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads) {

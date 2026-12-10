@@ -1,9 +1,7 @@
-#include <hip/hip_runtime_api.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "osmos/run/fit.h"
 #include "engine_impl.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
@@ -233,8 +231,7 @@ static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, i
                    char err[OSMOS_ERR])
 {
   Eng *e = p;
-  return e->df ? q4x_dflash_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err)
-               : q4x_mtp_draft(e->f, s, y, Q4X_MTP_BLOCK, conf_min, cum_min, drafts, conf, err);
+  return q4x_dflash_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err);
 }
 
 /* the sequences' drafts together: DFlash2's a block a sequence, one after another; the MTP head's Q4X_MAX_RUNS at a

@@ -29,11 +29,9 @@ static float mid_of(const float *x, const float *a, uint32_t in, uint32_t rank, 
   return s;
 }
 
-static bool rank_ok(uint32_t r) { return r && r <= RECUR_RANK_MAX && !(r & (r - 1)); }
-
 bool recur_ref_lora_add(const RecurLoraDev *l, const float *x, uint32_t xs, uint32_t n, float *y, uint32_t ys)
 {
-  if (!l || !l->a || !l->b || !rank_ok(l->rank) || !l->in || !l->out || !l->groups || !n || !x || !y ||
+  if (!l || !l->a || !l->b || !recur_rank_ok(l->rank) || !l->in || !l->out || !l->groups || !n || !x || !y ||
       !isfinite(l->scale))
     return false;
   const uint64_t xw = (uint64_t)l->groups * l->in, yw = (uint64_t)l->groups * l->out;
@@ -60,15 +58,15 @@ bool recur_ref_lora_add(const RecurLoraDev *l, const float *x, uint32_t xs, uint
   return true;
 }
 
-/* a row's sum of squares (each thread's strided fmaf run, then the tree), of v[i] / div where div is not 1 */
-static float squares(const float *v, uint32_t d, float div, float *lds)
+/* a row's sum of squares of v[i] / div (each thread's strided fmaf run, then block_sum's tree) */
+static float squares_div(const float *v, uint32_t d, float div, float *lds)
 {
   for (uint32_t t = 0; t < RECUR_REF_THREADS; t++)
   {
     float s = 0.0f;
     for (uint32_t i = t; i < d; i += RECUR_REF_THREADS)
     {
-      const float x = div == 1.0f ? v[i] : v[i] / div;
+      const float x = v[i] / div;
       s = fmaf(x, x, s);
     }
     lds[t] = s;
@@ -79,7 +77,7 @@ static float squares(const float *v, uint32_t d, float div, float *lds)
 bool recur_ref_entry_r5a(const float *anchor, const float *s, const float *gs, const float *gm, const float *a,
                          const float *b, uint32_t hc, uint32_t d, uint32_t rank, uint32_t n, float *out)
 {
-  if (!anchor || !s || !gs || !gm || !a || !b || !hc || !d || !rank_ok(rank) || !n || !out ||
+  if (!anchor || !s || !gs || !gm || !a || !b || !hc || !d || !recur_rank_ok(rank) || !n || !out ||
       (uint64_t)n * hc > UINT32_MAX || d > UINT32_MAX / 2u)
     return false;
   float lds[RECUR_REF_THREADS], m[RECUR_RANK_MAX];
@@ -90,9 +88,9 @@ bool recur_ref_entry_r5a(const float *anchor, const float *s, const float *gs, c
   for (uint32_t row = 0; row < rows; row++)
   {
     const float *ar = anchor + (uint64_t)row * d, *sr = s + (uint64_t)row * d;
-    const float ra = sqrtf(squares(ar, d, 1.0f, lds) / (float)d + RECUR_EPS);
-    const float rs = sqrtf(squares(sr, d, 1.0f, lds) / (float)d + RECUR_EPS);
-    const float rn = sqrtf(squares(sr, d, rs, lds) / (float)d + RECUR_EPS);
+    const float ra = sqrtf(recur_ref_sumsq(ar, d) / (float)d + RECUR_EPS);
+    const float rs = sqrtf(recur_ref_sumsq(sr, d) / (float)d + RECUR_EPS);
+    const float rn = sqrtf(squares_div(sr, d, rs, lds) / (float)d + RECUR_EPS);
     for (uint32_t i = 0; i < d; i++)
       pair[i] = sr[i] / rs, pair[d + i] = ar[i] / ra;
     for (uint32_t j = 0; j < rank; j++)

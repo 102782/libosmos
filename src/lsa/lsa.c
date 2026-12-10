@@ -67,15 +67,23 @@ static void dots_row(double sums[POOLS][LSA_DIM], double g[POOLS][POOLS], int i,
     g[i][js[k]] = g[js[k]][i] = dot(sums[i], sums[js[k]]);
 }
 
+/* Ward's workspace (320 KB): heap-allocated per lsa_block() call so non-LSA threads never carry 320 KB TLS */
+typedef struct LsaWork
+{
+  double g[POOLS][POOLS], cc[POOLS][POOLS]; /* (cc: each pair's cost, an's as g's) */
+  double sums[POOLS][LSA_DIM];
+} LsaWork;
+
 /* Ward over a block's pools (lsa.py's ward): each round every pool's cheapest partner within the cap (cost |a| + |b|
    - |a + b|, a tie the lower index); the mutual pairs merged cheapest first (a tie the lower pool), as many as the
    bucket count still needs; a pool's label its root's rank among the pools left, in pool order. g holds every alive
    pair's dot(sums[i], sums[j]) - made once, then a merged pool's row again after its round: the same dot() on the same
    sums (a product's operands commute exactly, its sum the same order), so each cost and tie the same as each round's
    every dot again (0.18.0: 0.83 ms -> ... a block) */
-static bool ward(double sums[POOLS][LSA_DIM], int *label)
+static bool ward(LsaWork *w, int *label)
 {
-  static __thread double g[POOLS][POOLS], cc[POOLS][POOLS]; /* (cc: each pair's cost, an's as g's) */
+  double (*sums)[LSA_DIM] = w->sums;
+  double (*g)[POOLS] = w->g, (*cc)[POOLS] = w->cc;
   int sz[POOLS], parent[POOLS], best[POOLS];
   bool alive[POOLS], moved[POOLS];
   double cost[POOLS], an[POOLS];
@@ -164,17 +172,21 @@ static bool ward(double sums[POOLS][LSA_DIM], int *label)
 
 bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
 {
-  static __thread double sums[POOLS][LSA_DIM];
+  LsaWork *w = malloc(sizeof *w);
+  if (!w)
+    return false;
   for (int p = 0; p < POOLS; p++)
     for (int d = 0; d < LSA_DIM; d++)
     {
       double s = 0;
       for (int k = 0; k < LSA_POOL; k++)
         s += ik[(uint64_t)(p * LSA_POOL + k) * LSA_DIM + d];
-      sums[p][d] = s;
+      w->sums[p][d] = s;
     }
   int label[POOLS];
-  if (!ward(sums, label))
+  const bool ok = ward(w, label);
+  free(w);
+  if (!ok)
     return false;
   double c[LSA_BUCKETS][LSA_DIM];
   int fill[LSA_BUCKETS] = {0};

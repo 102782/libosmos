@@ -4,7 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "launch.h"
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/npu_pack.h"
@@ -25,6 +25,27 @@ __device__ inline float at(const _Float16* x, int32_t row, uint32_t c, uint32_t 
   return (float) x[mm::x16_at((uint32_t) row, c, K)];
 }
 
+// quantize 8 values to bfp16ebs8: shared 8-bit exponent + 8 signed int8 mantissas (carry past 127 raises e once)
+__device__ inline void pack_bfp16ebs8(const float (&v)[8], uint8_t* o) {
+  uint32_t e = 0;
+  for (int j = 0; j < 8; j++) {
+    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFFu;
+    e = ej > e ? ej : e;
+  }
+  int32_t q[8];
+  for (int pass = 0; pass < 2; pass++) {
+    bool carry = false;
+    for (int j = 0; j < 8; j++) {
+      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
+      carry |= q[j] > 127;
+    }
+    if (!carry || e >= 255u) break;
+    e++;
+  }
+  o[0] = (uint8_t) e;
+  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
+}
+
 // a thread a block of 8 values: part p, token row m, block kb along K. rows[p * NPU_TOKENS + m] the part's token m's
 // row of x (-1 a zero row); halves: the pieces [K half][token half] (Qwen's down: K no whole 256), else
 // [K-step][token half][K half]
@@ -36,28 +57,11 @@ __global__ void pack_kernel(const T* x, uint32_t K, const int32_t* rows, uint32_
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb % NPU_TOKENS), p = (uint32_t) (id / nb / NPU_TOKENS);
   const int32_t row = rows[p * NPU_TOKENS + m];
   float v[8];
-  uint32_t e = 0;
-  for (int j = 0; j < 8; j++) {
-    v[j] = row < 0 ? 0.0f : at(x, row, kb * 8 + j, K);
-    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFF;
-    e = ej > e ? ej : e;
-  }
-  // mantissa m_j = rint(v_j / 2^(e - 133)); a carry past 127 raises e (the block requantized)
-  int32_t q[8];
-  for (int pass = 0; pass < 2; pass++) {
-    bool carry = false;
-    for (int j = 0; j < 8; j++) {
-      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
-      carry |= q[j] > 127;
-    }
-    if (!carry || e >= 255u) break;
-    e++;
-  }
+  for (int j = 0; j < 8; j++) v[j] = row < 0 ? 0.0f : at(x, row, kb * 8 + j, K);
   const uint32_t s = kb / 32, kq = kb % 32 / 16, sx = kb % 16, h = m / 64, sy = m % 64 / 8, i = m % 8;
   const uint32_t piece = halves ? (kb / 16) * 2 + h : (s * 2 + h) * 2 + kq;
   uint8_t* o = dst + (uint64_t) p * NPU_TOKENS * K * 9 / 8 + piece * (uint64_t) kPiece + ((sy * 16 + sx) * 8 + i) * 9;
-  o[0] = (uint8_t) e;
-  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
+  pack_bfp16ebs8(v, o);
 }
 
 // Qwen's parts: the first `want` entries of the 128-token run (its tables' last: [first, first + count)) that are
@@ -180,22 +184,7 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
   if (id >= (uint64_t) m_pad * nb) return;
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb);
   float v[8];
-  uint32_t e = 0;
-  for (int j = 0; j < 8; j++) {
-    v[j] = m < n ? x[(uint64_t) m * K + kb * 8 + j] : 0.0f;
-    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFFu;
-    e = ej > e ? ej : e;
-  }
-  int32_t q[8];
-  for (int pass = 0; pass < 2; pass++) {
-    bool carry = false;
-    for (int j = 0; j < 8; j++) {
-      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
-      carry |= q[j] > 127;
-    }
-    if (!carry || e >= 255u) break;
-    e++;
-  }
+  for (int j = 0; j < 8; j++) v[j] = m < n ? x[(uint64_t) m * K + kb * 8 + j] : 0.0f;
   const uint32_t slice = m / 256u, mr = m % 256u;
   const uint32_t ch = mr / m_tile, mc = mr % m_tile;
   const uint32_t z = mc / 8u, r = mc % 8u;
@@ -205,8 +194,7 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
   const uint64_t piece_bytes = (uint64_t) m_tile * 128u * 9u / 8u;
   const uint64_t piece = (uint64_t) step * halves + ch;
   uint8_t* o = dst + (uint64_t) slice * slice_bytes + piece * piece_bytes + ((z * 16u + i) * 8u + r) * 9u;
-  o[0] = (uint8_t) e;
-  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
+  pack_bfp16ebs8(v, o);
 }
 
 }  // namespace

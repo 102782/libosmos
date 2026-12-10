@@ -1,6 +1,7 @@
 // Qwen3.8-Flash-Next's own steps (include/osmos/gpu/q4x_ops.h), F32
 #include "block.h"
 #include "launch.h"
+#include "quant.h"
 #include "x16side.h"
 
 extern "C" {

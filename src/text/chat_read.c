@@ -133,8 +133,8 @@ Msg *chat_read(const Json *src, size_t *n_out, char *err)
           const char *t = json_str(c->item[k], "type");
           if (image(c->item[k]))
             return chat_fail(err, role, "an image part (images: not taken yet)"), read_fail(ms, n);
-          ok = add_block(m, t && strcmp(t, "text") == 0 ? BLK_TEXT : BLK_OTHER,
-                         t && strcmp(t, "text") == 0 ? json_get(c->item[k], "text") : c->item[k], NULL);
+          const bool is_text = t && strcmp(t, "text") == 0;
+          ok = add_block(m, is_text ? BLK_TEXT : BLK_OTHER, is_text ? json_get(c->item[k], "text") : c->item[k], NULL);
         }
       else
         ok = add_block(m, BLK_TEXT, c, NULL);

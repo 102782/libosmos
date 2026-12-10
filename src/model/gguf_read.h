@@ -17,7 +17,6 @@ typedef struct
 } Reader;
 
 bool gguf_fail(Reader *r, const char *what);
-bool gguf_take(Reader *r, void *dst, uint64_t n);
 bool gguf_u32(Reader *r, uint32_t *v);
 bool gguf_u64(Reader *r, uint64_t *v);
 char *gguf_string(Reader *r);

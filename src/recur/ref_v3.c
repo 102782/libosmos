@@ -22,12 +22,10 @@ float recur_ref_sumsq(const float *v, uint32_t d)
   return part[0];
 }
 
-static bool rank_ok(uint32_t r) { return r && r <= RECUR_THREADS && !(r & (r - 1)); }
-
 bool recur_ref_lowrank(const float *xin, uint32_t in, const float *a, const float *b, uint32_t rank, uint32_t out,
                        uint32_t n, float *delta)
 {
-  if (!rank_ok(rank) || !in || !out || !n)
+  if (!recur_rank_ok(rank) || !in || !out || !n)
     return false;
   const uint32_t np = RECUR_THREADS / rank, chunks = (in + RECUR_CHUNK - 1) / RECUR_CHUNK;
   float *mid = malloc(sizeof *mid * rank);
@@ -89,7 +87,7 @@ static void norm_rows(const float *x, const float *w, uint32_t hc, uint32_t d, u
 
 static bool gated_ok(const RecurGatedDev *g, uint32_t n)
 {
-  return g && g->norm1 && g->a && g->b && g->g1 && g->g2 && g->hc && g->d && rank_ok(g->rank) && n;
+  return g && g->norm1 && g->a && g->b && g->g1 && g->g2 && g->hc && g->d && recur_rank_ok(g->rank) && n;
 }
 
 bool recur_ref_v3_entry(const RecurGatedDev *e, const float *anchor, const float *s, uint32_t n, float *out)

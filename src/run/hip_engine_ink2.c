@@ -16,7 +16,6 @@
 #include "osmos/ink2/weights.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
-#include "osmos/run/fit.h"
 
 typedef struct Model
 {
@@ -70,11 +69,8 @@ _Static_assert(INK2_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens withi
 /* the logits' rows a step keeps at most: a prompt's last row, a decode's or a drafted round's every row, each
    --parallel lane's */
 #define INK2_LOGIT_ROWS OSMOS_LOGIT_ROWS
-/* a streamed build's (Inkling-2-Small's) floor: swept at temperature 0, every floor the same tokens */
+/* the floor swept at temperature 0 (every floor the same tokens) */
 #define INK2_DRAFT_CUM_MIN 0.5f
-/* every expert in memory (ink2_forward_whole): a verified token's experts read from memory, not streamed - the round
-   longer; swept, every floor the same tokens */
-#define INK2_DRAFT_CUM_MIN_WHOLE 0.5f
 
 /* the profile's round accounting (OsmosOptions' profile, a measurement's): the steps' time by their tokens (1 .. 16,
    then more), the drafter's seeds and drafts and the drafts they gave, printed at e_destroy - the engine's own */
@@ -276,26 +272,16 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
     return engine_draft_each(e, s_draft_df, seqs, y, n, conf_min, cum_min, drafts, conf, counts, &e->draft_passes, err);
   /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
      confidences than the engine's floor */
-  const float floor_ = ink2_forward_whole(e->f) ? INK2_DRAFT_CUM_MIN_WHOLE : INK2_DRAFT_CUM_MIN;
-  if (cum_min < floor_)
-    cum_min = floor_;
-  Ink2Seq *s[INK2_DRAFT_LANES];
-  for (uint32_t at = 0; at < n; at += INK2_DRAFT_LANES)
+  if (cum_min < INK2_DRAFT_CUM_MIN)
+    cum_min = INK2_DRAFT_CUM_MIN;
+  const double t0 = e->rp.on ? now_s() : 0;
+  OSMOS_DRAFT_BATCH(Ink2Seq, INK2_DRAFT_LANES, ink2_seq_draft_all, e->f, e_block(e), seqs, y, n, conf_min, cum_min,
+                    drafts, conf, counts, &e->draft_passes, err);
+  if (e->rp.on)
   {
-    const uint32_t k = n - at < INK2_DRAFT_LANES ? n - at : INK2_DRAFT_LANES;
-    for (uint32_t i = 0; i < k; i++)
-      s[i] = oseq_impl(seqs[at + i]);
-    const double t0 = e->rp.on ? now_s() : 0;
-    if (!ink2_seq_draft_all(e->f, s, y + at, k, e_block(e), conf_min, cum_min, drafts[at], conf[at], OSMOS_MAX_BLOCK,
-                            counts + at, err))
-      return false;
-    e->draft_passes++;
-    if (e->rp.on)
-    {
-      e->rp.draft_s += now_s() - t0;
-      for (uint32_t i = 0; i < k; i++)
-        e->rp.drafts++, e->rp.drafted += (uint64_t)counts[at + i];
-    }
+    e->rp.draft_s += now_s() - t0;
+    for (uint32_t i = 0; i < n; i++)
+      e->rp.drafts++, e->rp.drafted += (uint64_t)counts[i];
   }
   return true;
 }

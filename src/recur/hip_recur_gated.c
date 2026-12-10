@@ -10,13 +10,18 @@
 #include "osmos/recur/fold.h"
 #include "recur_gated.h"
 
-/* n floats of host memory onto the device, into *dev: bufs records dev itself (its teardown frees through it and
-   NULLs it), so dev is a field of memory that outlives the record - never a local */
-static bool up(GpuBufs *bufs, const float *host, uint64_t n, const float **dev)
+/* n floats of host memory onto the device, into *dev_ptr: bufs records dev_ptr itself (its teardown frees through it
+   and NULLs it), so dev_ptr is a field of memory that outlives the record - never a local */
+bool recur_upload_f32(GpuBufs *bufs, const float *host, uint64_t n, void *dev_ptr)
 {
   void *p = NULL;
-  return host && gpu_bufs_one(bufs, bufs->ledger, (void *)dev, n * sizeof(float)) && (p = (void *)*dev) &&
+  return host && gpu_bufs_one(bufs, bufs->ledger, dev_ptr, n * sizeof(float)) && (p = *(void **)dev_ptr) &&
          hipMemcpy(p, host, n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+}
+
+static bool up(GpuBufs *bufs, const float *host, uint64_t n, const float **dev)
+{
+  return recur_upload_f32(bufs, host, n, (void *)dev);
 }
 
 bool recur_gated_put(GpuBufs *bufs, const RecurSpec *s, int b, int T, RecurGated *out, char *err)

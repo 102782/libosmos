@@ -28,7 +28,6 @@ using attn_g16::kStep;
 using attn_g16::kTile;
 #if !defined(__CUDACC__)
 using attn_g16::load_q16;
-using attn_g16::merge_partial16;
 using attn_g16::pv_accum16;
 using attn_g16::store_partial16;
 #endif

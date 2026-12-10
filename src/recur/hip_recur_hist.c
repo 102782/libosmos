@@ -9,6 +9,7 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/recur_bridge_ops.h"
 #include "osmos/recur/fold.h"
+#include "recur_gated.h"
 #include "recur_hist.h"
 
 enum { W_NORM1, W_NORM2, W_A, W_B, W_Q, W_K, W_PARTS };  /* a bridge's weights, every pass's */
@@ -36,18 +37,15 @@ typedef enum Rows { ROWS_NONE, ROWS_SOME, ROWS_ALL } Rows; /* how many of a sub-
 
 static bool upload(GpuBufs *bufs, float **dev, const float *host, uint64_t n, char *err)
 {
-  if (!gpu_bufs_one(bufs, bufs->ledger, dev, n * sizeof(float)))
-    return osmos_fail(err, "recur: GPU memory refused (the depth-attention bridges)");
-  return hipMemcpy(*dev, host, n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess ||
-         osmos_fail(err, "recur: a depth-attention bridge could not be copied to the GPU");
+  return recur_upload_f32(bufs, host, n, dev) ||
+         osmos_fail(err, "recur: GPU memory refused or copy failed (the depth-attention bridges)");
 }
 
 static bool put_bridge(RecurHist *h, const RecurSpec *s, int bi, GpuBufs *bufs, char *err)
 {
   const RecurBridge *b = &s->bridge[bi];
   const uint64_t D = (uint64_t)h->hc * h->d, R = b->rank;
-  if (!R || R > RECUR_THREADS || (R & (R - 1)) || b->in != (b->kind == RECUR_ENTRY_HIST ? 2 : 1) * D ||
-      s->query != RECUR_QUERY)
+  if (!recur_rank_ok(R) || b->in != (b->kind == RECUR_ENTRY_HIST ? 2 : 1) * D || s->query != RECUR_QUERY)
     return osmos_fail(err, "recur: depth-attention bridge %d: rank %u, input %u, query %u - not the kernels' shapes",
                       bi, b->rank, b->in, s->query);
   RecurBridgeHost w;

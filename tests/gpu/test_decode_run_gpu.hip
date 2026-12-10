@@ -12,7 +12,7 @@
 #include <initializer_list>
 #include <vector>
 
-#include "quant.h"
+#include "quant_f16.h"
 
 #define CHECK(x)                                                                 \
   do {                                                                           \
