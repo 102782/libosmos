@@ -168,6 +168,7 @@ int main(int argc, char **argv)
                           .picks = a.picks,
                           .no_guess = a.no_guess,
                           .drafter = a.dspark,
+                          .drafter_feature = a.drafter_feature,
                           .fill_set = true,
                           .fill = sv.ram_kept,
                           .stream_ngram = a.stream_ngram,

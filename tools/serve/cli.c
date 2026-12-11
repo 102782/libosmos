@@ -186,6 +186,7 @@ void serve_cli_print_help(FILE *out)
         "  --draft-max N              Max drafts per lane per round (0..8; 0=drafter block)\n"
         "  --draft-cum F              Cumulative draft confidence floor in [0, 1] (0=default)\n"
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
+        "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
         "  --vision <mmproj>          Native GPU vision projector GGUF\n"
         "  --vision-tokens N          Max merged vision rows per image (default 1024, 64..16384)\n"
         "  --vision-rows <dir>        Pre-encoded .rows directory (mutually exclusive with --vision)\n\n"
@@ -257,6 +258,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--slot-days", &slot_days_s},    {"--keep", &keep_s},
       {"--vision-rows", &a->vision_rows}, {"--vision", &a->mmproj},
       {"--vision-tokens", &vision_tok_s}, {"--fit-cache", &a->fit_cache},
+      {"--drafter-feature", &a->drafter_feature},
   };
 
   for (int i = 1; i < argc; i++)
@@ -313,6 +315,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--max-tokens '%s': integer (or Nk/Nm) in 1..%u", max_tok_s, SERVE_CTX_LIMIT);
   if (!parse_whole_u32(draft_max_s, 0, 0, OSMOS_MAX_BLOCK, &a->draft_max))
     return osmos_fail(err, "--draft-max '%s': whole count in 0..%u", draft_max_s, (unsigned)OSMOS_MAX_BLOCK);
+  if (a->drafter_feature && strcmp(a->drafter_feature, "mean") && strcmp(a->drafter_feature, "hc_mixed"))
+    return osmos_fail(err, "--drafter-feature '%s': expected 'mean' or 'hc_mixed'", a->drafter_feature);
   double dc = 0.0;
   if (!serve_parse_num(draft_cum_s, 0.0, 0.0, 1.0, &dc) || (dc > 0.0 && (float)dc < FLT_MIN))
     return osmos_fail(err, "--draft-cum '%s': cumulative confidence floor in [0, 1] (0: default)", draft_cum_s);

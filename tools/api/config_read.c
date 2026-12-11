@@ -339,6 +339,10 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return path_val(v, cfg_dir, c->picks, sizeof c->picks, false, k, err);
   if (!strcmp(k, "drafter"))
     return path_val(v, cfg_dir, c->drafter, sizeof c->drafter, true, k, err);
+  if (!strcmp(k, "drafter_feature")) /* (a DFlash2 drafter's feature where its file records none) */
+    return v->type == JSON_STRING && (json_eq(v->s, v->len, "mean") || json_eq(v->s, v->len, "hc_mixed"))
+               ? str_val(v, c->drafter_feature, sizeof c->drafter_feature, k, err)
+               : fail(err, "mean or hc_mixed", k);
   if (!strcmp(k, "overlay"))
     return path_val(v, cfg_dir, c->overlay, sizeof c->overlay, false, k, err);
   if (!strcmp(k, "lsa"))
