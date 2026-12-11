@@ -172,9 +172,10 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisi
   *pending = true;
   if (ok && f->probe) /* the layer's residual whole for the probe (l_last) */
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), *pending = false;
-  /* a MEAN tap: the layer's residual whole, its streams' mean (HC_MIXED's: q4x_tap_mixed, the layer after's) */
+  /* a MEAN tap: the layer's residual whole, its streams' mean (HC_MIXED's: q4x_tap_mixed, the layer after's) - at
+     its last visit (a looped core's pass T - 1: RecurVisit.later) */
   for (uint32_t k = 0; ok && f->tap_feature == Q4X_DF_FEATURE_MEAN && k < f->n_taps; k++)
-    if (f->tap_layer[k] == l)
+    if (f->tap_layer[k] == l && !v->later)
     {
       if (*pending)
         ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), *pending = false;
