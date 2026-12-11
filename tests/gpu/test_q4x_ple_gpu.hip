@@ -74,8 +74,17 @@ int main() {
   held("the gate (ple_gate)", host_of(gate, kTok * kHc), ref("ple_gate-1"), 1.0, kRelL2);
   held("the gated value (ple_gated_value)", host_of(gated, (size_t) kTok * kHd), ref("ple_gated_value-1"), 1.0,
        kRelL2);
+  // fused q4x_ple_gate_norm must match the 4 unfused ops bit-for-bit (0-ULP)
+  float *nrm_ref = dev_alloc<float>((size_t) kTok * kHd), *gate_f = dev_alloc<float>(kTok * kHc);
+  float *gated_f = dev_alloc<float>((size_t) kTok * kHd), *nrm_f = dev_alloc<float>((size_t) kTok * kHd);
+  CHECK(q4x_hc_norm(gated, nc, kTok, kHc, kDim, kEps, nrm_ref, nullptr, nullptr));
+  CHECK(q4x_ple_gate_norm(key, h, val, nk, nq, nc, kTok, kHc, kDim, kEps, gate_f, gated_f, nrm_f, nullptr));
+  CHECK(host_of(gate_f, kTok * kHc) == host_of(gate, kTok * kHc));
+  CHECK(host_of(gated_f, (size_t) kTok * kHd) == host_of(gated, (size_t) kTok * kHd));
+  CHECK(host_of(nrm_f, (size_t) kTok * kHd) == host_of(nrm_ref, (size_t) kTok * kHd));
+  std::printf("  fused q4x_ple_gate_norm: 0-ULP match against 4 unfused ops\n");
 
-  // the dilated conv from llama.cpp's own gated value; then in two halves: the same bits
+  // the dilated conv from llama.cpp's own gated value; then in two halves and 1 token at a time: the same bits
   const Ref rg = ref("ple_gated_value-1");
   const uint32_t nh = (kTaps - 1) * dil;
   float *rgd = dev_from(rg.v), *nrm = dev_alloc<float>((size_t) kTok * kHd), *hist = dev_alloc<float>((size_t) nh * kHd);
@@ -89,6 +98,17 @@ int main() {
   CHECK(q4x_conv(nrm, kHalf, kHd, kTaps, dil, cw, hist, 1, 0, conv, nullptr));
   CHECK(q4x_conv(nrm + (size_t) kHalf * kHd, kHalf, kHd, kTaps, dil, cw, hist, 1, 0, conv + (size_t) kHalf * kHd, nullptr));
   CHECK(std::memcmp(host_of(conv, whole.size()).data(), whole.data(), whole.size() * 4) == 0);
+  // 1-token-at-a-time fused dilated conv1_dil_runs_kernel (slots == 1 AND slots == 9)
+  for (uint32_t slots : {1u, 9u}) {
+    float* hring = dev_alloc<float>((size_t) slots * nh * kHd);
+    CHECK(hipMemset(hring, 0, (size_t) slots * nh * kHd * 4) == hipSuccess);
+    for (uint32_t t = 0; t < 24; t++)
+      CHECK(q4x_conv(nrm + (size_t) t * kHd, 1, kHd, kTaps, dil, cw, hring, slots, t % slots, conv + (size_t) t * kHd,
+                     nullptr));
+    CHECK(std::memcmp(host_of(conv, (size_t) 24 * kHd).data(), whole.data(), (size_t) 24 * kHd * 4) == 0);
+    CHECK(hipFree(hring) == hipSuccess);
+  }
+  std::printf("  dilated conv 1-token fused (slots 1 & 9): 0-ULP match\n");
 
   // the residual after it (llama.cpp's own gated value and conv), through layer 1's mixer norm
   float* hn = dev_alloc<float>((size_t) kTok * kHd);

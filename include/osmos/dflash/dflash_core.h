@@ -30,15 +30,16 @@ typedef struct DfBuf
   /* lanes (df_draft_lanes: block buffers sized for g.block rows in all - lanes x the drafter's block): a row's
      position (each lane's from its anchor) and each lane's anchor, on the device and pinned */
   int32_t *lpos, *pin_lpos, *yl, *pin_yl;
-  int32_t *spos, *pin_spos; /* batched seed positions (seed_cap entries) */
+  int32_t *spos, *pin_spos; /* batched seed positions (seed_cap entries; allocated only when !f16) */
   uint32_t seed_cap;
+  uint32_t block_cap;   /* allocated block rows (B = lanes * block) */
   uint64_t mlog_floats; /* d->mlog capacity in floats (B * V) */
   float *pin_c1, *pin_c2;
   const float *conf_bias_dev; /* device address cached in conf_bias (uploaded once at load) */
   float conf_bias;
   void *top_part;           /* q4x_top_fast's scratch */
-  int32_t *idx, *path, *top_id;
-  int32_t *tok, *iota; /* device: the block's tokens (y, then masks); 0 .. max_ctx + block (a run's positions) */
+  int32_t *idx, *path;
+  int32_t *tok; /* device: the block's tokens (y, then masks) */
   int32_t *pin_tok, *pin_path, *pin_idx; /* pinned: the block's anchor in; its path, the top-k's ids, values, p out */
   float *pin_val, *pin_p;
   GpuBufs bufs;        /* the device buffers' record (osmos/gpu/bufs.h: its ledger the pinned ones' too) */
@@ -89,10 +90,10 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
                    const float *taps, const int32_t *from, const uint32_t *n);
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err);
-/* DSpark's draft for `lanes` sequences in one pass (each lane its rings r[i], anchor y[i] at pos0[i], context from
-   ctx_from[i], up to n[i] drafts - each n[i] at least 1); lane i's drafts at drafts + i * stride, its confidences at
-   conf + i * stride, its count counts[i]: the bits of df_draft on it alone. the buffers' block rows at least lanes x
-   the drafter's block (df_buffers' g.block). false with why */
+/* DSpark or DFlash2 draft for `lanes` sequences in one pass (each lane its rings r[i], anchor y[i] at pos0[i], context
+   from ctx_from[i], up to n[i] drafts - each n[i] at least 1); lane i's drafts at drafts + i * stride, its confidences
+   at conf + i * stride, its count counts[i]: the bits of df_draft on it alone. the buffers' block rows at least lanes
+   x the drafter's block (df_buffers' g.block). false with why */
 bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes, const int32_t *y,
                     const int32_t *pos0, const int32_t *ctx_from, const uint32_t *n, float conf_min, float cum_min,
                     int32_t *drafts, float *conf, uint32_t stride, int *counts, char *err);
@@ -167,8 +168,9 @@ df_draft
   drafts there); a draft's confidence the confidence head's, sigmoid(conf [h_i ; W1[prev]] + b).
 
 df_draft_lanes
-  DSpark's df_draft for several sequences at once: the lanes' blocks one set of rows (lane-major) through every matrix,
-  norm, rotation (each row its own position) and the head - each row's arithmetic its own, whatever the rows beside
-  it - each lane's attention over its own rings; the markov chain a place at a time over every lane (the picks
-  place-major: a place's prevs together), one wait. a lane's drafts, confidences and count the bits of its df_draft.
+  DSpark's or DFlash2's df_draft for several sequences at once: the lanes' blocks one set of rows (lane-major) through
+  every matrix, norm, per-lane convolution, rotation (each row its own position) and the head - each row's arithmetic
+  its own, whatever the rows beside it - each lane's attention over its own rings; DSpark runs the markov chain a place
+  at a time over every lane, DFlash2 runs top-k, per-lane selector and softmax probability, one wait. a lane's drafts,
+  confidences and count the bits of its df_draft.
 */

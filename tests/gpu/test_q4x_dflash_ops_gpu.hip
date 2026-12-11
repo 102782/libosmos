@@ -101,7 +101,21 @@ static void conv() {
     CHECK(std::memcmp(host_of(dy, n * dim).data(), want.data(), n * dim * 4) == 0);
     hipFree(dx), hipFree(db), hipFree(dd), hipFree(dy);
   }
-  std::printf("  conv: prepare's and finish's halves the reference's bits (its sums' order)\n");
+  // multi-lane causal reset: 4 independent blocks of n tokens in one q4x_df_conv_lanes launch == 4 single-lane calls
+  {
+    const uint32_t lanes = 4;
+    const std::vector<float> x4 = rand_vec(lanes * n * dim), d4 = rand_vec(lanes * n * stride);
+    float *dx = dev_of(x4), *db = dev_of(base), *dd = dev_of(d4), *dy_ref, *dy_got;
+    CHECK(hipMalloc(&dy_ref, lanes * n * dim * 4) == hipSuccess &&
+          hipMalloc(&dy_got, lanes * n * dim * 4) == hipSuccess);
+    for (uint32_t l = 0; l < lanes; l++)
+      CHECK(q4x_df_conv(dx + (size_t) l * n * dim, n, dim, group, db, dd + (size_t) l * n * stride + 2 * groups, stride,
+                        dy_ref + (size_t) l * n * dim, nullptr));
+    CHECK(q4x_df_conv_lanes(dx, lanes, n, dim, group, db, dd + 2 * groups, stride, dy_got, nullptr));
+    CHECK(host_of(dy_ref, lanes * n * dim) == host_of(dy_got, lanes * n * dim));
+    hipFree(dx), hipFree(db), hipFree(dd), hipFree(dy_ref), hipFree(dy_got);
+  }
+  std::printf("  conv: prepare's and finish's halves + 4-lane causal reset the reference's bits\n");
 }
 
 static void ring_attn() {
@@ -174,8 +188,35 @@ static void topk() {
     for (uint32_t j = 0; j < k; j++) CHECK(id[r * k + j] == order[j] && v[r * k + j] == lg[r * vocab + order[j]]);
   }
   CHECK(id[3 * k] == 1000 && id[3 * k + 15] == 1045 && id[2 * k] == 6);
+  // multi-block q4x_df_topk_fast vs q4x_df_topk (0-ULP) + q4x_top_sum_given_max vs q4x_top (0-ULP, softcap 0 & 30)
+  {
+    float *dv_f, *dp_ref, *dp_got;
+    int32_t *di_f, *did_ref;
+    void* scr;
+    const uint64_t sb = std::max(q4x_df_topk_scratch(rows), q4x_top_scratch(rows));
+    CHECK(hipMalloc(&dv_f, rows * k * 4) == hipSuccess && hipMalloc(&di_f, rows * k * 4) == hipSuccess &&
+          hipMalloc(&dp_ref, rows * 4) == hipSuccess && hipMalloc(&dp_got, rows * 4) == hipSuccess &&
+          hipMalloc(&did_ref, rows * 4) == hipSuccess && hipMalloc(&scr, sb) == hipSuccess);
+    CHECK(q4x_df_topk_fast(dl, rows, vocab, k, dv_f, di_f, scr, nullptr));
+    CHECK(host_of(dv_f, rows * k) == v && host_of(di_f, rows * k) == id);
+    // clean logits without NaN row for exact 0-ULP softmax probability parity (plain & softcap=30)
+    std::vector<float> lg2 = rand_vec(rows * vocab);
+    for (auto& x : lg2) x *= 10.0f;
+    float* dl2 = dev_of(lg2);
+    CHECK(q4x_df_topk_fast(dl2, rows, vocab, k, dv_f, di_f, scr, nullptr));
+    CHECK(q4x_top(dl2, vocab, rows, vocab, did_ref, dp_ref, nullptr));
+    CHECK(q4x_top_sum_given_max(dl2, vocab, rows, vocab, dv_f, k, 0.0f, dp_got, scr, nullptr));
+    CHECK(host_of(dp_ref, rows) == host_of(dp_got, rows));
+    // softcap_after: q4x_top_sum_given_max(raw logits, raw max, cap=30) == ops_softcap(logits, 30) + q4x_top
+    CHECK(q4x_top_sum_given_max(dl2, vocab, rows, vocab, dv_f, k, 30.0f, dp_got, scr, nullptr));
+    const std::vector<float> p_cap_got = host_of(dp_got, rows);
+    CHECK(ops_softcap(dl2, (uint64_t) rows * vocab, 30.0f, nullptr));
+    CHECK(q4x_top(dl2, vocab, rows, vocab, did_ref, dp_ref, nullptr));
+    CHECK(host_of(dp_ref, rows) == p_cap_got);
+    hipFree(dl2), hipFree(dv_f), hipFree(di_f), hipFree(dp_ref), hipFree(dp_got), hipFree(did_ref), hipFree(scr);
+  }
   CHECK(!q4x_df_topk(dl, rows, vocab, Q4X_DF_TOPK + 1, dv, di, nullptr));
-  std::printf("  top-k: %u rows of %u, the reference's ids and values (40 ties: the lower ids; a NaN never)\n", rows, vocab);
+  std::printf("  top-k: %u rows of %u, topk_fast & top_sum_given_max (0/30 softcap) match bit for bit\n", rows, vocab);
   hipFree(dl), hipFree(dv), hipFree(di);
 }
 
@@ -249,6 +290,30 @@ static void select() {
   CHECK(q4x_df_select(dv, di, rows, k, dh, rank, dpd, dsc, vocab, anchor, 30.0f, dpath, nullptr));
   const std::vector<int32_t> got_cap = host_of(dpath, rows);
   CHECK(std::memcmp(got_cap.data(), want_cap.data(), rows * 4) == 0);
+  // multi-lane q4x_df_select_lanes (4 lanes) bit-exact with 4 independent q4x_df_select calls
+  {
+    const uint32_t lanes = 4;
+    std::vector<float> mval(lanes * rows * k), mhp = rand_vec(lanes * rows * rank);
+    std::vector<int32_t> midx(lanes * rows * k), manch(lanes);
+    for (uint32_t l = 0; l < lanes; l++) {
+      manch[l] = (int32_t) ((77 + l * 313) % vocab);
+      for (uint32_t j = 0; j < rows; j++)
+        for (uint32_t c = 0; c < k; c++) {
+          mval[(l * rows + j) * k + c] = 2.5f - 0.02f * (float) c + 0.1f * (float) l;
+          midx[(l * rows + j) * k + c] = (int32_t) ((l * 97 + j * 131 + c * 17) % vocab);
+        }
+    }
+    float *dmv = dev_of(mval), *dmh = dev_of(mhp);
+    int32_t *dmi = dev_of(midx), *dma = dev_of(manch), *dmref, *dmgot;
+    CHECK(hipMalloc(&dmref, lanes * rows * 4) == hipSuccess && hipMalloc(&dmgot, lanes * rows * 4) == hipSuccess);
+    for (uint32_t l = 0; l < lanes; l++)
+      CHECK(q4x_df_select(dmv + (size_t) l * rows * k, dmi + (size_t) l * rows * k, rows, k,
+                          dmh + (size_t) l * rows * rank, rank, dpd, dsc, vocab, manch[l], 30.0f,
+                          dmref + (size_t) l * rows, nullptr));
+    CHECK(q4x_df_select_lanes(dmv, dmi, lanes, rows, k, dmh, rank, dpd, dsc, vocab, dma, 30.0f, dmgot, nullptr));
+    CHECK(host_of(dmref, lanes * rows) == host_of(dmgot, lanes * rows));
+    hipFree(dmv), hipFree(dmh), hipFree(dmi), hipFree(dma), hipFree(dmref), hipFree(dmgot);
+  }
   // the score's val counted: candidate 5 lifted past every rank sum, its token each row's pick
   std::vector<float> lift = val;
   for (uint32_t j = 0; j < rows; j++) lift[j * k + 5] += 1000.0f;

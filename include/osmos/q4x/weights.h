@@ -72,6 +72,7 @@ typedef struct Q4xWeights
 typedef struct Q4xMtp
 {
   const Gguf *model;
+  Q4xGeometry geo;
   Q4xLayer layer;
   const GgufTensor *eh_proj, *enorm, *hnorm, *head_norm, *head_down, *head_up;
 } Q4xMtp;

@@ -37,6 +37,20 @@ static inline uint32_t kv_pages_for(uint64_t tokens, uint32_t page_tokens)
   return q > UINT32_MAX ? UINT32_MAX : (uint32_t)q;
 }
 
+/* convert an optional kv_bytes cap to kv_tokens (0 leaves *out unchanged); refuses caps smaller than one page */
+static inline bool kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, uint32_t *out, char err[OSMOS_ERR])
+{
+  if (!kv_bytes)
+    return true;
+  if (!page_bytes || kv_bytes < page_bytes)
+    return osmos_fail(err, "kv_bytes (%.2f MiB) smaller than one KV page (%.2f MiB)",
+                      (double)kv_bytes / (1024.0 * 1024.0), (double)page_bytes / (1024.0 * 1024.0));
+  const uint64_t pages = kv_bytes / page_bytes;
+  const uint64_t max_pages = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
+  *out = (uint32_t)((pages < max_pages ? pages : max_pages) * KV_PAGE_TOKENS);
+  return true;
+}
+
 /* a pool's size as a person writes it (osmos-serve's and osmos-api's --kv-tokens): "auto" (*out 0) or N, Nk (x 1,024),
    Nm (x 1,048,576) tokens from one page (KV_PAGE_TOKENS) to UINT32_MAX; false (*out untouched) when it is not one */
 bool kv_tokens_parse(const char *s, uint32_t *out);

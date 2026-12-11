@@ -96,6 +96,7 @@ bool q4x_seq_reset_to(Q4xSeq *s, char err[OSMOS_ERR]); /* oseq_reset's (osmos/ru
 void q4x_seq_destroy(Q4xSeq *s);
 int32_t q4x_seq_position(const Q4xSeq *s);
 uint32_t q4x_seq_pages(const Q4xSeq *s);
+bool q4x_seq_draft_ready(const Q4xSeq *s);
 uint32_t q4x_seq_reach(const Q4xSeq *s);
 bool q4x_seq_rollback(Q4xSeq *s, uint32_t n);
 bool q4x_seq_prompt(Q4xSeq *s, uint32_t end);
@@ -137,9 +138,15 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
                        float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                        char err[OSMOS_ERR]);
 
+#define Q4X_DF_DRAFT_LANES 8 /* max sequences drafted together in one q4x_dflash_draft_all pass */
 bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                         char err[OSMOS_ERR]);
 int q4x_dflash_draft(Q4xForward *f, Q4xSeq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                      float *conf, char err[OSMOS_ERR]);
+bool q4x_dflash_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
+                          float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                          char err[OSMOS_ERR]);
 
 #endif
 

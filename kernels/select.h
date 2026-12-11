@@ -63,17 +63,44 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
       if (run) atomicAdd(&hist[last_b], run);
     }
     __syncthreads();
-    if (tid == 0) {  // the bin the need-th highest of the candidates falls in, from the top
-      uint32_t acc = 0;
-      for (int b = kBins - 1; b >= 0; b--) {
-        if (acc + hist[b] >= need) {
-          prefix |= (uint32_t) b << shift;
-          mask |= (uint32_t) (kBins - 1) << shift;
-          need -= acc;
-          bin_n = hist[b];
-          break;
+    // 8-wave parallel reverse inclusive scan over kBins (256) bins: finds the unique bin b from the top
+    // where acc < need <= acc + hist[b] without a 256-iteration serial thread-0 stall
+    {
+      constexpr uint32_t kHistWaves = kBins / kWave;
+      __shared__ uint32_t hw[kHistWaves];
+      const uint32_t hl = tid & (kWave - 1u), hwv = tid / kWave;
+      uint32_t c = 0, s_inc = 0;
+      if (tid < kBins) {
+        c = s_inc = hist[kBins - 1u - tid];
+#pragma unroll
+        for (uint32_t o = 1; o < kWave; o <<= 1) {
+          const uint32_t u = __shfl_up(s_inc, o, kWave);
+          if (hl >= o) s_inc += u;
         }
-        acc += hist[b];
+        if (hl == kWave - 1u) hw[hwv] = s_inc;
+      }
+      __syncthreads();
+      if (tid < kWave) {
+        uint32_t x = tid < kHistWaves ? hw[tid] : 0u;
+        const uint32_t own = x;
+#pragma unroll
+        for (uint32_t o = 1; o < kHistWaves; o <<= 1) {
+          const uint32_t u = __shfl_up(x, o, kWave);
+          if (tid >= o) x += u;
+        }
+        if (tid < kHistWaves) hw[tid] = x - own;
+      }
+      __syncthreads();
+      const uint32_t cur_need = need;
+      __syncthreads();
+      if (tid < kBins) {
+        const uint32_t inc = s_inc + hw[hwv], acc = inc - c;
+        if (acc < cur_need && inc >= cur_need) {
+          prefix |= (uint32_t) (kBins - 1u - tid) << shift;
+          mask |= (uint32_t) (kBins - 1u) << shift;
+          need = cur_need - acc;
+          bin_n = c;
+        }
       }
     }
     __syncthreads();

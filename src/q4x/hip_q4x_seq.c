@@ -69,7 +69,7 @@ static uint64_t bytes_at(const Q4xSeq *s, int32_t pos)
   return state_parts_bytes(sizeof(Header), p, parts(s, pos, p));
 }
 
-uint64_t q4x_identity(const Q4xForward *f)
+uint64_t q4x_compute_identity(const Q4xForward *f)
 {
   if (!f)
     return 0;
@@ -101,24 +101,43 @@ uint64_t q4x_identity(const Q4xForward *f)
   return recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
 }
 
+uint64_t q4x_identity(const Q4xForward *f) { return f ? f->identity : 0; }
+
+bool q4x_drain_streams(const Q4xForward *f)
+{
+  return gpu_stream_drain(NULL) && (!f || !f->s2 || gpu_stream_drain(f->s2));
+}
+
 bool q4x_seq_reset(Q4xSeq *s)
 {
   const Q4xGeometry *g = &s->f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
+  bool ok = q4x_drain_streams(s->f); /* wait for any async GPU seed before releasing pages or zeroing state */
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
-  bool ok = hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess &&
-            (!s->mixr || hipMemset(s->mixr, 0, sb.ix_ring) == hipSuccess);
+  ok = ok && hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess &&
+       (!s->mixr || hipMemset(s->mixr, 0, sb.ix_ring) == hipSuccess) &&
+       (!s->pend || hipMemset(s->pend, 0, (uint64_t)g->hc * (uint64_t)g->n_embd * sizeof(float)) == hipSuccess);
   for (int k = 0; ok && k < s->f->n_slots; k++)
-    ok = !g->recurrent[q4x_slot_layer(s->f, k)] ||
-         (hipMemset(s->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[k], 0, sb.conv) == hipSuccess);
+    ok = g->recurrent[q4x_slot_layer(s->f, k)]
+             ? (hipMemset(s->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[k], 0, sb.conv) == hipSuccess)
+             : (hipMemset(s->ixr[k], 0, sb.ix_ring) == hipSuccess);
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
-  s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0; /* the head: nothing pending, no step to seed from */
+  s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1; /* the head: nothing pending, no step */
   s->df_lo = s->df_pos = 0;         /* the drafter: no context */
   s->broken = !ok;                  /* a reset that failed leaves it refused */
   return ok;
+}
+
+bool q4x_seq_draft_ready(const Q4xSeq *s)
+{
+  if (!s || !s->f || s->broken)
+    return false;
+  if (s->f->df)
+    return s->df_pos == s->pos;
+  return s->f->mtp != NULL;
 }
 
 uint64_t q4x_seq_state_bytes(const Q4xSeq *s) { return s ? bytes_at(s, s->pos) : 0; }
@@ -134,7 +153,30 @@ static bool ring_ok(const MropeRing *r, int32_t pos)
   return true;
 }
 
-void q4x_seq_positions(const Q4xSeq *s, int32_t c0, uint32_t n, MropePos *out) { mrope_cells(&s->mring, c0, n, out); }
+void q4x_seq_positions(const Q4xSeq *s, int32_t c0, uint32_t n, MropePos *out)
+{
+  if (s && out)
+    mrope_cells(&s->mring, c0, n, out);
+}
+
+static void fill_meta(const Q4xSeq *s, int32_t *pos, int32_t *n_last, int32_t last[Q4X_MAX_NGRAM], int32_t *pend_pos,
+                      MropeRing *mring)
+{
+  *pos = s->pos;
+  *n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
+  *pend_pos = s->f->mtp ? s->pend_pos : -1;
+  memcpy(last, s->last, Q4X_MAX_NGRAM * sizeof *last);
+  *mring = s->mring;
+}
+
+static const char *check_meta(const Q4xSeq *s, int32_t pos, int32_t n_last, const int32_t last[Q4X_MAX_NGRAM],
+                              int32_t pend_pos, const MropeRing *mring)
+{
+  if (n_last < 0 || n_last > Q4X_MAX_NGRAM || n_last > pos || pend_pos < -1 || pend_pos >= pos ||
+      (!s->f->mtp && pend_pos != -1) || !ring_ok(mring, pos))
+    return "fields out of range";
+  return state_tokens_check(last, n_last, (uint32_t)s->f->w->geo.n_vocab);
+}
 
 bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
@@ -142,15 +184,14 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
     return osmos_fail(err, "no sequence or sink");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its states part written): load it, or make another");
+  if (s->f->mtp && s->mtp_own < s->pos && !q4x_mtp_own_rows(s->f, (Q4xSeq *)s, s->pos))
+    return osmos_fail(err, "a GPU call failed (zeroing unowned MTP rows before save)");
+  if (!q4x_drain_streams(s->f))
+    return osmos_fail(err, "a GPU call failed (before the state's save)");
   Header h;
   memset(&h, 0, sizeof h);
-  h.magic = STATE_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.pos = s->pos;
-  h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
-  h.pend_pos = s->f->mtp ? s->pend_pos : -1;
-  memcpy(h.last, s->last, sizeof h.last); /* the latest Q4X_MAX_NGRAM: what the n-gram layer reads */
-  h.mring = s->mring;
-  if (s->f->s2 && !gpu_stream_drain(s->f->s2))
-    return osmos_fail(err, "a GPU call failed (before the state's save)");
+  h.magic = STATE_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f);
+  fill_meta(s, &h.pos, &h.n_last, h.last, &h.pend_pos, &h.mring);
   Part p[MAX_PARTS];
   const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, NULL);
   return !why || osmos_fail(err, "%s", why);
@@ -169,6 +210,8 @@ static bool refuse(Q4xSeq *s, char *err, const char *why)
 
 bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
+  if (s && s->f)
+    s->f->kv_full = false;
   if (!s || !src)
     return osmos_fail(err, "no sequence or source");
   Header h;
@@ -181,17 +224,15 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, q4x_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
     return refuse(s, err, bad);
-  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos || bytes != bytes_at(s, h.pos) ||
-      !ring_ok(&h.mring, h.pos))
+  if (bytes != bytes_at(s, h.pos))
     return refuse(s, err, "a state whose fields are out of range, or not its position's size");
-  if ((bad = state_tokens_check(h.last, h.n_last, (uint32_t)s->f->w->geo.n_vocab))) /* (any loaded) */
+  if ((bad = check_meta(s, h.pos, h.n_last, h.last, h.pend_pos, &h.mring)))
     return refuse(s, err, bad);
-  s->f->kv_full = false;
+  if (!q4x_drain_streams(s->f))
+    return refuse(s, err, "a GPU call failed (before the state's load)");
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &s->f->kv_full, err))
     return (void)q4x_seq_reset(s), false;
-  if (s->f->s2 && !gpu_stream_drain(s->f->s2))
-    return refuse(s, err, "a GPU call failed (before the state's load)");
   Part p[MAX_PARTS];
   s->cur = 0, s->back = 0; /* loaded into slot 0, nothing behind it */
   const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx, NULL);
@@ -199,7 +240,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;
   s->pend_pos = h.pend_pos, s->step_n = 0; /* the head's cache the state's (parts()); its last step's taps not */
-  s->mtp_own = s->f->mtp ? h.pos : 0;
+  s->mtp_own = s->f->mtp ? h.pos : 0, s->mtp_seed_from = -1;
   s->df_lo = s->df_pos = s->pos;           /* the drafter's rings are not the state's: its context starts here */
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
@@ -220,6 +261,10 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
 {
   if (!s || s->broken || n > s->back)
     return false;
+  if (!n)
+    return true;
+  if (!q4x_drain_streams(s->f))
+    return false;
   const int keep = (int)(sizeof s->last / sizeof *s->last);
   memmove(s->last, s->last + n, (size_t)(keep - (int)n) * sizeof *s->last);
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
@@ -230,6 +275,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)
     s->mtp_own = s->pos;
+  s->mtp_seed_from = -1;
   s->cur = (s->cur + Q4X_SLOTS - n) % Q4X_SLOTS;
   return true;
 }
@@ -280,15 +326,12 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its states part written): no mark of it");
-  if (!gpu_stream_drain(NULL) || (s->f->s2 && !gpu_stream_drain(s->f->s2)))
+  if (!q4x_drain_streams(s->f))
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   MarkHeader h;
   memset(&h, 0, sizeof h);
-  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.pos = s->pos;
-  h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
-  h.pend_pos = s->f->mtp ? s->pend_pos : -1;
-  memcpy(h.last, s->last, sizeof h.last);
-  h.mring = s->mring;
+  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f);
+  fill_meta(s, &h.pos, &h.n_last, h.last, &h.pend_pos, &h.mring);
   memcpy(out, &h, sizeof h);
   Part p[MAX_PARTS];
   const char *why = state_parts_to_host(p, mark_parts(s, p), (uint8_t *)out + sizeof h);
@@ -304,12 +347,11 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, q4x_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos))) /* (a mark at or below the sequence's position) */
     return osmos_fail(err, "%s", bad);
-  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos || !ring_ok(&h.mring, h.pos) ||
-      (bad = state_tokens_check(h.last, h.n_last, (uint32_t)s->f->w->geo.n_vocab)))
-    return osmos_fail(err, "%s", bad ? bad : "a mark whose fields are out of range");
+  if ((bad = check_meta(s, h.pos, h.n_last, h.last, h.pend_pos, &h.mring)))
+    return osmos_fail(err, "a mark whose %s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (!gpu_stream_drain(NULL) || (s->f->s2 && !gpu_stream_drain(s->f->s2))) /* its states not still being read */
+  if (!q4x_drain_streams(s->f)) /* its states not still being read */
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   s->cur = 0, s->back = 0; /* into slot 0, nothing behind it (as a load) */
   Part p[MAX_PARTS];
@@ -323,7 +365,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */
-  s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos;
+  s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos, s->mtp_seed_from = -1;
   s->df_lo = s->df_pos = s->pos; /* the drafter's context starts here */
   return true;
 }

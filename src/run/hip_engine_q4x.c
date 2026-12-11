@@ -70,11 +70,13 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
       !(m->w = q4x_weights_create_with(m->g, m->table, m->ov, err)))
     return m_close(m), NULL;
   const Q4xGeometry *geo = &m->w->geo;
-  const GgufKv *ctx = gguf_kv(m->g, "qwen4exp.context_length");
+  uint32_t stream_r = (uint32_t)((geo->n_experts - 1) / geo->n_used);
+  if (!stream_r)
+    stream_r = 1;
   /* a decode round's most tokens: below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
-                        ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
-                        (uint32_t)((geo->n_experts - 1) / geo->n_used), 0, true,
+                        geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
+                        stream_r, 0, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
@@ -127,7 +129,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .budget = o->budget,
                          .ledger = ledger,
                          .npu = o->npu,
-                         .npu_share = o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN,
+                         .npu_share = o->npu_share == 0.0f ? OSMOS_NPU_SHARE_QWEN : o->npu_share,
                          .no_int8 = o->no_int8,
                          .no_draft_depth = o->no_draft_depth,
                          .kv_tokens = o->kv_tokens,
@@ -138,7 +140,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
-  const uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  if (!stream_r)
+    stream_r = 1;
   e->round_tokens = q4x_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
   return e;
 }
@@ -170,7 +174,8 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static bool e_step_spans(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens,
                          bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
 {
-  Q4xSpan *qs = malloc(n_spans * sizeof *qs);
+  Q4xSpan qs_buf[64];
+  Q4xSpan *qs = n_spans <= 64 ? qs_buf : malloc(n_spans * sizeof *qs);
   if (!qs)
     return osmos_fail(err, "out of memory");
   for (uint32_t k = 0; k < n_spans; k++)
@@ -182,7 +187,8 @@ static bool e_step_spans(void *p, void *const *run, const uint32_t *len, uint32_
   q4x_forward_reading(((Eng *)p)->f, read);
   const bool ok = q4x_step_spans(((Eng *)p)->f, (Q4xSeq *const *)run, len, runs, tokens, 0, qs, n_spans, err);
   q4x_forward_reading(((Eng *)p)->f, false);
-  free(qs);
+  if (qs != qs_buf)
+    free(qs);
   return ok;
 }
 
@@ -205,6 +211,7 @@ static uint32_t e_block(const void *p)
 static bool e_kv_full(const void *p) { return q4x_forward_kv_full(((const Eng *)p)->f); }
 
 OSMOS_SEQ_WRAPPERS(q4x_seq_, q4x_seq_reset_to)
+static bool s_draft_ready(const void *s) { return q4x_seq_draft_ready(s); }
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -218,31 +225,26 @@ static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, cons
   Eng *e = p;
   if (e->df)
   {
-    for (uint32_t i = 0; i < n; i++)
-      if (!q4x_dflash_seed(e->f, oseq_impl(seqs[i]), from[i], to[i], err))
-        return false;
+    OSMOS_SEED_BATCH(Q4xSeq, Q4X_MAX_RUNS, q4x_dflash_seed_all, e->f, seqs, from, to, n, err);
     return true;
   }
   OSMOS_SEED_BATCH(Q4xSeq, Q4X_MAX_RUNS, q4x_mtp_seed_all, e->f, seqs, from, to, n, err);
   return true;
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
-{
-  Eng *e = p;
-  return q4x_dflash_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err);
-}
-
-/* the sequences' drafts together: DFlash2's a block a sequence, one after another; the MTP head's Q4X_MAX_RUNS at a
+/* the sequences' drafts together: DFlash2's up to Q4X_DF_DRAFT_LANES in one pass; the MTP head's Q4X_MAX_RUNS at a
    time (q4x_mtp_draft_all: a depth one head step for them all) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (e->df) /* DFlash2's not yet batched: a sequence a pass */
-    return engine_draft_each(e, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts, &e->draft_passes, err);
+  if (e->df)
+  {
+    OSMOS_DRAFT_BATCH(Q4xSeq, Q4X_DF_DRAFT_LANES, q4x_dflash_draft_all, e->f, e_block(e), seqs, y, n, conf_min, cum_min,
+                      drafts, conf, counts, &e->draft_passes, err);
+    return true;
+  }
   OSMOS_DRAFT_BATCH(Q4xSeq, Q4X_MAX_RUNS, q4x_mtp_draft_all, e->f, Q4X_MTP_BLOCK, seqs, y, n, conf_min, cum_min,
                     drafts, conf, counts, &e->draft_passes, err);
   return true;
@@ -264,6 +266,6 @@ const OsmosFamily osmos_q4x = {
     e_kv_full,
     s_pages,
     s_seed_all,
-    NULL,
+    s_draft_ready,
     e_step_spans, /* image rows (q4x_step_spans: interleaved M-RoPE on the attention and the QSA indexer) */
 };

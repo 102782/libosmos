@@ -2,6 +2,7 @@
 #define MM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define MM_TILE 16

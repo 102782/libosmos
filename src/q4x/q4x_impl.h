@@ -29,11 +29,13 @@
 typedef struct Q4xBuf
 {
   float *h, *xn, *lo, *gate, *mixed, *inj, *out, *x;                  /* the residual, a mixer's, a block's output */
-  float *qkv, *z, *al, *be, *g, *b, *cv, *qkn, *ro, *fo;              /* a DeltaNet's */
-  float *qf, *kr, *kq, *vr, *q, *gt, *ao, *fa; /* an attention's (kq, vr: k and v to the cache; fa: its chunks') */
+  float *qkv, *z, *al, *be, *g, *b, *cv, *qkn, *ro, *fo;              /* a DeltaNet's (aliased in part_scratch) */
+  float *qf, *kr, *vr, *q, *gt, *ao, *fa; /* an attention's (vr: v to the cache; k fused in qk_kv_put; fa: its chunks') */
   float *iqr, *iq, *ikr, *ixs; /* QSA's indexer: q raw then normed and roped, the raw keys, a piece's scores */
   int32_t *sel, *npick;        /* its picks: a token's blocks (q4x_ix_pick), their count */
-  float *rl, *w, *ga, *up, *y, *shg, *shu, *sh, *sl;                  /* the MoE's */
+  float *rl, *w, *ga, *up, *y, *shg, *shu, *sh, *sl;                  /* the MoE's (shg, shu aliased in part_scratch) */
+  uint8_t *part_scratch; /* shared layer_part & MTP transient scratch pool (sized to max mutually exclusive phase) */
+  uint64_t part_scratch_bytes;
   int32_t *ids, *rows, *cnt, *gidx, *hidx, *where; /* the picks, mm_group's tables (q4x_expert_tiles) */
   int32_t *eoff;                                   /* their experts' offsets (q4x_expert_tiles' scratch) */
   uint32_t *xg, *yg, *xd, *yd;
@@ -47,7 +49,7 @@ typedef struct Q4xBuf
   float *q_wsel, *q_xd, *q_hd;
   const void **q_wptr;
   int8_t *q_x, *q_h;
-  float *emb, *key, *val, *kn, *qn, *pg, *gated, *nrm, *conv;         /* the n-gram layer's */
+  float *emb, *key, *val, *gated, *nrm, *conv;                        /* the n-gram layer's (aliased in part_scratch) */
   int32_t *ple_rows, *tok;                                            /* device: its rows, the step's tokens */
   uint8_t *ple_sbuf; /* device: a streamed n-gram table's step rows, a token's ple_heads (stream_ngram) */
   int32_t *ple_iota; /* their places 0 .. : q4x_rows' row indices over ple_sbuf */
@@ -57,10 +59,9 @@ typedef struct Q4xBuf
   float *logits;
   int32_t *slot; /* host, [max_tokens]: a row's logits slot (its own row), or -1 - its last step's (osmos/gpu/kept.h) */
   /* a vision build's (Q4xOptions' vision; NULL without): a step's rotary tables, each run's cells from its first
-     pooled block's first member (Q4X_POS_ROWS rows of (t, h, w)) and their pinned copy; a draft step's alike
-     (Q4X_MAX_RUNS runs, a block's members each); the step's image rows ([max_tokens][n_embd], at the step's token
-     rows: the MTP head's seed reads them back) */
-  int32_t *mpos, *pin_mpos, *dpos, *pin_dpos;
+     pooled block's first member (Q4X_POS_ROWS rows of (t, h, w)) and their pinned copy; the step's image rows
+     ([max_tokens][n_embd], at the step's token rows: the MTP head's seed reads them back) */
+  int32_t *mpos, *pin_mpos;
   float *vrow;
 } Q4xBuf; /* its buffers the forward's record's: never freed as an array of its first pointers */
 
@@ -68,16 +69,17 @@ typedef struct Q4xBuf
 typedef struct Q4xMtpBuf
 {
   float *hid;   /* [max_tokens][hc n_embd]: each step's final residual (the head's h) at its rows */
-  float *hin;   /* [max_tokens][hc n_embd]: the head's h rows (a position's before it) */
-  float *emb;   /* [max_tokens][n_embd]: the head's tokens' embedding, then normed */
-  float *hn;    /* [max_tokens][hc n_embd]: h normed */
-  float *join;  /* [max_tokens][hc][2 n_embd]: eh_proj's input */
-  float *logits;    /* [min(max_tokens, Q4X_MAX_RUNS)][the shortlist]: a draft step's, a sequence a row */
-  int32_t *top_id;
-  float *top_p;
-  void *top_part;   /* q4x_top_fast's scratch */
-  int32_t *pin_id; /* pinned: a draft step's tokens and their probabilities, a sequence each */
-  float *pin_p;
+  float *hin;   /* [part_tokens][hc n_embd]: the head's h rows (aliased in b.part_scratch) */
+  float *emb;   /* [part_tokens][n_embd]: the head's tokens' embedding (aliased in b.part_scratch) */
+  float *join;  /* [part_tokens][hc][2 n_embd]: eh_proj's input when not using side x16 (aliased in b.part_scratch) */
+  float *logits; /* [min(max_tokens, Q4X_MAX_RUNS)][the shortlist]: a draft step's, a sequence a row */
+  void *top_part; /* q4x_top_fast's scratch */
+  /* coherent mapped host/device control buffers for synchronous draft steps (zero SDMA H2D/D2H copies) */
+  int32_t *tok_host, *tok_dev;
+  int32_t *hrow_host, *hrow_dev; /* active row gather indices into b.h on round >= 1 (avoids D2D compaction) */
+  int32_t *id_host, *id_dev;
+  float *p_host, *p_dev;
+  int32_t *dpos_host, *dpos_dev; /* vision draft rotary tables (NULL when !f->vision) */
 } Q4xMtpBuf;
 
 /* the DFlash2 drafter's buffers (with a drafter): a seed's context rows, then a block's */
@@ -102,8 +104,11 @@ struct Q4xForward
   OsmosLedger *ledger; /* borrowed (Q4xOptions'): every allocation of the forward and its sequences */
   GpuBufs bufs;        /* every GPU and pinned buffer of the forward, recorded as made (alloc, osmos/gpu/bufs.h) -
                           freed from the record, the last made first */
-  OverflowFlag ovf; /* b.overflow's reset (osmos/gpu/overflow.h): owed when one failed - here, not in Q4xBuf (its
-                       destroy frees Q4xBuf's first members as an array of pointers) */
+  OverflowFlag ovf;    /* main step's f16 overflow flag (osmos/gpu/overflow.h) */
+  int32_t *main_overflow; /* canonical main overflow device slot (b.overflow temporarily swaps to df_overflow in drafters) */
+  int32_t *df_overflow, *df_pin_overflow; /* isolated drafter (MTP / DFlash2) overflow slot: never poisons target seqs */
+  OverflowFlag df_ovf;
+  bool sub_step;       /* true inside sub-batched layer() loop (n > MM_MAX_TOKENS): disables s2 overlap on tail chunks */
   uint64_t steps; /* q4x_step's calls: b.taps the last one's (a batch past Q4X_MAX_RUNS is several: Q4xSeq.step_id) */
   const Q4xWeights *w;
   const Q4xMtp *mtp; /* or NULL */
@@ -155,6 +160,10 @@ struct Q4xForward
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
   bool no_int8; /* the experts' int8 decode off (Q4xOptions') */
+  bool q8_ok[Q4X_MAX_LAYERS]; /* cached static Q8 eligibility per layer (types + dims + table/membrane) */
+  bool mtp_q8_ok, q8_any;     /* cached static Q8 eligibility for MTP layer and across model layers */
+  bool step_q8;               /* !no_int8 && q8_enabled(), sampled once per step / MTP draft */
+  uint64_t identity;          /* cached q4x_compute_identity(f) (inputs immutable after creation) */
   bool draft_depth; /* the MTP head's drafts a round by their cost (Q4X_MTP_DEPTH; Q4xOptions' no_draft_depth off) */
   bool reading; /* the steps a prompt's read (q4x_forward_reading): the matrix cores at any size, never int8 */
   int ple_fd;
@@ -214,6 +223,7 @@ struct Q4xForward
   hipEvent_t npu_packed;           /* the parts packed: the NPU may read them */
   const void **npu_w0, **npu_w1;   /* host [npu_batch] */
   void **npu_c0, **npu_c1;         /* host [npu_batch] */
+  uint64_t npu_bytes;              /* GPU + mapped host bytes allocated in q4x_npu_make (counted in fixed_bytes) */
   uint64_t npu_wanted, npu_taken;  /* summed: parts pre-packed, and parts statically selected */
 };
 
@@ -238,7 +248,8 @@ struct Q4xSeq
   float *mixr;
   float *pend;
   int32_t pend_pos, step_pos0;
-  int32_t mtp_own; /* the head's cache rows [0, mtp_own) this conversation's: seeded, loaded or zeroed (no other lane's) */
+  int32_t mtp_own;       /* the head's cache rows [0, mtp_own) this conversation's: seeded, loaded or zeroed (no other lane's) */
+  int32_t mtp_seed_from; /* start of last seeded range for this step (-1: not seeded yet for current step) */
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the
@@ -298,10 +309,8 @@ bool q4x_mat(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, c
 bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
               uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
               bool ready);
-/* the step's mm activations all within f16: the flag queued to its pinned copy (q4x_overflow_read, before the sync a
-   step makes anyway - no round trip of its own), then read after it (q4x_overflow_ok: false with why, the flag
-   cleared, when set). the flag accumulates: a call that queues no read (the MTP head's seeding) is caught at the next */
-bool q4x_overflow_read(Q4xForward *f);
+/* the step's mm activations all within f16: coherent mapped flag checked after step sync (false with why, the flag
+   reset, when set) */
 bool q4x_overflow_ok(Q4xForward *f, char *err);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
@@ -346,7 +355,10 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n);
 bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n);
 bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tokens' rows begun (b.pin_rows') */
 
-/* hip_q4x_resident.c's, for hip_q4x_make.c */
+/* hip_q4x_resident.c & hip_q4x_bufs.c's, for hip_q4x_make.c */
+bool q4x_alloc(Q4xForward *f, void *p, uint64_t bytes);
+bool q4x_pinned(Q4xForward *f, void *p, uint64_t bytes);
+uint64_t q4x_ple_row_bytes(const Q4xForward *f);
 bool q4x_buffers(Q4xForward *f, char *err);
 /* the pool's bytes for kv_tokens with attn_slots attention slots (the model's attention layers and a looped core's
    extra passes'), and a page's */
@@ -367,8 +379,15 @@ bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t);
 bool q4x_skip_mtp(const GgufTensor *t);
 bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev, char *err);
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
+bool q4x_mtp_own_rows(Q4xForward *f, Q4xSeq *s, int32_t from);
+bool q4x_drain_streams(const Q4xForward *f);
+uint64_t q4x_compute_identity(const Q4xForward *f);
 
-/* hip_q4x_layers.c's, for hip_q4x_moe.c */
+/* hip_q4x_layers.c's, for hip_q4x_moe.c, hip_q4x_attn.c, hip_q4x_step.c, drafters */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);
 bool q4x_mm_takes(const Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, uint32_t xs, uint32_t ys);
+bool q4x_beside(const Q4xForward *f, const GgufTensor *const *ts, const uint32_t *rows, const uint32_t *cols,
+                int nt, uint32_t n);
+bool q4x_to_side(Q4xForward *f);
 const Q4xX16 *q4x_side(Q4xForward *f, uint32_t n, uint32_t cols, Q4xX16 *s);
+bool q4x_embed_rows(const Q4xForward *f, const int32_t *tok, uint32_t n, float *out);

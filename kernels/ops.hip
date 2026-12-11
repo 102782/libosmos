@@ -32,7 +32,13 @@ __global__ void embed_kernel(const uint8_t* table, uint32_t dim, const int32_t* 
   using B = quant::Block<T>;
   constexpr int per = B::values / quant::kChunk;
   const uint32_t t = blockIdx.x;
-  const uint8_t* row = table + (uint64_t) ids[t] * (dim / B::values) * B::bytes;
+  const int32_t id = ids[t];
+  if (id < 0) {
+    for (uint32_t c = threadIdx.x; c < dim; c += kThreads)
+      for (uint32_t k = 0; k < hc; k++) h[((uint64_t) t * hc + k) * dim + c] = 0.0f;
+    return;
+  }
+  const uint8_t* row = table + (uint64_t) (uint32_t) id * (dim / B::values) * B::bytes;
   for (uint32_t c = threadIdx.x; c < dim / quant::kChunk; c += kThreads) {
     float v[quant::kChunk];
     quant::decode<T>(row + (c / per) * B::bytes, (int) (c % per), v);
@@ -549,14 +555,29 @@ __global__ void add_kernel(float* y, const float* a, uint64_t n) {
 
 extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const int32_t* ids, uint32_t n_tok,
                           uint32_t hc, float* h, void* stream) {
-  if (!table || !ids || !h || !dim || !n_tok || !hc || dim % quant::kQK) return false;
+  if (!table || !ids || !h || !dim || !n_tok || !hc) return false;
   const uint8_t* tb = (const uint8_t*) table;
   switch (type) {
-    case quant::kQ4_K: embed_kernel<quant::kQ4_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
-    case quant::kQ5_K: embed_kernel<quant::kQ5_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
-    case quant::kQ6_K: embed_kernel<quant::kQ6_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
-    case quant::kQ8_0: embed_kernel<quant::kQ8_0><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
-    case quant::kBF16: embed_kernel<quant::kBF16><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h); break;
+    case quant::kQ4_K:
+      if (dim % quant::Block<quant::kQ4_K>::values) return false;
+      embed_kernel<quant::kQ4_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
+      break;
+    case quant::kQ5_K:
+      if (dim % quant::Block<quant::kQ5_K>::values) return false;
+      embed_kernel<quant::kQ5_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
+      break;
+    case quant::kQ6_K:
+      if (dim % quant::Block<quant::kQ6_K>::values) return false;
+      embed_kernel<quant::kQ6_K><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
+      break;
+    case quant::kQ8_0:
+      if (dim % quant::Block<quant::kQ8_0>::values) return false;
+      embed_kernel<quant::kQ8_0><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
+      break;
+    case quant::kBF16:
+      if (dim % quant::Block<quant::kBF16>::values) return false;
+      embed_kernel<quant::kBF16><<<n_tok, kThreads, 0, st(stream)>>>(tb, dim, ids, hc, h);
+      break;
     default: return false;
   }
   return ok();

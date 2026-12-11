@@ -5,52 +5,131 @@
 #include <cmath>
 #include <cstdint>
 
-// the sum of each thread's v over a block of NT threads, by a fixed tree (every thread gets it)
+// the sum of each thread's v over a block of NT threads, by a fixed tree (every thread gets it);
+// wave-0 __shfl_down preserves the exact left-to-right binary tree order (0-ULP) with 0 LDS/barriers for NT <= 32
+// and folds s=64/32 directly into wave-0 registers for NT >= 64
 template <int NT>
 __device__ inline float block_sum(float v, float* lds) {
-  lds[threadIdx.x] = v;
-  __syncthreads();
-  for (int s = NT / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) lds[threadIdx.x] += lds[threadIdx.x + s];
+  static_assert(NT > 0 && (NT & (NT - 1)) == 0, "NT must be a power of two");
+  if constexpr (NT <= 32) {
+    float u = v;
+#pragma unroll
+    for (int s = NT / 2; s > 0; s >>= 1) u += __shfl_down(u, s, 32);
+    return __shfl(u, 0, 32);
+  } else {
+    lds[threadIdx.x] = v;
     __syncthreads();
+    for (int s = NT / 2; s > 64; s >>= 1) {
+      if (threadIdx.x < (uint32_t) s) lds[threadIdx.x] += lds[threadIdx.x + s];
+      __syncthreads();
+    }
+    if (threadIdx.x < 32) {
+      float u;
+      if constexpr (NT >= 128)
+        u = (lds[threadIdx.x] + lds[threadIdx.x + 64]) + (lds[threadIdx.x + 32] + lds[threadIdx.x + 96]);
+      else
+        u = lds[threadIdx.x] + lds[threadIdx.x + 32];
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) u += __shfl_down(u, s, 32);
+      if (threadIdx.x == 0) lds[0] = u;
+    }
+    __syncthreads();
+    const float r = lds[0];
+    __syncthreads();
+    return r;
   }
-  const float r = lds[0];
-  __syncthreads();
-  return r;
 }
 
 // the greatest of each thread's v over a block of NT threads, by the same tree
 template <int NT>
 __device__ inline float block_max(float v, float* lds) {
-  lds[threadIdx.x] = v;
-  __syncthreads();
-  for (int s = NT / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) lds[threadIdx.x] = fmaxf(lds[threadIdx.x], lds[threadIdx.x + s]);
+  static_assert(NT > 0 && (NT & (NT - 1)) == 0, "NT must be a power of two");
+  if constexpr (NT <= 32) {
+    float u = v;
+#pragma unroll
+    for (int s = NT / 2; s > 0; s >>= 1) u = fmaxf(u, __shfl_down(u, s, 32));
+    return __shfl(u, 0, 32);
+  } else {
+    lds[threadIdx.x] = v;
     __syncthreads();
+    for (int s = NT / 2; s > 64; s >>= 1) {
+      if (threadIdx.x < (uint32_t) s) lds[threadIdx.x] = fmaxf(lds[threadIdx.x], lds[threadIdx.x + s]);
+      __syncthreads();
+    }
+    if (threadIdx.x < 32) {
+      float u;
+      if constexpr (NT >= 128)
+        u = fmaxf(fmaxf(lds[threadIdx.x], lds[threadIdx.x + 64]), fmaxf(lds[threadIdx.x + 32], lds[threadIdx.x + 96]));
+      else
+        u = fmaxf(lds[threadIdx.x], lds[threadIdx.x + 32]);
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) u = fmaxf(u, __shfl_down(u, s, 32));
+      if (threadIdx.x == 0) lds[0] = u;
+    }
+    __syncthreads();
+    const float r = lds[0];
+    __syncthreads();
+    return r;
   }
-  const float r = lds[0];
-  __syncthreads();
-  return r;
 }
 
 // the greatest of each thread's (v, i) over a block of NT threads - the lowest i among equal v - by the same tree
 // (every thread gets it: its value into *v, its index returned)
 template <int NT>
 __device__ inline int block_argmax(float* v, int i, float* lds, int* ldi) {
-  lds[threadIdx.x] = *v, ldi[threadIdx.x] = i;
-  __syncthreads();
-  for (int s = NT / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) {
-      const float a = lds[threadIdx.x], b = lds[threadIdx.x + s];
-      const int ia = ldi[threadIdx.x], ib = ldi[threadIdx.x + s];
-      if (b > a || (b == a && ib < ia)) lds[threadIdx.x] = b, ldi[threadIdx.x] = ib;
+  static_assert(NT > 0 && (NT & (NT - 1)) == 0, "NT must be a power of two");
+  auto pick = [](float& a, int& ia, float b, int ib) {
+    if (b > a || (b == a && ib < ia)) a = b, ia = ib;
+  };
+  if constexpr (NT <= 32) {
+    float u = *v;
+    int idx = i;
+#pragma unroll
+    for (int s = NT / 2; s > 0; s >>= 1) {
+      const float o = __shfl_down(u, s, 32);
+      const int oi = __shfl_down(idx, s, 32);
+      pick(u, idx, o, oi);
+    }
+    *v = __shfl(u, 0, 32);
+    return __shfl(idx, 0, 32);
+  } else {
+    lds[threadIdx.x] = *v, ldi[threadIdx.x] = i;
+    __syncthreads();
+    for (int s = NT / 2; s > 64; s >>= 1) {
+      if (threadIdx.x < (uint32_t) s) {
+        float a = lds[threadIdx.x];
+        int ia = ldi[threadIdx.x];
+        pick(a, ia, lds[threadIdx.x + s], ldi[threadIdx.x + s]);
+        lds[threadIdx.x] = a, ldi[threadIdx.x] = ia;
+      }
+      __syncthreads();
+    }
+    if (threadIdx.x < 32) {
+      float u = lds[threadIdx.x];
+      int idx = ldi[threadIdx.x];
+      if constexpr (NT >= 128) {
+        pick(u, idx, lds[threadIdx.x + 64], ldi[threadIdx.x + 64]);
+        float u2 = lds[threadIdx.x + 32];
+        int idx2 = ldi[threadIdx.x + 32];
+        pick(u2, idx2, lds[threadIdx.x + 96], ldi[threadIdx.x + 96]);
+        pick(u, idx, u2, idx2);
+      } else {
+        pick(u, idx, lds[threadIdx.x + 32], ldi[threadIdx.x + 32]);
+      }
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+        const float o = __shfl_down(u, s, 32);
+        const int oi = __shfl_down(idx, s, 32);
+        pick(u, idx, o, oi);
+      }
+      if (threadIdx.x == 0) lds[0] = u, ldi[0] = idx;
     }
     __syncthreads();
+    *v = lds[0];
+    const int r = ldi[0];
+    __syncthreads();
+    return r;
   }
-  *v = lds[0];
-  const int r = ldi[0];
-  __syncthreads();
-  return r;
 }
 
 // one pick of a wave's top k (both families' routers): the wave's lanes hold a token's n keys in registers, lane l its

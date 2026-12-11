@@ -550,6 +550,8 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
   if (is_df16(d)) return attn_df16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+  if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F32)
+    return attn_df::run_many(d, steps, n_steps, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
     bool all_decode = true;
     const float* sinks = steps[0].sink;

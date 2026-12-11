@@ -24,28 +24,31 @@ typedef struct DfCtx
 static const void *ddev(const Ink2Forward *f, const GgufTensor *t) { return f->df_dev[t - f->df->model->tensors]; }
 
 static bool df_mat_type(Ink2Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x,
-                        uint32_t xs, uint32_t n, float *y, uint32_t ys)
+                        uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready)
 {
   if (!ink2_mm_takes(f, type, rows, cols))
     return mv_strided(type, w, rows, cols, x, xs, n, y, ys, f->st);
-  return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->df_x16, f->df_overflow, false, f->st);
+  return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->df_x16, f->df_overflow, ready, f->st);
 }
 
 /* DFlash2's own tensors are uploaded raw via gpu_upload_table (never repacked to Q5_KR), so use t->type directly */
 static bool df_mat(Ink2Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys)
 {
-  return df_mat_type(f, t->type, w, rows, cols, x, xs, n, y, ys);
+  return df_mat_type(f, t->type, w, rows, cols, x, xs, n, y, ys, false);
 }
 
 static bool df_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
                     const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
-                    const float *x, uint32_t xs, uint32_t n)
+                    const float *x, uint32_t xs, uint32_t n, bool ready)
 {
   const uint32_t type = t0->type;
   if (!ink2_mm_takes(f, type, rows0, cols) || t1->type != type || !ink2_mm_takes(f, type, rows1, cols))
-    return df_mat(f, t0, w0, rows0, cols, x, xs, n, y0, ys0) && df_mat(f, t1, w1, rows1, cols, x, xs, n, y1, ys1);
-  return mm_tokens(type, w0, rows0, y0, ys0, w1, rows1, y1, ys1, cols, x, xs, n, f->df_x16, f->df_overflow, false, f->st);
+    return df_mat_type(f, t0->type, w0, rows0, cols, x, xs, n, y0, ys0, ready) &&
+           df_mat_type(f, t1->type, w1, rows1, cols, x, xs, n, y1, ys1,
+                       ready || ink2_mm_takes(f, t0->type, rows0, cols));
+  return mm_tokens(type, w0, rows0, y0, ys0, w1, rows1, y1, ys1, cols, x, xs, n, f->df_x16, f->df_overflow, ready,
+                   f->st);
 }
 
 static const void *h_dev(void *c, const GgufTensor *t) { return ddev(((DfCtx *)c)->f, t); }
@@ -61,7 +64,34 @@ static bool h_mat2(void *c, const GgufTensor *t0, uint32_t rows0, float *y0, uin
                    uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n)
 {
   Ink2Forward *f = ((DfCtx *)c)->f;
-  return df_mat2(f, t0, ddev(f, t0), rows0, y0, ys0, t1, ddev(f, t1), rows1, y1, ys1, cols, x, xs, n);
+  return df_mat2(f, t0, ddev(f, t0), rows0, y0, ys0, t1, ddev(f, t1), rows1, y1, ys1, cols, x, xs, n, false);
+}
+
+static bool h_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+                    uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
+{
+  Ink2Forward *f = ((DfCtx *)c)->f;
+  if (k == 1)
+    return df_mat_type(f, t[0]->type, ddev(f, t[0]), rows[0], cols, x, xs, n, y[0], ys[0], ready);
+  if (k == 2)
+    return df_mat2(f, t[0], ddev(f, t[0]), rows[0], y[0], ys[0], t[1], ddev(f, t[1]), rows[1], y[1], ys[1], cols, x, xs,
+                   n, ready);
+  const uint32_t type = t[0]->type;
+  bool all_mm = k <= MM_BATCH_MAX && n <= MM_MAX_TOKENS && ink2_mm_takes(f, type, rows[0], cols);
+  for (uint32_t i = 1; all_mm && i < k; i++)
+    all_mm = t[i]->type == type && ink2_mm_takes(f, type, rows[i], cols);
+  if (all_mm)
+  {
+    MmPart parts[MM_BATCH_MAX];
+    for (uint32_t i = 0; i < k; i++)
+      parts[i] = (MmPart){ddev(f, t[i]), rows[i], f->df_x16, y[i], ys[i]};
+    return (ready || mm_x16(x, xs, n, cols, f->df_x16, f->df_overflow, f->st)) &&
+           mm_batch(type, cols, parts, k, n, f->st);
+  }
+  for (uint32_t i = 0; i < k; i++)
+    if (!df_mat_type(f, t[i]->type, ddev(f, t[i]), rows[i], cols, x, xs, n, y[i], ys[i], ready && i == 0))
+      return false;
+  return true;
 }
 
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
@@ -72,27 +102,34 @@ static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
          ops_rms(h, C, C, f->embed_norm, f->w->geo.rms_eps, n, h, C, f->st);
 }
 
-static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)
+static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready)
 {
   Ink2Forward *f = ((DfCtx *)c)->f;
   const GgufTensor *t = f->w->output;
   const uint32_t type = ink2_type(t); /* target output weight may be repacked Q5_KR */
   const uint32_t C = (uint32_t)f->w->geo.n_embd, VR = (uint32_t)t->dims[1], V = f->vocab;
+  const bool single = n <= f->head_rows;
   for (uint32_t a = 0; a < n; a += f->head_rows)
   {
     const uint32_t k = n - a < f->head_rows ? n - a : f->head_rows;
     float *dst = logits + (uint64_t)a * V;
+    const bool r = ready && single;
     if (VR == V)
     {
-      if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, dst, V))
+      if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, dst, V, r))
         return false;
     }
-    else if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, f->head, VR) ||
+    else if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, f->head, VR, r) ||
              hipMemcpy2DAsync(dst, (uint64_t)V * 4, f->head, (uint64_t)VR * 4, (uint64_t)V * 4, k,
                               hipMemcpyDeviceToDevice, f->st) != hipSuccess)
       return false;
   }
   return true;
+}
+
+static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)
+{
+  return h_head_ready(c, x, xs, n, logits, false);
 }
 
 static bool h_before_sync(void *c)
@@ -115,8 +152,34 @@ static bool h_after_sync(void *c, char *err)
 
 static DfHost make_host(DfCtx *ctx)
 {
-  return (DfHost){ctx, ctx->f->st, h_dev, h_mat, h_mat2, h_embed, h_head, NULL, h_before_sync, h_after_sync, NULL,
-                  NULL, NULL, NULL, NULL};
+  Ink2Forward *f = ctx->f;
+  const Q4xDflashGeometry *g = &f->df->geo;
+  const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
+  const uint32_t kv = (uint32_t)(g->n_kv_heads * g->head_dim);
+  bool all_mm = g->n_layers > 0;
+  for (int l = 0; all_mm && l < g->n_layers; l++)
+  {
+    const Q4xDflashLayer *L = &f->df->layer[l];
+    all_mm = ink2_mm_takes(f, L->q->type, q, D) && ink2_mm_takes(f, L->k->type, kv, D) &&
+             ink2_mm_takes(f, L->v->type, kv, D) && ink2_mm_takes(f, L->out->type, D, q) &&
+             ink2_mm_takes(f, L->gate->type, ff, D) && ink2_mm_takes(f, L->up->type, ff, D) &&
+             ink2_mm_takes(f, L->down->type, D, ff);
+  }
+  return (DfHost){ctx,
+                  f->st,
+                  h_dev,
+                  h_mat,
+                  h_mat2,
+                  h_embed,
+                  h_head,
+                  NULL,
+                  h_before_sync,
+                  h_after_sync,
+                  NULL,
+                  all_mm ? f->df_x16 : NULL,
+                  all_mm ? f->df_overflow : NULL,
+                  all_mm ? h_mat_n : NULL,
+                  all_mm ? h_head_ready : NULL};
 }
 
 static DfRings make_rings(const Ink2Forward *f, Ink2Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }
@@ -141,7 +204,9 @@ bool ink2_df_make(Ink2Forward *f, char *err)
   uint64_t wide = T > FF ? T : FF;
   if (Q > wide)
     wide = Q;
-  const uint64_t rows = f->max_tokens < MM_MAX_TOKENS ? f->max_tokens : MM_MAX_TOKENS;
+  uint64_t rows = f->max_tokens < MM_MAX_TOKENS ? f->max_tokens : MM_MAX_TOKENS;
+  if ((uint64_t)dg->block > rows)
+    rows = (uint64_t)dg->block;
   const uint64_t rows16 = (rows + MM_TILE - 1) / MM_TILE * MM_TILE;
   if (!ink2_dalloc(f, (void **)&f->df_taps, (uint64_t)f->max_tokens * T * sizeof(float)) ||
       !ink2_dalloc(f, &f->df_x16, rows16 * wide * 2) ||

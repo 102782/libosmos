@@ -129,6 +129,22 @@ static void picks(const Ref& q, const Ref& kpool, int32_t* sel, int32_t* npick) 
   for (uint32_t t = 0; t < kTok; t++)
     if (visible(t) > kBlocks) CHECK(std::memcmp(&s2[(size_t) t * kBlocks], &s[(size_t) t * kBlocks], kBlocks * 4) == 0);
   std::printf("  picked in pieces: the bits of one call\n");
+  // batched multi-run q4x_ix_pick_runs (hits ix_score_small_runs_kernel & batched pick): 0-ULP match vs single-call
+  {
+    const uint32_t pos_b[3] = {2052, 2500, 2996}, len_b[3] = {1, 4, 4};
+    Q4xIxPickRun rr[3];
+    for (int i = 0; i < 3; i++)
+      rr[i] = {dq + (size_t) pos_b[i] * kIxH * kIx, dk, ps + (size_t) pos_b[i] * kBlocks, pn + pos_b[i],
+               len_b[i], (int32_t) pos_b[i], nullptr, 0};
+    CHECK(hipMemset(ps, 0xff, (size_t) kTok * kBlocks * 4) == hipSuccess &&
+          hipMemset(pn, 0xff, kTok * 4) == hipSuccess);
+    CHECK(q4x_ix_pick_runs(rr, 3, kIxH, kR, kBlocks, scr, sf, nullptr));
+    const std::vector<int32_t> sb = ints_of(ps, (size_t) kTok * kBlocks), nb = ints_of(pn, kTok);
+    for (int i = 0; i < 3; i++)
+      for (uint32_t t = pos_b[i]; t < pos_b[i] + len_b[i]; t++)
+        CHECK(nb[t] == np[t] && std::memcmp(&sb[(size_t) t * kBlocks], &s[(size_t) t * kBlocks], kBlocks * 4) == 0);
+    std::printf("  batched q4x_ix_pick_runs (3 runs, small tile): the bits of one call\n");
+  }
   // every score tied (a zero query: each block's 0): the lowest blocks
   CHECK(hipMemset(dq, 0, q.v.size() * 4) == hipSuccess);
   CHECK(q4x_ix_pick(dq, dk, kTok, kIxH, 0, kR, kBlocks, scr, sf, ps, pn, nullptr));

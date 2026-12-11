@@ -99,7 +99,12 @@ bool q4x_top(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, in
 uint64_t q4x_top_scratch(uint32_t rows);
 bool q4x_top_fast(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, int32_t *id, float *p, void *scratch,
                   void *stream);
+bool q4x_top_sum_given_max(const float *logits, uint32_t n, uint32_t rows, uint32_t stride, const float *max_vals,
+                           uint32_t max_stride, float softcap, float *p, void *scratch, void *stream);
 bool q4x_join(const float *e, const float *h, uint32_t n_tok, uint32_t hc, uint32_t dim, float *out, void *stream);
+bool q4x_mtp_head_in(const float *emb, const float *enorm, const float *hin, const float *hnorm, const int32_t *h_idx,
+                     uint32_t n_tok, uint32_t hc, uint32_t dim, float eps, float *join, const Q4xX16 *side,
+                     void *stream);
 
 /* a rotation (q4x_rope): its dims (a head's first), its angles' step, and YaRN's - none: ext_factor 0, freq_scale and
    mscale 1 (the plain rotation's bits) */
@@ -200,6 +205,8 @@ typedef struct Q4xPick
 #define Q4X_IX_HEADS_MAX 4  /* indexer heads at most: q4x_qsa's score tile (attention.indexer.head_count) */
 #define Q4X_CONV_TAPS_MAX 8 /* a conv's taps (and dilation) at most: q4x_ssm's (ssm.conv_kernel, ple.conv_kernel) */
 #define Q4X_FF_TILE 16      /* an expert's width in whole tiles of: q4x_moe's (mm's MM_TILE) */
+#define Q4X_EXPERTS_MAX 1024 /* routed experts at most: moe_tiles / q4x_route LDS limit */
+#define Q4X_USED_MAX 32      /* experts picked per token at most: q4x_route / wave_pick limit */
 /* the types q4x_rows decodes a row of (the n-gram table's and token_embd's) */
 #define Q4X_ROWS_TYPES                                                                                                 \
   ((1ull << 7) | (1ull << 8) | (1ull << 12) | (1ull << 13) | (1ull << 14) | (1ull << 20) | (1ull << 30) |              \
@@ -295,6 +302,9 @@ bool q4x_rows(uint32_t type, const void *table, uint64_t row_bytes, uint32_t row
               uint32_t n, float *out, void *stream);
 bool q4x_ple_gate(const float *key, const float *query, const float *value, uint32_t n_tok, uint32_t hc, uint32_t dim,
                   float *gate, float *gated, void *stream);
+bool q4x_ple_gate_norm(const float *key, const float *query, const float *value, const float *w_key,
+                       const float *w_query, const float *w_conv, uint32_t n_tok, uint32_t hc, uint32_t dim, float eps,
+                       float *gate, float *gated, float *nrm, void *stream);
 bool q4x_add2(float *h, const float *a, const float *b, uint64_t n, void *stream);
 bool q4x_streams(const float *x, uint32_t n_tok, uint32_t hc, uint32_t dim, float *h, void *stream);
 bool q4x_tap(const float *h, uint32_t n_tok, uint32_t hc, uint32_t dim, float *taps, uint32_t stride, void *stream);
@@ -307,6 +317,8 @@ bool q4x_df_rope(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride, cons
 bool q4x_df_rope_from(float *x, uint32_t n_tok, uint32_t heads, uint32_t stride, int32_t pos0, float base, void *stream);
 bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, const float *base, const float *dyn,
                  uint32_t dyn_stride, float *y, void *stream);
+bool q4x_df_conv_lanes(const float *x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group, const float *base,
+                       const float *dyn, uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);
 #define Q4X_DF_RING_RUNS 16 /* max lanes per q4x_df_ring_runs launch (chunked past it) */
 typedef struct Q4xDfRingRun
@@ -328,10 +340,16 @@ uint64_t q4x_df_markov_scratch(uint32_t n_tok);
 bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);
 bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const float *logits, uint32_t logits_stride,
                         uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
+uint64_t q4x_df_topk_scratch(uint32_t rows);
 bool q4x_df_topk(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx, void *stream);
+bool q4x_df_topk_fast(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx,
+                      void *scratch, void *stream);
 bool q4x_df_select(const float *val, const int32_t *idx, uint32_t rows, uint32_t k, const float *hp, uint32_t rank,
                    const void *pred, const void *succ, uint32_t vocab, int32_t anchor, float post_softcap,
                    int32_t *path, void *stream);
+bool q4x_df_select_lanes(const float *val, const int32_t *idx, uint32_t lanes, uint32_t rows_per_lane, uint32_t k,
+                         const float *hp, uint32_t rank, const void *pred, const void *succ, uint32_t vocab,
+                         const int32_t *anchors, float post_softcap, int32_t *path, void *stream);
 
 #endif
 

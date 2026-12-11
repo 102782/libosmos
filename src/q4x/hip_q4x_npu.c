@@ -39,6 +39,7 @@ void q4x_npu_destroy(Q4xForward *f)
   free(f->npu_w0), free(f->npu_w1), free(f->npu_c0), free(f->npu_c1);
   f->npu_w0 = f->npu_w1 = NULL, f->npu_c0 = f->npu_c1 = NULL;
   f->npu_batch = f->npu_tail_cap = f->npu_pack0 = 0;
+  f->npu_bytes = 0;
 }
 
 bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR])
@@ -120,6 +121,8 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
     return osmos_fail(err, "the NPU: no layer's experts in formats the kernels take");
   }
   f->npu_share = share, f->npu_batch = batch, f->npu_tail_cap = tail_cap;
+  f->npu_bytes = tail_c0_bytes + tail_c1_bytes + (uint64_t)NPU_SELECT_MAX * sizeof *f->npu_sel + sizeof *f->npu_nsel +
+                 (uint64_t)tail_cap * sizeof *f->npu_tails + 2 * (uint64_t)rows;
   return true;
 }
 
@@ -217,10 +220,11 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
       return fprintf(stderr, "q4x: the NPU: %s\n", nerr), false;
     if (n_tails)
     {
-      hipStream_t st = multi ? f->s2 : NULL;
+      const bool sync_s2 = multi && off + chunk < parts;
+      hipStream_t st = sync_s2 ? f->s2 : NULL;
       if (!npu_copy_tail(f->npu_tails, n_tails, cols, st))
         return fprintf(stderr, "q4x: the NPU's tail copy failed\n"), false;
-      if (multi &&
+      if (sync_s2 &&
           (hipEventRecord(f->npu_packed, f->s2) != hipSuccess || !gpu_event_wait(f->npu_packed, false)))
         return fprintf(stderr, "q4x: the NPU's tail sync failed\n"), false;
     }
@@ -255,6 +259,14 @@ void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts
                            uint64_t *taken)
 {
   const NpuStats st = npu_stats(f ? f->npu : NULL);
-  *calls = st.calls, *parts = st.parts, *wait_us = st.wait_us;
-  *wanted = f ? f->npu_wanted : 0, *taken = f ? f->npu_taken : 0;
+  if (calls)
+    *calls = st.calls;
+  if (parts)
+    *parts = st.parts;
+  if (wait_us)
+    *wait_us = st.wait_us;
+  if (wanted)
+    *wanted = f ? f->npu_wanted : 0;
+  if (taken)
+    *taken = f ? f->npu_taken : 0;
 }
