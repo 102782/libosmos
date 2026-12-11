@@ -48,6 +48,7 @@ typedef struct Ink2Options
 Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, char err[OSMOS_ERR]);
 void ink2_forward_destroy(Ink2Forward *f);
 uint64_t ink2_forward_bytes(const Ink2Forward *f);
+uint64_t ink2_kv_page_bytes(const Ink2Geometry *g, bool values_q8, const Ink2Mtp *mtp);
 uint64_t ink2_forward_kv_bytes(const Ink2Forward *f);
 uint32_t ink2_forward_kv_pages(const Ink2Forward *f);
 uint32_t ink2_forward_kv_used(const Ink2Forward *f);
@@ -95,7 +96,10 @@ const float *ink2_row_logits(const Ink2Forward *f, uint32_t row);
 bool ink2_kept(const Ink2Forward *f, uint32_t row);
 bool ink2_greedy(Ink2Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 
+bool ink2_seq_draft_ready(const Ink2Seq *s);
 bool ink2_seq_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                       char err[OSMOS_ERR]);
 int ink2_seq_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                    float *conf, char err[OSMOS_ERR]);
 bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,

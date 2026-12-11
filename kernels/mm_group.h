@@ -401,13 +401,13 @@ __global__ __launch_bounds__(kWave* W) void group_tile_kernel(const uint8_t* con
 
 // Fused gate + up + SwiGLU directly from compact tiled x16 (via gidx) into tiled xe16:
 // eliminates mm_x16_rows, eg_g/eg_u DRAM round-trips, and ops_swiglu_x16_rows while keeping exact tile/group_gemm
-// K-partition sums and SwiGLU/f16 bits (0-ULP identical).
-template <quant::Type T, class S, int CT>
+// K-partition sums and SwiGLU/f16 bits (0-ULP identical). INK2=true selects Inkling-2's per-row sg/su + softcap SwiGLU.
+template <quant::Type T, class S, int CT, bool INK2 = false>
 __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
     const uint8_t* const* __restrict__ wgt, const uint8_t* const* __restrict__ wut, const int32_t* __restrict__ cnt,
     uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16, const uint32_t* __restrict__ xoff,
-    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const uint32_t* __restrict__ yoff, float lim,
-    _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
+    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const float* __restrict__ su_scale,
+    const uint32_t* __restrict__ yoff, float lim, float ucap, _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves;
   constexpr int kPartHalves2 = 2 * W * 8 * kWave * 2;
   constexpr int kLds = (CT == 1 && kRegAShape<T, S>) ? kPartHalves2 : (S::kLdsHalves > kPartHalves2 ? S::kLdsHalves : kPartHalves2);
@@ -509,9 +509,15 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
             sg += part_g[(v * 8 + j) * kWave + lane];
             su += part_u[(v * 8 + j) * kWave + lane];
           }
-          const float g1 = fminf(sg, lim), u1 = fminf(fmaxf(su, -lim), lim);
-          const float vv = silu(g1) * u1;
-          val = scale ? vv * scale[place0 + t] : vv;
+          if constexpr (INK2) {
+            const float g_s = sg * scale[place0 + t], u_s = su * su_scale[place0 + t];
+            val = lim * tanhf(g_s / lim) * (1.0f / (1.0f + expf(-g_s))) * (ucap * tanhf(u_s / ucap));
+            osmos_keep(val);
+          } else {
+            const float g1 = fminf(sg, lim), u1 = fminf(fmaxf(su, -lim), lim);
+            const float vv = silu(g1) * u1;
+            val = scale ? vv * scale[place0 + t] : vv;
+          }
           over |= !(fabsf(val) <= kF16Max);
         }
         xe16[x16_at(slot0 + t, r, rows)] = (_Float16) val;
@@ -524,12 +530,12 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
 // Prompt-sized fused gate + up + SwiGLU GEMM: holds both gate and up slabs in XOR-swizzled (SL >= 64) or padded
 // (SL == 32) LDS so each activation fragment b[j] is loaded once from compact x16 via gidx for both WMMAs, then writes
 // xe16 directly. Supports SL in {128, 64, 32} across all MoE quant types at strict 0-ULP.
-template <quant::Type T, class S, int RM, int RN, int WR, int WC>
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool INK2 = false>
 __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
     const uint8_t* const* __restrict__ wgt, const uint8_t* const* __restrict__ wut, const int32_t* __restrict__ cnt,
     uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16a, const uint32_t* __restrict__ xoff,
-    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const uint32_t* __restrict__ yoff, float lim,
-    _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
+    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const float* __restrict__ su_scale,
+    const uint32_t* __restrict__ yoff, float lim, float ucap, _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
   constexpr bool kSwiz = SL >= 64;
@@ -646,6 +652,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
     const uint32_t t = c0 + (wc * RN + j) * kTile + (uint32_t) col;
     if (t >= n16) continue;
     const float sc = (t < n && scale) ? scale[place0 + t] : 1.0f;
+    const float scu = (INK2 && t < n) ? su_scale[place0 + t] : 1.0f;
     for (int i = 0; i < RM; i++) {
       const uint32_t r0 = row0 + (wr * RM + i) * kTile;
       if (r0 >= rows) continue;
@@ -656,9 +663,15 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
         if (t < n) {
           const float gv = slabs < (uint32_t) W ? run_g[i][j][e] + 0.0f : run_g[i][j][e];
           const float uv = slabs < (uint32_t) W ? run_u[i][j][e] + 0.0f : run_u[i][j][e];
-          const float g1 = fminf(gv, lim), u1 = fminf(fmaxf(uv, -lim), lim);
-          const float vv = silu(g1) * u1;
-          val = scale ? vv * sc : vv;
+          if constexpr (INK2) {
+            const float g_s = gv * sc, u_s = uv * scu;
+            val = lim * tanhf(g_s / lim) * (1.0f / (1.0f + expf(-g_s))) * (ucap * tanhf(u_s / ucap));
+            osmos_keep(val);
+          } else {
+            const float g1 = fminf(gv, lim), u1 = fminf(fmaxf(uv, -lim), lim);
+            const float vv = silu(g1) * u1;
+            val = scale ? vv * sc : vv;
+          }
           over |= !(fabsf(val) <= kF16Max);
         }
         xe16[x16_at(slot0 + t, r, rows)] = (_Float16) val;

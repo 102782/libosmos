@@ -31,14 +31,17 @@ using launches::st;
 // any query sees (its window's start, or ctx_from), then the block's own; a context key past a query's window -inf
 // for it
 constexpr uint32_t kTile = 32, kHead = INK2_MTP_HEAD, kRows = INK2_MTP_ATTN_ROWS;
+constexpr uint32_t kTilePad = kTile + 1, kHeadPad = kHead + 1;  // +1 eliminates 32-way/8-way LDS bank conflicts
 constexpr uint32_t kSpans = 80;  // gfx1151's 40 CUs, two blocks each, over the KV heads and the queries
 constexpr uint32_t kKeyGroups = kThreads / kTile, kValHalves = kThreads / kHead;
+template <uint32_t MaxRows>
 __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
                                       const _Float16* kr, const _Float16* vr, uint32_t ring_rows, const int32_t* pages,
                                       uint32_t page_shift, int32_t lo, int32_t ctx_from, uint32_t heads,
                                       uint32_t kv_heads, uint32_t window, float sc_val, uint32_t span, uint32_t qpb,
                                       uint32_t qb, float* part, uint32_t spans) {
-  __shared__ float qv[kRows][kHead], tile[kTile * kHead], sc[kRows][kTile], scale[kRows];
+  static_assert(MaxRows <= kRows && MaxRows % kValHalves == 0, "MaxRows bounds");
+  __shared__ float qv[MaxRows][kHead], tile[kHead * kTilePad], sc[MaxRows][kTilePad], scale[MaxRows];
   const uint32_t g = blockIdx.x, grp = heads / kv_heads, q0 = qb * qpb, row = kv_heads * kHead,
                  rows = (q0 + qpb < n_q ? qpb : n_q - q0) * grp;
   const uint32_t nctx = (uint32_t) (pos0 - lo), nk = nctx + n_q, j0 = blockIdx.y * span,
@@ -55,23 +58,53 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
     const uint32_t j = t0 + lk;
     float x[kPer];
     if (j >= j1) {
+#pragma unroll
       for (uint32_t i = 0; i < kPer; i++) x[i] = 0.0f;
     } else if (j < nctx) {
       const uint32_t lp = (uint32_t) (lo + (int32_t) j);
       const uint64_t prow = pages ? (((uint64_t) (uint32_t) pages[lp >> page_shift] << page_shift) + (lp & page_mask))
                                   : (uint64_t) (lp % ring_rows);
       const _Float16* p = ring + prow * row + g * kHead + ld;
-      for (uint32_t i = 0; i < kPer; i++) x[i] = (float) p[i];
+      if (((uintptr_t) p & 15u) == 0u) {
+        const uint4* v = (const uint4*) p;
+        const uint4 a = v[0], b = v[1];
+        _Float16 h[kPer];
+        __builtin_memcpy(h, &a, 16);
+        __builtin_memcpy(h + 8, &b, 16);
+#pragma unroll
+        for (uint32_t i = 0; i < kPer; i++) x[i] = (float) h[i];
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kPer; i++) x[i] = (float) p[i];
+      }
     } else {
       const float* p = blk + (uint64_t) (j - nctx) * row + g * kHead + ld;
-      for (uint32_t i = 0; i < kPer; i++) x[i] = p[i];
+      if (((uintptr_t) p & 15u) == 0u) {
+        const float4* v = (const float4*) p;
+#pragma unroll
+        for (uint32_t i = 0; i < kPer / 4; i++) {
+          const float4 f = v[i];
+          x[4 * i] = f.x, x[4 * i + 1] = f.y, x[4 * i + 2] = f.z, x[4 * i + 3] = f.w;
+        }
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kPer; i++) x[i] = p[i];
+      }
     }
-    for (uint32_t i = 0; i < kPer; i++) tile[transpose ? (ld + i) * kTile + lk : lk * kHead + ld + i] = x[i];
+    if (transpose) {
+#pragma unroll
+      for (uint32_t i = 0; i < kPer; i++) tile[(ld + i) * kTilePad + lk] = x[i];
+    } else {
+      float* dst = tile + lk * kHeadPad + ld;
+#pragma unroll
+      for (uint32_t i = 0; i < kPer; i++) dst[i] = x[i];
+    }
   };
   const uint32_t kl = threadIdx.x % kTile, kg = threadIdx.x / kTile;  // scores: a key, rows kg, kg + kKeyGroups, ..
   const uint32_t dl = threadIdx.x % kHead, dh = threadIdx.x / kHead;  // values: a dim, rows dh, dh + kValHalves, ..
-  float m = -INFINITY, l = 0.0f, acc[kRows / kValHalves];
-  for (uint32_t k = 0; k < kRows / kValHalves; k++) acc[k] = 0.0f;
+  float m = -INFINITY, l = 0.0f, acc[MaxRows / kValHalves];
+#pragma unroll
+  for (uint32_t k = 0; k < MaxRows / kValHalves; k++) acc[k] = 0.0f;
   const float def_sc = 1.0f / sqrtf((float) kHead);
   const bool use_div = sc_val == def_sc;
   for (uint32_t t0 = j0; t0 < j1; t0 += kTile) {
@@ -81,20 +114,25 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
     const uint32_t j = t0 + kl;
     for (uint32_t r = kg; r < rows; r += kKeyGroups) {
       float dot = 0.0f;
-      for (uint32_t d = 0; d < kHead; d++) dot += qv[r][d] * tile[d * kTile + kl];
-      const int32_t qp = pos0 + (int32_t) (q0 + r / grp),
-                    from = window && qp - (int32_t) window + 1 > ctx_from ? qp - (int32_t) window + 1 : ctx_from;
-      sc[r][kl] = j >= j1 || (j < nctx && lo + (int32_t) j < from) ? -INFINITY
-                                                                   : (use_div ? dot / sqrtf((float) kHead) : dot * sc_val);
+#pragma unroll 8
+      for (uint32_t d = 0; d < kHead; d++) dot += qv[r][d] * tile[d * kTilePad + kl];
+      const int64_t qp = (int64_t) pos0 + (int64_t) (q0 + r / grp);
+      const int64_t w_lo = window ? qp - (int64_t) window + 1 : (int64_t) ctx_from;
+      const int64_t from = w_lo > ctx_from ? w_lo : (int64_t) ctx_from;
+      sc[r][kl] = j >= j1 || (j < nctx && (int64_t) lo + (int64_t) j < from)
+                      ? -INFINITY
+                      : (use_div ? dot / sqrtf((float) kHead) : dot * sc_val);
     }
     __syncthreads();  // the scores written, the keys read
     stage(vr, vb, t0, false);
     if (threadIdx.x < rows) {  // a row's running max and sum, its weights in place
       const uint32_t r = threadIdx.x;
       float tm = m;
+#pragma unroll 8
       for (uint32_t i = 0; i < kTile; i++) tm = fmaxf(tm, sc[r][i]);
       const float a = tm == -INFINITY ? 1.0f : expf(m - tm);
       float sum = 0.0f;
+#pragma unroll 4
       for (uint32_t i = 0; i < kTile; i++) {
         const float w = sc[r][i] == -INFINITY ? 0.0f : expf(sc[r][i] - tm);
         sc[r][i] = w, sum += w;
@@ -104,7 +142,8 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
     __syncthreads();
     for (uint32_t k = 0, r = dh; r < rows; k++, r += kValHalves) {
       float o = acc[k] * scale[r];
-      for (uint32_t i = 0; i < kTile; i++) o += sc[r][i] * tile[i * kHead + dl];
+#pragma unroll 8
+      for (uint32_t i = 0; i < kTile; i++) o += sc[r][i] * tile[i * kHeadPad + dl];
       acc[k] = o;
     }
   }
@@ -119,6 +158,7 @@ __device__ inline void attn_part_body(const float* q, uint32_t n_q, int32_t pos0
   }
 }
 
+template <uint32_t MaxRows>
 __global__ __launch_bounds__(kThreads) void attn_part_kernel(const float* q, uint32_t n_q, int32_t pos0,
                                                              const float* kb, const float* vb, const _Float16* kr,
                                                              const _Float16* vr, uint32_t ring_rows,
@@ -126,8 +166,8 @@ __global__ __launch_bounds__(kThreads) void attn_part_kernel(const float* q, uin
                                                              int32_t ctx_from, uint32_t heads, uint32_t kv_heads,
                                                              uint32_t window, float sc_val, uint32_t span, uint32_t qpb,
                                                              float* part, uint32_t spans) {
-  attn_part_body(q, n_q, pos0, kb, vb, kr, vr, ring_rows, pages, page_shift, lo, ctx_from, heads, kv_heads, window,
-                 sc_val, span, qpb, blockIdx.z, part, spans);
+  attn_part_body<MaxRows>(q, n_q, pos0, kb, vb, kr, vr, ring_rows, pages, page_shift, lo, ctx_from, heads, kv_heads,
+                          window, sc_val, span, qpb, blockIdx.z, part, spans);
 }
 
 // a (query, head)'s chunks merged in order: out = sum o_c e^(m_c - M) / sum l_c e^(m_c - M)
@@ -146,7 +186,7 @@ __device__ inline void attn_merge_body(const float* part, uint32_t chunks, float
   out[(uint64_t) blockIdx.x * kHead + d] = O / L;
 }
 
-__global__ void attn_merge_kernel(const float* part, uint32_t chunks, float* out) {
+__global__ __launch_bounds__(kHead) void attn_merge_kernel(const float* part, uint32_t chunks, float* out) {
   attn_merge_body(part, chunks, out);
 }
 
@@ -162,19 +202,31 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
                 uint32_t kv_heads, uint32_t window, float scale, float* scratch, float* out, void* stream,
                 const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   if (!q || !kb || !vb || !kr || !vr || !scratch || !out || !n_q || !heads || !kv_heads || heads % kv_heads ||
-      !std::isfinite(scale) || !(scale > 0.0f) || n_q * (heads / kv_heads) > kRows || ctx_from < 0 ||
+      !std::isfinite(scale) || !(scale > 0.0f) || (uint64_t) n_q * (heads / kv_heads) > kRows || ctx_from < 0 ||
       ctx_from > pos0 || (!pages && (uint64_t) (pos0 - ctx_from) > ring_rows))
     return false;
-  const int32_t lo = window && pos0 - (int32_t) window + 1 > ctx_from ? pos0 - (int32_t) window + 1 : ctx_from;
+  const int64_t w_lo = window ? (int64_t) pos0 - (int64_t) window + 1 : (int64_t) ctx_from;
+  const int32_t lo = w_lo > ctx_from ? (int32_t) w_lo : ctx_from;
   const uint32_t nk = (uint32_t) (pos0 - lo) + n_q, tiles = (nk + kTile - 1) / kTile,
                  most = (kSpans + kv_heads - 1) / kv_heads, per = (tiles + most - 1) / most,
                  spans = (tiles + per - 1) / per;
   /* a short context's few spans: the queries apart too, to fill the GPU's blocks (each apart reads the keys again) */
   const uint32_t want = (kSpans + kv_heads * spans - 1) / (kv_heads * spans), split = want < n_q ? want : n_q,
                  qpb = (n_q + split - 1) / split;
-  attn_part_kernel<<<dim3(kv_heads, spans, (n_q + qpb - 1) / qpb), kThreads, 0, st(stream)>>>(
-      q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
-      heads, kv_heads, window, scale, per * kTile, qpb, scratch, spans);
+  const uint32_t max_rows = qpb * (heads / kv_heads);
+  const dim3 gr(kv_heads, spans, (n_q + qpb - 1) / qpb);
+  if (max_rows <= 16u)
+    attn_part_kernel<16u><<<gr, kThreads, 0, st(stream)>>>(
+        q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
+        heads, kv_heads, window, scale, per * kTile, qpb, scratch, spans);
+  else if (max_rows <= 32u)
+    attn_part_kernel<32u><<<gr, kThreads, 0, st(stream)>>>(
+        q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
+        heads, kv_heads, window, scale, per * kTile, qpb, scratch, spans);
+  else
+    attn_part_kernel<kRows><<<gr, kThreads, 0, st(stream)>>>(
+        q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
+        heads, kv_heads, window, scale, per * kTile, qpb, scratch, spans);
   if (!ok()) return false;
   attn_merge_kernel<<<n_q * heads, kHead, 0, st(stream)>>>(scratch, spans, out);
   return ok();
@@ -198,7 +250,7 @@ struct MtpBatch {
   MtpItem it[N];
 };
 
-template <uint32_t N>
+template <uint32_t N, uint32_t MaxRows>
 __global__ __launch_bounds__(kThreads) void attn_part_many_kernel(MtpBatch<N> b, uint32_t ring_rows,
                                                                   uint32_t page_shift, uint32_t heads,
                                                                   uint32_t kv_heads, uint32_t window, float sc_val,
@@ -206,12 +258,12 @@ __global__ __launch_bounds__(kThreads) void attn_part_many_kernel(MtpBatch<N> b,
   const uint32_t bi = blockIdx.z / max_qb, qb = blockIdx.z % max_qb;
   const MtpItem& it = b.it[bi];
   if (blockIdx.y >= it.spans || qb >= it.n_qb) return;
-  attn_part_body(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.pages, page_shift, it.lo,
-                 it.ctx_from, heads, kv_heads, window, sc_val, it.span, it.qpb, qb, it.part, it.spans);
+  attn_part_body<MaxRows>(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.pages, page_shift, it.lo,
+                          it.ctx_from, heads, kv_heads, window, sc_val, it.span, it.qpb, qb, it.part, it.spans);
 }
 
 template <uint32_t N>
-__global__ void attn_merge_many_kernel(MtpBatch<N> b, uint32_t heads) {
+__global__ __launch_bounds__(kHead) void attn_merge_many_kernel(MtpBatch<N> b, uint32_t heads) {
   const MtpItem& it = b.it[blockIdx.y];
   if (blockIdx.x >= it.n_q * heads) return;
   attn_merge_body(it.part, it.spans, it.out);
@@ -219,12 +271,20 @@ __global__ void attn_merge_many_kernel(MtpBatch<N> b, uint32_t heads) {
 
 template <uint32_t N>
 inline bool launch_many(const MtpItem* items, uint32_t m, uint32_t max_spans, uint32_t max_qb, uint32_t max_nq,
-                        uint32_t ring_rows, uint32_t page_shift, uint32_t heads, uint32_t kv_heads, uint32_t window,
-                        float scale, hipStream_t ss) {
+                        uint32_t max_rows, uint32_t ring_rows, uint32_t page_shift, uint32_t heads, uint32_t kv_heads,
+                        uint32_t window, float scale, hipStream_t ss) {
   MtpBatch<N> b{};
   for (uint32_t i = 0; i < m; i++) b.it[i] = items[i];
-  attn_part_many_kernel<N><<<dim3(kv_heads, max_spans, max_qb * m), kThreads, 0, ss>>>(
-      b, ring_rows, page_shift, heads, kv_heads, window, scale, max_qb);
+  const dim3 gr(kv_heads, max_spans, max_qb * m);
+  if (max_rows <= 16u)
+    attn_part_many_kernel<N, 16u><<<gr, kThreads, 0, ss>>>(b, ring_rows, page_shift, heads, kv_heads, window, scale,
+                                                           max_qb);
+  else if (max_rows <= 32u)
+    attn_part_many_kernel<N, 32u><<<gr, kThreads, 0, ss>>>(b, ring_rows, page_shift, heads, kv_heads, window, scale,
+                                                           max_qb);
+  else
+    attn_part_many_kernel<N, kRows><<<gr, kThreads, 0, ss>>>(b, ring_rows, page_shift, heads, kv_heads, window, scale,
+                                                             max_qb);
   if (!ok()) return false;
   attn_merge_many_kernel<N><<<dim3(max_nq * heads, m), kHead, 0, ss>>>(b, heads);
   return ok();
@@ -241,11 +301,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     const AttnStep& s = steps[i];
     const int32_t pos0 = (int32_t) s.pos0, ctx_from = (int32_t) s.keys.key0;
     if (ctx_from < 0 || ctx_from > pos0 || (!s.keys.block_table && (uint64_t) (pos0 - ctx_from) > d.slots) ||
-        s.n_tok * (d.heads / d.kv_heads) > kRows)
+        (uint64_t) s.n_tok * (d.heads / d.kv_heads) > kRows)
       return false;
   }
   const uint32_t chunk = cap < kManyMax ? cap : kManyMax;
   const uint32_t most = (kSpans + d.kv_heads - 1) / d.kv_heads;
+  const uint32_t grp = d.heads / d.kv_heads;
   for (uint32_t a = 0; a < n_steps; a += chunk) {
     const uint32_t m = n_steps - a < chunk ? n_steps - a : chunk;
     if (m == 1) {
@@ -257,11 +318,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       continue;
     }
     MtpItem items[kManyMax];
-    uint32_t max_spans = 0, max_qb = 0, max_nq = 0;
+    uint32_t max_spans = 0, max_qb = 0, max_nq = 0, max_rows = 0;
     for (uint32_t i = 0; i < m; i++) {
       const AttnStep& s = steps[a + i];
       const int32_t pos0 = (int32_t) s.pos0, ctx_from = (int32_t) s.keys.key0;
-      const int32_t lo = d.window && pos0 - (int32_t) d.window + 1 > ctx_from ? pos0 - (int32_t) d.window + 1 : ctx_from;
+      const int64_t w_lo = d.window ? (int64_t) pos0 - (int64_t) d.window + 1 : (int64_t) ctx_from;
+      const int32_t lo = w_lo > ctx_from ? (int32_t) w_lo : ctx_from;
       const uint32_t nk = (uint32_t) (pos0 - lo) + s.n_tok, tiles = (nk + kTile - 1) / kTile,
                      per = (tiles + most - 1) / most, spans = (tiles + per - 1) / per;
       const uint32_t want = (kSpans + d.kv_heads * spans - 1) / (d.kv_heads * spans),
@@ -273,11 +335,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       if (spans > max_spans) max_spans = spans;
       if (n_qb > max_qb) max_qb = n_qb;
       if (s.n_tok > max_nq) max_nq = s.n_tok;
+      if (qpb * grp > max_rows) max_rows = qpb * grp;
     }
-    const bool r = m <= 8 ? launch_many<8>(items, m, max_spans, max_qb, max_nq, d.slots, page_shift, d.heads,
+    const bool r = m <= 8 ? launch_many<8>(items, m, max_spans, max_qb, max_nq, max_rows, d.slots, page_shift, d.heads,
                                            d.kv_heads, d.window, d.scaling, ss)
-                          : launch_many<kManyMax>(items, m, max_spans, max_qb, max_nq, d.slots, page_shift, d.heads,
-                                                  d.kv_heads, d.window, d.scaling, ss);
+                          : launch_many<kManyMax>(items, m, max_spans, max_qb, max_nq, max_rows, d.slots, page_shift,
+                                                  d.heads, d.kv_heads, d.window, d.scaling, ss);
     if (!r) return false;
   }
   return true;

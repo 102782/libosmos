@@ -53,8 +53,9 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   }
   const Ink2Geometry *geo = &m->w->geo;
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
+  const uint32_t stream_r = (uint32_t)((geo->n_experts - 1) / geo->n_used);
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
-                        (uint32_t)((geo->n_experts - 1) / geo->n_used), geo->native_ctx, true,
+                        stream_r ? stream_r : 1u, geo->native_ctx, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   /* (seed_window: a drafter's context every position - its full layer's attention reads them all) */
   return m;
@@ -144,12 +145,18 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->drafter)
   {
     char path[4096], ierr[OSMOS_ERR] = "";
-    snprintf(path, sizeof path, "%s/ink2-mtp.gguf", o->drafter);
+    int pn = snprintf(path, sizeof path, "%s/ink2-mtp.gguf", o->drafter);
+    if (pn < 0 || (size_t)pn >= sizeof path)
+      return osmos_fail(err, "drafter path too long"), e_destroy(e), NULL;
     FILE *probe = fopen(path, "rb");
     if (probe)
       fclose(probe);
     else
-      snprintf(path, sizeof path, "%s", o->drafter);
+    {
+      pn = snprintf(path, sizeof path, "%s", o->drafter);
+      if (pn < 0 || (size_t)pn >= sizeof path)
+        return osmos_fail(err, "drafter path too long"), e_destroy(e), NULL;
+    }
     if (!(e->mg = gguf_create(path, err)))
       return e_destroy(e), NULL;
     const bool dflash = gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2");
@@ -166,20 +173,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   uint32_t kv_tokens = o->kv_tokens;
   if (o->kv_bytes)
   {
-    const Ink2Geometry *g = &m->w->geo;
-    const uint64_t kv_r = (uint64_t)KV_PAGE_TOKENS * (uint64_t)g->n_kv_heads *
-                          (INK2_KV8_RECORD + (o->kv_q8 ? INK2_KV8_RECORD : INK2_KV5_RECORD));
-    uint64_t page_b = 0;
-    for (int sl = 0; sl < g->n_slots; sl++)
-      if (!ink2_slot_sliding(g, sl))
-        page_b += kv_r;
-    if (e->mtp)
-    {
-      const uint64_t mb = (uint64_t)KV_PAGE_TOKENS * (uint64_t)e->mtp->n_kv_heads * INK2_MTP_HEAD * sizeof(uint16_t);
-      for (int l = 0; l < e->mtp->n_layers; l++)
-        if (!e->mtp->local[l])
-          page_b += 2 * mb;
-    }
+    const uint64_t page_b = ink2_kv_page_bytes(&m->w->geo, o->kv_q8, e->mtp);
     if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
@@ -190,7 +184,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
-  const uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
+  if (!stream_r)
+    stream_r = 1;
   e->round_tokens = ink2_forward_whole(e->f) ? max_r : (stream_r < step ? stream_r : step);
   return e;
 }
@@ -251,28 +247,25 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
 }
 
 
-static int s_draft_df(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                      char err[OSMOS_ERR])
+static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
+                       char err[OSMOS_ERR])
 {
   Eng *e = p;
   const double t0 = e->rp.on ? now_s() : 0;
-  const int k = ink2_seq_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err);
-  if (k >= 0 && e->rp.on)
-    e->rp.draft_s += now_s() - t0, e->rp.drafts++, e->rp.drafted += (uint64_t)k;
-  return k;
+  OSMOS_SEED_BATCH(Ink2Seq, INK2_MAX_RUNS, ink2_seq_seed_all, e->f, seqs, from, to, n, err);
+  if (e->rp.on)
+    (void)hipDeviceSynchronize(), e->rp.seed_s += now_s() - t0, e->rp.seeds += n;
+  return true;
 }
 
-/* the sequences' drafts: DFlash2 a sequence a pass (engine_draft_each); DSpark MTP in passes of INK2_DRAFT_LANES */
+/* the sequences' drafts: DFlash2 and DSpark MTP both in passes of INK2_DRAFT_LANES */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (e->df)
-    return engine_draft_each(e, s_draft_df, seqs, y, n, conf_min, cum_min, drafts, conf, counts, &e->draft_passes, err);
-  /* a verified token reads its own experts, not the engine's ~free one: a round ends at a higher product of
-     confidences than the engine's floor */
-  if (cum_min < INK2_DRAFT_CUM_MIN)
+  /* for MTP, a verified token reads its own experts, not the engine's ~free one: raise floor to INK2_DRAFT_CUM_MIN */
+  if (!e->df && cum_min < INK2_DRAFT_CUM_MIN)
     cum_min = INK2_DRAFT_CUM_MIN;
   const double t0 = e->rp.on ? now_s() : 0;
   OSMOS_DRAFT_BATCH(Ink2Seq, INK2_DRAFT_LANES, ink2_seq_draft_all, e->f, e_block(e), seqs, y, n, conf_min, cum_min,
@@ -287,6 +280,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 }
 
 static bool e_kv_full(const void *p) { return ink2_forward_kv_full(((const Eng *)p)->f); }
+static bool s_draft_ready(const void *s) { return ink2_seq_draft_ready(s); }
 
 OSMOS_SEQ_WRAPPERS(ink2_seq_, ink2_seq_reset)
 
@@ -303,7 +297,7 @@ const OsmosFamily osmos_ink2 = {
     e_round_tokens,
     e_kv_full,
     s_pages,
-    NULL,
-    NULL,
+    s_seed_all,
+    s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

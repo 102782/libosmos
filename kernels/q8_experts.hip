@@ -1,5 +1,7 @@
 // q8_experts (include/osmos/gpu/q8.h): a family's routed experts through the int8 lane at a decode - x rounded, gate
 // and up and the activation, h rounded, down
+#include <cmath>
+
 #include "q8_launch.h"
 
 extern "C" {
@@ -14,13 +16,15 @@ extern "C" bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uin
 
 extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   const hipStream_t s = (hipStream_t) stream;
-  if (!e || !e->n || !e->max_cnt || e->max_cnt > Q8_MAX_TOKENS) return false;
+  if (!e || !e->n || e->n > MV_MAX_GROUP || !e->max_cnt || e->max_cnt > Q8_MAX_TOKENS) return false;
   const bool fused = e->gate_type == e->up_type;
   const int act = e->act == Q8_ACT_INK2 ? q8::kActInk2 : q8::kActLane;
   const bool fuse_round = q8_experts_round_fused(e->gate_type, e->up_type, e->d, e->ff, e->act) ||
                           q8::l32_round_fused(e->gate_type, e->up_type, e->d, e->ff, e->act, e->max_cnt);
   if (!q8_takes(e->gate_type) || !q8_takes(e->up_type) || !q8_takes(e->down_type) || (!e->h && !fuse_round) ||
       !e->hq || !e->hqd || !e->h_rows || !e->y || (e->act != Q8_ACT_LANE && e->act != Q8_ACT_INK2) ||
+      (e->act == Q8_ACT_INK2 && (!e->sg || !e->su || !std::isfinite(e->gcap) || !(e->gcap > 0.0f) ||
+                                 !std::isfinite(e->ucap) || !(e->ucap > 0.0f))) ||
       (!fused && (act != q8::kActLane || !e->ga || !e->up || !e->scale || e->win)))
     return false;
   const q8::ActArgs args = {e->scale, e->win, e->lim, e->sg, e->su, e->gcap, e->ucap};

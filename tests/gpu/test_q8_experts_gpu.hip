@@ -18,6 +18,7 @@
 #include <vector>
 
 extern "C" {
+#include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/mv.h"
 #include "lane.h"
 #include "osmos/gpu/q8.h"
@@ -59,7 +60,8 @@ constexpr uint32_t kExperts = 64, kK = 8, kHot = 10, kMaxN = 32;
 // a step's tables (route_tok) and its experts (q8_experts, by_count or exact): each pick's output row (sidx's)
 static std::vector<float> run(const Shape& S, const void* const* tab, const std::vector<int32_t>& idx,
                               const std::vector<float>& w, const float* x, uint32_t n, bool by_count,
-                              uint32_t max_entries = 0, bool fuse_h = false, bool host_counts = false) {
+                              uint32_t max_entries = 0, bool fuse_h = false, bool host_counts = false,
+                              int act = Q8_ACT_LANE, const float* d_sg = nullptr, const float* d_su = nullptr) {
   const uint32_t nk = n * kK, chunk = q8_decode_chunk(n);
   int32_t *d_idx = dev<int32_t>(nk), *gidx = dev<int32_t>(nk), *sidx = dev<int32_t>(nk), *cnt = dev<int32_t>(nk),
           *xrow = dev<int32_t>(nk), *fault = dev<int32_t>(1);
@@ -69,11 +71,13 @@ static std::vector<float> run(const Shape& S, const void* const* tab, const std:
   const void** wptr = dev<const void*>(3 * (size_t) nk);
   CHECK(hipMemcpy(d_idx, idx.data(), nk * 4, hipMemcpyHostToDevice) == hipSuccess);
   CHECK(hipMemcpy(d_w, w.data(), nk * 4, hipMemcpyHostToDevice) == hipSuccess);
-  Q8Experts e = {.act = Q8_ACT_LANE, .gate_type = S.gate_up, .up_type = S.gate_up, .down_type = S.down_type,
+  Q8Experts e = {.act = act, .gate_type = S.gate_up, .up_type = S.gate_up, .down_type = S.down_type,
                        .wg = wptr, .wu = wptr + nk, .wd = wptr + 2 * nk, .cnt = cnt, .xrow = xrow, .xin = gidx,
                        .n = nk, .max_cnt = chunk, .max_entries = max_entries, .h_cnt = nullptr, .by_count = by_count,
-                       .d = S.d, .ff = S.ff, .x = x, .x_rows = n, .xq = xq, .xqd = xqd, .scale = wsel, .win = nullptr,
-                       .lim = 7.0f, .h = fuse_h ? nullptr : h, .h_rows = nk, .hq = hq, .hqd = hqd, .y = y};
+                       .d = S.d, .ff = S.ff, .x = x, .x_rows = n, .xq = xq, .xqd = xqd,
+                       .scale = act == Q8_ACT_LANE ? wsel : nullptr, .win = nullptr, .lim = 7.0f,
+                       .sg = d_sg, .su = d_su, .gcap = 4.0f, .ucap = 25.0f,
+                       .h = fuse_h ? nullptr : h, .h_rows = nk, .hq = hq, .hqd = hqd, .y = y};
   CHECK(route_tok(d_idx, d_w, n, kK, kExperts, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr, fault, nullptr));
   std::vector<int32_t> h_cnt;
   if (host_counts) {  // the counts on the host (a membrane's tables): a launch a run of one count, not exact
@@ -82,7 +86,7 @@ static std::vector<float> run(const Shape& S, const void* const* tab, const std:
     e.h_cnt = h_cnt.data(), e.by_count = false;
   }
   CHECK(q8_experts(&e, nullptr));
-  if (by_count && max_entries == 0 && n == Q8_MAX_TOKENS) {
+  if (act == Q8_ACT_LANE && by_count && max_entries == 0 && n == Q8_MAX_TOKENS) {
     Q8Experts bad = e;
     bad.max_cnt = Q8_MAX_TOKENS + 1;
     CHECK(!q8_experts(&bad, nullptr));
@@ -97,6 +101,72 @@ static std::vector<float> run(const Shape& S, const void* const* tab, const std:
                   (void*) wsel, (void*) h, (void*) y, (void*) xqd, (void*) hqd, (void*) xq, (void*) hq, (void*) wptr})
     CHECK(hipFree(p) == hipSuccess);
   return out;
+}
+
+// Separate-launch reference for Q8_ACT_INK2: q8_round + q8_group_tok(gate) + q8_group_tok(up) + ink2_swiglu_rows +
+// q8_round + q8_group_tok(down), proving Q8_ACT_INK2 gate_up/fused matches unfused ops bit-for-bit
+static std::vector<float> run_ink2_ref(const Shape& S, const void* const* tab, const std::vector<int32_t>& idx,
+                                       const std::vector<float>& w, const float* x, uint32_t n,
+                                       const float* d_sg, const float* d_su) {
+  const uint32_t nk = n * kK, chunk = q8_decode_chunk(n);
+  int32_t *d_idx = dev<int32_t>(nk), *gidx = dev<int32_t>(nk), *sidx = dev<int32_t>(nk), *cnt = dev<int32_t>(nk),
+          *xrow = dev<int32_t>(nk), *fault = dev<int32_t>(1);
+  float *d_w = dev<float>(nk), *wsel = dev<float>(nk), *ga = dev<float>((size_t) nk * S.ff),
+        *up = dev<float>((size_t) nk * S.ff), *h = dev<float>((size_t) nk * S.ff),
+        *y = dev<float>((size_t) nk * S.d), *xqd = dev<float>((size_t) n * S.d / 32),
+        *hqd = dev<float>((size_t) nk * S.ff / 32);
+  int8_t *xq = dev<int8_t>((size_t) n * S.d), *hq = dev<int8_t>((size_t) nk * S.ff);
+  const void** wptr = dev<const void*>(3 * (size_t) nk);
+  CHECK(hipMemcpy(d_idx, idx.data(), nk * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(d_w, w.data(), nk * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(route_tok(d_idx, d_w, n, kK, kExperts, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr, fault, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  const std::vector<int32_t> h_cnt = down(cnt, nk);
+  CHECK(q8_round(x, n, S.d, S.d, xq, xqd, nullptr));
+  for (uint32_t a = 0, z; a < nk; a = z) {
+    for (z = a + 1; z < nk && h_cnt[z] == h_cnt[a];) z++;
+    if (h_cnt[a] <= 0) continue;
+    CHECK(q8_group_tok(S.gate_up, wptr + a, cnt + a, xrow + a, gidx, z - a, (uint32_t) h_cnt[a], S.ff, S.d, xq, xqd, ga,
+                       S.ff, nullptr));
+    CHECK(q8_group_tok(S.gate_up, wptr + nk + a, cnt + a, xrow + a, gidx, z - a, (uint32_t) h_cnt[a], S.ff, S.d, xq,
+                       xqd, up, S.ff, nullptr));
+  }
+  CHECK(ink2_swiglu_rows(ga, up, d_sg, d_su, S.ff, 4.0f, 25.0f, nk, h, nullptr));
+  CHECK(q8_round(h, nk, S.ff, S.ff, hq, hqd, nullptr));
+  for (uint32_t a = 0, z; a < nk; a = z) {
+    for (z = a + 1; z < nk && h_cnt[z] == h_cnt[a];) z++;
+    if (h_cnt[a] <= 0) continue;
+    CHECK(q8_group_tok(S.down_type, wptr + 2 * nk + a, cnt + a, xrow + a, nullptr, z - a, (uint32_t) h_cnt[a], S.d,
+                       S.ff, hq, hqd, y, S.d, nullptr));
+  }
+  CHECK(hipDeviceSynchronize() == hipSuccess && down(fault, 1)[0] == 0);
+  const std::vector<int32_t> rows = down(sidx, nk);
+  const std::vector<float> all = down(y, (size_t) nk * S.d);
+  std::vector<float> out((size_t) nk * S.d);
+  for (uint32_t m = 0; m < nk; m++)
+    std::memcpy(out.data() + (size_t) m * S.d, all.data() + (size_t) rows[m] * S.d, S.d * 4);
+  for (void* p : {(void*) d_idx, (void*) gidx, (void*) sidx, (void*) cnt, (void*) xrow, (void*) fault, (void*) d_w,
+                  (void*) wsel, (void*) ga, (void*) up, (void*) h, (void*) y, (void*) xqd, (void*) hqd, (void*) xq,
+                  (void*) hq, (void*) wptr})
+    CHECK(hipFree(p) == hipSuccess);
+  return out;
+}
+
+// Fill weight buffer with valid non-NaN quant blocks so Ink2 softcap activations are finite and informative
+static void fill_valid_weights(std::vector<uint8_t>& buf, uint32_t type, std::mt19937& rng) {
+  const QTypeInfo* qi = qtype_info(type);
+  CHECK(qi);
+  for (auto& b : buf) b = (uint8_t) (rng() >> 24);
+  const size_t nblk = buf.size() / qi->bytes;
+  for (size_t i = 0; i < nblk; i++) {
+    uint8_t* p = buf.data() + i * qi->bytes;
+    if (type == QTYPE_NVFP4) {
+      for (int s = 0; s < 4; s++) p[s] = (uint8_t) (0x20 + rng() % 0x20);
+    } else {
+      const uint16_t d = (uint16_t) (0x1C00 | (rng() & 0x3FF));
+      std::memcpy(p, &d, 2);
+    }
+  }
 }
 
 int main() {
@@ -116,10 +186,9 @@ int main() {
   uint32_t steps = 0;
   for (const Shape& S : shapes) {
     CHECK(q8_takes(S.gate_up) && q8_takes(S.down_type));
-    // fused at L=16 / L=32 as the shape says; under Inkling's activation Q8_0 at L=16 alone
+    // fused at L=16 / L=32 for both Q8_ACT_LANE and Q8_ACT_INK2 across all fused quant types
     CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_LANE) == S.l16);
-    CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) ==
-          (S.l16 && S.gate_up == QTYPE_Q8_0 && LANE_Q8_LANES(S.d) == 16));
+    CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) == S.l16);
     const QTypeInfo *gu = qtype_info(S.gate_up), *dn = qtype_info(S.down_type);
     const uint64_t gb = (uint64_t) S.d / gu->values * gu->bytes * S.ff, db = (uint64_t) S.ff / dn->values * dn->bytes * S.d;
     std::vector<uint8_t> hw(2 * gb + db);
@@ -190,6 +259,71 @@ int main() {
     std::printf("  %s: 1 .. %u tokens (chunk %u, max_entries cap), picks crowded on %u of %u experts - by_count's rows "
                 "exact's and each token's alone, bit for bit\n", S.name, kMaxN, Q8_MAX_TOKENS, kHot, kExperts);
     CHECK(hipFree(tab) == hipSuccess && hipFree(wts) == hipSuccess && hipFree(x) == hipSuccess);
+  }
+  // Q8_ACT_INK2 execution across Ink2 Mini (L=16: NVFP4, Q2_0, Q8_0) and Ink2 Small (L=32: IQ1_S, Q8_0)
+  const Shape ink2_shapes[] = {{"Ink2 Mini (NVFP4 / NVFP4)", 2304, 1152, QTYPE_NVFP4, QTYPE_NVFP4, true},
+                               {"Ink2 Mini (Q2_0 / Q2_0)", 2304, 1152, QTYPE_Q2_0, QTYPE_Q2_0, true},
+                               {"Ink2 Mini (Q8_0 / Q8_0)", 2304, 1152, QTYPE_Q8_0, QTYPE_Q8_0, true},
+                               {"Ink2 Small (IQ1_S / IQ1_S)", 4608, 2304, QTYPE_IQ1_S, QTYPE_IQ1_S, false},
+                               {"Ink2 Small (Q8_0 / Q8_0)", 4608, 2304, QTYPE_Q8_0, QTYPE_Q8_0, false}};
+  const uint32_t ink2_ns[] = {1, 2, 4, 8, 16, 24};
+  for (const Shape& S : ink2_shapes) {
+    CHECK(q8_takes(S.gate_up) && q8_takes(S.down_type));
+    CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) == S.l16);
+    const QTypeInfo *gu = qtype_info(S.gate_up), *dn = qtype_info(S.down_type);
+    const uint64_t gb = (uint64_t) S.d / gu->values * gu->bytes * S.ff, db = (uint64_t) S.ff / dn->values * dn->bytes * S.d;
+    std::vector<uint8_t> hw_g(gb), hw_u(gb), hw_d(db);
+    uint8_t* wts = dev<uint8_t>((2 * gb + db) * kExperts);
+    for (uint32_t e = 0; e < kExperts; e++) {
+      fill_valid_weights(hw_g, S.gate_up, rng);
+      fill_valid_weights(hw_u, S.gate_up, rng);
+      fill_valid_weights(hw_d, S.down_type, rng);
+      uint8_t* base = wts + e * (2 * gb + db);
+      CHECK(hipMemcpy(base, hw_g.data(), gb, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(base + gb, hw_u.data(), gb, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(base + 2 * gb, hw_d.data(), db, hipMemcpyHostToDevice) == hipSuccess);
+    }
+    std::vector<const void*> th(3 * kExperts);
+    for (uint32_t e = 0; e < kExperts; e++) {
+      const uint8_t* base = wts + e * (2 * gb + db);
+      th[e] = base, th[kExperts + e] = base + gb, th[2 * kExperts + e] = base + 2 * gb;
+    }
+    const void** tab = dev<const void*>(th.size());
+    CHECK(hipMemcpy(tab, th.data(), th.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    std::vector<float> hx((size_t) kMaxN * S.d), hsg((size_t) kMaxN * kK), hsu((size_t) kMaxN * kK);
+    for (auto& v : hx) v = std::ldexp((float) ((int32_t) (rng() % 4001) - 2000), -10);
+    for (auto& v : hsg) v = 0.75f + std::ldexp((float) (rng() % 512), -10);
+    for (auto& v : hsu) v = 0.75f + std::ldexp((float) (rng() % 512), -10);
+    float *x = dev<float>(hx.size()), *d_sg = dev<float>(hsg.size()), *d_su = dev<float>(hsu.size());
+    CHECK(hipMemcpy(x, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(d_sg, hsg.data(), hsg.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(d_su, hsu.data(), hsu.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    for (uint32_t n : ink2_ns) {
+      std::vector<int32_t> idx(n * kK), pool(kExperts);
+      std::vector<float> w(n * kK, 1.0f);
+      for (uint32_t t = 0; t < n; t++) {
+        std::iota(pool.begin(), pool.end(), 0);
+        std::shuffle(pool.begin(), pool.begin() + kHot, rng);
+        for (uint32_t j = 0; j < kK; j++) idx[t * kK + j] = pool[j];
+      }
+      const uint32_t cap = route_tok_max_entries(n * kK, kExperts, q8_decode_chunk(n));
+      const std::vector<float> ref = run_ink2_ref(S, tab, idx, w, x, n, d_sg, d_su);
+      const std::vector<float> exact = run(S, tab, idx, w, x, n, false, 0, false, false, Q8_ACT_INK2, d_sg, d_su);
+      const std::vector<float> capped = run(S, tab, idx, w, x, n, true, cap, false, false, Q8_ACT_INK2, d_sg, d_su);
+      CHECK(std::memcmp(ref.data(), exact.data(), ref.size() * 4) == 0);
+      CHECK(std::memcmp(ref.data(), capped.data(), ref.size() * 4) == 0);
+      if (q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) ||
+          (LANE_Q8_LANES(S.d) == 32 && q8_decode_chunk(n) <= 2)) {
+        const std::vector<float> fused = run(S, tab, idx, w, x, n, true, cap, true, false, Q8_ACT_INK2, d_sg, d_su);
+        const std::vector<float> runs_fused = run(S, tab, idx, w, x, n, false, 0, true, true, Q8_ACT_INK2, d_sg, d_su);
+        CHECK(std::memcmp(ref.data(), fused.data(), ref.size() * 4) == 0);
+        CHECK(std::memcmp(ref.data(), runs_fused.data(), ref.size() * 4) == 0);
+      }
+      steps++;
+    }
+    std::printf("  %s (Q8_ACT_INK2): 1 .. 24 tokens bit-exact vs unfused reference\n", S.name);
+    CHECK(hipFree(tab) == hipSuccess && hipFree(wts) == hipSuccess && hipFree(x) == hipSuccess &&
+          hipFree(d_sg) == hipSuccess && hipFree(d_su) == hipSuccess);
   }
   std::printf("[test_q8_experts_gpu] %u steps ok\n", steps);
   return 0;

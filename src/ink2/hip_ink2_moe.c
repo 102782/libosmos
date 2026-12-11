@@ -1,88 +1,25 @@
-/* Inkling-2-Small's forward, a layer's MoE (osmos/ink2/forward.h): its matrices (mv / mm by rows), the router's picks,
-   the experts held from the membrane and run as one grouped matrix */
-#define _GNU_SOURCE
-#include <fcntl.h>
+/* Inkling-2 MoE routing, whole-resident GPU dispatch, and streamed membrane dispatch (ink2_impl.h) */
 #include <hip/hip_runtime_api.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
+
 #include "ink2_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
-#include "osmos/gpu/kept.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/q8.h"
-#include "osmos/gpu/quant.h"
 #include "osmos/gpu/route.h"
-#include "osmos/mem/arena.h"
-#include "osmos/mem/experts.h"
-#include "osmos/model/moe_route.h"
-#include "osmos/model/tensor.h"
 #include "osmos/run/gpu.h"
 
-uint32_t ink2_type(const GgufTensor *t) { return t->type == QUANT_Q5_K ? QUANT_Q5_KR : t->type; }
-
-/* the drafter's y [n][rows] = W x: mv_strided (wide tiles past MV_MAX_TOKENS, each token's sums its own) */
-bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
+static bool use_q8_layer(const Ink2Forward *f, int l, uint32_t n, uint32_t P)
 {
-  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0];
-  return mv_strided(ink2_type(t), w, rows, cols, x, cols, n, y, rows, NULL);
+  const Ink2Geometry *g = &f->w->geo;
+  return f->step_q8 && f->q8_ok[l] && n && n <= f->max_tokens && P <= MV_MAX_GROUP &&
+         (!f->whole || ((uint32_t)g->n_experts <= ROUTE_MAX_EXPERTS && (uint32_t)g->n_used <= ROUTE_MAX_K));
 }
 
-/* the model's y [n][rows] = W x by the matrix's type and shape alone, never the step's: WMMA's sums are not the
-   matvec's (DESIGN.md: WMMA's sums probed), so a token's bits are the same in every step only if every
-   step takes the same kernel. mm where it has one and the shape tiles (mm_tokens: MM_MAX_TOKENS a launch through
-   f->x16), else the matvec (mv_strided: past MV_MAX_TOKENS its wide tiles, each token's sums its own) */
-bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
-{
-  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0], type = ink2_type(t);
-  if (!ink2_mm_takes(f, type, rows, cols))
-    return mv_strided(type, w, rows, cols, x, cols, n, y, rows, f->st);
-  return mm_tokens(type, w, rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow, false, f->st);
-}
-
-/* two matrices on one x (mm_run2: each the bits mm_run gives it alone), or one with w1 NULL; `ready`: f->x16 holds
-   this x's f16 already (a matrix before it on the same x) - otherwise each as ink2_mat() */
-bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,
-                 float *y1, const float *x, uint32_t n, bool ready)
-{
-  const uint32_t cols = (uint32_t)t0->dims[0], type = ink2_type(t0), r0 = (uint32_t)t0->dims[1],
-                 r1 = t1 ? (uint32_t)t1->dims[1] : 0;
-  if (!ink2_mm_takes(f, type, r0, cols) || (t1 && (ink2_type(t1) != type || (uint32_t)t1->dims[0] != cols ||
-                                           !ink2_mm_takes(f, type, r1, cols))))
-    return ink2_mat(f, t0, w0, x, n, y0) && (!t1 || ink2_mat(f, t1, w1, x, n, y1));
-  if (ready && n <= f->x16_rows) /* (x16 this x's f16, every row: no conversion, any step) */
-    return mm_tokens_x16(type, w0, r0, y0, r0, t1 ? w1 : NULL, r1, y1, r1, cols, f->x16, n, f->st);
-  return mm_tokens(type, w0, r0, y0, r0, t1 ? w1 : NULL, r1, y1, r1, cols, x, cols, n, f->x16, f->overflow, false,
-                   f->st);
-}
-
-/* y = x's rows RMS-normed (times w), and for t on mm in one launch (n <= MM_MAX_TOKENS) f->x16 their f16 too -
-   ops_rms_x16's, mm_x16's bytes: *ready, mat2's for t on y */
-bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const float *w, uint32_t n, float *y,
-                    bool *ready)
-{
-  const uint32_t C = (uint32_t)f->w->geo.n_embd;
-  const float eps = f->w->geo.rms_eps;
-  *ready = n <= f->x16_rows && ink2_mm_takes(f, ink2_type(t), (uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-  return *ready ? ops_rms_x16(x, C, C, w, eps, n, y, C, f->x16, f->overflow, f->st)
-                : ops_rms(x, C, C, w, eps, n, y, C, f->st);
-}
-
-/* the routed experts of layer l for the run's n tokens: each distinct pick held (its read begun), then read once for
-   the tokens that picked it (mm_group at every step: an entry an expert's part of up to MM_MAX_TOKENS of its rows,
-   a token's sums its own whatever the others) - gate and up, their scales and the swiglu, down - and each token's
-   summed in its slot order (ink2_moe_sum) */
-/* moe with every expert in memory: the router's picks never on the host - the tables built on the GPU
-   (q4x_expert_tiles: the picks by expert, a part of up to 128 an entry, the entries in runs of their tiles;
-   ink2_moe_scales: the scales and weights moe's host loop writes), each run a launch (its entries past the live ones
-   none). which picks share a part, and where, changes no bit: the same sums as moe's tables */
 static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
 {
   const Ink2Geometry *g = &f->w->geo;
@@ -92,10 +29,19 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
                  F = (uint32_t)g->ff_exp, P = n * K;
   Q4xExpertBounds bd;
   q4x_expert_bounds(P, E, &bd);
-  Q4xExpertTiles et = {.cnt = f->t_cnt, .gidx = f->t_gidx, .hidx = f->t_hidx, .xg = f->t_xg, .yg = f->t_yg,
-                       .xd = f->t_xd, .yd = f->t_yd, .where = f->t_where, .off = f->t_off};
+  Q4xExpertTiles et = {.cnt = f->t_cnt,
+                       .gidx = f->t_gidx,
+                       .hidx = f->t_hidx,
+                       .xg = f->t_xg,
+                       .yg = f->t_yg,
+                       .xd = f->t_xd,
+                       .yd = f->t_yd,
+                       .where = f->t_where,
+                       .off = f->t_off,
+                       .fault = f->overflow};
   for (int i = 0; i < 3; i++)
-    et.ptr[i] = f->t_ptr + (uint64_t)i * f->t_entries, et.tab[i] = f->exp_tab + ((uint64_t)l * 3 + (uint64_t)i) * E;
+    et.ptr[i] = f->t_ptr + (uint64_t)i * f->t_entries,
+    et.tab[i] = f->exp_tab + ((uint64_t)l * 3 + (uint64_t)i) * E;
   const GgufTensor *t[3] = {L->exp_gate, L->exp_up, L->exp_down};
   const uint32_t rows[3] = {F, F, C}, cols[3] = {C, C, F};
   float *const y[3] = {f->eg, f->eu, f->ed};
@@ -104,32 +50,49 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
   const float *scales = f->scale_tab + (uint64_t)l * 3 * E;
   uint32_t *picks = f->picks_d + (uint64_t)l * E;
   bool ok = ink2_mat2(f, L->router, d->router, f->logit, NULL, NULL, NULL, f->xn, n, f->router16);
-  /* a decode's or a verify's experts on int8 (q8_experts): route_tok's tables (an expert's picks one entry; its fault -
-     a pick out of range or twice, the router's never - the step's overflow flag: refused), the scales by their rows
-     (ink2_moe_scales through route_tok's where), each token's row rounded once, read by token; Inkling's activation
-     on each row's tensor scales; the weights and down's scale at the sum (m_a). a prompt's on the matrix cores (f16,
-     below): the two computed apart */
-  if (q8_decode_takes(n, f->max_tokens, f->reading) && !f->no_int8 && t[0]->type == t[1]->type &&
-      q8_takes(t[0]->type) && q8_takes(t[2]->type) && C % 32 == 0 && F % 32 == 0)
+  if (use_q8_layer(f, l, n, P))
   {
-    const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
-    const Q8Experts q8 = {.act = Q8_ACT_INK2, .gate_type = t[0]->type, .up_type = t[1]->type, .down_type = t[2]->type,
-                          .wg = f->q_wptr, .wu = f->q_wptr + P, .wd = f->q_wptr + 2 * (uint64_t)P, .cnt = f->q_cnt,
-                          .xrow = f->q_xrow, .xin = f->q_gidx, .n = P, .max_cnt = chunk,
-                          .max_entries = route_tok_max_entries(P, E, chunk), .by_count = true, .d = C, .ff = F,
-                          .x = f->xn, .x_rows = n, .xq = f->q_x, .xqd = f->q_xd, .sg = f->t_sg, .su = f->t_su,
-                          .gcap = g->gate_softcap, .ucap = g->up_softcap, .h = f->eg, .h_rows = P, .hq = f->q_h,
-                          .hqd = f->q_hd, .y = f->ed};
+    const uint32_t chunk = q8_decode_chunk(n);
+    const bool fused_h = q8_experts_round_fused(t[0]->type, t[1]->type, C, F, Q8_ACT_INK2);
+    const Q8Experts q8 = {.act = Q8_ACT_INK2,
+                          .gate_type = t[0]->type,
+                          .up_type = t[1]->type,
+                          .down_type = t[2]->type,
+                          .wg = f->q_wptr,
+                          .wu = f->q_wptr + P,
+                          .wd = f->q_wptr + 2 * (uint64_t)P,
+                          .cnt = f->q_cnt,
+                          .xrow = f->q_xrow,
+                          .xin = f->q_gidx,
+                          .n = P,
+                          .max_cnt = chunk,
+                          .max_entries = route_tok_max_entries(P, E, chunk),
+                          .by_count = true,
+                          .d = C,
+                          .ff = F,
+                          .x = NULL, /* rounded in parallel inside route_tok_scored_ink2 */
+                          .x_rows = n,
+                          .xq = f->q_x,
+                          .xqd = f->q_xd,
+                          .sg = f->t_sg,
+                          .su = f->t_su,
+                          .gcap = g->gate_softcap,
+                          .ucap = g->up_softcap,
+                          .h = fused_h ? NULL : f->eg,
+                          .h_rows = P,
+                          .hq = f->q_h,
+                          .hqd = f->q_hd,
+                          .y = f->ed};
     ok = ok &&
-         ops_router_scored(f->logit, d->router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n, f->pick, pw, f->st) &&
-         route_tok(f->pick, pw, n, K, E, chunk, et.tab[0], f->q_gidx, f->q_sidx, f->q_wsel, f->q_cnt, f->q_xrow,
-                   f->q_wptr, f->overflow, f->st) &&
-         ink2_moe_scales(f->pick, pw, f->q_sidx, scales, E, P, f->t_sg, f->t_su, f->t_a, picks, f->st) &&
+         route_tok_scored_ink2(f->logit, d->router_bias, n, K, E, g->route_scale, chunk, et.tab[0], scales,
+                               P > ROUTE_MAX_EXPERTS ? f->pick : NULL, P > ROUTE_MAX_EXPERTS ? pw : NULL, f->q_gidx,
+                               f->q_sidx, f->t_sg, f->t_su, f->t_a, f->q_cnt, f->q_xrow, f->q_wptr, f->overflow, picks,
+                               f->xn, C, f->q_x, f->q_xd, f->st) &&
          q8_experts(&q8, f->st);
     f->m_a = f->t_a, f->m_row = f->q_sidx;
     return ok || osmos_fail(err, "a GPU call failed (the experts on int8, their tables on the GPU)");
   }
-  if (ok && P <= INK2_MOE_PREP_PICKS && E <= 256 && K <= OPS_MAX_TOPK) /* a decode's or a verify's: the three in one launch, the same bits */
+  if (ok && P <= INK2_MOE_PREP_PICKS && E <= 256 && K <= OPS_MAX_TOPK)
     ok = ink2_moe_prep(f->logit, d->router_bias, E, K, g->route_scale, n, f->pick, pw, C, F, &et, scales, f->t_sg,
                        f->t_su, f->t_a, picks, f->st);
   else
@@ -137,14 +100,35 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
          ops_router_scored(f->logit, d->router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n, f->pick, pw, f->st) &&
          q4x_expert_tiles(f->pick, P, K, E, C, F, &et, f->st) &&
          ink2_moe_scales(f->pick, pw, f->t_where, scales, E, P, f->t_sg, f->t_su, f->t_a, picks, f->st);
-  ok = ok && mm_x16_rows(f->xn, C, f->t_gidx, bd.slots, C, f->xe16, f->overflow, f->st);
-  for (int k = 0; ok && k < 3; k++)
+  /* Fuse gate+up+SwiGLU above MM_BATCH_TOKENS where eg/eu spill L2; small-batch FP16 decode prefers full-occupancy mm_group */
+  const bool fused_swiglu =
+      n > MM_BATCH_TOKENS && t[0]->type == t[1]->type && mm_group_swiglu_ink2_ok(t[0]->type, F, C) && n <= f->x16_rows;
+  const bool reuse_x16 = n == 1 && f->router16;
+  if (fused_swiglu)
   {
-    if (k == 2)
-      ok = ink2_swiglu_x16(f->eg, f->eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, f->t_hidx, bd.slots,
-                           f->xe16, f->overflow, f->st);
-    ok = ok && mm_group_tile_runs(t[k]->type, et.ptr[k], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, rows[k],
-                                  cols[k], f->xe16, xo[k], y[k], yo[k], f->st);
+    if (!f->router16)
+      ok = ok && mm_x16_whole(f->xn, C, n, C, f->x16, f->overflow, f->st);
+    ok = ok &&
+         mm_group_tile_runs_swiglu_ink2(t[0]->type, et.ptr[0], et.ptr[1], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS,
+                                        n, F, C, f->x16, f->t_xg, f->t_gidx, f->t_sg, f->t_su, f->t_yg, g->gate_softcap,
+                                        g->up_softcap, f->xe16, f->overflow, f->st) &&
+         mm_group_tile_runs(t[2]->type, et.ptr[2], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, C, F, f->xe16,
+                            f->t_xd, f->ed, f->t_yd, f->st);
+  }
+  else
+  {
+    if (!reuse_x16)
+      ok = ok && mm_x16_rows(f->xn, C, f->t_gidx, bd.slots, C, f->xe16, f->overflow, f->st);
+    for (int k = 0; ok && k < 3; k++)
+    {
+      if (k == 2)
+        ok = ink2_swiglu_x16(f->eg, f->eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, f->t_hidx, bd.slots,
+                             f->xe16, f->overflow, f->st);
+      const void *xin = reuse_x16 && k < 2 ? f->x16 : f->xe16;
+      const uint32_t *xoff = reuse_x16 && k < 2 ? NULL : xo[k];
+      ok = ok && mm_group_tile_runs(t[k]->type, et.ptr[k], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, rows[k],
+                                    cols[k], xin, xoff, y[k], yo[k], f->st);
+    }
   }
   f->m_a = f->t_a, f->m_row = f->t_where;
   return ok || osmos_fail(err, "a GPU call failed (the experts, their tables on the GPU)");
@@ -156,29 +140,28 @@ void ink2_forward_reading(Ink2Forward *f, bool on)
     f->reading = on;
 }
 
-bool ink2_forward_int8(const Ink2Forward *f) { return f && !f->no_int8 && q8_enabled(); }
+bool ink2_forward_int8(const Ink2Forward *f) { return f && f->q8_any && q8_enabled(); }
 
-/* a decode's or a verify's experts on int8 (q8_experts), in two launches: the runs whose experts are in memory first,
-   then - their reads waited for while the first launch runs - the cold ones' (0.18.1: a miss's read under the
-   resident experts' sums, not before them; Small's decode waited ~22% of its step on its misses). each launch's
-   entries by count, the most first (q8_experts' h_cnt runs: a launch a count at its own width over its entries
-   alone), an entry a run's rows from its start. a row's sum its own in either launch: the same bits. the tables
-   compact (the step's picks and runs, not a prompt's most): the picks' arrays - each sorted row's token and scales,
-   each pair's row and weight - then each launch's entries, their own place in the pinned and on the GPU (the first's
-   copy may not have run when the second's is written). `cb`: the cached build region, at its start (below every table
-   moe_route wrote there: its rows from P + E entries' arrays on) */
-static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const float *hw, uint8_t *cb, char *err)
+static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const float *hw, uint8_t *cb,
+                   uint64_t cb_cap, char *err)
 {
   const Ink2Geometry *g = &f->w->geo;
   const Ink2Layer *L = &f->w->layer[l];
   const Ink2Dev *d = &f->L[l];
   const uint32_t C = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used,
                  F = (uint32_t)g->ff_exp, P = n * K, R = rt->runs;
-  const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
-  const uint32_t NE = moe_q8_entries(rt, chunk, NULL, false, f->m_ent); /* the entries: each run's parts */
-  const uint64_t pick_bytes = ((uint64_t)P * 5 * 4 + 7) / 8 * 8, set_bytes = (uint64_t)NE * (3 * sizeof(void *) + 2 * 4);
-  int32_t *gidx = (int32_t *)cb, *row = gidx + P;
-  float *a = (float *)(row + P), *sg = a + P, *su = sg + P;
+  const uint32_t chunk = q8_decode_chunk(n);
+  const uint32_t NE = moe_q8_entries(rt, chunk, NULL, false, f->m_ent);
+  MoeStage st = {cb, (uint8_t *)f->m_dev, 0, cb_cap};
+  int32_t *gidx, *dgidx, *row, *drow;
+  float *a, *da, *sg, *dsg, *su, *dsu;
+  gidx = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&dgidx);
+  row = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&drow);
+  a = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&da);
+  sg = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&dsg);
+  su = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&dsu);
+  if (!gidx || !row || !a || !sg || !su)
+    return osmos_fail(err, "the experts' int8 staging buffer overflowed");
   for (uint32_t q = 0; q < P; q++)
     gidx[q] = (int32_t)(rt->by[q] / K), row[q] = (int32_t)rt->row[q];
   for (uint32_t j = 0; j < R; j++)
@@ -190,22 +173,21 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
       sg[q] = d->scale[0][e], su[q] = d->scale[1][e], a[m] = hw[m] * d->scale[2][e];
     }
   }
-  /* which runs' experts are in memory now (the rest reading: held, their reads under way) */
   bool *cold = f->m_cold;
-  uint32_t ne_cold = 0; /* the cold runs' entries */
+  uint32_t ne_cold = 0;
   for (uint32_t j = 0; j < R; j++)
     if ((cold[j] = !membrane_in_memory(f->mem, (uint32_t)l * E + rt->expert[j])))
       ne_cold += (rt->count[j] + chunk - 1) / chunk;
   uint8_t *dv = f->m_dev, *hp = f->m_host;
-  const int32_t *dgidx = (const int32_t *)dv, *drow = dgidx + P;
-  const float *da = (const float *)(drow + P), *dsg = da + P, *dsu = dsg + P;
   f->m_a = da, f->m_row = drow;
+  const bool fused_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, C, F, Q8_ACT_INK2);
   const double x0 = f->pf.on ? ink2_pf_now() : 0;
   double waited = 0;
-  for (int s = 0; s < 2; s++) /* s 0: the runs in memory, 1: the cold ones */
+  bool sent_picks = false;
+  for (int s = 0; s < 2; s++)
   {
     if (s == 1)
-      for (uint32_t j = 0; j < R; j++) /* the cold ones' reads (the first launch's sums under way) */
+      for (uint32_t j = 0; j < R; j++)
         if (cold[j])
         {
           const double wt = f->pf.on ? ink2_pf_now() : 0;
@@ -214,46 +196,71 @@ static bool moe_q8(Ink2Forward *f, int l, uint32_t n, const MoeRoute *rt, const 
           if (f->pf.on)
             waited += ink2_pf_now() - wt;
         }
-    uint8_t *eb = cb + pick_bytes + (uint64_t)s * set_bytes;
-    const void **tg = (const void **)eb, **tu = tg + NE, **td = tu + NE;
-    int32_t *cnt = (int32_t *)(td + NE), *rows = cnt + NE;
-    uint32_t m = 0;
     if (s == 0)
-      for (uint32_t j = 0; j < R; j++) /* (in memory: its addresses, no wait) */
+      for (uint32_t j = 0; j < R; j++)
         if (!cold[j] && !membrane_wait(f->mem, (uint32_t)l * E + rt->expert[j], f->m_ex[j], err))
           return false;
-    const uint32_t mn = moe_q8_entries(rt, chunk, cold, s == 1, f->m_ent); /* this launch's runs' parts */
-    for (; m < mn; m++)
+    const uint32_t mn = moe_q8_entries(rt, chunk, cold, s == 1, f->m_ent);
+    if (mn != (s ? ne_cold : NE - ne_cold))
+      return osmos_fail(err, "an expert's picks past the step's tokens");
+    if (!mn)
+      continue;
+    const uint64_t at = sent_picks ? st.used : 0;
+    const void **tg, **tu, **td, **dg, **du, **dd;
+    int32_t *cnt, *dcnt, *rows, *drows;
+    tg = moe_stage_carve(&st, (uint64_t)mn * sizeof *tg, (void **)&dg);
+    tu = moe_stage_carve(&st, (uint64_t)mn * sizeof *tu, (void **)&du);
+    td = moe_stage_carve(&st, (uint64_t)mn * sizeof *td, (void **)&dd);
+    cnt = moe_stage_carve(&st, (uint64_t)mn * 4, (void **)&dcnt);
+    rows = moe_stage_carve(&st, (uint64_t)mn * 4, (void **)&drows);
+    if (!tg || !tu || !td || !cnt || !rows)
+      return osmos_fail(err, "the experts' int8 staging buffer overflowed");
+    for (uint32_t m = 0; m < mn; m++)
     {
       const MoeEntry *en = &f->m_ent[m];
-      tg[m] = f->m_ex[en->run][0], tu[m] = f->m_ex[en->run][1], td[m] = f->m_ex[en->run][2],
+      tg[m] = f->m_ex[en->run][0], tu[m] = f->m_ex[en->run][1], td[m] = f->m_ex[en->run][2];
       cnt[m] = (int32_t)en->cnt, rows[m] = (int32_t)(rt->start[en->run] + en->off);
     }
-    if (m != (s ? ne_cold : NE - ne_cold))
-      return osmos_fail(err, "an expert's picks past the step's tokens");
-    if (!m)
-      continue;
-    /* the copy: the picks' arrays with the first launch, each launch's entries its own place */
-    const bool first = s == 0 || ne_cold == NE; /* the first launch: x rounded, the picks' arrays sent with it */
-    const uint64_t at = first ? 0 : pick_bytes + set_bytes, bytes = pick_bytes + (s + 1) * set_bytes - at;
+    const uint64_t bytes = st.used - at;
     memcpy(hp + at, cb + at, bytes);
-    const uint8_t *de = dv + pick_bytes + (uint64_t)s * set_bytes;
-    const void **dg = (const void **)de, **du = dg + NE, **dd = du + NE;
-    const int32_t *dcnt = (const int32_t *)(dd + NE), *drows = dcnt + NE;
-    const Q8Experts q8 = {.act = Q8_ACT_INK2, .gate_type = L->exp_gate->type, .up_type = L->exp_up->type,
-                          .down_type = L->exp_down->type, .wg = dg, .wu = du, .wd = dd, .cnt = dcnt, .xrow = drows,
-                          .xin = dgidx, .n = m, .max_cnt = chunk, .h_cnt = cnt, .d = C, .ff = F, .x = first ? f->xn : NULL,
-                          .x_rows = n, .xq = f->q_x, .xqd = f->q_xd, .sg = dsg, .su = dsu, .gcap = g->gate_softcap,
-                          .ucap = g->up_softcap, .h = f->eg, .h_rows = P, .hq = f->q_h, .hqd = f->q_hd, .y = f->ed};
+    const Q8Experts q8 = {.act = Q8_ACT_INK2,
+                          .gate_type = L->exp_gate->type,
+                          .up_type = L->exp_up->type,
+                          .down_type = L->exp_down->type,
+                          .wg = dg,
+                          .wu = du,
+                          .wd = dd,
+                          .cnt = dcnt,
+                          .xrow = drows,
+                          .xin = dgidx,
+                          .n = mn,
+                          .max_cnt = chunk,
+                          .h_cnt = cnt,
+                          .d = C,
+                          .ff = F,
+                          .x = sent_picks ? NULL : f->xn,
+                          .x_rows = n,
+                          .xq = f->q_x,
+                          .xqd = f->q_xd,
+                          .sg = dsg,
+                          .su = dsu,
+                          .gcap = g->gate_softcap,
+                          .ucap = g->up_softcap,
+                          .h = fused_h ? NULL : f->eg,
+                          .h_rows = P,
+                          .hq = f->q_h,
+                          .hqd = f->q_hd,
+                          .y = f->ed};
+    sent_picks = true;
     if (hipMemcpyAsync(dv + at, hp + at, bytes, hipMemcpyHostToDevice, f->st) != hipSuccess || !q8_experts(&q8, f->st))
       return osmos_fail(err, "a GPU call failed (the experts on int8)");
   }
   if (f->pf.on)
-    hipDeviceSynchronize(), f->pf.step[PF_WAIT] += waited, f->pf.step[PF_XK] += ink2_pf_now() - x0 - waited;
+    (void)hipDeviceSynchronize(), f->pf.step[PF_WAIT] += waited, f->pf.step[PF_XK] += ink2_pf_now() - x0 - waited;
   return true;
 }
 
-bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
+bool ink2_moe(Ink2Forward *f, int l, int next_l, uint32_t n, char *err)
 {
   if (f->whole)
     return moe_whole(f, l, n, err);
@@ -263,19 +270,13 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
   const uint32_t C = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used,
                  F = (uint32_t)g->ff_exp, P = n * K;
   const double r0 = f->pf.on ? ink2_pf_now() : 0;
-  /* a prompt's read ahead (its picks a layer's experts at least): the next layer's router on this layer's MoE input,
-     the union of its picks read into the stream while this layer's experts and the next attention run. not a
-     decode's: there the guess names few of its misses and reads experts a token never picks - the next router's input
-     is the attention residual's over the blocks, far from this one's - their reads the misses' bandwidth. which are
-     read ahead changes no bit */
-  const bool next = l + 1 < g->n_layers && P >= E;
-  const Ink2Layer *L1 = next ? &f->w->layer[l + 1] : NULL;
-  /* the picks' weights after them (pick + P): the two in one copy to the host */
+  const bool next = next_l >= 0 && next_l < g->n_layers && P >= E && f->gpick != NULL;
+  const Ink2Layer *L1 = next ? &f->w->layer[next_l] : NULL;
   float *pw = (float *)(f->pick + P), *hw = (float *)(f->hpick + P);
   if (!ink2_mat2(f, L->router, d->router, f->logit, NULL, NULL, NULL, f->xn, n, f->router16) ||
       !ops_router_scored(f->logit, d->router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n, f->pick, pw, f->st) ||
-      (next && (!ink2_mat2(f, L1->router, f->L[l + 1].router, f->logit, NULL, NULL, NULL, f->xn, n, f->router16) ||
-                !ops_router_scored(f->logit, f->L[l + 1].router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n,
+      (next && (!ink2_mat2(f, L1->router, f->L[next_l].router, f->logit, NULL, NULL, NULL, f->xn, n, f->router16) ||
+                !ops_router_scored(f->logit, f->L[next_l].router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n,
                                    f->gpick, f->gw, f->st) ||
                 hipMemcpyAsync(f->hgpick, f->gpick, P * 4, hipMemcpyDeviceToHost, f->st) != hipSuccess)) ||
       hipMemcpyAsync(f->hpick, f->pick, 2 * P * 4, hipMemcpyDeviceToHost, f->st) != hipSuccess ||
@@ -283,12 +284,10 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
     return osmos_fail(err, "a GPU call failed (the router)");
   if (f->pf.on)
     f->pf.step[PF_ROUTE] += ink2_pf_now() - r0;
-  /* the GPU is past the last layer's experts (the copy waited for it): the visit ends their holds */
   if (!membrane_visit(f->mem, (uint32_t)l, P >= E, err))
     return false;
-  for (uint32_t m = 0; P < E && m < P; m++) /* a decode's picks counted: in memory or not (the stats') */
+  for (uint32_t m = 0; P < E && m < P; m++)
     membrane_score(f->mem, (uint32_t)l * E + (uint32_t)f->hpick[m]);
-  /* the pairs by expert, then pair order (moe_route: sorted row r is pair by[r]), each slot's token and row */
   uint32_t *row_tmp = (uint32_t *)f->m_build;
   MoeRoute rt = {f->m_by, row_tmp, f->m_run, f->m_run + E, f->m_run + 2 * E, f->m_run + 3 * E, f->m_gidx, f->m_hidx,
                  f->m_at, 0, 0};
@@ -296,31 +295,27 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
     return osmos_fail(err, "the router picked an expert the model does not have");
   for (uint32_t m = 0; m < P; m++)
     f->picks[(uint32_t)l * E + (uint32_t)f->hpick[m]]++;
-  for (uint32_t j = 0; j < rt.runs; j++) /* every distinct pick held first: the cold ones' reads under way together */
+  for (uint32_t j = 0; j < rt.runs; j++)
     if (!membrane_hold(f->mem, (uint32_t)l * E + rt.expert[j], err))
       return false;
-  /* then the next layer's named: this layer's reads queued first, the stream's room theirs before the guess's */
   for (uint32_t m = 0; next && m < P; m++)
     if (f->hgpick[m] >= 0 && (uint32_t)f->hgpick[m] < E)
-    {
-      const uint32_t unit = (uint32_t)(l + 1) * E + (uint32_t)f->hgpick[m];
-      membrane_ahead(f->mem, unit);
-    }
-  /* a decode's or a verify's experts on int8 (q8_experts): moe_q8, its own waits */
-  if (q8_decode_takes(n, f->max_tokens, f->reading) && !f->no_int8 && L->exp_gate->type == L->exp_up->type &&
-      q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type) && C % 32 == 0 && F % 32 == 0)
-    return moe_q8(f, l, n, &rt, hw, f->m_build + moe_stage_align((uint64_t)P * 4), err);
+      membrane_ahead(f->mem, (uint32_t)next_l * E + (uint32_t)f->hgpick[m]);
+  const uint64_t tb_cap = ink2_table_bytes((uint64_t)f->max_tokens * K, E);
+  if (use_q8_layer(f, l, n, P))
+  {
+    const uint64_t off0 = moe_stage_align((uint64_t)P * 4);
+    return moe_q8(f, l, n, &rt, hw, f->m_build + off0, tb_cap - off0, err);
+  }
   uint32_t ne = 0;
   if (!moe_entries(&rt, MM_MAX_TOKENS, f->m_ent, f->m_key, &ne))
     return osmos_fail(err, "the experts' entries refused");
   const uint32_t slots = rt.slots;
-  /* compact staging: only the step's live ne, slots and P bytes packed via MoeStage (not max_tokens-strided) */
   MoeStage st = {f->m_build, (uint8_t *)f->m_dev, 0, ink2_table_bytes((uint64_t)f->max_tokens * K, E)};
   int32_t *row, *drow, *cnt, *dcnt, *gidx, *dgidx, *hidx, *dhidx;
   const void **tg, **tu, **td, **dg, **du, **dd;
   uint32_t *xg, *yg, *xd, *yd, *dxg, *dyg, *dxd, *dyd;
   float *a, *da, *sg, *dsg, *su, *dsu;
-  /* carve row first at offset 0: row_tmp already holds rt.row[0..P-1] right at f->m_build[0] */
   row = moe_stage_carve(&st, (uint64_t)P * 4, (void **)&drow);
   tg = moe_stage_carve(&st, (uint64_t)ne * sizeof *tg, (void **)&dg);
   tu = moe_stage_carve(&st, (uint64_t)ne * sizeof *tu, (void **)&du);
@@ -339,7 +334,6 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
     return osmos_fail(err, "the experts' staging buffer overflowed");
   memcpy(gidx, f->m_gidx, (uint64_t)slots * 4);
   memcpy(hidx, f->m_hidx, (uint64_t)slots * 4);
-  /* each run's expert in memory (its parts' addresses), its rows' scales */
   for (uint32_t j = 0; j < rt.runs; j++)
   {
     const uint32_t e = rt.expert[j], unit = (uint32_t)l * E + e;
@@ -363,22 +357,32 @@ bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err)
   }
   const double x0 = f->pf.on ? ink2_pf_now() : 0;
   memcpy(f->m_host, f->m_build, st.used);
-  const bool ok =
-      hipMemcpyAsync(f->m_dev, f->m_host, st.used, hipMemcpyHostToDevice, f->st) == hipSuccess &&
-      mm_x16_rows(f->xn, C, dgidx, slots, C, f->xe16, f->overflow, f->st) &&
-      mm_group_runs(L->exp_gate->type, dg, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eg, dyg, F, f->st) &&
-      mm_group_runs(L->exp_up->type, du, cnt, dcnt, ne, F, C, f->xe16, dxg, f->eu, dyg, F, f->st) &&
-      ink2_swiglu_x16(f->eg, f->eu, dsg, dsu, F, g->gate_softcap, g->up_softcap, dhidx, slots, f->xe16,
-                      f->overflow, f->st) &&
-      mm_group_runs(L->exp_down->type, dd, cnt, dcnt, ne, C, F, f->xe16, dxd, f->ed, dyd, C, f->st);
+  const bool fused_swiglu = n > MM_BATCH_TOKENS && L->exp_gate->type == L->exp_up->type &&
+                            mm_group_swiglu_ink2_ok(L->exp_gate->type, F, C) && n <= f->x16_rows;
+  const bool reuse_x16 = n == 1 && f->router16;
+  bool ok = hipMemcpyAsync(f->m_dev, f->m_host, st.used, hipMemcpyHostToDevice, f->st) == hipSuccess;
+  if (fused_swiglu)
+  {
+    if (!f->router16)
+      ok = ok && mm_x16_whole(f->xn, C, n, C, f->x16, f->overflow, f->st);
+    ok = ok &&
+         mm_group_runs_swiglu_ink2(L->exp_gate->type, dg, du, cnt, dcnt, ne, F, C, f->x16, dxg, dgidx, dsg, dsu, dyg,
+                                   g->gate_softcap, g->up_softcap, f->xe16, f->overflow, f->st) &&
+         mm_group_runs(L->exp_down->type, dd, cnt, dcnt, ne, C, F, f->xe16, dxd, f->ed, dyd, C, f->st);
+  }
+  else
+    ok = ok && (reuse_x16 || mm_x16_rows(f->xn, C, dgidx, slots, C, f->xe16, f->overflow, f->st)) &&
+         mm_group_runs(L->exp_gate->type, dg, cnt, dcnt, ne, F, C, reuse_x16 ? f->x16 : f->xe16,
+                       reuse_x16 ? NULL : dxg, f->eg, dyg, F, f->st) &&
+         mm_group_runs(L->exp_up->type, du, cnt, dcnt, ne, F, C, reuse_x16 ? f->x16 : f->xe16, reuse_x16 ? NULL : dxg,
+                       f->eu, dyg, F, f->st) &&
+         ink2_swiglu_x16(f->eg, f->eu, dsg, dsu, F, g->gate_softcap, g->up_softcap, dhidx, slots, f->xe16, f->overflow,
+                         f->st) &&
+         mm_group_runs(L->exp_down->type, dd, cnt, dcnt, ne, C, F, f->xe16, dxd, f->ed, dyd, C, f->st);
   f->m_a = da, f->m_row = drow;
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the experts)");
   if (f->pf.on)
-    hipDeviceSynchronize(), f->pf.step[PF_XK] += ink2_pf_now() - x0;
+    (void)hipDeviceSynchronize(), f->pf.step[PF_XK] += ink2_pf_now() - x0;
   return true;
 }
-
-/* a conv on tail t's history (its last taps - 1 rows), x's n rows then the tail's: written by the conv as it reads
-   them when they fit (ink2_tail_claim), else ink2_tail_put after it - the same rows either way. add (a static
-   conv's, NULL none): y = add + the conv, a residual's sum in the conv's launch */

@@ -522,6 +522,37 @@ bool batch(mm::Parts p, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s
   });
 }
 
+template <quant::Type T, int CT, typename S>
+bool batch_x16_shape(const mm::PartsX16& px, uint32_t count, uint32_t total_tiles, uint32_t cols, uint32_t n,
+                     hipStream_t s) {
+  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
+  mm::batch_x16_kernel<T, S, CT><<<dim3(total_tiles, 1, z), mm::kWave * S::kWaves, 0, s>>>(px, count, cols, n);
+  return hipGetLastError() == hipSuccess;
+}
+
+template <quant::Type T>
+bool batch_x16(mm::PartsX16 px, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s) {
+  uint32_t total_tiles = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (!px.p.rows[i] || px.p.rows[i] % mm::kTile || (px.p.y[i] && n > 1 && px.p.ys[i] < px.p.rows[i]) || !px.p.w[i] ||
+        !px.p.x16[i] || !px.x16_out[i] || px.x16_out[i] == px.p.x16[i])
+      return false;
+    total_tiles += px.p.rows[i] / mm::kTile;
+    px.p.tile_end[i] = total_tiles;
+  }
+  if (cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    switch (col_tiles<T>(n)) {
+      case 1: return batch_x16_shape<T, 1, S>(px, count, total_tiles, cols, n, s);
+      case 2: return batch_x16_shape<T, 2, S>(px, count, total_tiles, cols, n, s);
+      case 4: return batch_x16_shape<T, 4, S>(px, count, total_tiles, cols, n, s);
+      default: return false;
+    }
+  });
+}
+
 #define MM_GROUP_TYPES(X)                                                                                    \
   X(kQ8_0) X(kQ5_K) X(kQ5_KR) X(kQ6_K) X(kIQ1_M) X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS)      \
       X(kIQ3_S) X(kIQ4_NL) X(kQ4_0) X(kIQ4_XS) X(kQ2_0) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ5_1) X(kMXFP4)        \
@@ -738,6 +769,26 @@ extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint
   }
 }
 
+extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, void* const* x16_out, uint32_t count,
+                             uint32_t n, int32_t* overflow, void* stream) {
+  if (!parts || !x16_out || !overflow || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_BATCH_TOKENS)
+    return false;
+  mm::PartsX16 px = {};
+  px.overflow = overflow;
+  for (uint32_t i = 0; i < count; i++) {
+    px.p.w[i] = (const uint8_t*) parts[i].w, px.p.x16[i] = (const _Float16*) parts[i].x16;
+    px.p.y[i] = parts[i].y, px.p.rows[i] = parts[i].rows, px.p.ys[i] = parts[i].ys;
+    px.x16_out[i] = (_Float16*) x16_out[i];
+  }
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+    case quant::kQ8_0: return batch_x16<quant::kQ8_0>(px, count, cols, n, s);
+    case quant::kBF16: return batch_x16<quant::kBF16>(px, count, cols, n, s);
+    case quant::kBF16R: return batch_x16<quant::kBF16R>(px, count, cols, n, s);
+    default: return false;
+  }
+}
+
 extern "C" bool mm_run2(uint32_t type, const void* w0, uint32_t rows0, float* y0, uint32_t ys0, const void* w1,
                         uint32_t rows1, float* y1, uint32_t ys1, uint32_t cols, const void* x16, uint32_t n,
                         void* stream) {
@@ -879,7 +930,10 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
 #if defined(__HIP__)
 #define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
   F(kQ8_0) F(kFP8_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) F(kIQ1_S)         \
-  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K)
+  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP8) F(kQ2_0)
+#define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
+  F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
+  F(kIQ2_S) F(kIQ1_M)
 
 template <quant::Type T, class S>
 bool group_swiglu_shape_ok(uint32_t rows, uint32_t cols) {
@@ -896,51 +950,53 @@ bool group_swiglu_type_ok(uint32_t rows, uint32_t cols) {
   return group_swiglu_shape_ok<T, typename Tuned<T>::S>(rows, cols);
 }
 
-template <quant::Type T, class S>
+template <quant::Type T, class S, bool INK2>
 bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
                                uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
-                               const int32_t* gidx, const float* scale, const uint32_t* yoff, float lim, void* xe16,
-                               int32_t* overflow, hipStream_t s) {
+                               const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
+                               float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
   if (max_cnt > 4 * mm::kTile) {
     constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
-    mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
+    mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
             (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-            scale, yoff, lim, (_Float16*) xe16, overflow);
+            scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
   const uint32_t ct = col_tiles<T>(max_cnt);
   const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
   switch (ct) {
     case 1:
-      mm::group_swiglu_kernel<T, S, 1><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+      mm::group_swiglu_kernel<T, S, 1, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
           (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
       return hipGetLastError() == hipSuccess;
     case 2:
-      mm::group_swiglu_kernel<T, S, 2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+      mm::group_swiglu_kernel<T, S, 2, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
           (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
       return hipGetLastError() == hipSuccess;
     default:
-      mm::group_swiglu_kernel<T, S, 4><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+      mm::group_swiglu_kernel<T, S, 4, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
           (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
       return hipGetLastError() == hipSuccess;
   }
 }
 
-template <quant::Type T>
+template <quant::Type T, bool INK2 = false>
 bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
                          uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
-                         const int32_t* gidx, const float* scale, const uint32_t* yoff, float lim, void* xe16,
-                         int32_t* overflow, hipStream_t s) {
+                         const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
+                         float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
   if constexpr (T == quant::kFP8_128)
     if (cols < kShortCols)
-      return group_swiglu_launch_shape<T, typename Short<T>::S>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff,
-                                                                gidx, scale, yoff, lim, xe16, overflow, s);
-  return group_swiglu_launch_shape<T, typename Tuned<T>::S>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx,
-                                                            scale, yoff, lim, xe16, overflow, s);
+      return group_swiglu_launch_shape<T, typename Short<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16,
+                                                                      xoff, gidx, scale, su_scale, yoff, lim, ucap,
+                                                                      xe16, overflow, s);
+  return group_swiglu_launch_shape<T, typename Tuned<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff,
+                                                                  gidx, scale, su_scale, yoff, lim, ucap, xe16,
+                                                                  overflow, s);
 }
 #endif
 
@@ -970,8 +1026,8 @@ extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void
   switch (type) {
 #define SWRUN(t)                                                                                                      \
   case quant::t:                                                                                                      \
-    return group_swiglu_launch<quant::t>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, lim, \
-                                         xe16, overflow, s);
+    return group_swiglu_launch<quant::t, false>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale,      \
+                                                nullptr, yoff, lim, 0.0f, xe16, overflow, s);
     MM_GROUP_SWIGLU_TYPES(SWRUN)
 #undef SWRUN
     default: return false;
@@ -980,6 +1036,49 @@ extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void
   (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
   (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) lim; (void) xe16; (void) overflow;
   (void) stream;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_swiglu_ink2_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+#if defined(__HIP__)
+  switch (type) {
+#define SWIOK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
+    MM_GROUP_SWIGLU_INK2_TYPES(SWIOK)
+#undef SWIOK
+    default: return false;
+  }
+#else
+  (void) type; (void) rows; (void) cols;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
+                                     uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                     const uint32_t* xoff, const int32_t* gidx, const float* sg, const float* su,
+                                     const uint32_t* yoff, float gcap, float ucap, void* xe16, int32_t* overflow,
+                                     void* stream) {
+#if defined(__HIP__)
+  if (!wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
+      !gidx || !sg || !su || !yoff || !xe16 || !overflow || !std::isfinite(gcap) || !(gcap > 0.0f) ||
+      !std::isfinite(ucap) || !(ucap > 0.0f))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+#define SWINK(t)                                                                                                      \
+  case quant::t:                                                                                                      \
+    return group_swiglu_type_ok<quant::t>(rows, cols) &&                                                              \
+           group_swiglu_launch<quant::t, true>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, sg, su,      \
+                                               yoff, gcap, ucap, xe16, overflow, s);
+    MM_GROUP_SWIGLU_INK2_TYPES(SWINK)
+#undef SWINK
+    default: return false;
+  }
+#else
+  (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
+  (void) x16; (void) xoff; (void) gidx; (void) sg; (void) su; (void) yoff; (void) gcap; (void) ucap; (void) xe16;
+  (void) overflow; (void) stream;
   return false;
 #endif
 }

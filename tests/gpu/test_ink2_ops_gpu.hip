@@ -12,7 +12,11 @@ extern "C" {
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/ink2/mtp.h"
+#include "osmos/model/qtype.h"
 }
 
 static const char* kCases = "%s/osmos-oracle/ink2-cases";
@@ -22,6 +26,13 @@ static Ref in(const char* c, const char* a) { return ref(std::string(c) + "/" + 
 template <class T>
 static bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
   return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size() * sizeof(T));
+}
+
+template <class T>
+static T* dev_vec(const std::vector<T>& v) {
+  T* d = dev_alloc<T>(v.size());
+  CHECK(hipMemcpy(d, v.data(), v.size() * sizeof(T), hipMemcpyHostToDevice) == hipSuccess);
+  return d;
 }
 
 static std::vector<uint8_t> bytes_of(const void* p, size_t n) {
@@ -210,17 +221,19 @@ int main() {
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_ink2_ops_gpu] skipped: no GPU\n"), 77;
   Ref probe;
-  if (!ref_read("softcap/x", &probe, kCases))
-    return std::printf("[test_ink2_ops_gpu] skipped: no cases (tools/convert/ink2_cases.py --out %s)\n", kCases), 77;
+  const bool has_cases = ref_read("softcap/x", &probe, kCases);
+  if (!has_cases)
+    std::printf("  oracle cases skipped: no files (tools/convert/ink2_cases.py --out %s); running synthetic checks\n",
+                kCases);
 
-  {  // the logits' softcap, in place
+  if (has_cases) {  // the logits' softcap, in place
     Ref x = in("softcap", "x");
     float* d = dev_from(x.v);
     CHECK(ops_softcap(d, x.v.size(), 30.0f, nullptr));
     held("softcap (30 tanh(x / 30))", host_of(d, x.v.size()), in("softcap", "out"), 1.0, kExactRel);
     hipFree(d);
   }
-  {  // the experts' softcapped SwiGLU
+  if (has_cases) {  // the experts' softcapped SwiGLU
     Ref g = in("swiglu", "gate"), u = in("swiglu", "up");
     const uint32_t n = (uint32_t) g.ne[0], t = (uint32_t) g.ne[1];
     float *dg = dev_from(g.v), *du = dev_from(u.v), *dh = dev_alloc<float>(g.v.size());
@@ -285,6 +298,7 @@ int main() {
                       (void*) k0, (void*) k1, (void*) dr})
         if (d) hipFree(d);
     }
+  if (has_cases) {
   // the static convs: the post-attention one, and a sliding layer's k and v
   held("conv (post-attention, 4 taps)", run_conv(in("conv", "x"), in("conv", "w"), 4, 1.0f / std::sqrt(5.0f)),
        in("conv", "out"), 1.0, kExactRel);
@@ -559,6 +573,7 @@ int main() {
     }
     for (float* d : {dq, dqw, dr, drw, dk, dv, drp, ds, dg, dout}) hipFree(d);
   }
+  }  // end if (has_cases)
   for (bool full : {false, true})
     for (uint32_t n : {1u, 5u})
       for (bool hist : {false, true}) attn_prep_case(full, n, hist);
@@ -853,6 +868,479 @@ int main() {
           !ops_rms_x16_ctrl(nullptr, C, dw, 1e-6f, 1, dw, C, dw, ovf, nullptr));
     hipFree(dw), hipFree(ovf);
     std::printf("  rms_x16_ctrl: the loop's control then the norm in one launch, their bits (1 / 3 / 16 rows, in place)\n");
+  }
+  {  // Wave C: ink2_softcap_slice bit-exact vs 2D copy + ops_softcap, plus refusals
+    const uint32_t V = 1029, VR = 1040, rows = 7;
+    const float cap = 30.0f;
+    const auto src = normals((size_t) rows * VR, 701, 4.0f);
+    float *dsrc = dev_from(src), *d0 = dev_alloc<float>((size_t) rows * V), *d1 = dev_alloc<float>((size_t) rows * V);
+    CHECK(hipMemcpy2D(d0, (size_t) V * 4, dsrc, (size_t) VR * 4, (size_t) V * 4, rows, hipMemcpyDeviceToDevice) ==
+          hipSuccess);
+    CHECK(ops_softcap(d0, (uint64_t) rows * V, cap, nullptr));
+    CHECK(ink2_softcap_slice(d1, dsrc, V, VR, rows, cap, nullptr));
+    CHECK(same_bits(host_of(d0, (size_t) rows * V), host_of(d1, (size_t) rows * V)));
+    CHECK(!ink2_softcap_slice(d1, dsrc, VR + 1, VR, rows, cap, nullptr) &&
+          !ink2_softcap_slice(d1, dsrc, V, VR, 0, cap, nullptr) &&
+          !ink2_softcap_slice(d1, dsrc, V, VR, rows, 0.0f, nullptr) &&
+          !ink2_softcap_slice(d1, dsrc, V, VR, rows, NAN, nullptr) &&
+          !ink2_softcap_slice(nullptr, dsrc, V, VR, rows, cap, nullptr));
+    (void) hipFree(dsrc), (void) hipFree(d0), (void) hipFree(d1);
+    std::printf("  softcap_slice: 0-ULP vs 2D copy + ops_softcap + refusals\n");
+  }
+  {  // Wave C: mm_batch_x16 (BF16 & Q8_0, y==NULL and y!=NULL) bit-exact vs mm_batch + mm_x16_heads
+    const uint32_t cols = 256, G = 64;
+    int32_t* ovf = dev_alloc<int32_t>(1);
+    for (uint32_t type : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_BF16}) {
+      const size_t wbytes =
+          type == QTYPE_Q8_0 ? (size_t) G * (cols / QTYPE_Q8_0_VALUES) * QTYPE_Q8_0_BYTES : (size_t) G * cols * 2;
+      void *dw[3], *dx16[3], *dout_ref, *dout_got;
+      for (int c = 0; c < 3; c++) {
+        const auto wf = normals((size_t) G * cols, 710 + type + c, 0.3f);
+        std::vector<uint8_t> wb(wbytes);
+        if (type == QTYPE_Q8_0) {
+          wb = q8_0_blocks(wf);
+        } else {
+          for (size_t i = 0; i < wf.size(); i++) {
+            uint32_t bits;
+            std::memcpy(&bits, &wf[i], 4);
+            uint16_t bf = (uint16_t) ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+            std::memcpy(wb.data() + 2 * i, &bf, 2);
+          }
+        }
+        CHECK(hipMalloc(&dw[c], wbytes) == hipSuccess);
+        CHECK(hipMemcpy(dw[c], wb.data(), wbytes, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipMalloc(&dx16[c], (size_t) 64 * cols * 2) == hipSuccess);
+      }
+      CHECK(hipMalloc(&dout_ref, (size_t) 3 * 64 * G * 2) == hipSuccess);
+      CHECK(hipMalloc(&dout_got, (size_t) 3 * 64 * G * 2) == hipSuccess);
+      float* dy_ref = dev_alloc<float>((size_t) 64 * 3 * G);
+      float* dy_got = dev_alloc<float>((size_t) 64 * 3 * G);
+      for (uint32_t n : {1u, 5u, 17u, 33u}) {
+        const uint32_t n16 = (n + MM_TILE - 1) / MM_TILE * MM_TILE;
+        CHECK(hipMemset(ovf, 0, 4) == hipSuccess);
+        MmPart p_ref[3], p_null[3], p_both[3];
+        void* xo[3];
+        for (int c = 0; c < 3; c++) {
+          float* dx = dev_from(normals((size_t) n * cols, 730 + n + c, 0.5f));
+          CHECK(mm_x16(dx, cols, n, cols, dx16[c], ovf, nullptr));
+          (void) hipFree(dx);
+          p_ref[c] = MmPart{dw[c], G, dx16[c], dy_ref + c * G, 3 * G};
+          p_null[c] = MmPart{dw[c], G, dx16[c], nullptr, G};
+          p_both[c] = MmPart{dw[c], G, dx16[c], dy_got + c * G, 3 * G};
+          xo[c] = (uint8_t*) dout_got + (size_t) c * n16 * G * 2;
+        }
+        CHECK(mm_batch(type, cols, p_ref, 3, n, nullptr) &&
+              mm_x16_heads(dy_ref, 3 * G, n, 3, G, G, dout_ref, ovf, nullptr));
+        CHECK(hipMemset(dout_got, 0xaa, (size_t) 3 * n16 * G * 2) == hipSuccess);
+        CHECK(mm_batch_x16(type, cols, p_null, xo, 3, n, ovf, nullptr));
+        CHECK(bytes_of(dout_got, (size_t) 3 * n16 * G * 2) == bytes_of(dout_ref, (size_t) 3 * n16 * G * 2));
+        CHECK(hipMemset(dout_got, 0x55, (size_t) 3 * n16 * G * 2) == hipSuccess);
+        CHECK(mm_batch_x16(type, cols, p_both, xo, 3, n, ovf, nullptr));
+        CHECK(bytes_of(dout_got, (size_t) 3 * n16 * G * 2) == bytes_of(dout_ref, (size_t) 3 * n16 * G * 2));
+        CHECK(same_bits(host_of(dy_got, (size_t) n * 3 * G), host_of(dy_ref, (size_t) n * 3 * G)));
+      }
+      for (int c = 0; c < 3; c++) (void) hipFree(dw[c]), (void) hipFree(dx16[c]);
+      (void) hipFree(dout_ref), (void) hipFree(dout_got), (void) hipFree(dy_ref), (void) hipFree(dy_got);
+    }
+    (void) hipFree(ovf);
+    std::printf("  mm_batch_x16: Q8_0 + BF16 (n=1/5/17/33, y=NULL & y!=NULL) 0-ULP vs mm_batch + mm_x16_heads\n");
+  }
+  {  // Wave C: mm_group_swiglu_ink2 (Q8_0, NVFP4, MXFP8, Q2_0) at CT=1/2/4 & GEMM (>64) 0-ULP vs unfused
+    const uint32_t C = 256, F = 128;
+    const float gcap = 4.0f, ucap = 25.0f;
+    int32_t* ovf = dev_alloc<int32_t>(1);
+    const struct { uint32_t type, blk_vals, blk_bytes; const char* name; } types[] = {
+        {QTYPE_Q8_0, QTYPE_Q8_0_VALUES, QTYPE_Q8_0_BYTES, "Q8_0"},
+        {QTYPE_NVFP4, QTYPE_NVFP4_VALUES, QTYPE_NVFP4_BYTES, "NVFP4"},
+        {QTYPE_MXFP8, QTYPE_MXFP8_VALUES, QTYPE_MXFP8_BYTES, "MXFP8"},
+        {QTYPE_Q2_0, QTYPE_Q2_0_VALUES, QTYPE_Q2_0_BYTES, "Q2_0"},
+    };
+    for (const auto& ty : types) {
+      CHECK(mm_group_swiglu_ink2_ok(ty.type, F, C));
+      const size_t wbytes = (size_t) F * (C / ty.blk_vals) * ty.blk_bytes;
+      const uint32_t E = 3;
+      std::vector<void*> wg_h(E), wu_h(E);
+      uint32_t rng = 800 + ty.type * 17;
+      for (uint32_t e = 0; e < E; e++) {
+        std::vector<uint8_t> bg(wbytes), bu(wbytes);
+        if (ty.type == QTYPE_Q8_0) {
+          bg = q8_0_blocks(normals((size_t) F * C, rng + 2 * e, 0.25f));
+          bu = q8_0_blocks(normals((size_t) F * C, rng + 2 * e + 1, 0.25f));
+        } else {
+          auto fill_rand = [&](std::vector<uint8_t>& buf) {
+            for (size_t i = 0; i < buf.size(); i++) {
+              rng = rng * 1664525u + 1013904223u;
+              buf[i] = (uint8_t) (rng >> 24);
+            }
+            if (ty.type == QTYPE_NVFP4) {  // valid small E4M3 scales (avoid NaN 0x7f/0xff)
+              for (size_t b = 0; b < (size_t) F * (C / QTYPE_NVFP4_VALUES); b++)
+                for (int s = 0; s < 4; s++) buf[b * QTYPE_NVFP4_BYTES + s] = (uint8_t) (0x30 + (buf[b * QTYPE_NVFP4_BYTES + s] & 0x0f));
+            } else if (ty.type == QTYPE_MXFP8) {  // valid E8M0 exponents & finite E4M3 bytes
+              for (size_t b = 0; b < (size_t) F * (C / QTYPE_MXFP8_VALUES); b++) {
+                buf[b * QTYPE_MXFP8_BYTES] = (uint8_t) (118 + (buf[b * QTYPE_MXFP8_BYTES] & 7));
+                for (int j = 1; j < QTYPE_MXFP8_BYTES; j++)
+                  if ((buf[b * QTYPE_MXFP8_BYTES + j] & 0x7f) == 0x7f) buf[b * QTYPE_MXFP8_BYTES + j] = 0x38;
+              }
+            } else if (ty.type == QTYPE_Q2_0) {  // valid small f16 scale at bytes 0..1 of Q2_0 block
+              const _Float16 sc = (_Float16) 0.125f;
+              for (size_t b = 0; b < (size_t) F * (C / QTYPE_Q2_0_VALUES); b++)
+                std::memcpy(buf.data() + b * QTYPE_Q2_0_BYTES, &sc, 2);
+            }
+          };
+          fill_rand(bg), fill_rand(bu);
+        }
+        CHECK(hipMalloc(&wg_h[e], wbytes) == hipSuccess && hipMalloc(&wu_h[e], wbytes) == hipSuccess);
+        CHECK(hipMemcpy(wg_h[e], bg.data(), wbytes, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(wu_h[e], bu.data(), wbytes, hipMemcpyHostToDevice) == hipSuccess);
+      }
+      for (uint32_t max_c : {5u, 20u, 75u}) {
+        const uint32_t cnt_h[3] = {max_c, max_c > 10 ? max_c - 7 : 3u, 1u};
+        const uint32_t n_tok = max_c + 11;
+        uint32_t slots = 0, places = 0;
+        uint32_t xo_h[3], yo_h[3], xod_h[3];
+        std::vector<int32_t> gidx_h, hidx_h;
+        for (uint32_t e = 0; e < E; e++) {
+          const uint32_t pad = (cnt_h[e] + MM_TILE - 1) / MM_TILE * MM_TILE;
+          xo_h[e] = slots * C, yo_h[e] = places * F, xod_h[e] = slots * F;
+          for (uint32_t t = 0; t < pad; t++) {
+            gidx_h.push_back(t < cnt_h[e] ? (int32_t) ((e * 13 + t * 5) % n_tok) : -1);
+            hidx_h.push_back(t < cnt_h[e] ? (int32_t) (places + t) : -1);
+          }
+          slots += pad, places += cnt_h[e];
+        }
+        const auto x_h = normals((size_t) n_tok * C, 850 + max_c, 0.5f);
+        const auto sg_h = normals(places, 860 + max_c, 0.2f, 1.0f);
+        const auto su_h = normals(places, 870 + max_c, 0.2f, 1.0f);
+        float *dx = dev_from(x_h), *dsg = dev_from(sg_h), *dsu = dev_from(su_h);
+        float *deg = dev_alloc<float>((size_t) places * F), *deu = dev_alloc<float>((size_t) places * F);
+        int32_t *dcnt = dev_vec(std::vector<int32_t>{(int32_t) cnt_h[0], (int32_t) cnt_h[1], (int32_t) cnt_h[2]});
+        int32_t *dgidx = dev_vec(gidx_h), *dhidx = dev_vec(hidx_h);
+        uint32_t *dxo = dev_vec(std::vector<uint32_t>{xo_h[0], xo_h[1], xo_h[2]}),
+                 *dyo = dev_vec(std::vector<uint32_t>{yo_h[0], yo_h[1], yo_h[2]});
+        const void **dwg, **dwu;
+        CHECK(hipMalloc(&dwg, E * sizeof(void*)) == hipSuccess && hipMalloc(&dwu, E * sizeof(void*)) == hipSuccess);
+        CHECK(hipMemcpy(dwg, wg_h.data(), E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dwu, wu_h.data(), E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+        const uint32_t n16 = (n_tok + MM_TILE - 1) / MM_TILE * MM_TILE;
+        void *dx16, *dxe_in, *dxe_ref, *dxe_got;
+        CHECK(hipMalloc(&dx16, (size_t) n16 * C * 2) == hipSuccess &&
+              hipMalloc(&dxe_in, (size_t) slots * C * 2) == hipSuccess &&
+              hipMalloc(&dxe_ref, (size_t) slots * F * 2) == hipSuccess &&
+              hipMalloc(&dxe_got, (size_t) slots * F * 2) == hipSuccess);
+        CHECK(hipMemset(ovf, 0, 4) == hipSuccess);
+        CHECK(mm_x16_whole(dx, C, n_tok, C, dx16, ovf, nullptr));
+        CHECK(mm_x16_rows(dx, C, dgidx, slots, C, dxe_in, ovf, nullptr));
+        CHECK(mm_group(ty.type, dwg, dcnt, E, max_c, F, C, dxe_in, dxo, C, deg, dyo, F, nullptr));
+        CHECK(mm_group(ty.type, dwu, dcnt, E, max_c, F, C, dxe_in, dxo, C, deu, dyo, F, nullptr));
+        CHECK(ink2_swiglu_x16(deg, deu, dsg, dsu, F, gcap, ucap, dhidx, slots, dxe_ref, ovf, nullptr));
+        CHECK(hipMemset(dxe_got, 0xaa, (size_t) slots * F * 2) == hipSuccess);
+        CHECK(mm_group_swiglu_ink2(ty.type, dwg, dwu, dcnt, E, max_c, F, C, dx16, dxo, dgidx, dsg, dsu, dyo, gcap, ucap,
+                                   dxe_got, ovf, nullptr));
+        CHECK(bytes_of(dxe_got, (size_t) slots * F * 2) == bytes_of(dxe_ref, (size_t) slots * F * 2));
+        for (void* p : {(void*) dx, (void*) dsg, (void*) dsu, (void*) deg, (void*) deu, (void*) dcnt, (void*) dgidx,
+                        (void*) dhidx, (void*) dxo, (void*) dyo, (void*) dwg, (void*) dwu, dx16, dxe_in, dxe_ref, dxe_got})
+          (void) hipFree(p);
+      }
+      for (uint32_t e = 0; e < E; e++) (void) hipFree(wg_h[e]), (void) hipFree(wu_h[e]);
+    }
+    (void) hipFree(ovf);
+    std::printf("  mm_group_swiglu_ink2: Q8_0/NVFP4/MXFP8/Q2_0 (CT=1/2 & GEMM) 0-ULP vs unfused\n");
+  }
+  {  // Wave C: register-shift-window ink2_moe_conv & ink2_moe_conv_runs across chunk boundary (n=1, 5, 32, 33, 70)
+    const uint32_t ch = 300, k = 8, taps = 4;
+    const float res = 1.0f, scale = 1.0f / std::sqrt(5.0f);
+    float* dw = dev_from(normals((size_t) ch * taps, 901, 0.3f));
+    for (uint32_t n_tok : {1u, 5u, 32u, 33u, 70u}) {
+      const uint32_t P = n_tok * k;
+      float *dx = dev_from(normals((size_t) P * ch, 910 + n_tok, 0.5f)),
+            *da = dev_from(normals(P, 920 + n_tok, 0.25f, 0.1f)),
+            *dh = dev_from(normals((size_t) (taps - 1) * ch, 930 + n_tok, 0.4f)),
+            *dadd = dev_from(normals((size_t) n_tok * ch, 940 + n_tok, 0.5f));
+      std::vector<int32_t> row_h(P);
+      for (uint32_t i = 0; i < P; i++) row_h[i] = (int32_t) ((i * 7 + 3) % P);
+      int32_t* drow = dev_vec(row_h);
+      float *dsum = dev_alloc<float>((size_t) n_tok * ch), *dy0 = dev_alloc<float>((size_t) n_tok * ch),
+            *dk0 = dev_alloc<float>((size_t) n_tok * ch), *dy1 = dev_alloc<float>((size_t) n_tok * ch),
+            *dk1 = dev_alloc<float>((size_t) n_tok * ch);
+      CHECK(ink2_moe_sum(dsum, dx, da, drow, k, n_tok, ch, nullptr));
+      CHECK(ink2_conv_keep(dsum, n_tok, ch, taps, dw, dh, res, scale, dadd, dy0, dk0, nullptr));
+      CHECK(ink2_moe_conv(dx, da, drow, k, n_tok, ch, taps, dw, dh, res, scale, dadd, dy1, dk1, nullptr));
+      CHECK(same_bits(host_of(dy0, (size_t) n_tok * ch), host_of(dy1, (size_t) n_tok * ch)));
+      CHECK(same_bits(host_of(dk0, (size_t) n_tok * ch), host_of(dk1, (size_t) n_tok * ch)));
+      for (void* p : {(void*) dx, (void*) da, (void*) dh, (void*) dadd, (void*) drow, (void*) dsum, (void*) dy0,
+                      (void*) dk0, (void*) dy1, (void*) dk1})
+        (void) hipFree(p);
+    }
+    (void) hipFree(dw);
+    std::printf("  moe_conv (shift-window, n=1/5/32/33/70): 0-ULP vs moe_sum + conv_keep\n");
+  }
+  {  // Wave C: fused attn_res_kernel (n_tok=80 > 64) 0-ULP vs split attn_res_dots/mix (token by token)
+    const uint32_t n_tok = 80, nb = 5, bs = 8, dim = 512;
+    float *dblk = dev_from(normals((size_t) n_tok * bs * dim, 950, 0.7f)),
+          *dpart = dev_from(normals((size_t) n_tok * dim, 951, 0.7f)),
+          *dsc = dev_alloc<float>(INK2_RES_SCRATCH);
+    for (uint32_t q : {1u, 3u, 4u}) {
+      float *dq = dev_from(normals((size_t) q * dim, 960 + q, 0.4f)),
+            *dy_fused = dev_alloc<float>((size_t) q * n_tok * dim),
+            *dy_split = dev_alloc<float>((size_t) q * n_tok * dim);
+      CHECK(ink2_attn_res(dq, q, dblk, nb, bs, dpart, n_tok, dim, 1e-6f, 1.0f / std::sqrt((float) dim), dy_fused,
+                          nullptr, nullptr));
+      for (uint32_t t0 = 0; t0 < n_tok; t0 += INK2_RES_SPLIT_TOKENS) {
+        const uint32_t m = n_tok - t0 < INK2_RES_SPLIT_TOKENS ? n_tok - t0 : INK2_RES_SPLIT_TOKENS;
+        float* tmp = dev_alloc<float>((size_t) q * m * dim);
+        CHECK(ink2_attn_res(dq, q, dblk + (size_t) t0 * bs * dim, nb, bs, dpart + (size_t) t0 * dim, m, dim, 1e-6f,
+                            1.0f / std::sqrt((float) dim), tmp, dsc, nullptr));
+        for (uint32_t qi = 0; qi < q; qi++)
+          CHECK(hipMemcpy(dy_split + ((size_t) qi * n_tok + t0) * dim, tmp + (size_t) qi * m * dim,
+                          (size_t) m * dim * 4, hipMemcpyDeviceToDevice) == hipSuccess);
+        (void) hipFree(tmp);
+      }
+      CHECK(same_bits(host_of(dy_fused, (size_t) q * n_tok * dim), host_of(dy_split, (size_t) q * n_tok * dim)));
+      (void) hipFree(dq), (void) hipFree(dy_fused), (void) hipFree(dy_split);
+    }
+    (void) hipFree(dblk), (void) hipFree(dpart), (void) hipFree(dsc);
+    std::printf("  attn_res (fused prefill n=80 vs split): 0-ULP for queries=1/3/4\n");
+  }
+  {  // Wave D: ink2_mtp_pack_hf_x16 bit-exact vs ink2_mtp_pack_hf + mm_x16 (lanes=1/4/8, pad zeroing, overflow, refusals)
+    const uint32_t B = 8, steps = 7, dim = 2304;
+    int32_t* dov = dev_alloc<int32_t>(2);
+    for (uint32_t lanes : {1u, 4u, 8u}) {
+      const uint32_t rows = lanes * steps, pad = (rows + MM_TILE - 1) / MM_TILE * MM_TILE;
+      auto nrm = normals((size_t) lanes * B * dim, 1001 + lanes, 1.5f);
+      auto frnn = normals((size_t) lanes * dim, 1011 + lanes, 1.5f);
+      float *dnrm = dev_from(nrm), *dfr = dev_from(frnn);
+      float *dhf0 = dev_alloc<float>((size_t) rows * 2 * dim), *dhf1 = dev_alloc<float>((size_t) rows * 2 * dim);
+      float *dh0 = dev_alloc<float>((size_t) rows * dim), *dh1 = dev_alloc<float>((size_t) rows * dim);
+      void *x0 = dev_alloc<uint16_t>((size_t) pad * dim), *x1 = dev_alloc<uint16_t>((size_t) pad * dim);
+      CHECK(hipMemset(dov, 0, 8) == hipSuccess && hipMemset(x1, 0x5A, (size_t) pad * dim * 2) == hipSuccess);
+      CHECK(ink2_mtp_pack_hf(dnrm, dfr, lanes, B, steps, dim, dhf0, dh0, nullptr) &&
+            mm_x16(dh0, dim, rows, dim, x0, dov, nullptr));
+      CHECK(ink2_mtp_pack_hf_x16(dnrm, dfr, lanes, B, steps, dim, dhf1, dh1, x1, dov + 1, nullptr));
+      CHECK(same_bits(host_of(dhf1, (size_t) rows * 2 * dim), host_of(dhf0, (size_t) rows * 2 * dim)));
+      CHECK(same_bits(host_of(dh1, (size_t) rows * dim), host_of(dh0, (size_t) rows * dim)));
+      CHECK(bytes_of(x1, (size_t) pad * dim * 2) == bytes_of(x0, (size_t) pad * dim * 2));
+      CHECK(hipMemset(x1, 0x5A, (size_t) pad * dim * 2) == hipSuccess);
+      CHECK(ink2_mtp_pack_hf_x16(dnrm, dfr, lanes, B, steps, dim, dhf1, nullptr, x1, dov + 1, nullptr));
+      CHECK(bytes_of(x1, (size_t) pad * dim * 2) == bytes_of(x0, (size_t) pad * dim * 2));
+      int32_t ov[2];
+      CHECK(hipMemcpy(ov, dov, 8, hipMemcpyDeviceToHost) == hipSuccess && ov[0] == 0 && ov[1] == 0);
+      nrm[dim + 3] = 1e30f;
+      CHECK(hipMemcpy(dnrm, nrm.data(), nrm.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(ink2_mtp_pack_hf(dnrm, dfr, lanes, B, steps, dim, dhf0, dh0, nullptr) &&
+            mm_x16(dh0, dim, rows, dim, x0, dov, nullptr) &&
+            ink2_mtp_pack_hf_x16(dnrm, dfr, lanes, B, steps, dim, dhf1, nullptr, x1, dov + 1, nullptr));
+      CHECK(hipMemcpy(ov, dov, 8, hipMemcpyDeviceToHost) == hipSuccess && ov[0] == 1 && ov[1] == 1);
+      for (void* p : {(void*) dnrm, (void*) dfr, (void*) dhf0, (void*) dhf1, (void*) dh0, (void*) dh1, x0, x1})
+        (void) hipFree(p);
+    }
+    float* dtmp = dev_alloc<float>(64);
+    CHECK(!ink2_mtp_pack_hf_x16(dtmp, dtmp, 1, 8, 7, 15, dtmp, nullptr, dtmp, dov, nullptr));
+    CHECK(!ink2_mtp_pack_hf_x16(dtmp, dtmp, 1, 8, 8, 16, dtmp, nullptr, dtmp, dov, nullptr));
+    CHECK(!ink2_mtp_pack_hf_x16(dtmp, dtmp, 1, 8, 7, 16, dtmp, nullptr, nullptr, dov, nullptr));
+    CHECK(!ink2_mtp_pack_hf_x16(dtmp, dtmp, 1, 8, 7, 16, dtmp, nullptr, dtmp, nullptr, nullptr));
+    (void) hipFree(dtmp), (void) hipFree(dov);
+    std::printf("  mtp_pack_hf_x16: lanes=1/4/8 0-ULP vs pack_hf + mm_x16, pad zeroing, overflow & refusals\n");
+  }
+  {  // Wave D: ink2_mtp_k_rms_rope_paged_runs (1 & 4 runs crossing 512-token page boundary) 0-ULP vs unfused
+    const uint32_t KH = 8, KV = KH * INK2_MTP_HEAD, page = 512, phys = 6;
+    const float eps = 1e-6f, base = 1000000.0f;
+    const uint32_t rn[4] = {19, 1, 7, 13};
+    const int32_t rpos[4] = {505, 511, 0, 1020};
+    const uint32_t total = rn[0] + rn[1] + rn[2] + rn[3];
+    const auto k_in = normals((size_t) total * KV, 1101, 1.2f);
+    const auto v_in = normals((size_t) total * KV, 1102, 1.2f);
+    const auto wk = normals(INK2_MTP_HEAD, 1103, 0.3f, 1.0f);
+    const std::vector<int32_t> bt0 = {4, 1, 5}, bt1 = {2, 0, 3};  // shuffled tables, gap pages poisoned 0x5A
+    int32_t *dbt0 = dev_vec(bt0), *dbt1 = dev_vec(bt1);
+    float *dk_ref = dev_from(k_in), *dk_got = dev_from(k_in), *dv = dev_from(v_in), *dwk = dev_from(wk);
+    const size_t pool_elems = (size_t) phys * page * KV;
+    uint16_t *kp0 = dev_alloc<uint16_t>(pool_elems), *vp0 = dev_alloc<uint16_t>(pool_elems);
+    uint16_t *kp1 = dev_alloc<uint16_t>(pool_elems), *vp1 = dev_alloc<uint16_t>(pool_elems);
+    CHECK(hipMemset(kp0, 0x5A, pool_elems * 2) == hipSuccess && hipMemset(vp0, 0x5A, pool_elems * 2) == hipSuccess);
+    CHECK(hipMemset(kp1, 0x5A, pool_elems * 2) == hipSuccess && hipMemset(vp1, 0x5A, pool_elems * 2) == hipSuccess);
+    // Reference: ops_rms + q4x_df_rope_from + ink2_mtp_kv_put_paged per run
+    CHECK(ops_rms(dk_ref, INK2_MTP_HEAD, INK2_MTP_HEAD, dwk, eps, total * KH, dk_ref, INK2_MTP_HEAD, nullptr));
+    Ink2MtpPagedRun runs[4];
+    for (uint32_t i = 0, t0 = 0; i < 4; t0 += rn[i], i++) {
+      int32_t* bt = (i & 1u) ? dbt1 : dbt0;
+      CHECK(q4x_df_rope_from(dk_ref + (size_t) t0 * KV, rn[i], KH, KV, rpos[i], base, nullptr));
+      CHECK(ink2_mtp_kv_put_paged(kp0, bt, page, dk_ref + (size_t) t0 * KV, rn[i], KV, rpos[i], nullptr));
+      CHECK(ink2_mtp_kv_put_paged(vp0, bt, page, dv + (size_t) t0 * KV, rn[i], KV, rpos[i], nullptr));
+      runs[i] = Ink2MtpPagedRun{kp1, vp1, bt, t0, rn[i], rpos[i]};
+    }
+    CHECK(ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(bytes_of(kp1, pool_elems * 2) == bytes_of(kp0, pool_elems * 2));
+    CHECK(bytes_of(vp1, pool_elems * 2) == bytes_of(vp0, pool_elems * 2));
+    // Refusals
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 0, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, 300, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV - 1, dwk, eps, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, -1.0f, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, 0.0f, nullptr));
+    runs[0].pos0 = -1;
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    runs[0].pos0 = INT32_MAX - 2;
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    for (void* p : {(void*) dbt0, (void*) dbt1, (void*) dk_ref, (void*) dk_got, (void*) dv, (void*) dwk, (void*) kp0,
+                    (void*) vp0, (void*) kp1, (void*) vp1})
+      (void) hipFree(p);
+    std::printf("  mtp_k_rms_rope_paged_runs: 4 runs crossing page 512, 0-ULP vs rms+rope+put_paged & refusals\n");
+  }
+  {  // Wave D: ink2_mtp_markov_step_many (lanes=1/4/8, 3 ping-pong steps, prev>=0 and prev==-1) 0-ULP vs unfused
+    const uint32_t R = 256, V = 64;
+    const auto w_sp = normals((size_t) 3 * R * 2 * R, 1201, 0.1f);
+    const auto bias = normals((size_t) 3 * R, 1202, 0.2f);
+    const auto w1f = normals((size_t) V * R, 1203, 0.3f);
+    std::vector<uint16_t> w1(w1f.size());
+    for (size_t i = 0; i < w1f.size(); i++) {
+      uint32_t bits;
+      std::memcpy(&bits, &w1f[i], 4);
+      w1[i] = (uint16_t) ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    }
+    float *dw_sp = dev_from(w_sp), *dbias = dev_from(bias);
+    uint16_t* dw1 = dev_vec(w1);
+    for (uint32_t lanes : {1u, 4u, 8u}) {
+      const uint32_t inv_stride = 7 * 3 * R;
+      const auto st_init = normals((size_t) lanes * R, 1210 + lanes, 0.5f);
+      const auto inv = normals((size_t) lanes * inv_stride, 1220 + lanes, 0.3f);
+      std::vector<int32_t> prev(lanes * 3);
+      for (uint32_t l = 0; l < lanes; l++) {
+        prev[l * 3 + 0] = (int32_t) ((l * 7 + 3) % V);
+        prev[l * 3 + 1] = l == 0 ? -1 : (int32_t) ((l * 11 + 5) % V);
+        prev[l * 3 + 2] = (int32_t) ((l * 13 + 1) % V);
+      }
+      float *ds0 = dev_from(st_init), *ds_a = dev_from(st_init), *ds_b = dev_alloc<float>((size_t) lanes * R);
+      float *dinv = dev_from(inv), *dvec = dev_alloc<float>((size_t) lanes * 2 * R);
+      float *dp = dev_alloc<float>((size_t) lanes * 3 * R);
+      float *dlat0 = dev_alloc<float>((size_t) lanes * R), *dlat1 = dev_alloc<float>((size_t) lanes * R);
+      int32_t* dprev = dev_vec(prev);
+      for (uint32_t st = 0; st < 3; st++) {
+        const float* inv_st = dinv + (size_t) st * 3 * R;
+        CHECK(ink2_mtp_markov_in_many(ds0, dw1, dprev + st, 3, lanes, R, dvec, nullptr) &&
+              mv_run(QTYPE_F32, dw_sp, 3 * R, 2 * R, dvec, lanes, dp, nullptr) &&
+              ink2_mtp_markov_gru_many(dp, inv_st, inv_stride, dbias, lanes, R, ds0, dlat0, nullptr));
+        const float* s_in = (st & 1u) ? ds_b : ds_a;
+        float* s_out = (st & 1u) ? ds_a : ds_b;
+        CHECK(ink2_mtp_markov_step_many(s_in, dw1, dprev + st, 3, dw_sp, inv_st, inv_stride, dbias, lanes, R, s_out,
+                                        dlat1, nullptr));
+        CHECK(same_bits(host_of(s_out, (size_t) lanes * R), host_of(ds0, (size_t) lanes * R)));
+        CHECK(same_bits(host_of(dlat1, (size_t) lanes * R), host_of(dlat0, (size_t) lanes * R)));
+      }
+      CHECK(!ink2_mtp_markov_step_many(ds_a, dw1, dprev, 3, dw_sp, dinv, inv_stride, dbias, lanes, R, ds_a, dlat1,
+                                       nullptr));
+      CHECK(!ink2_mtp_markov_step_many(ds_a, dw1, dprev, 3, dw_sp, dinv, 3 * R - 1, dbias, lanes, R, ds_b, dlat1,
+                                       nullptr));
+      for (void* p : {(void*) ds0, (void*) ds_a, (void*) ds_b, (void*) dinv, (void*) dvec, (void*) dp, (void*) dlat0,
+                      (void*) dlat1, (void*) dprev})
+        (void) hipFree(p);
+    }
+    (void) hipFree(dw_sp), (void) hipFree(dbias), (void) hipFree(dw1);
+    std::printf("  mtp_markov_step_many: lanes=1/4/8 (3 ping-pong steps, prev=-1) 0-ULP vs in+mv+gru & refusals\n");
+  }
+  {  // Wave D: ink2_mtp_fold_pick_many (lanes=1/4/8, n=1007 & n=65537, ties) 0-ULP vs mv_run(Q8_0) + markov_pick_many
+    const uint32_t R = 256;
+    const float cap = 30.0f;
+    for (uint32_t n : {1007u, 65537u}) {
+      const auto fold_q8 = q8_0_blocks(normals((size_t) n * R, 1301 + n, 0.25f));
+      const auto fb = normals(n, 1302 + n, 0.5f);
+      uint8_t* dfold = dev_vec(fold_q8);
+      float* dfb = dev_from(fb);
+      for (uint32_t lanes : {1u, 4u, 8u}) {
+        const uint32_t bstride = n + 37, id_st = 8, p_st = 8;
+        auto base = normals((size_t) lanes * bstride, 1310 + lanes + n, 8.0f);
+        const auto lat = normals((size_t) lanes * R, 1320 + lanes + n, 0.4f);
+        // Inject an exact tie on lane 0 when n == 1007
+        if (n == 1007u) base[n - 1] = 200.0f, base[n / 3] = 200.0f;
+        float *dbase = dev_from(base), *dlat = dev_from(lat);
+        float *dcorr = dev_alloc<float>((size_t) lanes * n);
+        float *dscr0 = dev_alloc<float>(lanes * ink2_mtp_pick_scratch() / 4),
+              *dscr1 = dev_alloc<float>(lanes * ink2_mtp_pick_scratch() / 4);
+        int32_t *did0 = dev_alloc<int32_t>((size_t) lanes * id_st), *did1 = dev_alloc<int32_t>((size_t) lanes * id_st);
+        float *dp0 = dev_alloc<float>((size_t) lanes * p_st), *dp1 = dev_alloc<float>((size_t) lanes * p_st);
+        CHECK(mv_run(QTYPE_Q8_0, dfold, n, R, dlat, lanes, dcorr, nullptr) &&
+              ink2_mtp_markov_pick_many(dbase, bstride, dcorr, n, dfb, cap, n, lanes, dscr0, did0, id_st, dp0, p_st,
+                                        nullptr));
+        CHECK(ink2_mtp_fold_pick_many(dfold, dlat, R, dbase, bstride, dfb, cap, n, lanes, dscr1, did1, id_st, dp1,
+                                      p_st, nullptr));
+        std::vector<int32_t> id0((size_t) lanes * id_st), id1((size_t) lanes * id_st);
+        CHECK(hipMemcpy(id0.data(), did0, id0.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(id1.data(), did1, id1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        const auto p0 = host_of(dp0, (size_t) lanes * p_st), p1 = host_of(dp1, (size_t) lanes * p_st);
+        for (uint32_t l = 0; l < lanes; l++) {
+          CHECK(id1[l * id_st] == id0[l * id_st]);
+          CHECK(std::memcmp(&p1[l * p_st], &p0[l * p_st], 4) == 0);
+        }
+        if (lanes == 4u && n == 1007u) {
+          CHECK(!ink2_mtp_fold_pick_many(dfold, dlat, 250, dbase, bstride, dfb, cap, n, lanes, dscr1, did1, id_st, dp1,
+                                         p_st, nullptr));
+          CHECK(!ink2_mtp_fold_pick_many(dfold, dlat, R, dbase, bstride, dfb, cap, n, 9, dscr1, did1, id_st, dp1, p_st,
+                                         nullptr));
+          CHECK(!ink2_mtp_fold_pick_many(dfold, dlat, R, dbase, bstride, dfb, 0.0f, n, lanes, dscr1, did1, id_st, dp1,
+                                         p_st, nullptr));
+          CHECK(!ink2_mtp_fold_pick_many(dfold, dlat, R, dbase, bstride, dfb, cap, n, lanes, dscr1, did1, 0, dp1, p_st,
+                                         nullptr));
+        }
+        for (void* p : {(void*) dbase, (void*) dlat, (void*) dcorr, (void*) dscr0, (void*) dscr1, (void*) did0,
+                        (void*) did1, (void*) dp0, (void*) dp1})
+          (void) hipFree(p);
+      }
+      (void) hipFree(dfold), (void) hipFree(dfb);
+    }
+    std::printf("  mtp_fold_pick_many: lanes=1/4/8 (n=1007 & 65537) 0-ULP (id & p bits) vs mv+pick & refusals\n");
+  }
+  {  // Wave D parity check: ops_rms_add_rms_x16(xn=NULL) vs axpy+rms+mm_x16 AND q4x_swiglu(side) vs swiglu+mm_x16
+    const uint32_t rows = 56, C = 2304, F = 6144, pad = (rows + MM_TILE - 1) / MM_TILE * MM_TILE;
+    int32_t* dov = dev_alloc<int32_t>(2);
+    // 1. ops_rms_add_rms_x16(..., xn=NULL) vs ink2_axpy + ops_rms + mm_x16
+    {
+      const auto r_h = normals((size_t) rows * C, 1401, 1.0f);
+      const auto ob_h = normals((size_t) rows * C, 1402, 1.0f);
+      const auto w_h = normals(C, 1403, 0.3f, 1.0f);
+      float *dr0 = dev_from(r_h), *dr1 = dev_from(r_h), *dob = dev_from(ob_h), *dw = dev_from(w_h);
+      float* dnrm = dev_alloc<float>((size_t) rows * C);
+      void *x0 = dev_alloc<uint16_t>((size_t) pad * C), *x1 = dev_alloc<uint16_t>((size_t) pad * C);
+      CHECK(hipMemset(dov, 0, 8) == hipSuccess && hipMemset(x1, 0x5A, (size_t) pad * C * 2) == hipSuccess);
+      CHECK(ink2_axpy(dr0, dob, (uint64_t) rows * C, 1.0f, nullptr) &&
+            ops_rms(dr0, C, C, dw, 1e-6f, rows, dnrm, C, nullptr) && mm_x16(dnrm, C, rows, C, x0, dov, nullptr));
+      CHECK(ops_rms_add_rms_x16(dr1, dob, nullptr, dw, 1e-6f, C, rows, nullptr, x1, dov + 1, nullptr));
+      CHECK(same_bits(host_of(dr1, (size_t) rows * C), host_of(dr0, (size_t) rows * C)));
+      const auto bx0 = bytes_of(x0, (size_t) pad * C * 2), bx1 = bytes_of(x1, (size_t) pad * C * 2);
+      if (bx1 != bx0) {
+        size_t diff = 0;
+        for (size_t i = 0; i < bx0.size(); i += 2)
+          if (bx0[i] != bx1[i] || bx0[i + 1] != bx1[i + 1]) diff++;
+        std::fprintf(stderr, "  WARNING: ops_rms_add_rms_x16(xn=NULL) differed from axpy+rms+mm_x16 on %zu/%u halves\n",
+                     diff, pad * C);
+        CHECK(bx1 == bx0);
+      }
+      for (void* p : {(void*) dr0, (void*) dr1, (void*) dob, (void*) dw, (void*) dnrm, x0, x1}) (void) hipFree(p);
+    }
+    // 2. q4x_swiglu(g, u, rows*F, g, &side) vs q4x_swiglu(..., NULL) + mm_x16
+    {
+      const auto g_h = normals((size_t) rows * F, 1411, 1.2f);
+      const auto u_h = normals((size_t) rows * F, 1412, 1.2f);
+      float *dg0 = dev_from(g_h), *dg1 = dev_from(g_h), *du = dev_from(u_h);
+      void *x0 = dev_alloc<uint16_t>((size_t) pad * F), *x1 = dev_alloc<uint16_t>((size_t) pad * F);
+      CHECK(hipMemset(dov, 0, 8) == hipSuccess && hipMemset(x1, 0x5A, (size_t) pad * F * 2) == hipSuccess);
+      CHECK(q4x_swiglu(dg0, du, (uint64_t) rows * F, dg0, nullptr, nullptr) &&
+            mm_x16(dg0, F, rows, F, x0, dov, nullptr));
+      const Q4xX16 side = {x1, dov + 1, F, 0};
+      CHECK(q4x_swiglu(dg1, du, (uint64_t) rows * F, dg1, &side, nullptr));
+      CHECK(same_bits(host_of(dg1, (size_t) rows * F), host_of(dg0, (size_t) rows * F)));
+      const auto bx0 = bytes_of(x0, (size_t) pad * F * 2), bx1 = bytes_of(x1, (size_t) pad * F * 2);
+      if (bx1 != bx0) {
+        size_t diff = 0;
+        for (size_t i = 0; i < bx0.size(); i += 2)
+          if (bx0[i] != bx1[i] || bx0[i + 1] != bx1[i + 1]) diff++;
+        std::fprintf(stderr, "  WARNING: q4x_swiglu(side) differed from swiglu+mm_x16 on %zu/%u halves\n", diff,
+                     pad * F);
+        CHECK(bx1 == bx0);
+      }
+      for (void* p : {(void*) dg0, (void*) dg1, (void*) du, x0, x1}) (void) hipFree(p);
+    }
+    (void) hipFree(dov);
+    std::printf("  Wave D fused x16 parity (ops_rms_add_rms_x16 & q4x_swiglu side): 0-ULP\n");
   }
   std::printf("[test_ink2_ops_gpu] ok\n");
   return 0;

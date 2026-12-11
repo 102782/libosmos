@@ -1,4 +1,5 @@
 // q8.h's matvec and rounding behind include/osmos/gpu/q8.h (the driver: q8_experts.hip)
+#include <cmath>
 #include <cstdlib>
 
 #include "q8_launch.h"
@@ -194,11 +195,11 @@ bool launch_gate_up_fused_32(const q8::GateUp& g, uint32_t max_cnt, uint32_t cap
   if (max_cnt == 1) {
     q8::gate_up_fused_32_kernel<T><<<grid, threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
-        g.args, g.hq, g.hqd, 0, 1);
+        g.act, g.args, g.hq, g.hqd, 0, 1);
   } else {
     q8::gate_up_multi2_32_kernel<T><<<grid, threads, 0, s>>>(
         (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
-        g.args, g.hq, g.hqd, 0, (int32_t) max_cnt);
+        g.act, g.args, g.hq, g.hqd, 0, (int32_t) max_cnt);
   }
   return hipGetLastError() == hipSuccess;
 }
@@ -209,14 +210,14 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
   if (g.cols % quant::Block<T>::values) return false;
   if constexpr (q8::kFused16<T>) {
     if (g.hq && g.hqd && LANE_Q8_LANES(g.cols) == 16 && !(g.rows % LANE_Q8_VALUES) &&
-        (T == quant::kQ8_0 || g.act == q8::kActLane)) {
+        (g.act == q8::kActLane || g.act == q8::kActInk2)) {
       const uint32_t cap = exact && by_count && max_entries && max_entries < g.n ? max_entries : g.n;
       return launch_gate_up_fused_16<T>(g, max_cnt, cap, (int32_t) max_cnt, s);
     }
   }
   if constexpr (q8::kFused32<T>) {
     if (g.hq && g.hqd && max_cnt <= 2 && LANE_Q8_LANES(g.cols) == 32 && !(g.rows % LANE_Q8_VALUES) &&
-        g.act == q8::kActLane) {
+        (g.act == q8::kActLane || g.act == q8::kActInk2)) {
       const uint32_t cap = exact && by_count && max_entries && max_entries < g.n ? max_entries : g.n;
       return launch_gate_up_fused_32<T>(g, max_cnt, cap, s);
     }
@@ -263,7 +264,9 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
                             l32_round_fused(type, type, g.cols, g.rows, qact, max_cnt));
   if (!g.wg || !g.wu || !g.cnt || !g.xrow || !g.q || !g.d || !g.n || g.n > MV_MAX_GROUP || !g.rows || !max_cnt ||
       max_cnt > Q8_MAX_TOKENS || !g.cols || g.cols % LANE_Q8_VALUES || (!g.h && !fused_round) ||
-      (g.h && g.hs < g.rows) || (g.act == kActInk2 && (!g.args.sg || !g.args.su)))
+      (g.h && g.hs < g.rows) ||
+      (g.act == kActInk2 && (!g.args.sg || !g.args.su || !std::isfinite(g.args.gcap) || !(g.args.gcap > 0.0f) ||
+                             !std::isfinite(g.args.ucap) || !(g.args.ucap > 0.0f))))
     return false;
   switch (type) {
 #define CASE(t) \

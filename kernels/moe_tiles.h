@@ -22,7 +22,7 @@ constexpr int kPart = MM_TILE << (Q4X_TILE_RUNS - 1);  // an entry's most tokens
 constexpr uint32_t kPlaceInline = 256;
 __device__ inline int run_of(int c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64 ? 2 : 3; }
 
-__device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
+__device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
                                    uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
   constexpr int T = MM_TILE, A = 2 + Q4X_TILE_RUNS;  // scanned: places, slots, each run's entries
   __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A], bad;
@@ -55,7 +55,7 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   };
   if (bad) {
     fail_zero();
-    return;
+    return false;
   }
   auto own = [&](uint32_t e, int a) {  // expert e's own share of scan a
     const int c = count[e];
@@ -113,7 +113,7 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   __syncthreads();
   if (bad) {
     fail_zero();
-    return;
+    return false;
   }
   for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads) {
     const int c = count[e];
@@ -142,5 +142,6 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   for (int r = 0; r < Q4X_TILE_RUNS; r++)
     for (uint32_t i = (uint32_t) live[2 + r] + threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
   for (uint32_t s = (uint32_t) live[1] + threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
+  return true;
 }
 }  // namespace moe_tiles

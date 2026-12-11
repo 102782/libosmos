@@ -311,8 +311,10 @@ template <> __device__ inline void codes<quant::kQ5_1>(const uint8_t* b, int, Co
 }
 // Q2_0: d (code - 1), 64 values: value i bits 2 (i % 4) of byte 2 + i / 4 - block j its bytes 2 + 8j ..
 template <> __device__ inline void codes<quant::kQ2_0>(const uint8_t* b, int j, Codes& c) {
+  const uint64_t qv = ld64(b + 2 + 8 * j);
+  #pragma unroll
   for (int t = 0; t < kWords; t++) {
-    const uint32_t v = b[2 + 8 * j + t];
+    const uint32_t v = (uint32_t) ((qv >> (8 * t)) & 0xFFu);
     c.w[t] = (int) ((v & 3u) | ((v >> 2) & 3u) << 8 | ((v >> 4) & 3u) << 16 | ((v >> 6) & 3u) << 24);
   }
   const float d = quant::f16(quant::ld16(b));
@@ -321,11 +323,13 @@ template <> __device__ inline void codes<quant::kQ2_0>(const uint8_t* b, int j, 
 // NVFP4: 64 values, 4 UE4M3 scales (sub-block s, values 16s ..) then sub-block s's value i < 8 in byte 4 + 8s + i's
 // low nibble, i + 8 its high one; E2M1 doubled times half the scale - block j its sub-blocks 2j and 2j + 1, a half each
 template <> __device__ inline void codes<quant::kNVFP4>(const uint8_t* b, int j, Codes& c) {
+  #pragma unroll
   for (int h = 0; h < 2; h++) {
     const uint8_t* q = b + 4 + 8 * (2 * j + h);
+    #pragma unroll
     for (int t = 0; t < 2; t++) {
-      const uint32_t w = (uint32_t) q[4 * t] | (uint32_t) q[4 * t + 1] << 8 | (uint32_t) q[4 * t + 2] << 16 |
-                         (uint32_t) q[4 * t + 3] << 24;
+      uint32_t w;
+      __builtin_memcpy(&w, q + 4 * t, 4);
       c.w[4 * h + t] = table4(w, 0, kMxfp4Tab), c.w[4 * h + 2 + t] = table4(w, 4, kMxfp4Tab);
     }
   }

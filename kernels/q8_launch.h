@@ -21,7 +21,7 @@ namespace q8 {
 template <quant::Type T>
 constexpr bool kFused16 = T == quant::kQ8_0 || T == quant::kQ4_K || T == quant::kIQ3_S || T == quant::kIQ3_XXS ||
                           T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
-                          T == quant::kMXFP4;
+                          T == quant::kIQ1_S || T == quant::kMXFP4 || T == quant::kNVFP4 || T == quant::kQ2_0;
 
 template <quant::Type T>
 constexpr bool kFused32 = kFused16<T>;
@@ -30,17 +30,17 @@ constexpr bool kFused32 = kFused16<T>;
 inline bool is_fused_type(uint32_t type) {
   return type == quant::kQ8_0 || type == quant::kQ4_K || type == quant::kIQ3_S || type == quant::kIQ3_XXS ||
          type == quant::kIQ2_S || type == quant::kIQ2_XXS || type == quant::kIQ2_XS || type == quant::kIQ1_M ||
-         type == quant::kMXFP4;
+         type == quant::kIQ1_S || type == quant::kMXFP4 || type == quant::kNVFP4 || type == quant::kQ2_0;
 }
 
 inline bool l16_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act) {
-  return gate_type == up_type && LANE_Q8_LANES(d) == 16 && ff && !(ff % LANE_Q8_VALUES) &&
-         (gate_type == quant::kQ8_0 || (act == Q8_ACT_LANE && is_fused_type(gate_type)));
+  return gate_type == up_type && (act == Q8_ACT_LANE || act == Q8_ACT_INK2) && is_fused_type(gate_type) &&
+         LANE_Q8_LANES(d) == 16 && ff && !(ff % LANE_Q8_VALUES);
 }
 
 inline bool l32_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act, uint32_t max_cnt) {
-  return max_cnt <= 2 && act == Q8_ACT_LANE && gate_type == up_type && is_fused_type(gate_type) &&
-         LANE_Q8_LANES(d) == 32 && ff && !(ff % LANE_Q8_VALUES);
+  return max_cnt <= 2 && (act == Q8_ACT_LANE || act == Q8_ACT_INK2) && gate_type == up_type &&
+         is_fused_type(gate_type) && LANE_Q8_LANES(d) == 32 && ff && !(ff % LANE_Q8_VALUES);
 }
 
 // a fused gate + up's tables and its activation (q8.h's activate); when hq/hqd are non-NULL (l16/l32 fused),

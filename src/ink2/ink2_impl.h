@@ -1,55 +1,49 @@
 /* Ink2Forward's and Ink2Seq's insides (osmos/ink2/forward.h) */
 #pragma once
-#include "osmos/gpu/attn_core.h"
-#include "osmos/gpu/bufs.h"
-#include "osmos/gpu/mm.h" /* (MM_TILE: the experts' table sizes below) */
-#include "osmos/mem/ledger_hip.h"
-#include "osmos/model/moe_route.h"
-
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "osmos/dflash/dflash_core.h"
+#include "osmos/gpu/attn_core.h"
+#include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/overflow.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/kv_pool_hip.h"
+#include "osmos/mem/ledger_hip.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
-#include "osmos/gpu/overflow.h"
-#include "osmos/dflash/dflash_core.h"
+#include "osmos/model/moe_route.h"
 
 /* a conv tail's rows past its 2 keep: a step of at most these appended in place (a decode's, a drafted round's); a
    larger step's inputs read from the step's buffer, the tail keeping their last keep rows (ink2_tail_put) */
-#define INK2_TAIL_STEP 64
-
-/* a layer's resident tensors on the device: its vectors as F32 (the norms, clips, convs, queries, the router's
-   bias), its matrices as stored (mv_run reads their type) */
-#define INK2_BX16 8 /* a decode's batches' f16 inputs (Ink2Forward.bx16) */
+#define INK2_TAIL_STEP 64u
+/* sliding-window per-sequence tail margin past keep (wk): decode/verify/small chunks append in place; runs larger than
+   this stage into shared Phase-A2 scratch f->sw_k/f->sw_v, shrinking per-sequence VRAM from ~1.57 GiB to ~243 MiB */
+#define INK2_WIN_STEP 512u
+#define INK2_BX16 6u /* decode mm_batch f16 slots: 0..1 k/v norms, 2..4 loop ctrl concats, 5 loop ctrl gates */
 
 typedef struct Ink2Dev
 {
   float *attn_res_q, *ffn_res_q, *attn_norm, *q_norm, *k_norm, *v_norm, *ffn_norm;
   void *q, *k, *v, *rel, *out, *gate, *sink, *router, *k_conv_proj, *v_conv_proj;
   float *q_clip, *rel_clip, *rel_proj, *router_bias;
-  float *k_conv, *v_conv, *out_conv, *ffn_out_conv; /* the static convs: a full layer's k / v [taps][ch], tap 0 first */
-  float *scale[3]; /* host: each expert's gate, up, down scale (1 where the file has none) */
-  void *ctrl_down[INK2_CTRLS], *ctrl_gain[INK2_CTRLS], *ctrl_forget[INK2_CTRLS]; /* a core layer's loop controls */
-  float *msg_q; /* its message queries, [q, k, v, ffn][n_embd] (the loop's tables' columns) */
+  float *k_conv, *v_conv, *out_conv, *ffn_out_conv;
+  float *scale[3]; /* host: each expert's gate, up, down scale (freed after upload on whole builds) */
+  void *ctrl_down[INK2_CTRLS], *ctrl_gain[INK2_CTRLS], *ctrl_forget[INK2_CTRLS];
+  float *msg_q;
 } Ink2Dev;
 
-/* a sequence's rows of one kind, oldest first: `held` of them at d, room for cap; the last `keep` (what a later
-   token reads, and a rollback's) moved to the front when a step would pass cap (cap 2 keep + a step's: the move's
-   source and target apart) */
 typedef struct Ink2Tail
 {
   void *d;
-  uint32_t row, esize; /* elements a row; bytes an element (a conv's inputs F32, a window's keys and values f16, a
-                          full layer's a key's KV heads each a record: keys INK2_KV8_RECORD, values INK2_KV5_RECORD) */
+  uint32_t row, esize;
   uint32_t keep, cap, held;
 } Ink2Tail;
 
-/* the drafter's resident tensors and its step's buffers (hip_ink2_draft.c) */
 typedef struct Ink2MtpDev
 {
   void *wq[INK2_MTP_MAX_LAYERS], *wk[INK2_MTP_MAX_LAYERS], *wv[INK2_MTP_MAX_LAYERS], *wkc[INK2_MTP_MAX_LAYERS],
@@ -57,20 +51,22 @@ typedef struct Ink2MtpDev
       *wdown[INK2_MTP_MAX_LAYERS];
   float *in_norm[INK2_MTP_MAX_LAYERS], *post_norm[INK2_MTP_MAX_LAYERS], *dflare[INK2_MTP_MAX_LAYERS],
       *q_norm[INK2_MTP_MAX_LAYERS], *k_norm[INK2_MTP_MAX_LAYERS], *k_norm_ctx[INK2_MTP_MAX_LAYERS];
-  float *alpha; /* [n_layers + 1][n_taps]: softmax(fuse_weight), a layer's mixture, the Markov head's last */
+  float *alpha;
   float *mask, *norm, *m_dflare, *w_sp, *w_hf, *rnn_b, *fold_b;
-  void *w1, *fold; /* [the head's rows][rank]: markov_w1's BF16, and lm_head . hidden_out Q8_0 */
-  float *taps;     /* the step's taps [max_tokens][n_taps][n_embd] */
+  void *w1, *fold;
+  float *taps; /* persistent across step -> seed */
+  /* transient seed & draft buffers: aliased inside Ink2Forward.scratch (100% disjoint from ink2_step) */
   float *mix, *kctx, *vctx, *x, *res, *nrm, *q, *kb, *vb, *att, *ob, *g, *u, *hf, *inv, *vec, *p, *state, *latent,
-      *corr, *base, *lg, *probs, *scr, *f_rnn; /* lg: a Markov step's pick's scratch */
-  int32_t *pos, *prev, *ids;
-  int32_t *pin_pos, *pin_y, *pin_ids, *pin_overflow; /* pinned host staging for async drafter H2D/D2H */
+      *corr, *base, *lg, *scr, *f_rnn;
+  void *x16;
+  /* coherent mapped control/output buffers (host pointers in GpuBufs; device views via hipHostGetDevicePointer) */
+  int32_t *pos, *prev, *ids, *overflow;
+  float *probs;
+  int32_t *pin_pos, *pin_y, *pin_ids, *pin_overflow;
   float *pin_probs;
-  void *ev;          /* spin-wait event for drafter seed & draft passes */
-  void *x16;         /* the block's activations as mm reads them: a tile of its widest input */
-  int32_t *overflow; /* an x16 value past f16's range (the draft's refusal, not the step's) */
-  OverflowFlag ovf;  /* its reset (osmos/gpu/overflow.h) */
-  AttnCore *attn[INK2_MTP_MAX_LAYERS]; /* a layer's attention (the core's draft block: its ring, its window), scr its scratch */
+  void *ev;
+  OverflowFlag ovf;
+  AttnCore *attn[INK2_MTP_MAX_LAYERS];
 } Ink2MtpDev;
 
 enum
@@ -88,181 +84,144 @@ struct Ink2Seq
   int32_t pos;
   uint32_t reach, prompt_end;
   bool failed;
-  Ink2Tail conv[INK2_MAX_LAYERS][INK2_CONVS]; /* each layer's short convs' inputs */
-  Ink2Tail kw[INK2_MAX_LAYERS], vw[INK2_MAX_LAYERS]; /* sliding layers' O(1) window tails (f16); full slots use f->kv_pool */
-  KvSeqPages kv; /* shared KV pool page table (full target slots + full MTP layers) */
-  /* the drafter's: local layers' O(1) f16 rings (full layers live in f->mk_pool / mv_pool), the last seeded position's
-     taps (the Markov head's features), the context seeded mfrom .. mend - 1; the last step's taps' first row & pos */
+  void *conv_slab, *win_slab;
+  uint64_t conv_slab_bytes, win_slab_bytes;
+  Ink2Tail conv[INK2_MAX_LAYERS][INK2_CONVS];
+  Ink2Tail kw[INK2_MAX_LAYERS], vw[INK2_MAX_LAYERS];
+  KvSeqPages kv;
   uint16_t *mk[INK2_MTP_MAX_LAYERS], *mv[INK2_MTP_MAX_LAYERS];
   uint32_t mrows[INK2_MTP_MAX_LAYERS];
   float *mlast;
-  bool mlast_ok; /* mlast the taps of mend - 1 (a rollback's end not seeded: no draft until the next seed) */
+  bool mlast_ok;
   int32_t mfrom, mend, tap_pos0;
   uint32_t tap_row0;
-  uint64_t tap_step; /* the forward's step that wrote its taps (Ink2Forward.steps; 0: none) - a seed reads its own */
-  /* DFlash2's context rings (when f->df): ring rows of kv floats per layer, seeded df_lo .. df_pos - 1 */
+  uint64_t tap_step;
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
   int32_t df_lo, df_pos;
 };
 
-#define INK2_PF_N 9 /* the profile's sections (PF_*, below) */
+#define INK2_PF_N 9
 
 struct Ink2Forward
 {
-  OsmosLedger *ledger; /* borrowed (Ink2Options'): every allocation of the forward and its sequences */
+  OsmosLedger *ledger;
   struct
   {
-    bool on;                                /* Ink2Options' profile */
-    double total[2][INK2_PF_N], step[INK2_PF_N], at; /* the sections' totals [decode, prompt], this step's, the last mark */
+    bool on;
+    double total[2][INK2_PF_N], step[INK2_PF_N], at;
     uint64_t tokens[2], steps[2];
-  } pf;                /* the profile (PF_*'s sections): the forward's own, not a process's statics */
-  GpuBufs bufs;        /* every GPU and pinned buffer of the forward and its drafter, recorded as made (ink2_dalloc,
-                          osmos/gpu/bufs.h) - freed from the record, the last made first */
-  uint64_t steps; /* ink2_step's calls: the drafter's taps the last one's, every sequence's in it (Ink2Seq.tap_step) */
-  uint64_t passes; /* the layer stack's passes (ink2_forward_passes) */
+  } pf;
+  GpuBufs bufs;
+  void **dense_dev; /* raw dense matrices uploaded via gpu_upload_table (+ Q5_K repack) */
+  uint64_t identity;
+  uint64_t steps;
+  uint64_t passes;
   const Ink2Weights *w;
-  const Ink2Mtp *mtp; /* the drafter, or NULL */
-  const Q4xDflash *df; /* DFlash2 drafter, or NULL (mutually exclusive with mtp) */
+  const Ink2Mtp *mtp;
+  const Q4xDflash *df;
   void **df_dev;
   DfBuf df_buf;
   float *df_taps;
-  void *df_x16;
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
   uint32_t df_ring;
-  ink2_tap_fn tap;    /* the per-slot checks' (ink2_forward_tap), or NULL */
-  /* the loop's step buffers (NULL without one): the prelude's output, the pass before's bank (its core blocks after
-     the first, [row][maxbank][C]) and output, the messages [ctrl][row][C], the controlled q / k / v [3][row][C], a
-     control's concat [row][2C], gate [row][rank], gain and forget (pre-tanh) [row][C] */
-  float *pre_h, *bank, *bank_out, *msg, *ctl, *ccat, *cgate, *cgain, *cforget;
-  /* a decode's batches (n <= MM_BATCH_TOKENS: mm_batch): INK2_BX16 f16 inputs of MM_BATCH_TOKENS rows of the widest
-     (bx16_at's), and the three controls' concats, gates, gains and forgets side by side ([3][MM_BATCH_TOKENS][...]) */
-  void *bx16; /* INK2_BX16 of them: k's and v's norms (0, 1), the controls' concats (2 .. 4) and gates (5 .. 7) */
-  float *ccat3, *cgate3, *cgain3, *cforget3;
-  uint32_t maxbank;
+  bool df_all_mm;
+  ink2_tap_fn tap;
   void *tap_arg;
+  /* loop persistent + aliased buffers */
+  float *pre_h, *bank, *bank_out, *msg, *ctl, *ccat, *cgate, *cgain, *cforget;
+  void *bx16;
+  uint64_t bx16_off[INK2_BX16];
+  float *cgate3, *cgain3, *cforget3;
+  uint32_t maxbank;
+  bool ctrl_down_all_mm;
   Ink2MtpDev md;
-  KvPool *kv_pool; /* shared physical KV page pool across all sequences */
-  void *k_pool[INK2_MAX_LAYERS], *v_pool[INK2_MAX_LAYERS]; /* full slots' physical KV slabs; NULL on sliding slots */
-  uint16_t *mk_pool[INK2_MTP_MAX_LAYERS], *mv_pool[INK2_MTP_MAX_LAYERS]; /* full MTP layers' physical f16 slabs */
-  uint64_t kv_bytes; /* total bytes of physical KV pool slabs (counted in fixed_bytes / bufs) */
-  bool kv_full; /* true when the last step or load was refused because the KV pool had too few free pages */
-  uint32_t max_ctx, max_tokens, maxb, vocab;
+  KvPool *kv_pool;
+  void *k_pool[INK2_MAX_LAYERS], *v_pool[INK2_MAX_LAYERS];
+  uint16_t *mk_pool[INK2_MTP_MAX_LAYERS], *mv_pool[INK2_MTP_MAX_LAYERS];
+  uint64_t kv_bytes;
+  bool kv_full;
+  uint32_t max_ctx, max_tokens, maxb, vocab, win_step;
   Ink2Dev L[INK2_MAX_LAYERS];
   void *embed, *output;
   float *embed_norm, *out_res_q, *out_norm;
-  uint64_t dense_bytes, pinned_bytes;
-  uint64_t fixed_bytes; /* the GPU memory the dense weights, buffers and drafter took (create's measure) */
-  uint64_t *picks; /* each unit's picks so far, the host's tables' (ink2_forward_picks: with picks_d's) */
-  /* every expert in memory (membrane_whole): the MoE's tables built on the GPU - the experts' addresses [layer][gate,
-     up, down][expert] and scales (the same shape), the picks counted there; the tables (q4x_expert_tiles' and
-     ink2_moe_scales'), sized for the step's most picks */
-  bool v8; /* a full layer's values Q8 records (Ink2Options' values_q8), else Q5 */
-  bool bf16_mm;  /* the model's dense weights BF16 (Mini's): its BF16 matrices mm's (mm_takes), not a side tensor's alone */
-  bool router16; /* f->x16 the MoE's input's (rms_for's): the router's, read first */
-  bool whole;
-  bool no_int8; /* the experts' int8 decode off (Ink2Options') */
-  bool reading; /* the steps a prompt's read (ink2_forward_reading): the matrix cores at any size, never int8 */
+  uint64_t pinned_bytes, fixed_bytes;
+  uint64_t *picks;
+  bool v8, bf16_mm, router16, whole, no_int8, reading;
+  bool q8_ok[INK2_MAX_LAYERS], q8_any, step_q8;
+  /* whole-build persistent GPU expert metadata */
   const void **exp_tab;
   float *scale_tab;
   uint32_t *picks_d;
   uint64_t *picks_all;
+  /* whole-build per-step MoE tables (inside Phase B scratch) */
   const void **t_ptr;
   int32_t *t_cnt, *t_gidx, *t_hidx, *t_where, *t_off;
   uint32_t *t_xg, *t_yg, *t_xd, *t_yd;
   float *t_sg, *t_su, *t_a;
-  /* a decode's int8 experts (q8_experts; q8_enabled, the layer's types q8_takes'): every expert in memory, route_tok's
-     tables (q_gidx .. q_wptr); either way the step's x and the activations rounded (MV_MAX_TOKENS tokens at most) */
   int32_t *q_gidx, *q_sidx, *q_cnt, *q_xrow;
-  float *q_wsel, *q_xd, *q_hd;
+  float *q_xd, *q_hd;
   const void **q_wptr;
   int8_t *q_x, *q_h;
-  uint32_t t_entries; /* the tables' entries, for t_ptr's three runs of them */
-  /* the experts */
+  uint32_t t_entries;
+  /* experts membrane */
   int *fds;
   HostSlots *slots, *stream;
   Membrane *mem;
-  /* the step's buffers (max_tokens rows) */
+  /* phase-aliased scratch arena */
+  void *scratch;
+  uint64_t scratch_bytes;
+  /* sliding-window large-run staging & compaction buffer (Phase A2 scratch) */
+  uint16_t *sw_k, *sw_v;
+  uint32_t sw_rows;
+  void *sw_stage;
+  uint64_t sw_stage_bytes;
+  void *fa_sc;
+  uint64_t fa_bytes;
+  /* step buffers (persistent + scratch-aliased pointers) */
   int32_t *ids_d, *pin_tok;
-  float *h, *blocks, *a3, *xn, *kn, *vn, *q, *k, *v, *kc, *vc, *rel, *gate, *sink, *att, *dyn, *o, *r, *moe, *logit,
-      *tmp, *res_sc, *eg, *eu, *ed, *head, *logits;
-  /* the picks, their weights after them (pick + the step's pairs); the next layer's guessed (gw their weights) */
+  float *h, *blocks, *a3, *xn, *kn, *vn, *q, *k, *v, *rel, *gate, *sink, *att, *dyn, *o, *r, *moe, *logit, *tmp,
+      *res_sc, *eg, *eu, *ed, *head, *logits;
   int32_t *pick, *hpick, *gid, *gpick, *hgpick;
   float *gw;
-  const float *m_a;     /* the layer's experts' weights a pick and the picks' rows (in m_dev): their sum's */
+  const float *m_a;
   const int32_t *m_row;
-  void *x16, *xe16; /* mm's f16 activations: a dense matrix's input (MM_MAX_TOKENS rows), the experts' slots */
-  OverflowFlag ovf;  /* the step flag's reset (osmos/gpu/overflow.h): owed when one failed */
-  int32_t *overflow, *pin_overflow; /* an activation past f16's range in the step (mm_x16's flag): the step refused */
-  uint32_t head_rows; /* the head's rows a launch (f->head's) */
-  AttnCore *attn[2]; /* a sliding layer's attention, a full layer's (attn_core: their scratch ed, borrowed) */
-  /* moe's tables: the counting sort's, the entries' keys, the region built on the host and its device copy */
-  uint32_t *m_at, *m_by, *m_run; /* the read's routing (moe_route): its scratch, sorted rows' pairs, runs */
-  int32_t *m_gidx, *m_hidx;      /* moe_route's slot scratch (copied compact into m_build via MoeStage) */
+  void *x16, *xe16;
+  OverflowFlag ovf;
+  int32_t *overflow, *pin_overflow;
+  uint32_t head_rows;
+  AttnCore *attn[2];
+  /* streamed-only MoE host/pinned/device staging (NULL when f->whole) */
+  uint32_t *m_at, *m_by, *m_run;
+  int32_t *m_gidx, *m_hidx;
   uint64_t *m_key;
-  MoeEntry *m_ent;                   /* its entries (moe_entries) */
-  const void *(*m_ex)[POOL_PARTS];   /* each run's expert's parts in memory (membrane_wait's) */
-  bool *m_cold;                      /* each run's expert reading at the step's holds (moe_q8's second launch) */
+  MoeEntry *m_ent;
+  const void *(*m_ex)[POOL_PARTS];
+  bool *m_cold;
   uint8_t *m_host, *m_build;
   void *m_dev;
   void *amax;
-  int32_t *slot;       /* a step's row's logits slot, or -1 (none kept) */
-  uint32_t logit_rows, n_slots; /* the logits' slots, and the step's taken */
-  uint32_t n; /* the last step's rows */
-  uint32_t x16_rows; /* x16's rows: a step's (max_tokens), so a norm's f16 holds all of it (mm_tokens_x16) */
-  void *st;   /* the step's stream: NULL, the default stream - a stream of its own, its drafter's and tails' launches
-                 on the default one, measured 6.5% slower (DESIGN.md "0.16.1: a stream of Mini's own") */
-  void *wait_ev; /* spin-wait event for streamed decode MoE and step completion */
+  int32_t *slot;
+  uint32_t logit_rows, n_slots, n, x16_rows;
+  void *st;
+  void *wait_ev;
 };
 
-/* hip_ink2_make.c's: device memory counted in the forward's bytes; a tensor's bytes from g's file, its F32 values on the
-   host (F32 / F16 / BF16), uploaded; the drafter's y [n][rows] = W x (mv_run, MV_MAX_TOKENS a launch) */
-bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);
-bool ink2_up_host(Ink2Forward *f, const float *v, uint64_t n, float **out);
-bool ink2_up_f32_of(Ink2Forward *f, const Gguf *g, const GgufTensor *t, float **out);
-bool ink2_up_raw_of(Ink2Forward *f, const Gguf *g, const GgufTensor *t, void **out);
-bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y);
-uint32_t ink2_type(const GgufTensor *t); /* the type a resident matrix's bytes are (a Q5_K one's repacked: Q5_KR) */
-/* the tails: room for n more rows (the move), the last k rows, n F32 rows appended (an f16 tail's converted; queued
-   on the null stream); a tail's row r */
-bool ink2_tail_room(Ink2Tail *t, uint32_t n);
-const void *ink2_tail_last(const Ink2Tail *t, uint32_t k);
-bool ink2_tail_put(Ink2Tail *t, const float *x, uint32_t n);
-/* a tail's next n rows, held (a kernel writes them, in the tail's own format) - NULL past its room (an F32 tail's:
-   ink2_tail_put's then) */
-void *ink2_tail_claim(Ink2Tail *t, uint32_t n);
-/* hip_ink2_draft.c: the drafter's weights and buffers (its fold made), freed; a sequence's rings; a step's taps kept */
-bool ink2_mtp_up(Ink2Forward *f, char *err);
-bool ink2_mtp_seq_make(Ink2Seq *s);
-void ink2_mtp_seq_free(Ink2Seq *s);
-bool ink2_mtp_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t row0);
-/* hip_ink2_dflash.c: DFlash2 drafter on Ink2Forward (src/q4x/dflash_core.h) */
-bool ink2_df_make(Ink2Forward *f, char *err);
-void ink2_df_free(Ink2Forward *f);
-bool ink2_df_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t row0);
-bool ink2_df_seq_make(Ink2Seq *s);
-void ink2_df_seq_free(Ink2Seq *s);
-bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
-int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
-                  float *conf, char err[OSMOS_ERR]);
-void *ink2_tail_row(const Ink2Tail *t, uint32_t r);
-
-/* the forward's parts (hip_ink2_make.c / _moe.c / _ctrl.c / _step.c): what one calls of another */
-/* Ink2Options' profile: a step's sections timed, each after a synchronize (the bits the same), totals at destroy */
 enum
 {
-  PF_IN,     /* the layer's inputs: attention residuals, norms, q / k / v / rel / gate / sink, convs, clips */
-  PF_ATTN,   /* a sliding layer's attention (its window's keys) */
-  PF_FULL,   /* a full layer's attention (every key so far) */
-  PF_MID,    /* the output's matrix and conv, the residual, the MoE's input; the MoE's conv and residual */
-  PF_MOE,    /* the router, the experts (their waits apart: PF_WAIT) */
-  PF_WAIT,   /* the experts' holds and waits (the membrane's reads), inside PF_MOE */
-  PF_ROUTE,  /* the router's matrix and picks, their copy to the host, inside PF_MOE */
-  PF_XK,     /* the experts' tables sent and their kernels, inside PF_MOE */
-  PF_HEAD,   /* the embedding, the head */
+  PF_IN,
+  PF_ATTN,
+  PF_FULL,
+  PF_MID,
+  PF_MOE,
+  PF_WAIT,
+  PF_ROUTE,
+  PF_XK,
+  PF_HEAD,
   PF_N
 };
 _Static_assert(PF_N == INK2_PF_N, "the profile's sections: Ink2Forward's pf");
+
 static inline uint64_t ink2_table_entries(uint64_t P, uint64_t E) { return P + E; }
 static inline uint64_t ink2_table_slots(uint64_t P, uint64_t E) { return P + E * (MM_TILE - 1); }
 static inline uint64_t ink2_table_bytes(uint64_t P, uint64_t E)
@@ -270,20 +229,88 @@ static inline uint64_t ink2_table_bytes(uint64_t P, uint64_t E)
   return ink2_table_entries(P, E) * (3 * sizeof(void *) + 5 * 4) + ink2_table_slots(P, E) * 2 * 4 + P * 4 * 4 +
          16 * MOE_STAGE_ALIGN;
 }
+static inline uint64_t ink2_align256(uint64_t x) { return (x + 255ull) & ~255ull; }
+
+/* hip_ink2_make.c */
 double ink2_pf_now(void);
 void ink2_pf(Ink2Forward *f, int b);
-bool ink2_mm_takes(const Ink2Forward *f, uint32_t type, uint32_t rows, uint32_t cols);
-bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y);
-bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1, float *y1, const float *x, uint32_t n, bool ready);
-bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const float *w, uint32_t n, float *y, bool *ready);
-bool ink2_moe(Ink2Forward *f, int l, uint32_t n, char *err);
-bool ink2_conv_put(Ink2Tail *t, const float *x, uint32_t n, uint32_t ch, uint32_t taps, const float *w, uint32_t heads, const float *dyn, float res, float scale, const float *add, float *y, void *st);
-bool ink2_proj_can_batch(const Ink2Forward *f, const Ink2Layer *L, uint32_t n);
-bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool full, bool apart, const float *aq, const float *ak, const float *av, const float *q_norm, const float *k_norm, const float *v_norm, uint32_t n, float *dyn_k, float *dyn_v, const void *ctrls, bool *ok);
-bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, const float *x, const float *m, uint32_t n, float *out);
-bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const float *const *x, const float *m, uint32_t n, float *out, bool *ok);
 
-/* hip_ink2_resident.c's, for hip_ink2_make.c */
+/* hip_ink2_bufs.c */
+bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);
+bool ink2_mapped(Ink2Forward *f, void *host_p, void *dev_p, uint64_t bytes);
+bool ink2_room_left_past(Ink2Forward *f, uint64_t more, const char *after, char *err);
+bool ink2_room_left(Ink2Forward *f, const char *after, char *err);
+bool ink2_buffers(Ink2Forward *f, char *err);
+bool ink2_kv_pool_make(Ink2Forward *f, uint32_t kv_tokens, char *err);
+bool ink2_stream_bufs_make(Ink2Forward *f, char *err);
+uint64_t ink2_mtp_scratch_bytes(const Ink2Forward *f);
+void ink2_mtp_bind_scratch(Ink2Forward *f);
+
+/* hip_ink2_resident.c */
+bool ink2_up_host(Ink2Forward *f, const float *v, uint64_t n, float **out);
+bool ink2_up_f32_of(Ink2Forward *f, const Gguf *g, const GgufTensor *t, float **out);
+bool ink2_up_raw_of(Ink2Forward *f, const Gguf *g, const GgufTensor *t, bool allow_repack, void **out);
+bool ink2_upload(Ink2Forward *f, char *err);
 bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t *picks, char *err);
-bool ink2_upload(Ink2Forward *f);
 bool ink2_whole_tables(Ink2Forward *f, char *err);
+
+/* hip_ink2_mat.c */
+bool ink2_repacks_q5k(const GgufTensor *t);
+uint32_t ink2_type(const GgufTensor *t);
+bool ink2_mm_takes(const Ink2Forward *f, uint32_t type, uint32_t rows, uint32_t cols);
+bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y, void *st);
+bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y);
+bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,
+               float *y1, const float *x, uint32_t n, bool ready);
+bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const float *w, uint32_t n, float *y,
+                  bool *ready);
+
+/* hip_ink2_seq.c / hip_ink2_state.c */
+uint32_t ink2_conv_need(const Ink2Forward *f);
+uint32_t ink2_win_need(const Ink2Forward *f, int32_t pos);
+void *ink2_tail_row(const Ink2Tail *t, uint32_t r);
+bool ink2_tail_room(Ink2Tail *t, uint32_t n, void *stage, uint64_t stage_bytes, void *st);
+const void *ink2_tail_last(const Ink2Tail *t, uint32_t k);
+void *ink2_tail_claim(Ink2Tail *t, uint32_t n);
+bool ink2_tail_put(Ink2Tail *t, const float *x, uint32_t n, void *st);
+void ink2_seq_settle(Ink2Seq *s, int32_t pos);
+uint64_t ink2_compute_identity(const Ink2Forward *f);
+
+/* hip_ink2_ctrl.c / hip_ink2_moe.c / hip_ink2_layer.c */
+bool ink2_conv_put(Ink2Tail *t, const float *x, uint32_t n, uint32_t ch, uint32_t taps, const float *w, float res,
+                   float scale, const float *add, float *y, void *st);
+bool ink2_proj_can_batch(const Ink2Forward *f, const Ink2Layer *L, uint32_t n);
+bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool full, bool apart, const float *aq,
+                     const float *ak, const float *av, const float *q_norm, const float *k_norm, const float *v_norm,
+                     uint32_t n, float *dyn_k, float *dyn_v, const void *ctrls, bool *sink_done, bool *ok);
+bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, const float *x, const float *m,
+                  uint32_t n, float *out);
+bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const float *const *x, const float *m,
+                    uint32_t n, float *out, bool *ok);
+bool ink2_moe(Ink2Forward *f, int l, int next_l, uint32_t n, char *err);
+bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, const uint32_t *at, uint32_t runs,
+                    uint32_t n, int step, int l, int next_l, int slot, bool looped, uint32_t *nb, uint32_t nbank,
+                    float res_scale, float conv_res, float conv_scale, float dyn_scale, char *err);
+
+/* hip_ink2_draft_make.c / hip_ink2_draft.c */
+uint32_t ink2_mtp_ring_rows(const Ink2Forward *f, int l);
+AttnCoreDesc ink2_mtp_desc(const Ink2Forward *f, int l, uint32_t B);
+bool ink2_mtp_up(Ink2Forward *f, char *err);
+bool ink2_mtp_seq_make(Ink2Seq *s);
+void ink2_mtp_seq_free(Ink2Seq *s);
+bool ink2_mtp_tap(Ink2Forward *f, int slot, const float *x, uint32_t n);
+
+/* hip_ink2_dflash.c */
+bool ink2_df_make(Ink2Forward *f, char *err);
+void ink2_df_free(Ink2Forward *f);
+bool ink2_df_tap(Ink2Forward *f, int slot, const float *x, uint32_t n);
+bool ink2_df_seq_make(Ink2Seq *s);
+void ink2_df_seq_free(Ink2Seq *s);
+bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool ink2_df_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                      char err[OSMOS_ERR]);
+int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
+                  float *conf, char err[OSMOS_ERR]);
+bool ink2_df_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
+                       float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                       char err[OSMOS_ERR]);

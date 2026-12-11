@@ -61,6 +61,8 @@ bool ink2_attn_res(const float *query, uint32_t queries, const float *blocks, ui
                    const float *partial, uint32_t n_tok, uint32_t dim, float eps, float scale, float *out, float *scratch,
                    void *stream);
 bool ink2_axpy(float *y, const float *x, uint64_t n, float a, void *stream);
+/* fused LM-head row slice [rows][VR] -> [rows][V] + softcap(cap * tanh(x / cap)) in one launch */
+bool ink2_softcap_slice(float *dst, const float *src, uint32_t V, uint32_t VR, uint32_t rows, float cap, void *stream);
 #define INK2_MAX_HEAD 128   /* attention's head dim at most (Inkling's 128) */
 #define INK2_MAX_EXTENT 1024 /* the relative bias's extent at most (Inkling's 1,024) */
 #define INK2_MAX_REL 32      /* a head's relative states at most (Inkling's 16) */
@@ -157,10 +159,22 @@ bool ink2_mtp_mix_ptrs(const float *const *taps, uint32_t lanes, uint32_t n_taps
 bool ink2_mtp_fill_mask(float *x, const float *mask, uint32_t lanes, uint32_t block, uint32_t dim, void *stream);
 bool ink2_mtp_pack_hf(const float *nrm, const float *f_rnn, uint32_t lanes, uint32_t block, uint32_t steps,
                       uint32_t dim, float *hf, float *head_in, void *stream);
+bool ink2_mtp_pack_hf_x16(const float *nrm, const float *f_rnn, uint32_t lanes, uint32_t block, uint32_t steps,
+                          uint32_t dim, float *hf, float *head_in, void *x16, int32_t *overflow, void *stream);
 bool ink2_mtp_kv_put(uint16_t *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0,
                      void *stream);
 bool ink2_mtp_kv_put_paged(uint16_t *pool, const int32_t *block_table, uint32_t page_size, const float *x, uint32_t n,
                            uint32_t row, int32_t pos0, void *stream);
+typedef struct Ink2MtpPagedRun
+{
+  uint16_t *kpool, *vpool;
+  const int32_t *block_table;
+  uint32_t t0, n;
+  int32_t pos0;
+} Ink2MtpPagedRun;
+bool ink2_mtp_k_rms_rope_paged_runs(const Ink2MtpPagedRun *runs, uint32_t n_runs, uint32_t page_size, const float *k,
+                                    const float *v, uint32_t kv_heads, uint32_t kv_stride, const float *wk, float eps,
+                                    float rope_base, void *stream);
 bool ink2_mtp_markov_in(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t rank, float *vec,
                         void *stream);
 bool ink2_mtp_markov_in_many(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t prev_stride,
@@ -169,12 +183,19 @@ bool ink2_mtp_markov_gru(const float *p, const float *inv, const float *bias, ui
                          float *latent, void *stream);
 bool ink2_mtp_markov_gru_many(const float *p, const float *inv, uint32_t inv_stride, const float *bias, uint32_t lanes,
                               uint32_t rank, float *state, float *latent, void *stream);
+bool ink2_mtp_markov_step_many(const float *state_in, const uint16_t *w1, const int32_t *prev, uint32_t prev_stride,
+                               const float *w_sp, const float *inv, uint32_t inv_stride, const float *bias,
+                               uint32_t lanes, uint32_t rank, float *state_out, float *latent, void *stream);
 uint64_t ink2_mtp_pick_scratch(void);
 bool ink2_mtp_markov_pick(const float *base, const float *corr, const float *fold_b, float cap, uint32_t n,
                           float *scratch, int32_t *id, float *p, void *stream);
 bool ink2_mtp_markov_pick_many(const float *base, uint32_t base_stride, const float *corr, uint32_t corr_stride,
                                const float *fold_b, float cap, uint32_t n, uint32_t lanes, float *scratch, int32_t *id,
                                uint32_t id_stride, float *p, uint32_t p_stride, void *stream);
+bool ink2_mtp_fold_pick_many(const void *fold_q8, const float *latent, uint32_t rank, const float *base,
+                             uint32_t base_stride, const float *fold_b, float cap, uint32_t n, uint32_t lanes,
+                             float *scratch, int32_t *id, uint32_t id_stride, float *p, uint32_t p_stride,
+                             void *stream);
 bool ink2_transpose_q8_0(const float *in, uint32_t rows, uint32_t cols, void *out, void *stream);
 
 #endif
@@ -229,6 +250,10 @@ ink2_attn_res
 
 ink2_axpy
   y += a x - a routed expert's weighted sum.
+
+ink2_softcap_slice
+  dst[r][c] = cap tanh(src[r][c] / cap) for r in 0 .. rows, c in 0 .. V (src row stride VR >= V): fuses the LM head's
+  vocab-slice copy and ops_softcap into one launch, the same bits.
 
 ink2_clip_rows
   attention's rows before it, in place: n_tok tokens of per_tok rows of dim (row j of a token its head j's) - each

@@ -258,7 +258,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
                                                                                                  // past n: zero
         }
         if constexpr (__is_same(Take, StoreY)) {
-          if (t < n) y[(uint64_t) t * ys + row0 + osmos_acc_row(j)] = s;
+          if (y && t < n) y[(uint64_t) t * ys + row0 + osmos_acc_row(j)] = s;
         } else {
           take(ct, j, t, s);
         }
@@ -477,6 +477,24 @@ __global__ __launch_bounds__(kWave* S::kWaves) void batch_kernel(Parts p, uint32
   const uint32_t row0 = (ti - (b ? p.tile_end[b - 1] : 0)) * kTile;
   tile<T, S, CT>(p.w[b], row0, cols, p.x16[b], cols, blockIdx.z * kTile * CT, n, p.y[b], p.ys[b], lds, Silu{},
                  StoreY{});
+}
+
+struct PartsX16 {
+  Parts p;
+  _Float16* x16_out[kBatch];
+  int32_t* overflow;
+};
+template <quant::Type T, class S, int CT>
+__global__ __launch_bounds__(kWave* S::kWaves) void batch_x16_kernel(PartsX16 px, uint32_t count, uint32_t cols,
+                                                                     uint32_t n) {
+  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  const uint32_t ti = blockIdx.x;
+  uint32_t b = 0;
+  while (b + 1 < count && ti >= px.p.tile_end[b]) b++;
+  const uint32_t row0 = (ti - (b ? px.p.tile_end[b - 1] : 0)) * kTile;
+  const Silu ep = {0.0f, px.x16_out[b], px.overflow, px.p.rows[b], true};
+  tile<T, S, CT, true>(px.p.w[b], row0, cols, px.p.x16[b], cols, blockIdx.z * kTile * CT, n, px.p.y[b], px.p.ys[b],
+                       lds, ep, StoreY{});
 }
 
 // one matrix with the silu epilogue (mm_run_silu)

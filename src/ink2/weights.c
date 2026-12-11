@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -279,6 +280,7 @@ void ink2_weights_destroy(Ink2Weights *w) { free(w); }
 
 Ink2Weights *ink2_weights_create(const Gguf *model, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!model)
     return osmos_fail(err, "%s: %s", "ink2_weights_create", "no model"), NULL;
   Ink2Weights *w = calloc(1, sizeof *w);
@@ -288,10 +290,22 @@ Ink2Weights *ink2_weights_create(const Gguf *model, char err[OSMOS_ERR])
   w->model = model;
   Ink2Geometry *g = &w->geo;
   const GgufTensor *embed = gguf_tensor(model, "token_embd.weight");
-  bool ok = ink2_geometry(model, g, err) &&
-            (embed && embed->n_dims == 2 ? (g->n_vocab_rows = (int)embed->dims[1]) > 0
-                                         : osmos_fail(err, "%s: %s", "token_embd.weight", "missing")) &&
-            (g->n_vocab <= g->n_vocab_rows || osmos_fail(err, "%s: %s", "inkling2.vocab_size", "more tokens than the embedding's rows"));
+  bool ok = ink2_geometry(model, g, err);
+  if (ok)
+  {
+    if (!embed)
+      ok = osmos_fail(err, "%s: %s", "token_embd.weight", "missing");
+    else if (embed->n_dims != 2)
+      ok = osmos_fail(err, "%s: %s", "token_embd.weight", "of another shape");
+    else if (!embed->dims[1] || embed->dims[1] > (uint64_t)INT_MAX)
+      ok = osmos_fail(err, "%s: %s", "token_embd.weight", "rows out of range");
+    else
+    {
+      g->n_vocab_rows = (int)embed->dims[1];
+      if (g->n_vocab > g->n_vocab_rows)
+        ok = osmos_fail(err, "%s: %s", "inkling2.vocab_size", "more tokens than the embedding's rows");
+    }
+  }
   for (size_t i = 0; ok && i < N_TOPS; i++)
     if (applies(g, tops[i].when, 0))
       ok = take(model, taken, g, &tops[i], "", w, err);
@@ -316,7 +330,7 @@ Ink2Weights *ink2_weights_create(const Gguf *model, char err[OSMOS_ERR])
 /* an expert's three parts: its slice of gate, up and down - a fused gate and up's slice halved, its gate rows first */
 size_t ink2_weights_experts(const Ink2Weights *w, const int *model_fds, PoolUnit *units, size_t cap)
 {
-  if (!w || w->geo.n_layers > INK2_MAX_LAYERS)
+  if (!w || w->geo.n_layers <= 0 || w->geo.n_layers > INK2_MAX_LAYERS || w->geo.n_experts <= 0)
     return 0;
   ExpertTensors t[INK2_MAX_LAYERS];
   for (int l = 0; l < w->geo.n_layers; l++)

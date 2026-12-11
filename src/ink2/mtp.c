@@ -11,40 +11,30 @@
 /* the drafter's geometry and tensors (osmos/ink2/mtp.h), each checked */
 
 #define ARCH "inkling2_mtp"
-#define T_F32 0u
-#define T_BF16 30u
+#define TY(name) (1u << QTYPE_##name)
 
-/* a type the matvec reads (qtype.h's QTYPE_MV), its rows whole blocks */
-static bool is_mat(const GgufTensor *t)
+/* claim a tensor by name, shape (ne, innermost first), path/type, and byte count via gguf_claim_tensor */
+static const GgufTensor *want(const Gguf *g, bool *taken, const char *name, uint64_t d0, uint64_t d1, uint32_t path,
+                              uint32_t types, char *err)
 {
-  const QTypeInfo *q = qtype_info(t->type);
-  return q && (q->paths & QTYPE_MV) && t->dims[0] % q->values == 0;
-}
-
-/* a tensor of name, dims (ne, innermost first) and a type the role reads */
-static const GgufTensor *want(const Gguf *g, const char *name, uint64_t d0, uint64_t d1, bool mat, char *err)
-{
-  const GgufTensor *t = NULL;
-  for (size_t i = 0; i < g->n_tensors && !t; i++)
-    if (!strcmp(g->tensors[i].name, name))
-      t = &g->tensors[i];
+  const uint64_t dims[2] = {d0, d1};
+  const int nd = d1 ? 2 : 1;
+  char cerr[OSMOS_ERR] = "";
+  const GgufTensor *t = gguf_claim_tensor(g, taken, name, dims, nd, path, types, cerr);
   if (!t)
-    return osmos_fail(err, "the drafter: %s: %s", name, "missing"), NULL;
-  const bool dims = t->dims[0] == d0 && (d1 ? t->n_dims == 2 && t->dims[1] == d1 : t->n_dims == 1);
-  if (!dims)
-    return osmos_fail(err, "the drafter: %s: %s", name, "not the geometry's shape"), NULL;
-  if (mat ? !is_mat(t) : t->type != T_F32)
-    return osmos_fail(err, "the drafter: %s: %s", name, mat ? "a type the matvec does not read" : "not F32"), NULL;
+    osmos_fail(err, "the drafter: %s", cerr);
   return t;
 }
 
 Ink2Mtp *ink2_mtp_create(const Gguf *g, const Ink2Weights *target, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!g || !target)
     return osmos_fail(err, "the drafter: %s: %s", "create", "no drafter or no target"), NULL;
   Ink2Mtp *m = calloc(1, sizeof *m);
-  if (!m)
-    return osmos_fail(err, "the drafter: %s: %s", "create", "out of memory"), NULL;
+  bool *taken = calloc(g->n_tensors ? g->n_tensors : 1, sizeof *taken);
+  if (!m || !taken)
+    return free(taken), ink2_mtp_destroy(m), osmos_fail(err, "the drafter: %s: %s", "create", "out of memory"), NULL;
   GgufMeta meta = {g, err, NULL, 0};
   int heads_dim = 0;
   int64_t local[INK2_MTP_MAX_LAYERS], taps[INK2_MTP_MAX_TAPS];
@@ -64,7 +54,7 @@ Ink2Mtp *ink2_mtp_create(const Gguf *g, const Ink2Weights *target, char err[OSMO
             meta_ints(&meta, ARCH ".local_layers", 0, INK2_MTP_MAX_LAYERS, local, &n_local) &&
             meta_ints(&meta, ARCH ".target_layers", 1, INK2_MTP_MAX_TAPS, taps, &n_taps);
   if (!ok)
-    return ink2_mtp_destroy(m), NULL;
+    return free(taken), ink2_mtp_destroy(m), NULL;
   const Ink2Geometry *tg = &target->geo;
   if (m->n_embd != tg->n_embd)
     ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".embedding_length", "not the target's width");
@@ -88,16 +78,19 @@ Ink2Mtp *ink2_mtp_create(const Gguf *g, const Ink2Weights *target, char err[OSMO
   for (size_t i = 0; ok && i < n_local; i++)
     if (local[i] < 0 || local[i] >= m->n_layers)
       ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".local_layers", "a layer not the drafter's");
+    else if (m->local[local[i]])
+      ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".local_layers", "a layer listed twice");
     else
       m->local[local[i]] = true;
   if (!ok)
-    return ink2_mtp_destroy(m), NULL;
+    return free(taken), ink2_mtp_destroy(m), NULL;
   m->model = g;
   const uint64_t C = (uint64_t)m->n_embd, Q = (uint64_t)m->n_heads * INK2_MTP_HEAD,
                  KV = (uint64_t)m->n_kv_heads * INK2_MTP_HEAD, F = (uint64_t)m->ff, R = (uint64_t)m->rank;
   char n[128];
 #define W(field, suffix, d0, d1, mat)                                                                                  \
-  (snprintf(n, sizeof n, "layers.%d." suffix, l), (L->field = want(g, n, d0, d1, mat, err)) != NULL)
+  (snprintf(n, sizeof n, "layers.%d." suffix, l),                                                                      \
+   (L->field = want(g, taken, n, d0, d1, (mat) ? QTYPE_MV : 0u, (mat) ? 0u : TY(F32), err)) != NULL)
   for (int l = 0; ok && l < m->n_layers; l++)
   {
     Ink2MtpLayer *L = &m->layer[l];
@@ -112,23 +105,22 @@ Ink2Mtp *ink2_mtp_create(const Gguf *g, const Ink2Weights *target, char err[OSMO
   }
 #undef W
   const uint64_t V = target->output->dims[1];
-  ok = ok && (m->fuse = want(g, "fuse_weight", n_taps, (uint64_t)m->n_layers + 1, false, err)) &&
-       (m->mask = want(g, "mask_embed", C, 0, false, err)) && (m->norm = want(g, "norm.weight", C, 0, false, err)) &&
-       (m->m_dflare = want(g, "markov_head.dflare_norm.weight", C, 0, false, err)) &&
-       (m->m_hidden_w = want(g, "markov_head.hidden_out.weight", R, C, false, err)) &&
-       (m->m_hidden_b = want(g, "markov_head.hidden_out.bias", C, 0, false, err)) &&
-       (m->m_rnn_w = want(g, "markov_head.rnn_proj.weight", 2 * R + 2 * C, 3 * R, false, err)) &&
-       (m->m_rnn_b = want(g, "markov_head.rnn_proj.bias", 3 * R, 0, false, err));
+  ok = ok && (m->fuse = want(g, taken, "fuse_weight", n_taps, (uint64_t)m->n_layers + 1, 0u, TY(F32), err)) &&
+       (m->mask = want(g, taken, "mask_embed", C, 0, 0u, TY(F32), err)) &&
+       (m->norm = want(g, taken, "norm.weight", C, 0, 0u, TY(F32), err)) &&
+       (m->m_dflare = want(g, taken, "markov_head.dflare_norm.weight", C, 0, 0u, TY(F32), err)) &&
+       (m->m_hidden_w = want(g, taken, "markov_head.hidden_out.weight", R, C, 0u, TY(F32), err)) &&
+       (m->m_hidden_b = want(g, taken, "markov_head.hidden_out.bias", C, 0, 0u, TY(F32), err)) &&
+       (m->m_rnn_w = want(g, taken, "markov_head.rnn_proj.weight", 2 * R + 2 * C, 3 * R, 0u, TY(F32), err)) &&
+       (m->m_rnn_b = want(g, taken, "markov_head.rnn_proj.bias", 3 * R, 0, 0u, TY(F32), err)) &&
+       (m->m_w1 = want(g, taken, "markov_head.markov_w1.weight", R, V, 0u, TY(BF16), err));
   if (ok)
   {
-    const GgufTensor *w1 = NULL;
-    for (size_t i = 0; i < g->n_tensors && !w1; i++)
-      if (!strcmp(g->tensors[i].name, "markov_head.markov_w1.weight"))
-        w1 = &g->tensors[i];
-    if (!w1 || w1->type != T_BF16 || w1->n_dims != 2 || w1->dims[0] != R || w1->dims[1] != V)
-      ok = osmos_fail(err, "the drafter: %s: %s", "markov_head.markov_w1.weight", "missing, not BF16, or not [the head's vocabulary][rank]");
-    m->m_w1 = w1;
+    char uerr[OSMOS_ERR] = "";
+    if (!gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no drafter role takes", uerr))
+      ok = osmos_fail(err, "the drafter: %s", uerr);
   }
+  free(taken);
   if (!ok)
     return ink2_mtp_destroy(m), NULL;
   return m;

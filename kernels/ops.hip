@@ -69,7 +69,7 @@ __device__ inline void rms_row(const float* x, uint32_t n, uint32_t xs, const fl
     const uint64_t o = (uint64_t) row * n;
     const float *cx = ctl->x + o, *cm = ctl->m + o, *cg = ctl->gain + o, *cf = ctl->forget + o;
     float* co = ctl->out ? ctl->out + o : nullptr;
-    constexpr uint32_t kCtrlRegs = 16;  // caches up to 4096 floats/row in registers (Mini C = 2304 -> 9 regs)
+    constexpr uint32_t kCtrlRegs = 24;  // caches up to 6144 floats/row in registers (Mini 2304 -> 9, Small 4608 -> 18)
     if (n <= kCtrlRegs * kThreads) {
       float reg[kCtrlRegs];
 #pragma unroll
@@ -353,6 +353,16 @@ __global__ void router_kernel(const float* logits, const float* bias, uint32_t n
                               int32_t* idx, float* w) {
   __shared__ float sc[OPS_MAX_EXPERTS], keys[OPS_MAX_EXPERTS];
   router::token<Score>(logits, bias, n_exp, k, scale, blockIdx.x, kThreads, sc, keys, idx, w, nullptr);
+}
+
+// 8 waves per block = 8 tokens per block, 0 LDS, 0 barriers (exact router::token_wave bits for n_exp <= 256)
+template <int Score, int R>
+__global__ __launch_bounds__(kThreads) void router_wave_kernel(const float* logits, const float* bias, uint32_t n_exp,
+                                                               uint32_t k, float scale, uint32_t n_tok, int32_t* idx,
+                                                               float* w) {
+  const uint32_t t = blockIdx.x * (kThreads / 32u) + (threadIdx.x >> 5);
+  if (t >= n_tok) return;
+  router::token_wave<Score, R>(logits, bias, n_exp, k, scale, t, idx, w, nullptr);
 }
 
 // x16 (when not NULL): h as mm_x16 would put it, the rows past n_tok zero to a whole tile (2D: zero 64-bit div/mod)
@@ -883,12 +893,29 @@ extern "C" bool ops_router_scored(const float* logits, const float* bias, uint32
   if (!logits || !bias || !idx || !w || !n_exp || n_exp > OPS_MAX_EXPERTS || !k || k > OPS_MAX_TOPK || k > n_exp ||
       !n_tok)
     return false;
-  if (score == OPS_SCORE_SIGMOID)
-    router_kernel<OPS_SCORE_SIGMOID><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
-  else if (score == OPS_SCORE_SQRT_SOFTPLUS)
-    router_kernel<OPS_SCORE_SQRT_SOFTPLUS><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
-  else
+  constexpr uint32_t kWaves = kThreads / 32u;
+  const uint32_t wblocks = (n_tok + kWaves - 1u) / kWaves;
+  if (score == OPS_SCORE_SIGMOID) {
+    if (n_exp <= 128u)
+      router_wave_kernel<OPS_SCORE_SIGMOID, 4><<<wblocks, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale,
+                                                                                     n_tok, idx, w);
+    else if (n_exp <= 256u)
+      router_wave_kernel<OPS_SCORE_SIGMOID, 8><<<wblocks, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale,
+                                                                                     n_tok, idx, w);
+    else
+      router_kernel<OPS_SCORE_SIGMOID><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
+  } else if (score == OPS_SCORE_SQRT_SOFTPLUS) {
+    if (n_exp <= 128u)
+      router_wave_kernel<OPS_SCORE_SQRT_SOFTPLUS, 4><<<wblocks, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k,
+                                                                                           scale, n_tok, idx, w);
+    else if (n_exp <= 256u)
+      router_wave_kernel<OPS_SCORE_SQRT_SOFTPLUS, 8><<<wblocks, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k,
+                                                                                           scale, n_tok, idx, w);
+    else
+      router_kernel<OPS_SCORE_SQRT_SOFTPLUS><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
+  } else {
     return false;
+  }
   return ok();
 }
 
@@ -1002,7 +1029,7 @@ extern "C" bool ops_scale(float* x, uint64_t n, float s, void* stream) {
 }
 
 extern "C" bool ops_softcap(float* x, uint64_t n, float cap, void* stream) {
-  if (!x || !n || !(cap > 0.0f)) return false;
+  if (!x || !launches::grid_ok(n) || !std::isfinite(cap) || !(cap > 0.0f)) return false;
   softcap_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, cap);
   return ok();
 }

@@ -169,7 +169,9 @@ __device__ inline float silu(float x) { return x / (1.0f + expf(-x)); }
 template <int N> __device__ inline float q8_0_block(const float* v, uint64_t stride, uint8_t* q) {
   float amax = 0.0f;
   for (int j = 0; j < N; j++) amax = fmaxf(amax, fabsf(v[j * stride]));
-  const float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+  const float d = amax / 127.0f;
+  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  const float id = isfinite(inv) ? inv : 0.0f;
   for (int j = 0; j < N; j++) q[j] = (uint8_t) (int8_t) roundf(v[j * stride] * id);
   return d;
 }
