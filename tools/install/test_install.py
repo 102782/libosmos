@@ -924,6 +924,14 @@ class Recur(unittest.TestCase):
             self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
             self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
+        pid = "qwen4-35b-a3b-gsq-iq3xxs"  # --dflash2 --recur: its DFlash2 drafter beside Titus's loop, fetched with it
+        df = m["packs"][pid]["dflash2"]
+        self.assertEqual(m["packs"][pid]["drafter_kind"], "inline")
+        osmos_install.dflash2_ask(m, osmos_install.parser().parse_args([pid, "--dflash2"]), {})
+        ids = osmos_install.needed(m, [pid], False, recur={}, dflash2=True)
+        self.assertIn(df, ids)
+        self.assertEqual(ids[-2:], v3["checkpoints"]["titus"]["files"])
+        self.assertNotIn(df, osmos_install.needed(m, [pid], False, recur={}))  # (opt-in: the inline head otherwise)
 
     def test_real_qwen38(self):
         """Qwen3.8-Flash-Next's alesha-v3 adapters: Jason Titus's merged one (the default, T 2) and alesha-pro's (T 2),
@@ -1014,7 +1022,8 @@ class Recur(unittest.TestCase):
             self.assertEqual(cfg["drafter"], cfg0["drafter"])  # (DSpark beside the adapter: its taps outside the core)
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
-            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash", True), ("dfly", False)):
+            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash2", True), ("dflash", False),
+                                 ("dfly", False)):
                 self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (DSpark, Qwen MTP, DFlash2)
                 self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
             for n in self.NAMES:
