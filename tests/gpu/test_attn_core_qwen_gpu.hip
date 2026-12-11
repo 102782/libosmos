@@ -381,7 +381,8 @@ static void qwen4_g8() {
     const std::vector<uint8_t> bat_p = run4(ap, s, 0, T, pk.pool, pv.pool, pk.d_pages, !dense);
     check(!bat_c.empty() && same(bat_c, bat_p), dense ? "qwen4 G=8 dense paged == contiguous" : "qwen4 G=8 sparse paged == contiguous");
     bool tok_ok = !bat_c.empty();
-    for (uint32_t t : {0u, T / 2, T - 1}) {
+    for (uint32_t t : {0u, 127u, 128u, T / 2, T - 2, T - 1}) {
+      if (t >= T) continue;
       const std::vector<uint8_t> one = run4(ac, s, t, 1, s.dkc, s.dvc, nullptr, !dense);
       const std::vector<uint8_t> slice(bat_c.begin() + (size_t) t * H4 * D * 4,
                                        bat_c.begin() + (size_t) (t + 1) * H4 * D * 4);
@@ -391,6 +392,16 @@ static void qwen4_g8() {
     if (dense) {
       const std::vector<uint8_t> bat_pk = run4(ap, s, 0, T, pk.pool, pv.pool, pk.d_pages, true);
       check(same(bat_p, bat_pk), "qwen4 G=8 dense no-picks == all-picked paged");
+      // Odd T=257 (crosses chunk 127/128 boundary AND leaves final token 256 unpaired in fa256_d4_dense2_kernel)
+      const std::vector<uint8_t> odd = run4(ac, s, 0, 257u, s.dkc, s.dvc, nullptr, false);
+      bool odd_ok = !odd.empty();
+      for (uint32_t t : {126u, 127u, 128u, 255u, 256u}) {
+        const std::vector<uint8_t> one = run4(ac, s, t, 1, s.dkc, s.dvc, nullptr, false);
+        const std::vector<uint8_t> slice(odd.begin() + (size_t) t * H4 * D * 4,
+                                         odd.begin() + (size_t) (t + 1) * H4 * D * 4);
+        odd_ok = odd_ok && same(one, slice);
+      }
+      check(odd_ok, "qwen4 G=8 dense odd T=257 (chunk boundary + trailing token) == 1-token decode");
     }
     attn_core_destroy(ac), attn_core_destroy(ap), (void) hipFree(scratch);
     free_paged(pk), free_paged(pv), free_seq(s);

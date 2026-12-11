@@ -521,8 +521,9 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
   if (over) atomicOr(overflow, 1);
 }
 
-// Prompt-sized fused gate + up + SwiGLU GEMM: holds both gate and up slabs in 32 KB XOR-swizzled LDS so each
-// activation fragment b[j] is loaded once from compact x16 via gidx for both WMMAs, then writes xe16 directly.
+// Prompt-sized fused gate + up + SwiGLU GEMM: holds both gate and up slabs in XOR-swizzled (SL >= 64) or padded
+// (SL == 32) LDS so each activation fragment b[j] is loaded once from compact x16 via gidx for both WMMAs, then writes
+// xe16 directly. Supports SL in {128, 64, 32} across all MoE quant types at strict 0-ULP.
 template <quant::Type T, class S, int RM, int RN, int WR, int WC>
 __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
     const uint8_t* const* __restrict__ wgt, const uint8_t* const* __restrict__ wut, const int32_t* __restrict__ cnt,
@@ -531,8 +532,12 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
     _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
-  constexpr int RL = SL, CPR = SL / quant::kChunk, NR = 4, RUNS = BM * CPR / NR / 256;
-  static_assert(SL == 128 && (BM * CPR / NR) % 256 == 0, "128-value swizzled slabs");
+  constexpr bool kSwiz = SL >= 64;
+  constexpr int RL = kSwiz ? SL : SL + kPad, CPR = SL / quant::kChunk;
+  constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
+                    : CPR % 2 == 0 && (BM * CPR / 2) % 256 == 0 ? 2 : 1;
+  constexpr int RUNS = BM * CPR / NR / 256;
+  static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * CPR) % (256 * NR) == 0, "swizzled/padded slabs");
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
@@ -563,7 +568,10 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
       const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
       const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
       int kk;
-      quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
+      if constexpr (NR > 1)
+        quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
+      else
+        out[c][0] = quant::decode_h<T>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
     }
   };
   auto put_w = [&](_Float16* buf, h8 (*v)[NR]) {
@@ -572,9 +580,13 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
       const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
 #pragma unroll
       for (int x = 0; x < NR; x++) {
-        const int g_tile = ((ck + x) >> 1) ^ (r & 7);
-        const int sub = (ck + x) & 1;
-        *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+        if constexpr (kSwiz) {
+          const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
+          const int sub = (ck + x) & 1;
+          *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+        } else {
+          *(h8*) (buf + r * RL + (ck + x) * quant::kChunk) = v[c][x];
+        }
       }
     }
   };
@@ -597,9 +609,14 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
       for (int j = 0; j < RN; j++) b[j] = *(const osmos_h16*) (xb[j] + (uint64_t) (k0 / kTile + g) * kFrag);
       for (int i = 0; i < RM; i++) {
         const int lr = (wr * RM + i) * kTile + col;
-        const int gs = g ^ (lr & 7);
-        ag[i] = *(const osmos_h16*) (lds2[0] + lr * RL + gs * 16);
-        au[i] = *(const osmos_h16*) (lds2[1] + lr * RL + gs * 16);
+        if constexpr (kSwiz) {
+          const int gs = g ^ (lr & (G - 1));
+          ag[i] = *(const osmos_h16*) (lds2[0] + lr * RL + gs * 16);
+          au[i] = *(const osmos_h16*) (lds2[1] + lr * RL + gs * 16);
+        } else {
+          ag[i] = *(const osmos_h16*) (lds2[0] + lr * RL + g * 16);
+          au[i] = *(const osmos_h16*) (lds2[1] + lr * RL + g * 16);
+        }
       }
       for (int j = 0; j < RN; j++)
         if (live[j]) {

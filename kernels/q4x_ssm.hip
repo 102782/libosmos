@@ -377,6 +377,50 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
   }
 }
 
+// Fused 4-tap dilation-1 conv + Q/K L2 norm for arbitrary n_tok (prefill: Q/K written directly to qk, never round-
+// tripped through y; V written to y). Ring history updated separately via conv_hist_fixed_runs_kernel<3, N>.
+template <uint32_t N>
+__global__ __launch_bounds__(kHead) void ssm_prep_long_runs_kernel(SsmPrepBatch<N> b, uint32_t k_heads,
+                                                                   uint32_t v_heads, const float* __restrict__ conv_w,
+                                                                   float eps) {
+  __shared__ float lds[kHead];
+  constexpr uint32_t TAPS = 4, H = TAPS - 1;
+  const uint32_t hh = blockIdx.x, j = threadIdx.x;
+  const uint64_t c = (uint64_t) hh * kHead + j;
+  const uint64_t ch = (2ull * k_heads + v_heads) * kHead;
+  const Q4xSsmPrepRun& run = b.r[blockIdx.z];
+  const float* hist = run.ring + (uint64_t) run.cur * H * ch;
+  float wk[TAPS];
+#pragma unroll
+  for (int k = 0; k < (int) TAPS; k++) wk[k] = conv_w[c * TAPS + k];
+  const bool is_qk = hh < 2u * k_heads;
+  for (uint32_t t0 = blockIdx.y * kConvRun; t0 < run.n_tok; t0 += gridDim.y * kConvRun) {
+    float win[kConvRun + H];
+#pragma unroll
+    for (uint32_t k = 0; k < H; k++) {
+      const int64_t p = (int64_t) t0 - (int64_t) H + (int64_t) k;
+      win[k] = p < 0 ? hist[(uint64_t) (p + H) * ch + c] : run.x[(uint64_t) p * ch + c];
+    }
+#pragma unroll
+    for (uint32_t u = 0; u < kConvRun; u++)
+      win[H + u] = t0 + u < run.n_tok ? run.x[(uint64_t) (t0 + u) * ch + c] : 0.0f;
+#pragma unroll
+    for (uint32_t u = 0; u < kConvRun; u++) {
+      if (t0 + u >= run.n_tok) break;
+      float sum = 0.0f;
+#pragma unroll
+      for (int k = 0; k < (int) TAPS; k++) sum += win[u + k] * wk[k];
+      const float cv = silu(sum);
+      if (is_qk) {
+        const float r = 1.0f / sqrtf(block_sum<kHead>(cv * cv, lds) / (float) kHead + eps / (float) kHead);
+        run.qk[((uint64_t) (t0 + u) * 2 * k_heads + hh) * kHead + j] = cv * r * (1.0f / sqrtf((float) kHead));
+      } else {
+        run.y[(uint64_t) (t0 + u) * ch + c] = cv;
+      }
+    }
+  }
+}
+
 template <uint32_t N>
 __global__ __launch_bounds__(kHead) void qk_norm_runs_kernel(DeltaBatch<N> b, uint32_t k_heads, uint32_t v_heads,
                                                              float eps) {
@@ -393,9 +437,9 @@ constexpr int kHalfRows = kHead / 2;
 // the q / k rows in LDS: the high half a float on (a lane reads its half's row, its pair the other's - 64 floats apart
 // they would be one bank, a 2-way conflict each read; one apart each half a broadcast)
 constexpr int kQkLds = kHead + 1;
-// a head's columns over kDeltaSplit blocks: 48 heads a block each leave 8 of the 40 CUs two, the launch theirs (more
-// blocks: a token's loads shared by fewer columns)
-constexpr int kDeltaSplit = 4;
+// a head's columns over kDeltaSplit = 8 single-wave blocks (32 threads/block -> zero __syncthreads() across n_tok,
+// 256 blocks across 40 CUs, coalesced float4 q/k loads and ds_read_b128 LDS reads)
+constexpr int kDeltaSplit = 8;
 __device__ inline uint32_t qk_at(uint32_t i) { return i + (i >= (uint32_t) kHalfRows); }
 // Coalesced intra-wave ring load/store: each 32-lane wave owns 16 consecutive columns (2 lanes/col: half 0 = rows
 // 0..63, half 1 = rows 64..127). Staging 8 columns x 32 rows at a time in per-wave LDS [8][36] (36 = 32+4 -> 16B
@@ -525,13 +569,92 @@ __device__ __attribute__((always_inline)) inline void delta_body(const float* __
   }
 }
 
+// Single-wave SPLIT=8 delta body (32 threads = 1 wave/block -> ZERO __syncthreads() across n_tok, 256 blocks across
+// 40 CUs, coalesced float4 q/k loads & ds_read_b128 LDS reads). Exact same s[0..63] + s[64..127] sums (0-ULP).
+__device__ __attribute__((always_inline)) inline void delta_split8_body(
+    const float* __restrict__ qkv, const float* __restrict__ qk, const float* __restrict__ g,
+    const float* __restrict__ b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads, float* __restrict__ ring,
+    uint32_t slots, uint32_t cur, uint32_t keep, float* __restrict__ out) {
+  __shared__ float qs[kHead], ks[kHead], lds_s[8][kRingPad];
+  const uint32_t h = blockIdx.x, lane = threadIdx.x;
+  const uint32_t j = blockIdx.y * 16u + (lane >> 1), half = lane & 1u, kg = h % k_heads;
+  const uint32_t r0 = half * kHalfRows;
+  const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead, qkr = 2ull * k_heads * kHead;
+  const uint64_t slot = (uint64_t) v_heads * kHead * kHead;
+  const uint64_t wave_col0 = ((uint64_t) h * kHead + blockIdx.y * 16u) * kHead;
+  float s[kHalfRows];
+  ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s, lane, 0, s);
+  ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s, lane, 32, s + 32);
+  const float scale = 1.0f / sqrtf((float) kHead);
+  auto load = [&](uint32_t t, float4* qv, float4* kv, float* vv, float* gg, float* bb) {
+    *qv = *(const float4*) (qk + t * qkr + (uint64_t) kg * kHead + lane * 4u);
+    *kv = *(const float4*) (qk + t * qkr + (uint64_t) (k_heads + kg) * kHead + lane * 4u);
+    *vv = qkv[t * ch + 2ull * k_heads * kHead + (uint64_t) h * kHead + j];
+    *gg = g[(uint64_t) t * v_heads + h], *bb = b[(uint64_t) t * v_heads + h];
+  };
+  float4 nq, nk;
+  float nv, ng, nb;
+  load(0, &nq, &nk, &nv, &ng, &nb);
+  for (uint32_t t = 0; t < n_tok; t++) {
+    *(float4*) (qs + lane * 4u) = nq;
+    *(float4*) (ks + lane * 4u) = nk;
+    const float v = nv, decay = expf(ng), beta = nb;
+    if (t + 1 < n_tok) load(t + 1, &nq, &nk, &nv, &ng, &nb);
+    osmos_wave_barrier();
+    const float *qb = qs + r0, *kb = ks + r0;
+    float part = 0;
+#pragma unroll
+    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+      const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+      s[g8 + 0] *= decay, part += s[g8 + 0] * k0.x;
+      s[g8 + 1] *= decay, part += s[g8 + 1] * k0.y;
+      s[g8 + 2] *= decay, part += s[g8 + 2] * k0.z;
+      s[g8 + 3] *= decay, part += s[g8 + 3] * k0.w;
+      s[g8 + 4] *= decay, part += s[g8 + 4] * k1.x;
+      s[g8 + 5] *= decay, part += s[g8 + 5] * k1.y;
+      s[g8 + 6] *= decay, part += s[g8 + 6] * k1.z;
+      s[g8 + 7] *= decay, part += s[g8 + 7] * k1.w;
+    }
+    const float other = __shfl_xor(part, 1, 32);
+    const float dot = half ? other + part : part + other;
+    const float delta = (v - dot) * beta;
+    float po = 0;
+#pragma unroll
+    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+      const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+      const float4 q0 = *(const float4*) (qb + g8), q1 = *(const float4*) (qb + g8 + 4);
+      s[g8 + 0] += k0.x * delta, po += s[g8 + 0] * q0.x;
+      s[g8 + 1] += k0.y * delta, po += s[g8 + 1] * q0.y;
+      s[g8 + 2] += k0.z * delta, po += s[g8 + 2] * q0.z;
+      s[g8 + 3] += k0.w * delta, po += s[g8 + 3] * q0.w;
+      s[g8 + 4] += k1.x * delta, po += s[g8 + 4] * q1.x;
+      s[g8 + 5] += k1.y * delta, po += s[g8 + 5] * q1.y;
+      s[g8 + 6] += k1.z * delta, po += s[g8 + 6] * q1.z;
+      s[g8 + 7] += k1.w * delta, po += s[g8 + 7] * q1.w;
+    }
+    const float oo = __shfl_xor(po, 1, 32);
+    if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
+    osmos_wave_barrier();
+    if (t >= n_tok - keep) {
+      float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
+      ring_store_32(to_wave, lds_s, lane, 0, s);
+      ring_store_32(to_wave, lds_s, lane, 32, s + 32);
+    }
+  }
+}
+
 // batched delta_kernel across N independent runs (blockIdx.z the run): bit-exact with delta_kernel at any SPLIT
 template <int SPLIT, uint32_t N>
 __global__ __launch_bounds__(2 * kHead / SPLIT) void delta_runs_kernel(DeltaBatch<N> db, uint32_t k_heads,
                                                                        uint32_t v_heads, uint32_t slots) {
   const Q4xDeltaRun& run = db.r[blockIdx.z];
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  delta_body<SPLIT>(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep, run.out);
+  if constexpr (SPLIT == 8)
+    delta_split8_body(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep,
+                      run.out);
+  else
+    delta_body<SPLIT>(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep,
+                      run.out);
 }
 
 // fused SPLIT=1 delta rule + gated RMS norm + optional x16 side output: eliminates intermediate ro buffer and
@@ -628,16 +751,39 @@ bool launch_ssm_prep_n(const Q4xSsmPrepRun* runs, uint32_t m, uint32_t k_heads, 
                        const float* dt, const float* a, float eps, uint32_t slots, hipStream_t s) {
   SsmPrepBatch<N> b{};
   bool all_one = true;
+  uint32_t max_tok = 0;
   for (uint32_t i = 0; i < m; i++) {
     b.r[i] = runs[i];
     if (b.r[i].n_tok != 1) all_one = false;
+    if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
   }
-  const dim3 g(2u * k_heads + v_heads, m);
-  if (all_one)
-    ssm_prep_runs_kernel<true, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
-  else
-    ssm_prep_runs_kernel<false, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
-  return ok();
+  if (max_tok <= kConvRun) {
+    const dim3 g(2u * k_heads + v_heads, m);
+    if (all_one)
+      ssm_prep_runs_kernel<true, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
+    else
+      ssm_prep_runs_kernel<false, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
+    return ok();
+  }
+  const uint32_t chunks = (uint32_t) (((uint64_t) max_tok + kConvRun - 1) / kConvRun);
+  ssm_prep_long_runs_kernel<N><<<dim3(2u * k_heads + v_heads, launches::grid_y(chunks), m), kHead, 0, s>>>(
+      b, k_heads, v_heads, conv_w, eps);
+  if (!ok()) return false;
+  ConvBatch<N> cb{};
+  for (uint32_t i = 0; i < m; i++) cb.r[i] = {runs[i].x, runs[i].ring, runs[i].y, runs[i].n_tok, runs[i].cur};
+  const uint32_t ch = (2u * k_heads + v_heads) * kHead;
+  conv_hist_fixed_runs_kernel<3, N><<<dim3(grid(ch), m), kThreads, 0, s>>>(cb, ch, slots);
+  if (!ok()) return false;
+  if (dt) {
+    for (uint32_t i = 0; i < m; i++) {
+      const uint64_t work = (uint64_t) runs[i].n_tok * v_heads;
+      if (!launches::grid_ok(work)) return false;
+      gates_kernel<<<grid(work), kThreads, 0, s>>>(runs[i].alpha, runs[i].beta, dt, a, runs[i].n_tok, v_heads,
+                                                   runs[i].g, runs[i].b);
+      if (!ok()) return false;
+    }
+  }
+  return true;
 }
 
 template <uint32_t N>
@@ -767,7 +913,7 @@ __global__ __launch_bounds__(kHead) void gated_norm_kernel(const float* __restri
     const float v = x[at];
     const float r = 1.0f / sqrtf(block_sum<kHead>(v * v, lds) / (float) kHead + eps);
     const float yv = v * r * w[threadIdx.x] * sigmoid(z[at]);
-    y[at] = yv;
+    if (y) y[at] = yv;
     if (direct)
       x16_side_rc(side, t, col, yv);
     else
@@ -816,7 +962,7 @@ extern "C" bool q4x_ssm_prep_runs(const Q4xSsmPrepRun* runs, uint32_t n_runs, ui
     return false;
   for (uint32_t i = 0; i < n_runs; i++) {
     const Q4xSsmPrepRun& r = runs[i];
-    if (!r.x || !r.ring || !r.y || !r.qk || !r.n_tok || r.n_tok > kConvRun || r.cur >= slots) return false;
+    if (!r.x || !r.ring || !r.y || !r.qk || !r.n_tok || r.cur >= slots) return false;
     if (dt && (!r.alpha || !r.beta || !r.g || !r.b)) return false;
   }
   const hipStream_t s = st(stream);
@@ -883,7 +1029,8 @@ extern "C" bool q4x_delta(const float* qkv, const float* g, const float* b, uint
 
 extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, uint32_t n_tok, uint32_t heads,
                                uint32_t dim, float eps, float* y, const Q4xX16* side, void* stream) {
-  if (!x || !w || !z || !y || !n_tok || !heads || dim != kHead || !side_ok(side)) return false;
+  if (!x || !w || !z || (!y && !(side && side->x16)) || !n_tok || !heads || dim != kHead || !side_ok(side))
+    return false;
   gated_norm_kernel<<<dim3(heads, launches::grid_y(n_tok)), kHead, 0, st(stream)>>>(x, w, z, n_tok, eps, y,
                                                                                     side_of(side));
   return ok();

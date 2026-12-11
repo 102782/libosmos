@@ -417,6 +417,131 @@ __device__ inline void ix_pick_body(const float* score, int32_t p0, uint32_t rat
   if (threadIdx.x == 0) npick[t] = (int32_t) blocks;
 }
 
+// 256-thread register-cached radix select for nv <= 256 * M (up to 4096 blocks = 16K context at ratio=4):
+// ~1.1 KB LDS (vs 34 KB in 1024-thread select_core -> 8 blocks/CU instead of 1) and reads each score once into
+// registers across all 4 radix passes + emit pass (bit-identical to sel::select_core).
+template <uint32_t M>
+__device__ inline void ix_pick_reg_body(const float* __restrict__ score, int32_t p0, uint32_t ratio, uint32_t blocks,
+                                        uint32_t stride, uint32_t t, int32_t* __restrict__ out,
+                                        int32_t* __restrict__ npick) {
+  constexpr uint32_t kT = 256u, kW = 8u;
+  __shared__ uint32_t hist[256], hw[kW], w_hi[kW + 1u], w_eq[kW + 1u];
+  __shared__ uint32_t prefix, need, win_bin;
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, wv = tid >> 5;
+  const uint32_t nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
+  if (nv <= blocks) {
+    if (tid == 0u) npick[t] = (int32_t) nv;
+    return;
+  }
+  const uint32_t* key = (const uint32_t*) (score + (uint64_t) t * stride);
+  uint32_t u[M];
+  uint32_t act = 0u;
+#pragma unroll
+  for (uint32_t m = 0; m < M; m++) {
+    const uint32_t c = m * kT + tid;
+    if (c < nv) {
+      u[m] = key[c];
+      act |= 1u << m;
+    } else {
+      u[m] = 0u;
+    }
+  }
+  if (tid == 0u) prefix = 0u, need = blocks;
+  __syncthreads();
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    hist[tid] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t m = 0; m < M; m++) {
+      if ((act >> m) & 1u) atomicAdd(&hist[(u[m] >> shift) & 255u], 1u);
+    }
+    __syncthreads();
+    const uint32_t c = hist[255u - tid];
+    uint32_t s_inc = c;
+#pragma unroll
+    for (uint32_t o = 1u; o < 32u; o <<= 1) {
+      const uint32_t v = __shfl_up(s_inc, o, 32);
+      if (lane >= o) s_inc += v;
+    }
+    if (lane == 31u) hw[wv] = s_inc;
+    __syncthreads();
+    if (tid < 32u) {
+      uint32_t x = tid < kW ? hw[tid] : 0u;
+      const uint32_t own = x;
+#pragma unroll
+      for (uint32_t o = 1u; o < kW; o <<= 1) {
+        const uint32_t v = __shfl_up(x, o, 32);
+        if (tid >= o) x += v;
+      }
+      if (tid < kW) hw[tid] = x - own;
+    }
+    __syncthreads();
+    const uint32_t cur_need = need;
+    __syncthreads();
+    const uint32_t inc = s_inc + hw[wv], acc = inc - c;
+    if (acc < cur_need && inc >= cur_need) {
+      const uint32_t wb = 255u - tid;
+      win_bin = wb;
+      prefix |= wb << shift;
+      need = cur_need - acc;
+    }
+    __syncthreads();
+    if (shift > 0) {
+      const uint32_t wb = win_bin;
+#pragma unroll
+      for (uint32_t m = 0; m < M; m++)
+        if (((u[m] >> shift) & 255u) != wb) act &= ~(1u << m);
+    }
+  }
+  const uint32_t kth = prefix, final_need = need;
+  int32_t* row = out + (uint64_t) t * blocks;
+  const uint32_t below = (1u << lane) - 1u;
+  uint32_t base_hi = 0u, base_eq = 0u;
+#pragma unroll
+  for (uint32_t m = 0; m < M; m++) {
+    if (m * kT >= nv) break;
+    const uint32_t c = m * kT + tid;
+    const bool hi_ = c < nv && u[m] > kth, eq_ = c < nv && u[m] == kth;
+    const uint32_t bh = (uint32_t) __ballot(hi_), be = (uint32_t) __ballot(eq_);
+    if (lane == 0u) w_hi[wv] = (uint32_t) __popc(bh), w_eq[wv] = (uint32_t) __popc(be);
+    __syncthreads();
+    if (wv == 0u) {
+      const uint32_t sh = lane < kW ? w_hi[lane] : 0u, se = lane < kW ? w_eq[lane] : 0u;
+      uint32_t ph_inc = sh, pe_inc = se;
+#pragma unroll
+      for (uint32_t o = 1u; o < kW; o <<= 1) {
+        const uint32_t uh = __shfl_up(ph_inc, o, 32), ue = __shfl_up(pe_inc, o, 32);
+        if (lane >= o) ph_inc += uh, pe_inc += ue;
+      }
+      if (lane < kW) w_hi[lane] = ph_inc - sh, w_eq[lane] = pe_inc - se;
+      if (lane == kW - 1u) w_hi[kW] = ph_inc, w_eq[kW] = pe_inc;
+    }
+    __syncthreads();
+    const uint32_t ph = base_hi + w_hi[wv] + (uint32_t) __popc(bh & below);
+    const uint32_t pe = base_eq + w_eq[wv] + (uint32_t) __popc(be & below);
+    if (hi_ || (eq_ && pe < final_need)) row[ph + (pe < final_need ? pe : final_need)] = (int32_t) c;
+    base_hi += w_hi[kW], base_eq += w_eq[kW];
+    if (m + 1u < M) __syncthreads();
+  }
+  if (tid == 0u) npick[t] = (int32_t) blocks;
+}
+
+template <uint32_t M>
+__global__ __launch_bounds__(256) void ix_pick_reg_kernel(const float* __restrict__ score, int32_t p0, uint32_t ratio,
+                                                          uint32_t blocks, uint32_t stride, int32_t* __restrict__ out,
+                                                          int32_t* __restrict__ npick) {
+  ix_pick_reg_body<M>(score, p0, ratio, blocks, stride, blockIdx.x, out, npick);
+}
+
+template <uint32_t N, uint32_t M>
+__global__ __launch_bounds__(256) void ix_pick_reg_runs_kernel(IxPickBatch<N> b, uint32_t ratio, uint32_t blocks,
+                                                               const float* __restrict__ scratch) {
+  const IxPickItem& item = b.r[blockIdx.y];
+  if (blockIdx.x >= item.r.n_tok) return;
+  ix_pick_reg_body<M>(scratch + item.score_off, item.r.pos0, ratio, blocks, item.nv_last, blockIdx.x, item.r.sel,
+                      item.r.npick);
+}
+
 __global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_kernel(const float* score, int32_t p0, uint32_t ratio,
                                                                       uint32_t blocks, uint32_t stride, int32_t* out,
                                                                       int32_t* npick) {
@@ -592,7 +717,14 @@ bool launch_ix_pick_n(const IxPickItem* items, uint32_t m, uint32_t max_tok, uin
     ix_merge_runs_kernel<N><<<dim3(max_tok, m), sel::kSelectThreads, 0, s>>>(b, ratio, blocks, ck, ci, cc);
     return ok();
   }
-  ix_pick_runs_kernel<N><<<dim3(max_tok, m), sel::kSelectThreads, 0, s>>>(b, ratio, blocks, scratch);
+  if (max_nv_scored <= 1024u)
+    ix_pick_reg_runs_kernel<N, 4><<<dim3(max_tok, m), 256, 0, s>>>(b, ratio, blocks, scratch);
+  else if (max_nv_scored <= 2048u)
+    ix_pick_reg_runs_kernel<N, 8><<<dim3(max_tok, m), 256, 0, s>>>(b, ratio, blocks, scratch);
+  else if (max_nv_scored <= 4096u)
+    ix_pick_reg_runs_kernel<N, 16><<<dim3(max_tok, m), 256, 0, s>>>(b, ratio, blocks, scratch);
+  else
+    ix_pick_runs_kernel<N><<<dim3(max_tok, m), sel::kSelectThreads, 0, s>>>(b, ratio, blocks, scratch);
   return ok();
 }
 
@@ -659,6 +791,15 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
       if (!ok()) return false;
       ix_merge_kernel<<<n, sel::kSelectThreads, 0, st(stream)>>>(p0, ratio, blocks, r.sel + (uint64_t) t0 * blocks,
                                                                   r.npick + t0, ck, ci, cc);
+    } else if (nv <= 1024u) {
+      ix_pick_reg_kernel<4><<<n, 256, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
+                                                       r.sel + (uint64_t) t0 * blocks, r.npick + t0);
+    } else if (nv <= 2048u) {
+      ix_pick_reg_kernel<8><<<n, 256, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
+                                                       r.sel + (uint64_t) t0 * blocks, r.npick + t0);
+    } else if (nv <= 4096u) {
+      ix_pick_reg_kernel<16><<<n, 256, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
+                                                        r.sel + (uint64_t) t0 * blocks, r.npick + t0);
     } else {
       ix_pick_kernel<<<n, sel::kSelectThreads, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
                                                                  r.sel + (uint64_t) t0 * blocks, r.npick + t0);

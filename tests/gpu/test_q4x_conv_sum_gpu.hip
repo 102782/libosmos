@@ -16,6 +16,7 @@
 #include "block.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/q4x_ops.h"
 }
 
@@ -267,13 +268,44 @@ int main() {
     const uint32_t t4[] = {4};
     const uint32_t t8_1[] = {1, 1, 1, 1, 1, 1, 1, 1};
     const uint32_t t8_mix[] = {1, 2, 4, 8, 3, 5, 1, 4};
+    const uint32_t t37[] = {37}, t2048[] = {2048};
     ssm_prep(1, t1, 16, 32, 10, true);
     ssm_prep(1, t1, 16, 32, 1, true);
     ssm_prep(1, t4, 16, 32, 10, true);
+    ssm_prep(1, t37, 16, 32, 10, true);
+    ssm_prep(1, t2048, 16, 32, 10, false);
     ssm_prep(8, t8_1, 16, 32, 10, true);
     ssm_prep(8, t8_mix, 16, 32, 10, true);
     ssm_prep(8, t8_mix, 16, 48, 4, false);
-    std::printf("  ssm_prep: fused conv + ring + qk_norm + gates (1..8 runs, 1..8 tok, slots=1..10): bit-exact\n");
+    std::printf("  ssm_prep: fused conv + ring + qk_norm + gates (1..8 runs, 1..2048 tok, slots=1..10): bit-exact\n");
+  }
+  // q4x_gated_norm with y == NULL writes exact same x16 bits as y != NULL (and refuses y == NULL without side)
+  {
+    constexpr uint32_t nt = 37, vh = 32, dim = Q4X_SSM_STATE, cols = vh * dim;
+    std::vector<float> hx((size_t) nt * cols), hw(dim), hz((size_t) nt * cols);
+    for (float& v : hx) v = 2.0f * uniform();
+    for (float& v : hw) v = uniform();
+    for (float& v : hz) v = 2.0f * uniform();
+    float *dx = dev(hx), *dw = dev(hw), *dz = dev(hz), *dy = nullptr;
+    uint16_t *x16a = nullptr, *x16b = nullptr;
+    int32_t *ov0 = nullptr, *ov1 = nullptr;
+    const size_t x16_n = (size_t) ((nt + MM_TILE - 1u) / MM_TILE * MM_TILE) * cols;
+    CHECK(hipMalloc(&dy, hx.size() * 4) == hipSuccess && hipMalloc(&x16a, x16_n * 2) == hipSuccess &&
+          hipMalloc(&x16b, x16_n * 2) == hipSuccess && hipMalloc(&ov0, 4) == hipSuccess &&
+          hipMalloc(&ov1, 4) == hipSuccess && hipMemset(x16a, 0, x16_n * 2) == hipSuccess &&
+          hipMemset(x16b, 0, x16_n * 2) == hipSuccess && hipMemset(ov0, 0, 4) == hipSuccess &&
+          hipMemset(ov1, 0, 4) == hipSuccess);
+    CHECK(!q4x_gated_norm(dx, dw, dz, nt, vh, dim, 1e-6f, nullptr, nullptr, nullptr));
+    const Q4xX16 s0 = {x16a, ov0, cols, 0}, s1 = {x16b, ov1, cols, 0};
+    CHECK(q4x_gated_norm(dx, dw, dz, nt, vh, dim, 1e-6f, dy, &s0, nullptr));
+    CHECK(q4x_gated_norm(dx, dw, dz, nt, vh, dim, 1e-6f, nullptr, &s1, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<uint16_t> ha(x16_n), hb(x16_n);
+    CHECK(hipMemcpy(ha.data(), x16a, x16_n * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hb.data(), x16b, x16_n * 2, hipMemcpyDeviceToHost) == hipSuccess && ha == hb);
+    for (void* p : {(void*) dx, (void*) dw, (void*) dz, (void*) dy, (void*) x16a, (void*) x16b, (void*) ov0, (void*) ov1})
+      CHECK(hipFree(p) == hipSuccess);
+    std::printf("  gated_norm y==NULL x16-only: bit-exact vs y!=NULL (37 tok x 4096)\n");
   }
   for (uint32_t n : {1u, 7u, 512u}) moe_sum(n, 10, 2560, 0);  // Qwen3.8's experts
   moe_sum(9, 3, 2560, 1);                                      // a misaligned row: the fallback

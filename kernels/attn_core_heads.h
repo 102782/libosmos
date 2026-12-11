@@ -1645,6 +1645,290 @@ __device__ inline void fa256_d4_body(const float* __restrict__ q_tok, const uint
   }
 }
 
+// 2-token packed dense causal variant of fa256_d4_body for G <= 8: packs token 2*bx into WMMA columns 0..7 and token
+// 2*bx+1 into columns 8..15, sharing 100% of K/V loads, dequants, V^T transposes, and QK/PV WMMAs across both tokens
+// at 0 extra VGPRs and exact 0-ULP chunk-folded output.
+__global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_dense2_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, uint32_t n_tok,
+    uint32_t heads, uint32_t kv_heads, uint32_t pos0, const int32_t* __restrict__ pages, uint32_t page_shift,
+    float scale, const float* __restrict__ gate, uint32_t gate_span, float* __restrict__ out, Q4xX16 side) {
+  constexpr int HD = Q4X_HEAD_DIM;
+  __shared__ __attribute__((aligned(32))) union {
+    struct {
+      float s[2][kD4Waves][16][32];            // 16 KB (16 hrows x 2 halves)
+      _Float16 vt[kD4Waves][64][kD4VtStride];  // 8 KB (4 waves x 64 dims x 16 halfs, 0 bank conflicts)
+    } work;
+    float epi[kD4Waves][16][16];
+  } smem;
+
+  const uint32_t t0 = blockIdx.x * 2u, t1 = t0 + 1u, kvh = blockIdx.y;
+  const uint32_t G = heads / kv_heads;
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
+  const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
+  const uint32_t slot_t = hrow >> 3, hl = hrow & 7u, tk = t0 + slot_t;
+  const bool active = tk < n_tok && hl < G;
+  const uint32_t d0 = wave * 64u, s_idx = hf * 16u + hrow;
+  const uint64_t row = (uint64_t) kv_heads * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t kvh_off = (uint64_t) kvh * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t half_blk_off = (uint64_t) (wave * 2u + hf) * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* kc_h = kc + kvh_off + half_blk_off;
+  const uint8_t* vc_h = vc + kvh_off + half_blk_off;
+  const float scale_log2 = scale * 1.4426950408889634f;
+  const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u, sel1 = hf ? 0x03020706u : 0x07060302u;
+
+  osmos_h16 qa[4] = {};
+  if (active) {
+    const float* qr = q + (((uint64_t) tk * heads + (kvh * G + hl)) * HD + d0);
+#pragma unroll
+    for (int g = 0; g < 4; g++) {
+      const float* p = qr + g * 16;
+      qa[g] = {(_Float16) p[0],  (_Float16) p[1],  (_Float16) p[2],  (_Float16) p[3],
+               (_Float16) p[4],  (_Float16) p[5],  (_Float16) p[6],  (_Float16) p[7],
+               (_Float16) p[8],  (_Float16) p[9],  (_Float16) p[10], (_Float16) p[11],
+               (_Float16) p[12], (_Float16) p[13], (_Float16) p[14], (_Float16) p[15]};
+    }
+  }
+
+  const uint32_t t_hi = t1 < n_tok ? t1 : t0;
+  const uint32_t k_end = pos0 + t_hi + 1u;
+  const uint32_t my_k_end = active ? pos0 + tk + 1u : 0u;
+  const uint32_t page_mask = pages ? (1u << page_shift) - 1u : 0u;
+  auto row_of = [&](uint32_t e) -> uint32_t {
+    return pages ? (uint32_t) (((uint64_t) (uint32_t) pages[e >> page_shift] << page_shift) + (e & page_mask)) : e;
+  };
+
+  uint64_t kq0[4], kq1[4], vq0[4], vq1[4];
+  uint16_t ksc0 = 0, ksc1 = 0, vsc0 = 0, vsc1 = 0;
+  {
+    const uint32_t pr = lane < k_end ? row_of(lane) : 0xffffffffu;
+    const uint32_t oth = osmos_other_half_u(pr);
+    d4_load_blk(kc_h, hf ? oth : pr, row, kq0, ksc0);
+    d4_load_blk(kc_h, hf ? pr : oth, row, kq1, ksc1);
+    d4_load_blk(vc_h, hf ? oth : pr, row, vq0, vsc0);
+    d4_load_blk(vc_h, hf ? pr : oth, row, vq1, vsc1);
+  }
+
+  float m = -INFINITY, l = 0.0f;
+  osmos_f8 o[4] = {};
+  float m_tot = -INFINITY, l_tot = 0.0f;
+  osmos_f8 o_tot[4] = {};
+  int cur = 0;
+
+  for (uint32_t kb = 0; kb < k_end; kb += kD4Step) {
+    const bool has_nxt = kb + kD4Step < k_end;
+    const uint32_t k_chunk_end = (kb / kChunk + 1u) * kChunk;
+    const uint32_t my_k_lim = k_chunk_end < my_k_end ? k_chunk_end : my_k_end;
+
+    {
+      const osmos_f8 s0 = d4_qk16(kq0, ksc0, qa, hf);
+      if (active) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) smem.work.s[cur][wave][j][s_idx] = s0[j];
+      }
+    }
+    {
+      const osmos_f8 s1 = d4_qk16(kq1, ksc1, qa, hf);
+      if (active) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) smem.work.s[cur][wave][8 + j][s_idx] = s1[j];
+      }
+    }
+    uint32_t npr = 0xffffffffu;
+    if (has_nxt) {
+      const uint32_t ne = kb + kD4Step + lane;
+      npr = ne < k_end ? row_of(ne) : 0xffffffffu;
+      const uint32_t noth = osmos_other_half_u(npr);
+      d4_load_blk(kc_h, hf ? noth : npr, row, kq0, ksc0);
+      d4_load_blk(kc_h, hf ? npr : noth, row, kq1, ksc1);
+    }
+    __syncthreads();
+
+    osmos_f8 s0 = {}, s1 = {};
+    float alpha = 1.0f, neg_mn = 0.0f, sum = 0.0f;
+    bool none = true;
+    const bool live_step = active && kb < my_k_end;
+    if (live_step) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        s0[j] = (smem.work.s[cur][0][j][s_idx] + smem.work.s[cur][1][j][s_idx]) +
+                (smem.work.s[cur][2][j][s_idx] + smem.work.s[cur][3][j][s_idx]);
+        s1[j] = (smem.work.s[cur][0][8 + j][s_idx] + smem.work.s[cur][1][8 + j][s_idx]) +
+                (smem.work.s[cur][2][8 + j][s_idx] + smem.work.s[cur][3][8 + j][s_idx]);
+      }
+      float mx = -INFINITY;
+      if (kb + kD4Step <= my_k_lim) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) mx = fmaxf(mx, fmaxf(s0[j], s1[j]));
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const uint32_t k0_i = kb + 2u * (uint32_t) j + hf;
+          if (k0_i >= my_k_lim) s0[j] = -INFINITY;
+          if (k0_i + 16u >= my_k_lim) s1[j] = -INFINITY;
+          mx = fmaxf(mx, fmaxf(s0[j], s1[j]));
+        }
+      }
+      mx = fmaxf(mx, osmos_other_half(mx));
+      const float mn = fmaxf(m, mx * scale_log2);
+      none = mn == -INFINITY;
+      alpha = none ? 1.0f : osmos_exp2f(m - mn);
+      neg_mn = -mn;
+      m = mn;
+    }
+
+    auto pack_p = [&](const osmos_f8& sv) -> osmos_h16 {
+      typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+      d4_u32x8 pw;
+      uint32_t own[4];
+#pragma unroll
+      for (int j = 0; j < 8; j += 2) {
+        const float a = none ? 0.0f : osmos_exp2f(fmaf(sv[j], scale_log2, neg_mn));
+        const float b = none ? 0.0f : osmos_exp2f(fmaf(sv[j + 1], scale_log2, neg_mn));
+        sum += a, sum += b;
+        own[j / 2] = __builtin_bit_cast(uint32_t, h2{(_Float16) a, (_Float16) b});
+      }
+#pragma unroll
+      for (int w = 0; w < 4; w++) {
+        const uint32_t oth = osmos_other_half_u(own[w]);
+        pw[2 * w] = osmos_perm(oth, own[w], sel0);
+        pw[2 * w + 1] = osmos_perm(oth, own[w], sel1);
+      }
+      return __builtin_bit_cast(osmos_h16, pw);
+    };
+
+    if (osmos_readfirstlane((int) __any(alpha != 1.0f))) {
+#pragma unroll
+      for (int c = 0; c < 4; c++)
+#pragma unroll
+        for (int j = 0; j < 8; j++) o[c][j] = o[c][j] * alpha;
+    }
+    _Float16* vtw = &smem.work.vt[wave][0][0];
+    const uint32_t noth = has_nxt ? osmos_other_half_u(npr) : 0xffffffffu;
+    const int extra_k = (!has_nxt && t1 < n_tok && pos0 + t1 >= kb) ? (int) (pos0 + t1 - kb) : -1;
+    {
+      const osmos_h16 pb0 = pack_p(s0);
+      d4_store_vt16(vq0, vsc0, vtw, hf, hrow);
+      if (has_nxt) d4_load_blk(vc_h, hf ? noth : npr, row, vq0, vsc0);
+      osmos_wave_barrier();
+      if (extra_k >= 0 && extra_k < 16) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d1 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
+          if (slot_t) o[c] = d1;
+        }
+        osmos_wave_barrier();
+        vtw[lane * kD4VtStride + (uint32_t) extra_k] = (_Float16) 0.0f;
+        vtw[(lane + 32u) * kD4VtStride + (uint32_t) extra_k] = (_Float16) 0.0f;
+        osmos_wave_barrier();
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d0 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
+          if (!slot_t) o[c] = d0;
+        }
+      } else {
+#pragma unroll
+        for (int c = 0; c < 4; c++) o[c] = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
+      }
+      osmos_wave_barrier();
+    }
+    {
+      const osmos_h16 pb1 = pack_p(s1);
+      d4_store_vt16(vq1, vsc1, vtw, hf, hrow);
+      if (has_nxt) d4_load_blk(vc_h, hf ? npr : noth, row, vq1, vsc1);
+      osmos_wave_barrier();
+      if (extra_k >= 16) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d1 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
+          if (slot_t) o[c] = d1;
+        }
+        osmos_wave_barrier();
+        const uint32_t ek = (uint32_t) (extra_k - 16);
+        vtw[lane * kD4VtStride + ek] = (_Float16) 0.0f;
+        vtw[(lane + 32u) * kD4VtStride + ek] = (_Float16) 0.0f;
+        osmos_wave_barrier();
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d0 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
+          if (!slot_t) o[c] = d0;
+        }
+      } else {
+#pragma unroll
+        for (int c = 0; c < 4; c++) o[c] = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
+      }
+      osmos_wave_barrier();
+    }
+    if (live_step) {
+      sum += osmos_other_half(sum);
+      l = l * alpha + sum;
+    }
+    cur ^= 1;
+
+    if (live_step && kb + kD4Step >= my_k_lim) {
+      if (kb < kChunk) {
+        m_tot = m, l_tot = l;
+#pragma unroll
+        for (int c = 0; c < 4; c++) o_tot[c] = o[c];
+      } else {
+        const float mn = fmaxf(m_tot, m);
+        const bool mn_none = mn == -INFINITY;
+        const float a0 = mn_none ? 0.0f : osmos_exp2f(m_tot - mn);
+        const float a1 = mn_none ? 0.0f : osmos_exp2f(m - mn);
+        l_tot = l_tot * a0 + l * a1;
+        m_tot = mn;
+#pragma unroll
+        for (int c = 0; c < 4; c++)
+#pragma unroll
+          for (int j = 0; j < 8; j++) o_tot[c][j] = o_tot[c][j] * a0 + o[c][j] * a1;
+      }
+      m = -INFINITY, l = 0.0f;
+#pragma unroll
+      for (int c = 0; c < 4; c++) o[c] = {};
+    }
+  }
+
+  __syncthreads();
+  const uint32_t out_h0 = lane >> 2, out_f4 = lane & 3u;
+#pragma unroll
+  for (int c = 0; c < 4; c++) {
+    if (active) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) smem.epi[wave][hrow][2 * j + hf] = o_tot[c][j] / l_tot;
+    }
+    osmos_wave_barrier();
+#pragma unroll
+    for (uint32_t st_i = 0; st_i < 2u; st_i++) {
+      const uint32_t tk_out = t0 + st_i;
+      if (tk_out < n_tok && out_h0 < G) {
+        const uint32_t h = kvh * G + out_h0;
+        const uint64_t qoff = (uint64_t) tk_out * heads * HD;
+        const uint64_t i0 = (uint64_t) h * HD + d0 + (uint32_t) c * 16u + out_f4 * 4u;
+        const float4 ov0 = *(const float4*) &smem.epi[wave][st_i * 8u + out_h0][out_f4 * 4u];
+        float4 gv;
+        if (gate_span == 1u) {
+          gv = *(const float4*) (gate + qoff + i0);
+        } else {
+          const float gs = gate[qoff / gate_span + h];
+          gv = {gs, gs, gs, gs};
+        }
+        const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z),
+                           ov0.w * sigmoid(gv.w)};
+        *(float4*) (out + qoff + i0) = ov;
+        if (side.x16) {
+          const uint32_t col_s = (uint32_t) i0;
+          const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
+                          (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
+          if (bad) atomicOr(side.overflow, 1);
+          __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z,
+                                                        (_Float16) ov.w};
+          *(uint2*) ((_Float16*) side.x16 + mm::x16_at(side.row0 + tk_out, col_s, side.cols)) = *(const uint2*) h4;
+        }
+      }
+    }
+    osmos_wave_barrier();
+  }
+}
+
 template <int G_MAX>
 __global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_single_kernel(
     const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, uint32_t n_tok,
@@ -1718,6 +2002,13 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
     const bool align_ok = ((uintptr_t) out % 16u == 0u) &&
                           (sh.gate_span == HD || (sh.gate_span == 1u && (uintptr_t) gate % 16u == 0u)) && x16_ok;
+    if (align_ok && !pick && !sh.window && !sh.slots && G <= 8u && n_tok >= 2u &&
+        (uint64_t) ((n_tok + 1u) / 2u) * kv_heads >= 32u) {
+      fa256_d4_dense2_kernel<<<dim3((n_tok + 1u) / 2u, kv_heads), kD4Waves * 32, 0, st(stream)>>>(
+          q, (const uint8_t*) kc, (const uint8_t*) vc, n_tok, heads, kv_heads, pos0, pages, page_shift, scale, gate,
+          sh.gate_span, out, side_of(side));
+      return ok();
+    }
     if (align_ok && (uint64_t) n_tok * kv_heads >= 32u) {
       if (G <= 8u)
         fa256_d4_single_kernel<8><<<dim3(n_tok, kv_heads), kD4Waves * 32, 0, st(stream)>>>(

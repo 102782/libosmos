@@ -220,8 +220,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
   for (uint32_t i = 0; i < runs; i++)
     if (r[i].n > max_tok)
       max_tok = r[i].n;
-  const bool fused_prep = (uint32_t)g->ssm_conv == 4 && dim == Q4X_SSM_STATE && max_tok > 0 && max_tok <= 8;
-  const bool prep_gates = fused_prep && !side_gates;
+  const bool fused_prep = (uint32_t)g->ssm_conv == 4 && dim == Q4X_SSM_STATE && max_tok > 0;
+  const bool prep_gates = fused_prep && !side_gates && max_tok <= 8;
   bool ok = true;
   if (!side_gates && ready && n <= MM_BATCH_TOKENS &&
       TY(L->qkv) == TY(L->gate) && TY(L->qkv) == TY(L->beta) && TY(L->qkv) == TY(L->alpha) &&
@@ -314,10 +314,11 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
          (!side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
          q4x_delta_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, NULL);
   }
+  const bool drop_fo = ready && (!f->recur || !f->visit) && q4x_mm_takes(f, L->ssm_out, D, in, in, D);
   return ok &&
          (fuse_norm ||
-          q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps, b->fo,
-                         q4x_side(f, n, in, &sd), NULL)) &&
+          q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps,
+                         drop_fo ? NULL : b->fo, q4x_side(f, n, in, &sd), NULL)) &&
          q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready) &&
          q4x_lora(f, Q4X_SITE_LIN_OUT, b->fo, in, n, b->out, D);
 }
