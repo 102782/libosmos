@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)
+
+### The published Qwen4 DFlash2 GGUFs read directly & `--dflash2`
+
+- Added a reader for llama.cpp's DFlash2 layout (`src/q4x/dflash_llama.c`, `osmos/q4x/dflash_llama.h`): architecture `dflash` with a candidate selector (`selector_hidden` / `selector_predecessor` / `selector_successor`, `enc.output_norm`, `blk.N.{attn,ffn}_conv_base`) mapped onto the house `Q4xDflash` roles. `target_layers` keep llama.cpp's `+1` (taps the checkpoint's ids, `19 .. 35` for Qwen4), `dflash.attention.causal` and gufo-org's `dflash.target_feature` (`stream_mean` or `hc_mixed`, absent `stream_mean`) are read. MiniCPM5's DSpark file (architecture `dflash`, no selector) reads as before.
+- `e_create` (q4x) routes a `dflash` drafter file with a selector to it; a DSpark file on a Qwen4 model is refused naming the file. The selector reads `Q8_0` codebook rows only: unsloth's `Q8_0` file loads, the published `Q4_K_M` files (`Q4_K` codebooks) are refused naming `selector_predecessor.weight`.
+- Added `--dflash2` (`osmos_install.py`): `qwen4-35b-a3b-q4`, `-fp8` and `-gsq-iq3xxs` can lay out `unsloth/Qwen4-35B-A3B-GGUF` @`3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` (431 MB, SHA-256 pinned) as `osmos.json`'s drafter. The inline MTP head stays the default. `--dflash2 --recur` is refused while no DFlash2 drafter runs beside a looped adapter.
+- Not measured yet: end-to-end speed and acceptance against the inline MTP head.
+
 ## [0.29.0]: Full-stack hardening, VRAM reclamation, `osmos-api`/`osmos-serve` UX & safety, and cross-family 0-ULP optimizations
 
 A full-stack quality, correctness, `SCOPE.md` compliance, memory reclamation, UX, and strictly **0-ULP bit-exact** optimization release spanning the core engine, all 6 model families (`ds4`, `q4x`, `ink2`, `hy4`, `mc5`, `lfm3`+`lsa`), `osmos-api`, `osmos-serve`, `Slots`, and every test/benchmark harness. Verified **0 hash diffs vs `v0.28.1`** across all 6 model families (plain, drafted, and `--parallel`), **139/139** GPU tests passing, **0 leaks/races** under ASan+LSan+UBSan and TSan, **0.8–4.4 GiB** of VRAM reclaimed per pack, and **10/10** new `4×8` concurrent agent records on Strix Halo (`performance` mode).
