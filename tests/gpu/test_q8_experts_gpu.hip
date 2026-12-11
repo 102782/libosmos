@@ -19,6 +19,7 @@
 
 extern "C" {
 #include "osmos/gpu/mv.h"
+#include "lane.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 #include "osmos/model/qtype.h"
@@ -108,15 +109,17 @@ int main() {
                           {"MC5 (Q8_0 / Q8_0)", 2048, 768, QTYPE_Q8_0, QTYPE_Q8_0, true},
                           {"MC5 Q4_K_M (Q4_K / Q4_K)", 2048, 512, QTYPE_Q4_K, QTYPE_Q4_K, true},
                           {"DS4 (IQ1_M / IQ1_M)", 5120, 512, QTYPE_IQ1_M, QTYPE_IQ1_M, false},
-                          {"DS4 (IQ2_XXS / IQ2_XS)", 5120, 512, QTYPE_IQ2_XXS, QTYPE_IQ2_XS, false}};
+                          {"DS4 (IQ2_XXS / IQ2_XS)", 5120, 512, QTYPE_IQ2_XXS, QTYPE_IQ2_XS, false},
+                          {"DSpark (MXFP4 / MXFP4)", 5120, 512, QTYPE_MXFP4, QTYPE_MXFP4, false}};
   const uint32_t ns[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 16, 24, 32};
   std::mt19937 rng(20261126);
   uint32_t steps = 0;
   for (const Shape& S : shapes) {
     CHECK(q8_takes(S.gate_up) && q8_takes(S.down_type));
-    // fused at 16 lanes as the shape says; under Inkling's activation Q8_0 alone (its host passes h, the rest refused)
+    // fused at L=16 / L=32 as the shape says; under Inkling's activation Q8_0 at L=16 alone
     CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_LANE) == S.l16);
-    CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) == (S.l16 && S.gate_up == QTYPE_Q8_0));
+    CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_INK2) ==
+          (S.l16 && S.gate_up == QTYPE_Q8_0 && LANE_Q8_LANES(S.d) == 16));
     const QTypeInfo *gu = qtype_info(S.gate_up), *dn = qtype_info(S.down_type);
     const uint64_t gb = (uint64_t) S.d / gu->values * gu->bytes * S.ff, db = (uint64_t) S.ff / dn->values * dn->bytes * S.d;
     std::vector<uint8_t> hw(2 * gb + db);
@@ -166,10 +169,8 @@ int main() {
         const std::vector<float> capped = run(S, tab, idx, w, x, n, true, cap);
         CHECK(std::memcmp(exact.data(), by.data(), exact.size() * 4) == 0);
         CHECK(std::memcmp(exact.data(), capped.data(), exact.size() * 4) == 0);
-        const bool l16_fused = q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_LANE);
-        const bool iq_fused = (S.gate_up == QTYPE_IQ1_M || S.gate_up == QTYPE_IQ2_XXS || S.gate_up == QTYPE_IQ2_XS) &&
-                              S.d >= 4096 && !(S.ff % 32) && n <= 2;
-        if (l16_fused || iq_fused) {
+        if (q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff, Q8_ACT_LANE) ||
+            (LANE_Q8_LANES(S.d) == 32 && q8_decode_chunk(n) <= 2)) {
           const std::vector<float> fused = run(S, tab, idx, w, x, n, true, cap, true);
           CHECK(std::memcmp(exact.data(), fused.data(), exact.size() * 4) == 0);
           // the host's counts (h_cnt runs), the activations rounded in gate / up's kernel and through h

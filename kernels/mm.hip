@@ -131,31 +131,53 @@ __global__ void x16_vec_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t
 
 // the attention's output to f16 on the way to wo_a: a wave an FP8 block of a token's row, a lane a value - each
 // head's last rope_dim values rotated back (a pair's lanes trading theirs), the block rounded to FP8, then to f16.
-// ops_rope's, ops_fp8_round's and x16_kernel's expressions in their order, so the same bits as the three (the rows
-// past n zero, as x16_kernel's)
+// caches rope_dim/2 (cos, -sin) pairs in LDS per block (128x fewer trig calls on prefill, 8x fewer on decode).
+// ops_rope's, ops_fp8_round's and x16_kernel's expressions in their order, so the same bits as the three
+constexpr uint32_t kAttnMaxRopeHalf = 256;
 __global__ void x16_attn_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t cols, uint32_t head_dim,
                                 uint32_t rope_dim, const float* freqs, const int32_t* pos, _Float16* x16,
                                 int32_t* overflow) {
   static_assert(kThreads % rnd::kFp8Block == 0, "whole waves");
-  const uint64_t blk = (uint64_t) blockIdx.x * (kThreads / rnd::kFp8Block) + threadIdx.x / rnd::kFp8Block;
-  const uint32_t lane = threadIdx.x % rnd::kFp8Block, per_row = cols / rnd::kFp8Block;
-  const uint32_t t = (uint32_t) (blk / per_row), c = (uint32_t) (blk % per_row) * rnd::kFp8Block + lane;
-  if (t >= (n + mm::kTile - 1) / mm::kTile * mm::kTile) return;  // the whole wave: a block is one token's
-  float v = 0.0f;
-  if (t < n) {
-    v = x[(uint64_t) t * xs + c];
-    const uint32_t d = c % head_dim, r0 = head_dim - rope_dim;
-    if (d >= r0) {  // the whole block in the rope's part (r0 a multiple of the block: the launch checks)
-      const float other = __shfl_xor(v, 1, rnd::kFp8Block);
-      const float ang = (float) pos[t] * freqs[(d - r0) / 2];
-      const float cs = cosf(ang), sn = -sinf(ang);
-      const float a = lane & 1 ? other : v, b = lane & 1 ? v : other;
-      v = lane & 1 ? a * sn + b * cs : a * cs - b * sn;
+  constexpr uint32_t kWaves = kThreads / rnd::kFp8Block;
+  __shared__ float s_cs[kAttnMaxRopeHalf], s_sn[kAttnMaxRopeHalf];
+  const uint32_t t = blockIdx.y, tid = threadIdx.x;
+  const uint32_t half_rd = rope_dim / 2u, r0 = head_dim - rope_dim;
+  const bool cached = t < n && half_rd > 0u && half_rd <= kAttnMaxRopeHalf;
+  if (cached) {
+    const float p_tok = (float) pos[t];
+    for (uint32_t p = tid; p < half_rd; p += kThreads) {
+      const float ang = p_tok * freqs[p];
+      s_cs[p] = cosf(ang), s_sn[p] = -sinf(ang);
     }
-    v = rnd::fp8_block(v);
   }
-  if (!(fabsf(v) <= kF16Max)) atomicOr(overflow, 1);
-  x16[mm::x16_at(t, c, cols)] = (_Float16) v;
+  __syncthreads();
+  const uint32_t lane = tid % rnd::kFp8Block, wave = tid / rnd::kFp8Block, per_row = cols / rnd::kFp8Block;
+  bool over = false;
+  for (uint32_t blk = blockIdx.x * kWaves + wave; blk < per_row; blk += gridDim.x * kWaves) {
+    const uint32_t c = blk * rnd::kFp8Block + lane;
+    float v = 0.0f;
+    if (t < n) {
+      v = x[(uint64_t) t * xs + c];
+      const uint32_t d = c % head_dim;
+      if (d >= r0) {  // the whole block in the rope's part (r0 a multiple of the block: the launch checks)
+        const float other = __shfl_xor(v, 1, rnd::kFp8Block);
+        const uint32_t idx = (d - r0) / 2u;
+        float cs, sn;
+        if (cached) {
+          cs = s_cs[idx], sn = s_sn[idx];
+        } else {
+          const float ang = (float) pos[t] * freqs[idx];
+          cs = cosf(ang), sn = -sinf(ang);
+        }
+        const float a = lane & 1 ? other : v, b = lane & 1 ? v : other;
+        v = lane & 1 ? a * sn + b * cs : a * cs - b * sn;
+      }
+      v = rnd::fp8_block(v);
+    }
+    over |= !(fabsf(v) <= kF16Max);
+    x16[mm::x16_at(t, c, cols)] = (_Float16) v;
+  }
+  if (over) atomicOr(overflow, 1);
 }
 
 // slot s: row idx[s] of x (-1: zero), to f16 - a thread 8 adjacent columns of a slot (half a fragment's row: 16
@@ -596,8 +618,10 @@ extern "C" bool mm_x16_attn(const float* x, uint32_t xs, uint32_t n, uint32_t co
       cols % mm::kTile || (n > 1 && xs < cols) || !head_dim || cols % head_dim || head_dim % blk ||
       rope_dim > head_dim || rope_dim % 2 || (head_dim - rope_dim) % blk)
     return false;
-  const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;
-  x16_attn_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
+  const uint32_t padded_n = (n + mm::kTile - 1) / mm::kTile * mm::kTile;
+  const uint32_t per_row = cols / blk, kWaves = kThreads / blk;
+  const uint32_t gx = n >= 16u ? 1u : (per_row + kWaves - 1u) / kWaves;
+  x16_attn_kernel<<<dim3(gx, padded_n), kThreads, 0, (hipStream_t) stream>>>(
       x, xs, n, cols, head_dim, rope_dim, freqs, pos, (_Float16*) x16, overflow);
   return hipGetLastError() == hipSuccess;
 }

@@ -59,9 +59,7 @@ constexpr Lut16 lut16(const int8_t (&v)[16]) {
   for (int i = 0; i < 16; i++) t.w[i / 4] |= (uint32_t) (uint8_t) v[i] << (8 * (i % 4));
   return t;
 }
-constexpr int8_t kIq4nlLut[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-constexpr int8_t kMxfp4Lut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
-constexpr Lut16 kIq4nlTab = lut16(kIq4nlLut), kMxfp4Tab = lut16(kMxfp4Lut);
+constexpr Lut16 kIq4nlTab = lut16(quant::kIq4nlLut), kMxfp4Tab = lut16(quant::kMxfp4Lut);
 __device__ inline int table4(uint32_t w, int sh, const Lut16& t) {
   const uint32_t n = (w >> sh) & 0x0F0F0F0Fu, sel = n & 0x07070707u;
   const uint32_t lo = osmos_perm(t.w[1], t.w[0], sel), hi = osmos_perm(t.w[3], t.w[2], sel);

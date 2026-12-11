@@ -1,6 +1,5 @@
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -8,79 +7,13 @@
 #include "ds4_impl.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/moe_stage_gpu.h"
-#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/q8.h"
-#include "osmos/gpu/quant.h"
 #include "osmos/gpu/route.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/err.h"
-
-/* every Engram row the step reads - each sub-batch's tokens' rows for each of its Engram layers (the layers ascending:
-   fwd_engram's nth) - begun at the step's start on Engram's readers, into the stage one after another, so they read
-   while the GPU embeds and runs the layers before them (the rows are the tokens' alone). the layers past dec would
-   read compacted tokens; DeepSeek-V4.1's Engram layers are before it (refused otherwise) */
-bool fwd_engram_issue(Forward *f, char *err)
-{
-  const Geometry *g = f->g;
-  const uint32_t cols = (uint32_t)g->engram_cols, hd = (uint32_t)g->engram_head_dim;
-  (void)rowstream_wait(&f->eg_rs); /* ensure any prior aborted step's readers are done before overwriting eg_off */
-  uint64_t at = 0, rb = 0;
-  for (uint32_t k = 0; k < f->n_sub; k++)
-    for (int l = 0, nth = 0; l < f->n_layers; l++)
-    {
-      if (!g->engram[l])
-        continue;
-      if (f->dec >= 0 && l > f->dec)
-        return osmos_fail(err, "an Engram layer past the decoder's first: its tokens compacted");
-      const GgufTensor *t = f->w->layer[l].eg_embd;
-      const uint64_t b = gguf_bytes(t->type, hd);
-      if (rb && b != rb)
-        return osmos_fail(err, "Engram layers of different row sizes");
-      rb = b, f->eg_at[k][nth] = at;
-      const Sub *s = &f->sub[k];
-      for (uint32_t i = 0; i < s->n; i++)
-      {
-        const int64_t *rows = s->rows + (uint64_t)i * WEIGHTS_MAX_LAYERS * cols + (uint64_t)nth * cols;
-        for (uint32_t c = 0; c < cols; c++)
-          f->eg_off[at++] = t->offset + (uint64_t)rows[c] * rb;
-      }
-      nth++;
-    }
-  f->eg_rs.read = f->eg_read, f->eg_rs.fd = f->eg_fd, f->eg_rs.off = f->eg_off, f->eg_rs.stage = f->stage;
-  return rowstream_issue(&f->eg_rs, 0, (uint32_t)at, rb) || osmos_fail(err, "Engram's readers refused the step's rows");
-}
-
-/* the nth Engram layer's rows for each token (fwd_engram_issue's, waited for the first time a layer needs them),
-   decoded (BF16, as ref.py's), projected and gated into the streams */
-bool fwd_engram(Forward *f, int l, int nth, char *err)
-{
-  const Geometry *g = f->g;
-  const LayerWeights *L = &f->w->layer[l];
-  Scratch *b = &f->b;
-  const GgufTensor *t = L->eg_embd;
-  const uint32_t cols = (uint32_t)g->engram_cols, hd = (uint32_t)g->engram_head_dim, D = g->n_embd, hc = g->hc;
-  const uint32_t n = f->n;
-  const uint64_t rb = gguf_bytes(t->type, hd);
-  if (!rowstream_wait(&f->eg_rs))
-    return osmos_fail(err, "an Engram row could not be read");
-  const uint8_t *stage = f->stage + f->eg_at[f->cur][nth] * rb;
-  const uint64_t vals = (uint64_t)n * cols * hd;
-  const bool ok = fwd_put_async(b->erow, stage, (uint64_t)n * cols * rb) &&
-                  quant_dequant(t->type, b->erow, vals, b->erow_f, NULL) && ops_round_bf16(b->erow_f, vals, NULL) &&
-                  fwd_mat(f, L->eg_wkv, fwd_dev(f, L->eg_wkv), (hc + 1) * D, cols * hd, b->erow_f, cols * hd, n,
-                          b->ekv, (hc + 1) * D) &&
-                  ops_engram_gate(b->h, b->ekv, f->eg_gate[l], hc, D, g->rms_eps, n, NULL);
-  return ok || osmos_fail(err, "a GPU call failed (Engram)");
-}
-
-static int cmp_expert(const void *a, const void *b)
-{
-  const int32_t *x = a, *y = b;
-  return (x[0] > y[0]) - (x[0] < y[0]);
-}
 
 static int cmp_u64(const void *a, const void *b)
 {
@@ -148,7 +81,7 @@ static bool shared_on(Forward *f, int l, void *stream)
          fwd_lora_at(f, DS4_SITE_SH_GATE, b->xf, D, NULL, n, b->sga, FF, stream) &&
          fwd_lora_at(f, DS4_SITE_SH_UP, b->xf, D, NULL, n, b->sup, FF, stream) &&
          (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, drop_shh ? NULL : b->shh, b->x16,
-                                b->overflow, stream)
+                                f->ovf_dev, stream)
                : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
          fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits, stream) &&
          fwd_lora_at(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D, stream);
@@ -179,7 +112,7 @@ static void prefetch(Forward *f, int l, uint32_t picks)
 
 /* whole-resident GPU-routed decode (zero host syncs, bit-exact with fwd_lane_experts): shared expert overlapped on side
    stream s2 (disjoint buffers: b->x16/sga/sup/shh/sye vs router F32 & q8 lane_xq/ga/upr/hh/ye), fused router + table
-   build via route_tok_scored_picks (fail-closed on NULL pruned entries via b->overflow[1]), q8_experts by_count, and
+   build via route_tok_scored_picks (fail-closed on NULL pruned entries via f->ovf_dev[1]), q8_experts by_count, and
    ascending-expert-id gather sum */
 static bool fwd_moe_whole_small(Forward *f, int l, char *err)
 {
@@ -189,7 +122,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
   const uint32_t D = (uint32_t)g->n_embd, FF = (uint32_t)g->expert_ff, E = (uint32_t)g->n_experts,
                  K = (uint32_t)g->n_used, n = f->n, P = n * K;
   const uint32_t chunk = q8_decode_chunk(n);
-  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, FWD_UP_BYTES((uint64_t)f->max_tokens * K)};
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, f->up_cap};
   int32_t *dgidx, *dsidx, *dcnt, *dxrow;
   const void **dwptr;
   if (!moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dgidx) ||
@@ -221,7 +154,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
   ok = ok &&
        route_tok_scored_picks(b->logits, (const float *)fwd_dev(f, L->router_bias), n, K, E, g->expert_scale,
                               OPS_SCORE_SQRT_SOFTPLUS, chunk, tab, b->ridx, b->rw, dgidx, dsidx, b->rwp, dcnt, dxrow,
-                              dwptr, b->overflow + 1, f->picks_d + (uint64_t)l * E, NULL) &&
+                              dwptr, f->ovf_dev + 1, f->picks_d + (uint64_t)l * E, NULL) &&
        q8_experts(&q8, NULL) &&
        (!side || hipStreamWaitEvent(NULL, f->e_sh_out, 0) == hipSuccess) &&
        ops_gather_sum_add_asc(b->moe, b->ye, dsidx, K, n, D, b->sye, NULL);
@@ -229,7 +162,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
 }
 
 /* whole-resident GPU-routed prefill (zero host syncs, bit-exact with host fwd_moe): q4x_expert_tiles (fail-closed on
-   NULL pruned entries via b->overflow[1]) + mm_group_tile_runs + ascending-expert-id gather sum */
+   NULL pruned entries via f->ovf_dev[1]) + mm_group_tile_runs + ascending-expert-id gather sum */
 static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
 {
   const Geometry *g = f->g;
@@ -240,7 +173,7 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
   const uint32_t E_live = f->keep ? f->keep : E;
   Q4xExpertBounds bd;
   q4x_expert_bounds(P, E_live, &bd);
-  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, FWD_UP_BYTES((uint64_t)f->max_tokens * K)};
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, f->up_cap};
   int32_t *dwhere = NULL;
   Q4xExpertTiles et = {0};
   if (bd.slots > FWD_MAX_SLOTS((uint64_t)f->max_tokens * K, E) ||
@@ -253,7 +186,7 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
   et.where = dwhere;
   for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
     et.tab[j] = f->exp_tab + ((uint64_t)l * Q4X_GROUP_TENSORS + (uint64_t)j) * E;
-  et.fault = b->overflow + 1;
+  et.fault = f->ovf_dev + 1;
   et.picks = f->picks_d + (uint64_t)l * E;
   et.max_live = f->keep;
   const bool ok =
@@ -262,12 +195,12 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
       ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n, b->ridx, b->rw, NULL) &&
       q4x_expert_tiles(b->ridx, P, K, E, D, FF, &et, NULL) &&
       hy4_scatter_f32(b->rwp, b->rw, et.where, P, NULL) &&
-      mm_x16_rows(b->xf, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL) &&
+      mm_x16_rows(b->xf, D, et.gidx, bd.slots, D, b->xe16, f->ovf_dev, NULL) &&
       mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
                          et.xg, b->ga, et.yg, NULL) &&
       mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
                          et.xg, b->upr, et.yg, NULL) &&
-      ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, et.hidx, bd.slots, b->xe16, b->overflow, NULL) &&
+      ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, et.hidx, bd.slots, b->xe16, f->ovf_dev, NULL) &&
       mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, D, FF, b->xe16,
                          et.xd, b->ye, et.yd, NULL) &&
       ops_gather_sum_add_asc(b->moe, b->ye, et.where, K, n, D, b->sye, NULL);
@@ -358,7 +291,7 @@ bool fwd_moe(Forward *f, int l, char *err)
   for (uint32_t j = 0; j < nd; j++)
     ne += (rt.count[j] + MM_MAX_TOKENS - 1) / MM_MAX_TOKENS;
   /* the layer's tables, carved from one pinned region and sent in one copy */
-  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, FWD_UP_BYTES((uint64_t)f->max_tokens * g->n_used)};
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, f->up_cap};
   const void **tab, **dtab;
   int32_t *cnt, *order, *gidx, *hidx, *pidx, *dcnt, *dorder, *dgidx, *dhidx, *dpidx;
   uint32_t *xg, *yg, *xd, *yd, *dxg, *dyg, *dxd, *dyd;
@@ -394,24 +327,21 @@ bool fwd_moe(Forward *f, int l, char *err)
   uint32_t ne2 = 0;
   ok = ok && moe_entries(&rt, MM_MAX_TOKENS, ent, key, &ne2) && ne2 == ne;
   const void *ex_g[OPS_MAX_EXPERTS], *ex_u[OPS_MAX_EXPERTS], *ex_d[OPS_MAX_EXPERTS];
-  for (uint32_t p = 0; ok && p < ne; p++)
+  for (uint32_t j = 0; ok && j < nd; j++) /* wait once per distinct expert instead of per part */
   {
-    const uint32_t j = ent[p].run, s0 = slot0[j] + ent[p].off, r0 = base[j] + ent[p].off;
     const void *ex[POOL_PARTS];
     ok = membrane_wait(f->mem, unit_of[j], ex, err);
     ex_g[j] = ex[0], ex_u[j] = ex[1], ex_d[j] = ex[2];
-    tab[p] = ex[0], tab[ne + p] = ex[1], tab[2 * ne + p] = ex[2], cnt[p] = (int32_t)ent[p].cnt;
+  }
+  for (uint32_t p = 0; ok && p < ne; p++)
+  {
+    const uint32_t j = ent[p].run, s0 = slot0[j] + ent[p].off, r0 = base[j] + ent[p].off;
+    tab[p] = ex_g[j], tab[ne + p] = ex_u[j], tab[2 * ne + p] = ex_d[j], cnt[p] = (int32_t)ent[p].cnt;
     xg[p] = s0 * D, yg[p] = r0 * FF, xd[p] = s0 * FF, yd[p] = r0 * D;
   }
-  for (uint32_t i = 0; i < n; i++) /* each token's rows in ascending expert id */
-  {
-    int32_t ord[OPS_MAX_TOPK][2];
-    for (uint32_t k = 0; k < K; k++)
-      ord[k][0] = ids[i * K + k], ord[k][1] = (int32_t)row_of[i * K + k];
-    qsort(ord, K, sizeof *ord, cmp_expert);
-    for (uint32_t k = 0; k < K; k++)
-      order[i * K + k] = ord[k][1];
-  }
+  /* moe_route assigns row indices in ascending expert id order, so ascending row index == ascending expert id */
+  for (uint32_t r = 0; r < P; r++)
+    order[r] = (int32_t)row_of[r];
   /* the GPU's entries: the layer's, or with NPU parts the rows past them for each matrix the NPU takes */
   Rest gu = {dtab, cnt, dcnt, ne, dxg, dyg}, dn = {dtab + 2 * ne, cnt, dcnt, ne, dxd, dyd};
   if (ok && parts && npu_gu)
@@ -422,19 +352,19 @@ bool fwd_moe(Forward *f, int l, char *err)
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const bool gu_on = parts && npu_gu, dn_on = parts && npu_dn;
   ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL) &&
-       mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, b->overflow, NULL) &&
        (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, cnt_j, nd, base, slot0, gidx, ex_g, ex_u)) &&
+       mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, f->ovf_dev, NULL) &&
        mm_group_runs(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF, NULL) &&
        mm_group_runs(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy, FF, NULL) &&
        (!gu_on || fwd_npu_run(f, NPU_GATE_UP, l, parts, err)) &&
        (dn_on ? ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
                     fwd_npu_pack(f, NPU_DOWN, parts, nq, cnt_j, nd, base, slot0, gidx, ex_d, NULL) &&
-                    mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, b->overflow, NULL)
-              : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, b->overflow,
+                    mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, f->ovf_dev, NULL)
+              : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, f->ovf_dev,
                                     NULL)) &&
        mm_group_runs(L->exp_down->type, dn.dtab, dn.cnt, dn.dcnt, dn.n, D, FF, b->xe16, dn.dx, b->ye, dn.dy, D, NULL) &&
        (!dn_on || fwd_npu_run(f, NPU_DOWN, l, parts, err)) &&
-       ops_gather_sum_add(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);
+       ops_gather_sum_add_asc(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);
   if (!ok)
     return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (the experts)");
   fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);

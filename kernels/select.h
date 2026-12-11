@@ -97,7 +97,8 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
   // totals carried: taken when higher, or equal with fewer than `need` equal before it, into slot (higher before) +
   // min(equal before, need)
   constexpr int kSelWaves = kSelectThreads / kWave;
-  __shared__ uint32_t w_hi[kSelWaves], w_eq[kSelWaves];
+  static_assert(kSelWaves == kWave, "wave-0 prefix scan assumes 32 waves");
+  __shared__ uint32_t w_hi[kSelWaves + 1], w_eq[kSelWaves + 1];
   const uint32_t lane = tid % kWave, wv = tid / kWave, below = (1u << lane) - 1u;
   uint32_t base_hi = 0, base_eq = 0;
   for (uint32_t base = 0; base < n; base += kSelectThreads) {
@@ -107,13 +108,23 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
     const uint32_t bh = (uint32_t) __ballot(hi_), be = (uint32_t) __ballot(eq_);
     if (lane == 0) w_hi[wv] = __popc(bh), w_eq[wv] = __popc(be);
     __syncthreads();
-    uint32_t ph = base_hi + __popc(bh & below), pe = base_eq + __popc(be & below), th = 0, te = 0;
-    for (uint32_t x = 0; x < (uint32_t) kSelWaves; x++) {
-      if (x < wv) ph += w_hi[x], pe += w_eq[x];
-      th += w_hi[x], te += w_eq[x];
+    if (wv == 0) {
+      const uint32_t sh = w_hi[lane], se = w_eq[lane];
+      uint32_t ph_inc = sh, pe_inc = se;
+#pragma unroll
+      for (int off = 1; off < kWave; off <<= 1) {
+        const uint32_t uh = __shfl_up(ph_inc, off, kWave), ue = __shfl_up(pe_inc, off, kWave);
+        if (lane >= (uint32_t) off) ph_inc += uh, pe_inc += ue;
+      }
+      w_hi[lane] = ph_inc - sh;
+      w_eq[lane] = pe_inc - se;
+      if (lane == kWave - 1) w_hi[kSelWaves] = ph_inc, w_eq[kSelWaves] = pe_inc;
     }
+    __syncthreads();
+    const uint32_t ph = base_hi + w_hi[wv] + __popc(bh & below);
+    const uint32_t pe = base_eq + w_eq[wv] + __popc(be & below);
     if (hi_ || (eq_ && pe < need)) emit(c, ph + (pe < need ? pe : need));
-    base_hi += th, base_eq += te;
+    base_hi += w_hi[kSelWaves], base_eq += w_eq[kSelWaves];
     __syncthreads();  // the waves' counts read before the next tile's
   }
   return k;

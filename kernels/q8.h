@@ -48,35 +48,22 @@ __device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, ui
   }
 }
 
-// matrix blockIdx.y: G = 32 / L rows a wave, L = LANE_Q8_LANES(cols) lanes a row; lane l of a row its blocks l,
-// l + L, ... in order for each of its NT tokens (input rows by in_rows), then the lanes' tree. rows past cnt[m] summed,
-// not stored. (lo, hi] which matrices are this launch's (the rest: nothing read or stored) - runtime scalar bounds so
-// every range shares one instantiation per (T, NT, L)
 constexpr int32_t kSelAllHi = 0x7fffffff;
+constexpr int kFusedWaves = 16;
+
 template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : (NT <= 8 ? 12 : 8);
 template <quant::Type T, int NT>
 constexpr int kGateUpWaves =
     NT <= 2 ? kFullWaves : (NT <= 8 ? (kQuarters<T> && NT >= 4 ? 8 : 12) : (kQuarters<T> ? 6 : 8));
 
-template <quant::Type T, int NT, int L>
-__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGroupWaves<NT>)
-void group_tok_kernel(const uint8_t* const* __restrict__ w,
-                                                                           const int32_t* __restrict__ cnt,
-                                                                           const int32_t* __restrict__ xrow,
-                                                                           const int32_t* __restrict__ xin,
-                                                                           uint32_t rows, uint32_t cols,
-                                                                           const int8_t* __restrict__ q,
-                                                                           const float* __restrict__ d,
-                                                                           float* __restrict__ y, uint32_t ys,
-                                                                           int32_t lo, int32_t hi) {
-  constexpr int G = kWave / L;
-  constexpr int P = NT < 4 ? NT : 4;
-  const int lane = threadIdx.x % kWave, ll = lane % L;
-  const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
-  const int32_t cm = cnt[m];
-  if (cm <= lo || cm > hi) return;  // the whole block
-  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
+// Shared single-matrix int8 matvec body over L lanes/row (used by both group_tok_kernel and group_tok_multi_16_kernel)
+template <quant::Type T, int NT, int L, int P_OVERRIDE = 0>
+__device__ inline __attribute__((always_inline)) void group_tok_body(
+    const uint8_t* __restrict__ rb, uint32_t row, uint32_t rows, uint32_t cols, uint32_t nblk, uint32_t r0, int32_t cm,
+    const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d, float* __restrict__ y,
+    uint32_t ys) {
+  constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 4 ? NT : 4);
+  const int ll = (threadIdx.x & (kWave - 1)) & (L - 1);
   uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cm, xr);
   float acc[NT];
@@ -114,33 +101,16 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
   }
 }
 
-// gate and up at once, then the activation (runtime act_kind: executes once per row after K-loop): matrix pair
-// blockIdx.y's gate rows (wg) and up rows (wu) of one type, each lane's blocks decoded from both and summed against x
-// read once, each sum in group_tok_kernel's order and tree; then lane 0 applies activate(). (lo, hi] as group_tok_kernel's
-template <quant::Type T, int NT, int L>
-__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGateUpWaves<T, NT>)
-void gate_up_kernel(const uint8_t* const* __restrict__ wg,
-                                                                         const uint8_t* const* __restrict__ wu,
-                                                                         const int32_t* __restrict__ cnt,
-                                                                         const int32_t* __restrict__ xrow,
-                                                                         const int32_t* __restrict__ xin,
-                                                                         uint32_t rows, uint32_t cols,
-                                                                         const int8_t* __restrict__ q,
-                                                                         const float* __restrict__ d, int act_kind,
-                                                                         ActArgs act, float* __restrict__ h,
-                                                                         uint32_t hs, int32_t lo, int32_t hi) {
-  constexpr int G = kWave / L;
-  constexpr int P = NT < 2 ? NT : 2;
-  const int lane = threadIdx.x % kWave, ll = lane % L;
-  const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
-  const int32_t cm = cnt[m];
-  if (cm <= lo || cm > hi) return;  // the whole block
-  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
-  const uint8_t *rg = wg[m] + off, *ru = wu[m] + off;
+// Shared paired gate+up int8 K-loop + lane reduction over L lanes/row (used by gate_up_kernel & gate_up_fused_body_16)
+template <quant::Type T, int NT, int L, int P_OVERRIDE = 0>
+__device__ inline __attribute__((always_inline)) void gate_up_dot(
+    const uint8_t* __restrict__ rg, const uint8_t* __restrict__ ru, uint32_t cols, uint32_t nblk, uint32_t r0,
+    int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d,
+    float (&ag)[NT], float (&au)[NT]) {
+  constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 2 ? NT : 2);
+  const int ll = (threadIdx.x & (kWave - 1)) & (L - 1);
   uint32_t xr[NT];
   in_rows<NT>(xin, r0, (uint32_t) cm, xr);
-  float ag[NT], au[NT];
 #pragma unroll
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
@@ -175,71 +145,57 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
     }
   }
 #pragma unroll
-  for (int t = 0; t < NT; t++) {
-    float vg = ag[t], vu = au[t];
-    for (int o = L / 2; o > 0; o >>= 1) vg += __shfl_xor(vg, o, kWave), vu += __shfl_xor(vu, o, kWave);
+  for (int t = 0; t < NT; t++)
+    for (int o = L / 2; o > 0; o >>= 1) ag[t] += __shfl_xor(ag[t], o, kWave), au[t] += __shfl_xor(au[t], o, kWave);
+}
+
+// matrix blockIdx.y: G = 32 / L rows a wave, L = LANE_Q8_LANES(cols) lanes a row; (lo, hi] runtime count filter
+template <quant::Type T, int NT, int L>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGroupWaves<NT>)
+void group_tok_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                      const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
+                      const int8_t* __restrict__ q, const float* __restrict__ d, float* __restrict__ y, uint32_t ys,
+                      int32_t lo, int32_t hi) {
+  constexpr int G = kWave / L;
+  const int lane = threadIdx.x & (kWave - 1);
+  const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + (threadIdx.x >> 5)) * G + lane / L;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
+  group_tok_body<T, NT, L>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+}
+
+// gate and up at once, then activation into F32 h (unfused fallback when fused LDS round is not used)
+template <quant::Type T, int NT, int L>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGateUpWaves<T, NT>)
+void gate_up_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
+                    const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin,
+                    uint32_t rows, uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
+                    int act_kind, ActArgs act, float* __restrict__ h, uint32_t hs, int32_t lo, int32_t hi) {
+  constexpr int G = kWave / L;
+  const int lane = threadIdx.x & (kWave - 1), ll = lane & (L - 1);
+  const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + (threadIdx.x >> 5)) * G + lane / L;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
+  float ag[NT], au[NT];
+  gate_up_dot<T, NT, L>(wg[m] + off, wu[m] + off, cols, nblk, r0, cm, xin, q, d, ag, au);
+#pragma unroll
+  for (int t = 0; t < NT; t++)
     if (ll == 0 && row < rows && t < cm)
-      h[(uint64_t) (r0 + t) * hs + row] = activate(act_kind, vg, vu, act, r0 + t);
-  }
+      h[(uint64_t) (r0 + t) * hs + row] = activate(act_kind, ag[t], au[t], act, r0 + t);
 }
 
-// Q8_0 L=16 fused gate+up+round and multi-count bodies: 16 waves/block (512 threads = 32 contiguous rows/block) so
-// every block rounds its exact 32-value Q8_0 block directly from LDS into hq/hqd (0-ULP identical to round_kernel,
-// skipping e->h DRAM write+read when h == nullptr), and one multi-branch launch handles all active counts 1 .. max_cnt
-// with zero inter-bucket barriers or empty-bucket scans.
-constexpr int kFusedWaves = 16;
-
-template <quant::Type T, int NT, int P_OVERRIDE = 0>
-__device__ inline __attribute__((always_inline)) void group_tok_body_16(
-    const uint8_t* __restrict__ rb, uint32_t row, uint32_t rows, uint32_t cols, uint32_t nblk, uint32_t r0, int32_t cm,
-    const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d, float* __restrict__ y,
-    uint32_t ys) {
-  constexpr int L = 16;
-  constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 4 ? NT : 4);
-  const int ll = threadIdx.x & 15;
-  uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
-  float acc[NT];
-#pragma unroll
-  for (int t = 0; t < NT; t++) acc[t] = 0.0f;
-  for (uint32_t s = ll; s < nblk; s += L) {
-    Codes c;
-    codes<T>(rb + (s / kBlocksPer<T>) * quant::Block<T>::bytes, (int) (s % kBlocksPer<T>), c);
-#pragma unroll
-    for (int t0 = 0; t0 < NT; t0 += P) {
-      int4 a[P], b[P];
-      float xd[P];
-#pragma unroll
-      for (int i = 0; i < P; i++) {
-        if (t0 + i < NT) {
-          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
-          a[i] = xp[0], b[i] = xp[1];
-          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < P; i++) {
-        if (t0 + i < NT) {
-          const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
-          acc[t0 + i] = fmaf(xd[i], block_sum<T>(c, x), acc[t0 + i]);
-        }
-      }
-    }
-  }
-#pragma unroll
-  for (int t = 0; t < NT; t++) {
-    float v = acc[t];
-    for (int o = L / 2; o > 0; o >>= 1) v += __shfl_xor(v, o, kWave);
-    if (ll == 0 && row < rows && t < cm) y[(uint64_t) (r0 + t) * ys + row] = v;
-  }
-}
-
+// L=16 multi-count single-launch down kernel (MAX_NT in {4, 8, 16})
 template <quant::Type T, int MAX_NT, int WAVES_EU>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(WAVES_EU)
 void group_tok_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
                                const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
                                uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
                                float* __restrict__ y, uint32_t ys, int32_t lo, int32_t hi) {
+  static_assert(MAX_NT >= 4, "group_tok_multi_16_kernel: MAX_NT >= 4");
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
@@ -248,80 +204,39 @@ void group_tok_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
   if (cm == 1) {
-    group_tok_body_16<T, 1>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-  } else if (cm == 2 || MAX_NT <= 2) {
-    group_tok_body_16<T, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-  } else if constexpr (MAX_NT > 2) {
-    if (cm <= 4 || MAX_NT <= 4) {
-      group_tok_body_16<T, 4>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-    } else if constexpr (MAX_NT > 4) {
-      if (cm <= 8 || MAX_NT <= 8) {
-        group_tok_body_16<T, 8, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-      } else if constexpr (MAX_NT > 8) {
-        if (cm <= 12)
-          group_tok_body_16<T, 12, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-        else
-          group_tok_body_16<T, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
-      }
+    group_tok_body<T, 1, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+  } else if (cm == 2) {
+    group_tok_body<T, 2, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+  } else if (cm <= 4 || MAX_NT <= 4) {
+    group_tok_body<T, 4, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+  } else if constexpr (MAX_NT > 4) {
+    if (cm <= 8 || MAX_NT <= 8) {
+      group_tok_body<T, 8, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+    } else if constexpr (MAX_NT > 8) {
+      if (cm <= 12)
+        group_tok_body<T, 12, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+      else
+        group_tok_body<T, 16, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
     }
   }
 }
 
+// L=16 fused gate+up+LDS-round body (16 waves/block = 32 contiguous rows/block, skips F32 h DRAM round-trip)
 template <quant::Type T, int NT, int P_OVERRIDE = 0>
 __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
     const uint8_t* __restrict__ rg, const uint8_t* __restrict__ ru, uint32_t row, uint32_t rows, uint32_t cols,
     uint32_t nblk, uint32_t r0, int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q,
-    const float* __restrict__ d, int act_kind, ActArgs act, float* __restrict__ h, uint32_t hs,
-    int8_t* __restrict__ hq, float* __restrict__ hqd, float (*lds_h)[32]) {
-  constexpr int L = 16;
-  constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 2 ? NT : 2);
+    const float* __restrict__ d, int act_kind, ActArgs act, int8_t* __restrict__ hq, float* __restrict__ hqd,
+    float (*lds_h)[32]) {
   const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
   const int local_row = wave * 2 + (lane >> 4);
-  uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
   float ag[NT], au[NT];
-#pragma unroll
-  for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
-  for (uint32_t s = ll; s < nblk; s += L) {
-    Codes cg, cu;
-    const uint64_t at = (s / kBlocksPer<T>) * quant::Block<T>::bytes;
-    const int sub = (int) (s % kBlocksPer<T>);
-    codes<T>(rg + at, sub, cg);
-    codes<T>(ru + at, sub, cu);
-#pragma unroll
-    for (int t0 = 0; t0 < NT; t0 += P) {
-      int4 a[P], b[P];
-      float xd[P];
-#pragma unroll
-      for (int i = 0; i < P; i++) {
-        if (t0 + i < NT) {
-          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
-          a[i] = xp[0], b[i] = xp[1];
-          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
-        }
-      }
-#pragma unroll
-      for (int i = 0; i < P; i++) {
-        if (t0 + i < NT) {
-          const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
-          int qsum[4] = {0, 0, 0, 0};
-          if constexpr (kQuarters<T>)
-            for (int k = 0; k < 4; k++) qsum[k] = dot4(0x01010101, x[2 * k + 1], dot4(0x01010101, x[2 * k], 0));
-          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x, qsum), ag[t0 + i]);
-          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x, qsum), au[t0 + i]);
-        }
-      }
-    }
-  }
+  gate_up_dot<T, NT, 16, P_OVERRIDE>(rg, ru, cols, nblk, r0, cm, xin, q, d, ag, au);
 #pragma unroll
   for (int t = 0; t < NT; t++) {
-    float vg = ag[t], vu = au[t];
-    for (int o = L / 2; o > 0; o >>= 1) vg += __shfl_xor(vg, o, kWave), vu += __shfl_xor(vu, o, kWave);
     if (ll == 0 && row < rows && t < cm) {
-      const float hv =
-          T == quant::kQ8_0 ? activate(act_kind, vg, vu, act, r0 + t) : activate_lane(vg, vu, act, r0 + t);
-      lds_h[t][local_row] = hv;
-      if (h) h[(uint64_t) (r0 + t) * hs + row] = hv;
+      lds_h[t][local_row] =
+          T == quant::kQ8_0 ? activate(act_kind, ag[t], au[t], act, r0 + t) : activate_lane(ag[t], au[t], act, r0 + t);
     }
   }
   __syncthreads();
@@ -330,24 +245,23 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
                hqd + (uint64_t) (r0 + wave) * (rows / LANE_Q8_VALUES) + blockIdx.x);
 }
 
-template <quant::Type T, int NT, int P_OVERRIDE = 0, int WAVES_EU = 16>
-__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(WAVES_EU)
+template <quant::Type T>
+__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(16)
 void gate_up_fused_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
-                             float* __restrict__ h, uint32_t hs, int8_t* __restrict__ hq, float* __restrict__ hqd,
-                             int32_t lo, int32_t hi) {
+                             int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
-  __shared__ float lds_h[NT][32];
+  __shared__ float lds_h[1][32];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const uint32_t row = blockIdx.x * 32u + wave * 2u + (lane >> 4);
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
-  gate_up_fused_body_16<T, NT, P_OVERRIDE>(wg[m] + off, wu[m] + off, row, rows, cols, nblk, r0, cm, xin, q, d,
-                                           act_kind, act, h, hs, hq, hqd, lds_h);
+  gate_up_fused_body_16<T, 1>(wg[m] + off, wu[m] + off, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                              hqd, lds_h);
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU>
@@ -356,8 +270,7 @@ void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
-                             float* __restrict__ h, uint32_t hs, int8_t* __restrict__ hq, float* __restrict__ hqd,
-                             int32_t lo, int32_t hi) {
+                             int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
@@ -368,33 +281,30 @@ void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
   const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
   const uint8_t *rg = wg[m] + off, *ru = wu[m] + off;
   if (cm == 1) {
-    gate_up_fused_body_16<T, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
   } else if (cm == 2) {
-    gate_up_fused_body_16<T, 2>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 2>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
   } else if (cm <= 4 || MAX_NT <= 4) {
-    gate_up_fused_body_16<T, 4>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 4>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
   } else if constexpr (MAX_NT > 4) {
     if (cm <= 8 || MAX_NT <= 8) {
-      gate_up_fused_body_16<T, 8, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+      gate_up_fused_body_16<T, 8, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
     } else if constexpr (MAX_NT > 8) {
       if (cm <= 12)
-        gate_up_fused_body_16<T, 12, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+        gate_up_fused_body_16<T, 12, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
       else
-        gate_up_fused_body_16<T, 16, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, h, hs, hq, hqd, lds_h);
+        gate_up_fused_body_16<T, 16, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
     }
   }
 }
 
-// L=32 fused gate+up+round for small counts (NT <= 2, cols >= LANE_Q8_LONG_COLS, e.g. DS4 D=5120 IQ1_M/IQ2_XXS/IQ2_XS):
-// 16 waves/block (512 threads), each wave computing 2 contiguous rows simultaneously sharing x loads and qsum (95-96
-// VGPRs, 0 spills, 16 waves/SIMD) so every block holds one exact 32-value rounding block in LDS (0-ULP identical to
-// gate_up_kernel<..., 32> + round_kernel), skipping h DRAM traffic when h == nullptr.
+// L=32 fused gate+up+round for small counts (NT <= 2, cols >= LANE_Q8_LONG_COLS): 16 waves/block (512 threads),
+// each wave computing 2 contiguous rows simultaneously sharing x loads and qsum (95-96 VGPRs, 0 spills, 16 waves/SIMD)
 template <quant::Type T, int NT>
 __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32(
     const uint8_t* __restrict__ wg_m, const uint8_t* __restrict__ wu_m, uint32_t row0, uint32_t rows, uint32_t cols,
     uint32_t nblk, uint32_t r0, int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q,
-    const float* __restrict__ d, ActArgs act, float* __restrict__ h, uint32_t hs, int8_t* __restrict__ hq,
-    float* __restrict__ hqd, float (*lds_h)[32]) {
+    const float* __restrict__ d, ActArgs act, int8_t* __restrict__ hq, float* __restrict__ hqd, float (*lds_h)[32]) {
   static_assert(NT <= 2, "gate_up_fused_body_32: NT <= 2");
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const uint64_t rbytes = row_bytes<T>(cols);
@@ -451,10 +361,8 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32(
       vg1 += __shfl_xor(vg1, o, kWave), vu1 += __shfl_xor(vu1, o, kWave);
     }
     if (lane == 0 && t < cm) {
-      const float hv0 = activate_lane(vg0, vu0, act, r0 + t);
-      const float hv1 = activate_lane(vg1, vu1, act, r0 + t);
-      lds_h[t][lr0] = hv0, lds_h[t][lr1] = hv1;
-      if (h) h[(uint64_t) (r0 + t) * hs + row0 + lr0] = hv0, h[(uint64_t) (r0 + t) * hs + row0 + lr1] = hv1;
+      lds_h[t][lr0] = activate_lane(vg0, vu0, act, r0 + t);
+      lds_h[t][lr1] = activate_lane(vg1, vu1, act, r0 + t);
     }
   }
   __syncthreads();
@@ -463,20 +371,19 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32(
                hqd + (uint64_t) (r0 + wave) * (rows / LANE_Q8_VALUES) + blockIdx.x);
 }
 
-template <quant::Type T, int NT>
+template <quant::Type T>
 __global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(16)
 void gate_up_fused_32_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, ActArgs act,
-                             float* __restrict__ h, uint32_t hs, int8_t* __restrict__ hq, float* __restrict__ hqd,
-                             int32_t lo, int32_t hi) {
+                             int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
-  __shared__ float lds_h[NT][32];
+  __shared__ float lds_h[1][32];
   const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  gate_up_fused_body_32<T, NT>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, h, hs, hq, hqd, lds_h);
+  gate_up_fused_body_32<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, hq, hqd, lds_h);
 }
 
 template <quant::Type T>
@@ -485,17 +392,16 @@ void gate_up_multi2_32_kernel(const uint8_t* const* __restrict__ wg, const uint8
                               const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                               const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                               const int8_t* __restrict__ q, const float* __restrict__ d, ActArgs act,
-                              float* __restrict__ h, uint32_t hs, int8_t* __restrict__ hq, float* __restrict__ hqd,
-                              int32_t lo, int32_t hi) {
+                              int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
   __shared__ float lds_h[2][32];
   const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   if (cm == 1)
-    gate_up_fused_body_32<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, h, hs, hq, hqd, lds_h);
+    gate_up_fused_body_32<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, hq, hqd, lds_h);
   else
-    gate_up_fused_body_32<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, h, hs, hq, hqd, lds_h);
+    gate_up_fused_body_32<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act, hq, hqd, lds_h);
 }
 
 }  // namespace q8

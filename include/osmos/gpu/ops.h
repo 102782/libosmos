@@ -104,6 +104,10 @@ typedef struct OpsKvFinishRun
 bool ops_kv_finish_runs(const OpsKvFinishRun *runs, uint32_t n_runs, uint32_t head_dim, const float *w, float eps,
                         uint32_t rope_dim, const float *freqs, uint32_t slots, uint32_t q_heads, void *stream);
 bool ops_fp4_round(float *x, uint64_t n, uint32_t block, bool e4m3_scale, void *packed, uint32_t dim, void *stream);
+bool ops_rms_rope_fp4(const float *x, uint32_t dim, const float *w, float eps, uint32_t rope_dim, const float *freqs,
+                      const int32_t *pos, uint32_t block, bool e4m3_scale, uint32_t n_tok, void *packed, void *stream);
+bool ops_rope_fp4(float *x, uint32_t heads, uint32_t head_dim, uint32_t rope_dim, const float *freqs,
+                  const int32_t *pos, uint32_t n_tok, void *stream);
 bool ops_kv_pack(uint32_t fmt, const float *src, uint64_t rows, uint32_t dim, void *dst, void *stream);
 bool ops_kv_unpack(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, float *dst, void *stream);
 bool ops_kv_unpack_paged(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, const int32_t *block_table,
@@ -184,6 +188,9 @@ bool ops_index_score_rows_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_
 bool ops_cand_list(const uint32_t *bits, uint32_t words, uint32_t n_tok, uint32_t *list, uint32_t list_stride,
                    uint32_t *n_list, void *stream);
 uint64_t ops_select_scratch(uint32_t n_tok, uint32_t k);
+bool ops_select_chunked(uint32_t n_tok, uint32_t max_items, uint32_t k);
+bool ops_iota_sel(const int32_t *pos, uint32_t ratio, uint32_t n_tok, int32_t *sel, uint32_t sel_stride, int32_t *n_sel,
+                  void *stream);
 bool ops_topk(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t k, const uint32_t *keep,
               uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t *sel, uint32_t sel_stride, int32_t *n_sel,
               void *scratch, uint64_t scratch_bytes, void *stream);
@@ -226,8 +233,13 @@ bool ops_add(float *y, const float *a, uint64_t n, void *stream);
 bool ops_add_strided(float *y, uint32_t y_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
                      void *stream);
 bool ops_copy(void *dst, const void *src, uint64_t bytes, void *stream);
+#define OPS_DRAFT_CAT_MAX 32
+bool ops_draft_cat(float *cat, const float *xc, uint32_t xc_stride, uint32_t d, const uint16_t *mk_embed, uint32_t rank,
+                   const int32_t *prev, uint32_t lanes, void *stream);
 uint64_t ops_argmax_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);
+bool ops_argmax_add(const float *x, uint32_t x_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
+                    int32_t *out, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);
 uint64_t ops_sample_scratch(uint32_t rows);
 bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t *out,

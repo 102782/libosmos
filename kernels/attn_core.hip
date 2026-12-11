@@ -16,6 +16,7 @@
 #include "attn_core_mla.h"
 #include "attn_core_q35.h"
 #include "attn_core_kernel.h"
+#include "paged.h"
 
 using namespace attn;
 
@@ -28,8 +29,8 @@ struct AttnCore {
 namespace {
 
 bool refuse(char* err, const char* what) { return osmos_fail(err, "the attention core: %s", what); }
-bool pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
-uint32_t log2_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
+inline bool pow2(uint32_t x) { return paged::is_pow2(x); }
+inline uint32_t log2_u32(uint32_t x) { return paged::ctz_u32(x); }
 
 // the keys' and values' type in memory for the desc's rows (the kernels' KV); false: a pairing not made
 enum class Kv { F32, F16, KV8, KV85, NONE };

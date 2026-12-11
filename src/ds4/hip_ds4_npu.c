@@ -229,7 +229,7 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
         return osmos_fail(err, "the NPU's tail sync failed");
     }
   }
-  f->npu_gpu_ahead_ms += ahead && hipEventQuery(f->npu_gpu_done) == hipErrorNotReady;
+  f->npu_gpu_outlasted += (uint64_t)(ahead && hipEventQuery(f->npu_gpu_done) == hipErrorNotReady);
   return true;
 }
 
@@ -238,5 +238,5 @@ void forward_npu_stats(const Forward *f, uint64_t *calls, uint64_t *parts, doubl
 {
   const NpuStats st = npu_stats(f ? f->npu : NULL);
   *calls = st.calls, *parts = st.parts, *wait_us = st.wait_us;
-  *gpu_idle_ms = f ? f->npu_idle_ms : 0, *gpu_outlasted = f ? (uint64_t)f->npu_gpu_ahead_ms : 0;
+  *gpu_idle_ms = 0, *gpu_outlasted = f ? f->npu_gpu_outlasted : 0;
 }

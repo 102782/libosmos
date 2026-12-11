@@ -214,12 +214,11 @@ template <> __device__ inline h8 decode_h<kQ4_K>(const uint8_t* b, int k) {
   return r;
 }
 
-// IQ4_NL's 16 values (kIq4nlValues) as 4 words of bytes: v_perm_b32 picks 4 at once (a code's low 3 bits the byte of
-// a pair of words, its fourth bit which pair) - the same int8s, so the same products
-constexpr int8_t kIq4nlList[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// IQ4_NL's 16 values (quant::kIq4nlLut) as 4 words of bytes: v_perm_b32 picks 4 at once (a code's low 3 bits the byte
+// of a pair of words, its fourth bit which pair) - the same int8s, so the same products
 constexpr uint32_t iq4nl_word(int w) {
-  return (uint32_t) (uint8_t) kIq4nlList[4 * w] | (uint32_t) (uint8_t) kIq4nlList[4 * w + 1] << 8 |
-         (uint32_t) (uint8_t) kIq4nlList[4 * w + 2] << 16 | (uint32_t) (uint8_t) kIq4nlList[4 * w + 3] << 24;
+  return (uint32_t) (uint8_t) quant::kIq4nlLut[4 * w] | (uint32_t) (uint8_t) quant::kIq4nlLut[4 * w + 1] << 8 |
+         (uint32_t) (uint8_t) quant::kIq4nlLut[4 * w + 2] << 16 | (uint32_t) (uint8_t) quant::kIq4nlLut[4 * w + 3] << 24;
 }
 __device__ inline uint32_t iq4nl_bytes(uint32_t n) {  // n: 4 codes 0 .. 15, a byte each
   const uint32_t sel = n & 0x07070707u, hi = ((n >> 3) & 0x01010101u) * 0xFFu;

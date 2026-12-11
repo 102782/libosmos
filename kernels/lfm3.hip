@@ -6,6 +6,7 @@
 
 #include "block.h"
 #include "launch.h"
+#include "paged.h"
 #include "rope.h"
 
 extern "C" {
@@ -156,12 +157,12 @@ constexpr uint32_t kTurnDim = Q4X_QK_HEAD_NARROW;
 
 // a block a row's head: a thread a value, then a thread each Q8_0 block's rounding
 __global__ void __launch_bounds__(kTurnDim)
-    kv_turn_kernel(uint8_t* kc, uint32_t kv_heads, Q4xRope from, Q4xRope to, const int32_t* bt, uint32_t page_size) {
+    kv_turn_kernel(uint8_t* kc, uint32_t kv_heads, Q4xRope from, Q4xRope to, const int32_t* bt, uint32_t page_shift) {
   __shared__ float x[kTurnDim];
   const uint32_t d = threadIdx.x, head = blockIdx.x % kv_heads, row = blockIdx.x / kv_heads;
-  const uint64_t phys_row = bt ? (uint64_t) (uint32_t) bt[row / page_size] * page_size + (row & (page_size - 1u)) : row;
+  const uint64_t pr = paged::phys_row(row, bt, page_shift);
   constexpr uint32_t kBlocks = kTurnDim / Q4X_KV_BLOCK;
-  uint8_t* rec = kc + (phys_row * kv_heads + head) * kBlocks * Q4X_KV_BLOCK_BYTES;
+  uint8_t* rec = kc + (pr * kv_heads + head) * kBlocks * Q4X_KV_BLOCK_BYTES;
   {
     const uint8_t* b = rec + d / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
     const float scale = __half2float(*(const __half*) b);
@@ -198,15 +199,15 @@ extern "C" bool lfm3_kv_turn_paged(void* kc, uint32_t rows, uint32_t kv_heads, u
       from->dim > dim || !from->pairs || from->pairs > from->dim / 2)
     return false;
   if (block_table) {
-    if (!page_size || (page_size & (page_size - 1u)) != 0) return false;
+    if (!paged::is_pow2(page_size)) return false;
   } else if (page_size) {
     return false;
   }
   if (!rows) return true;
   const uint64_t blocks = (uint64_t) rows * kv_heads;
   if (blocks > 0xffffffffu) return false;
-  kv_turn_kernel<<<(uint32_t) blocks, kTurnDim, 0, st(stream)>>>((uint8_t*) kc, kv_heads, *from, *to,
-                                                                 block_table, page_size);
+  kv_turn_kernel<<<(uint32_t) blocks, kTurnDim, 0, st(stream)>>>(
+      (uint8_t*) kc, kv_heads, *from, *to, block_table, block_table ? paged::ctz_u32(page_size) : 0u);
   return ok();
 }
 

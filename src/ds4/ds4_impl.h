@@ -45,7 +45,6 @@
 /* a ratio r source's pending positions a sequence: a step's and the r - 1 before them, each row's r all held */
 #define FWD_PEND_ROWS(step, r) ((step) + (r) - 1)
 #define FWD_MAX_STEP FORWARD_MAX_TOKENS             /* the experts' tokens: a layer's every sub-batch at once */
-#define FWD_MAX_PAIRS (FWD_MAX_BATCH * OPS_MAX_TOPK) /* a sub-batch's (token, routed expert) pairs */
 #define FWD_MAX_GROUPS 64                           /* a layer's wo_a groups */
 #define LANE_PAIRS OPS_MAX_EXPERTS             /* a small step's pairs (the lane's): fewer than a layer's experts */
 #define LANE_ROWS (LANE_PAIRS + MV_MAX_TOKENS) /* the lane's rows' buffers: an entry's rows past it read, not used */
@@ -53,13 +52,26 @@
    recur module's slots: osmos/recur/schedule.h) */
 #define FWD_MAX_RINGS (WEIGHTS_MAX_LAYERS * RECUR_PASSES_MAX)
 #define FWD_GUESS_K 6 /* a token's next-layer experts guessed (hip_ds4_guess.c): the router's top this many */
-/* a layer's routing tables at most for `pairs` pairs: 3 matrix pointers, 4 offsets, a count an entry (an expert, or
-   a part of MM_MAX_TOKENS of one: at most pairs entries); an order and a pair a pair; 2 x 16 slots an expert; plus
-   both NPU rest_entries (gu: 2 ptrs + 3 ints; dn: 1 ptr + 3 ints) - with each table's alignment (16) */
-#define FWD_UP_BYTES(pairs) \
-  ((uint64_t)(pairs) * (3 * 8 + 4 * 4 + 4 + 2 * 4 + 2 * MM_TILE * 4 + 3 * 8 + 6 * 4) + 18 * 16)
-/* the experts' slots at most: each its tokens padded to whole tiles - the pairs and a tile's padding an expert */
-#define FWD_MAX_SLOTS(pairs, experts) ((pairs) + (uint64_t)(experts) * (MM_TILE - 1))
+/* the experts' slots at most: each distinct expert's tokens padded to whole tiles */
+#define FWD_MAX_SLOTS(pairs, experts) \
+  ((uint64_t)(pairs) + ((uint64_t)(pairs) < (uint64_t)(experts) ? (uint64_t)(pairs) : (uint64_t)(experts)) * (MM_TILE - 1))
+
+/* exact staging capacity for MoeStage across host-routed, whole_large (Q4xExpertTiles), and whole_small */
+static inline uint64_t fwd_up_bytes(uint64_t pairs, uint32_t experts, bool has_npu)
+{
+  const uint64_t nd = pairs < (uint64_t)experts ? pairs : (uint64_t)experts;
+  const uint64_t ne = nd + pairs / MM_MAX_TOKENS + 1;
+  const uint64_t slots = FWD_MAX_SLOTS(pairs, experts);
+  const uint64_t host_b = ne * (3 * 8 + 5 * 4) + 2 * pairs * 4 + 2 * slots * 4 +
+                          (has_npu ? ne * (3 * 8 + 6 * 4) : 0) + 18 * 16;
+  const uint64_t r1 = pairs / 17 < (uint64_t)experts ? pairs / 17 : (uint64_t)experts;
+  const uint64_t r2 = pairs / 33 < (uint64_t)experts ? pairs / 33 : (uint64_t)experts;
+  const uint64_t te = nd + r1 + r2 + pairs / 65;
+  const uint64_t tiles_b = pairs * 4 + te * (5 * 4 + 3 * 8) + 2 * slots * 4 + 3 * (uint64_t)experts * 4 + 13 * 16;
+  const uint64_t small_b = nd * (4 * 4 + 3 * 8) + 6 * 16;
+  uint64_t m = host_b > tiles_b ? host_b : tiles_b;
+  return m > small_b ? m : small_b;
+}
 
 /* a sub-batch's own: all its tokens carry from one layer to the next - swapped into the Forward and its Scratch to
    run one of its layers (hip_ds4_step.c's enter and leave) */
@@ -70,8 +82,10 @@ typedef struct Sub
   uint32_t *cand; /* the candidate blocks' bits a token (ops_cand_blocks; Forward.cand_words), or NULL */
   bool cand_on;   /* built at this step's candidate source layer: its later index sources masked by them */
   struct Pinned *pin;
+  const int32_t *pos_h; /* pin->pos before compaction, pin->pos_comp after (B1: zero DMA race) */
   int64_t *rows;
   uint32_t n, n_all, n_keep;
+  uint32_t oa_cnt_val; /* cached oa_cnt value on GPU for this sub-batch (0: uninitialized) */
   uint32_t xrow; /* its first row in the step's experts' input and output (Forward's xf0, moe0): a layer's */
   int32_t at;
   Seq *bs[FWD_MAX_BATCH];
@@ -102,7 +116,7 @@ typedef struct Scratch
   float *att;                   /* the attention's scores, then their denominators (the latent core borrows it) */
   float *erow_f, *ekv;
   uint8_t *erow;
-  int32_t *ids, *pos, *rpos, *ridx, *sel, *n_sel, *overflow, *oa_cnt;
+  int32_t *ids, *pos, *rpos, *ridx, *sel, *n_sel, *oa_cnt;
   uint32_t *cand;  /* the running sub-batch's candidate bits (Sub's) */
   uint32_t *clist; /* a scored chunk's tokens' candidate blocks, listed (ops_cand_list: score_rows x cand_blocks) */
   uint32_t *clist_n;
@@ -118,8 +132,9 @@ typedef struct Pinned
 {
   int32_t tok[FWD_MAX_BATCH];
   int32_t pos[FWD_MAX_BATCH];
-  int32_t overflow[2];            /* [0]: activation past f16; [1]: pruned/invalid expert route fault */
+  int32_t pos_comp[FWD_MAX_BATCH]; /* fwd_compact's compacted positions (disjoint from begin()'s async pos DMA) */
   int32_t oa_cnt[FWD_MAX_GROUPS]; /* each wo_a group's tokens: the step's */
+  int32_t oa_cnt_comp[FWD_MAX_GROUPS]; /* fwd_compact's compacted oa_cnt (disjoint from begin()'s async oa_cnt DMA) */
   int32_t rpos[WEIGHTS_MAX_LAYERS][FWD_MAX_BATCH];
   int32_t keep[FWD_MAX_BATCH], back[FWD_MAX_BATCH]; /* hip_ds4_skip.c's: the kept tokens' rows, and back */
   int32_t greedy[FWD_MAX_BATCH];                    /* forward_greedy's picks */
@@ -140,6 +155,14 @@ struct Forward
   uint32_t cand_words;   /* a token's candidate bits' words, when max_ctx can pass the candidate blocks; else 0 */
   uint64_t sel_chunk_bytes; /* chunked-selection scratch bytes when context reaches the chunked threshold; else 0 */
   uint32_t ckv_f_rows;   /* b.ckv_f's rows: score_stride, at most FWD_CKV_F32_ROWS */
+  const Seq *ckv_f_seq;  /* cross-layer b.ckv_f cache key (NULL: invalid) */
+  int ckv_f_src;
+  uint32_t ckv_f_valid;
+  int clist_sub;         /* cross-layer b.clist cache key (-1: invalid) */
+  uint32_t clist_c0, clist_cn;
+  uint64_t identity;     /* cached forward_identity() hash (computed once at forward_create_with) */
+  int32_t *ovf_host, *ovf_dev; /* mapped coherent host/device views of overflow[2] (zero D2H copy per step) */
+  bool use_q8;           /* per-step cached (!f->no_int8 && q8_enabled()) */
   uint32_t slots;
   int fds[FWD_MAX_FILES];
   int dfds[FWD_MAX_FILES]; /* the same files O_DIRECT: the pool's reads, straight into host_slots */
@@ -166,7 +189,10 @@ struct Forward
   int eg_fd;
   Rowread *eg_read; /* Engram's rows, read many at once */
   uint64_t *eg_off; /* a step's rows' places in the Engram file: [sub-batch][Engram layer][token][col] */
-  uint64_t eg_at[FWD_MAX_SUBS][WEIGHTS_MAX_LAYERS]; /* where each sub-batch's nth Engram layer's rows start (rows) */
+  uint64_t eg_at[FWD_MAX_SUBS][WEIGHTS_MAX_LAYERS];  /* where each sub-batch's nth Engram layer's rows start (rows) */
+  uint32_t eg_cnt[FWD_MAX_SUBS][WEIGHTS_MAX_LAYERS]; /* how many rows (s->n * cols) in each (k, nth) Engram job */
+  uint32_t eg_n_jobs, eg_issued, eg_done;            /* split rowstream_issue progress across (nth, k) jobs */
+  uint64_t eg_rb;                                    /* bytes per Engram row for current step */
   RowStream eg_rs;                                   /* the step's rows read under the GPU's work (osmos/mem/rowstream.h) */
   Engram *hash;
   float *eg_gate[WEIGHTS_MAX_LAYERS]; /* each Engram layer's gate, F32 q k on the device (ops_engram_gate) */
@@ -181,11 +207,11 @@ struct Forward
     bool on;
     int kind;
     uint64_t steps[2], tokens[2];
-    double s[2][12], step_s[2];
+    double s[2][8], step_s[2];
   } pf;
   AttnCore *latent[OPS_MAX_RATIO + 1]; /* [0] window-only, [r] paged compressed KV (page_size = KV_PAGE_TOKENS / r) */
   KvPool *kv_pool;                     /* shared physical page pool for compressed KV & indexer keys */
-  uint32_t kv_tokens, kv_pages;
+  uint32_t kv_pages;
   uint64_t kv_bytes;
   bool kv_full;
   uint8_t *ckv_pool[WEIGHTS_MAX_LAYERS]; /* KV sources: kv_pages * (KV_PAGE_TOKENS / r) * KV_FP4_E4M3 row bytes */
@@ -198,7 +224,7 @@ struct Forward
   int32_t *r_guess;       /* mapped and coherent: the next layer's guessed experts, [token][FWD_GUESS_K] */
   int32_t *r_ids_dev, *r_guess_dev;
   uint64_t ram_kept;       /* the system's RAM a build leaves free: ForwardOptions' fill, else FIT_RAM_FREE */
-  uint64_t pool_room;      /* the membrane's room: the budget's experts' bytes, taken at create */
+  uint64_t up_cap;         /* b.up and r_up capacity in bytes (fwd_up_bytes) */
   uint8_t *r_up;
   uint32_t *m_by, *m_row, *m_base, *m_slot0; /* a layer's routing (moe_route): sorted rows' pairs, pairs' rows, runs */
   int32_t *m_gidx, *m_hidx;                  /* its slots' tokens and rows (FWD_MAX_SLOTS), then carved */
@@ -224,10 +250,11 @@ struct Forward
   float *npu_tail_c0, *npu_tail_c1; /* device: tail staging buffers registered with npu_device */
   NpuTailCopy *npu_tails;           /* mapped: partial-part copy descriptors for npu_copy_tail */
   hipEvent_t npu_packed;         /* the layer's parts packed: the NPU may read them */
-  hipEvent_t npu_gpu_done;               /* stream past the GPU's own rows (tracks gpu_outlasted) */
-  double npu_idle_ms, npu_gpu_ahead_ms;  /* the GPU's idle on the NPU, summed; and its work left when the NPU began */
+  hipEvent_t npu_gpu_done;       /* stream past the GPU's own rows (tracks gpu_outlasted) */
+  uint64_t npu_gpu_outlasted;    /* count of NPU calls where the GPU work outlasted the NPU */
   uint64_t ahead_limit; /* ForwardOptions': the membrane's bound on reads ahead in flight */
   uint32_t logit_rows;  /* ForwardOptions': a step's last rows whose logits are kept (0: every row) */
+  uint32_t lane_pairs, lane_rows; /* small-step lane buffer capacities */
   bool lane;
   bool reading; /* forward_reading: a prompt's read - its steps the large steps' math whatever their size */
   int lane_threads;
@@ -245,7 +272,6 @@ struct Forward
      GPU maps, cpu_seq posted with cpu_value when they are there (the stream waits on it) */
   CpuLane *cpu;
   CpuLaneExpert cpu_e[LANE_PAIRS]; /* the job's experts (the pool reads them till it posts) */
-  uint32_t cpu_unit[LANE_PAIRS];   /* and their units */
   const uint8_t *map[FWD_MAX_FILES];
   uint64_t map_len[FWD_MAX_FILES];
   float *cpu_xf, *cpu_rw;  /* pinned: a small step's FFN inputs and routing weights, copied with its picks */
@@ -257,7 +283,8 @@ struct Forward
   uint64_t cpu_picks;      /* the routed picks the CPU has computed */
   uint8_t *stage; /* pinned: the Engram rows, [sub-batch][Engram layer][token]: a sub-batch's copy may still be
                      queued when the next one's rows are read (a layer's sub-batches run to its experts unwaited) */
-  int n_eg;       /* the Engram layers (stage's) */
+  uint32_t eg_layers;      /* Engram layers in [0, n_layers) (0: no Engram buffers, rows, or reader threads) */
+  uint32_t eg_hash_layers; /* Engram layers in f->hash (stride of rows[] per token when eg_layers > 0) */
   /* DSpark's taps (fwd_taps_on, the drafter's): the streams' mean entering each target layer, [row][tap][D], for the
      layer's last FWD_MAX_BATCH rows of the step, whichever sub-batches hold them (a sequence's last ones: the
      drafter's ring holds 128); their positions and sequences. NULL: none taken. tapped: the target layers the drafter
@@ -272,6 +299,7 @@ struct Forward
   Seq *tap_bs[FWD_MAX_BATCH];
   uint32_t cur;   /* the running sub-batch (enter's) */
   Pinned *pin;
+  const int32_t *pos_h; /* current sub-batch's host positions (pin->pos or pin->pos_comp) */
   hipEvent_t routed;                /* the router's picks are on the host */
   hipEvent_t passed;                /* fwd_wait's: the stream past the work queued so far */
   uint32_t step_n;                  /* the step's tokens (forward_batch's n): a wait's spin or sleep (hip_ds4_wait.c) */
@@ -285,13 +313,13 @@ struct Forward
   bool hcp_next; /* the next layer's attention hc_dot partial in b.hcp (layer_out's ops_hc_post_dot wrote it) */
   int64_t *rows;  /* each token's Engram rows, every Engram layer's: [token][layer][col] */
   uint32_t n;
-  Seq *bs[FWD_MAX_BATCH];        /* token i's sequence */
+  Seq **bs;                      /* pointer view into current Sub's bs[] (zero enter/leave memcpy) */
   int32_t at;                    /* the step's first position (the probes' index) */
   int dec;                       /* the decoder's first layer: its KV the only one past it (-1: none) */
   uint32_t reach;                /* how far back the decoder past dec reads: (layers past dec) (window - 1) + 1 */
   uint32_t n_all, n_keep;        /* the step's tokens before the decoder's compaction, and those it keeps */
-  int32_t row[FWD_MAX_BATCH];    /* a kept token's row in the step (compacted row i: row[i]) */
-  bool want[FWD_MAX_BATCH];      /* a token whose logits the caller may read */
+  int32_t *row;                  /* pointer view into current Sub's row[] */
+  bool *want;                    /* pointer view into current Sub's want[] */
   uint32_t vocab_rows;           /* the last step's logits rows (its head's; 0 when it ran none) */
   /* host, [max_tokens]: a batch row's slot in b.vocab, or -1 - the rows its head computed, not a step's last
      vocab_rows (osmos/gpu/kept.h) */
@@ -341,6 +369,11 @@ static inline bool fwd_small(const Forward *f, uint32_t picks)
 static inline const uint8_t *fwd_dev(const Forward *f, const GgufTensor *t)
 {
   return f->tdev[weights_tensor_index(f->w, t)];
+}
+
+static inline const float *fwd_f32(const Forward *f, const GgufTensor *t)
+{
+  return (const float *)fwd_dev(f, t);
 }
 
 /* the type the kernels read a resident tensor as (the file's, or QUANT_Q5_KR once repacked), and its bytes so */
@@ -417,10 +450,8 @@ bool fwd_mat_ready(Forward *f, const GgufTensor *t, const void *w, uint32_t rows
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready);
 bool fwd_mat_ready_on(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                       uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready, void *stream);
-bool fwd_engram(Forward *f, int l, int nth, char *err);
-/* every Engram row a step reads, begun at its start (the forward's thread goes on); fwd_engram waits for them */
-bool fwd_engram_issue(Forward *f, char *err);
-/* hip_ds4_skip.c: the decoder skip (seq_prompt) - the step's plan, its compaction past layer dec, the head, the stream */
+/* hip_ds4_state.c: identity hash computed once at forward_create_with */
+uint64_t fwd_compute_identity(const Forward *f);
 void fwd_decoder(Forward *f);
 void fwd_plan(Forward *f);
 bool fwd_compact(Forward *f, char *err);
@@ -453,11 +484,17 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
                     char *err);
 
 
-/* hip_ds4_resident.c's, for hip_ds4_make.c: the dense part, the experts' pool, the tables, Engram, the gates and the
-   guess's routers made resident; the build's bytes so far */
-bool fwd_dense(Forward *f, char *err);
+/* hip_ds4_engram.c: Engram shard validation, gate folding, async row prefetch, and per-layer gating */
 int fwd_engram_fd(const Forward *f, const Weights *w);
-size_t fwd_engram_layers(const Weights *w, int n_layers);
+uint32_t fwd_engram_layers(const Weights *w, int n_layers);
+uint64_t fwd_engram_row_bytes(const Weights *w, int n_layers);
+bool fwd_gates(Forward *f, const Weights *w, char *err);
+bool fwd_engram_issue(Forward *f, char *err);
+bool fwd_engram(Forward *f, int l, int nth, char *err);
+/* hip_ds4_seq.c: sequence lifecycle reset helper shared with hip_ds4_state.c */
+void fwd_seq_reset(Seq *s);
+/* hip_ds4_resident.c's, for hip_ds4_make.c: the dense part, the experts' pool, the tables, and the guess's routers */
+bool fwd_dense(Forward *f, char *err);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
 bool fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
 /* keep (hip_ds4_keep.c; engine.h's contract): forward.h's checks before a build; a build's live experts, then their
@@ -465,11 +502,9 @@ bool fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU e
 bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);
 bool fwd_keep(Forward *f, uint32_t keep, const uint64_t *picks, char *err);
 bool fwd_keep_routers(Forward *f, char *err);
-bool fwd_gates(Forward *f, const Weights *w, char *err);
+uint64_t fwd_guess_router_bytes(const Forward *f);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);
 bool fwd_oa_tables(Forward *f, char *err);
-/* hip_ds4_make.c's, for the experts' pool (hip_ds4_resident.c): the step buffers' sub-views, made again */
-bool fwd_subs(Forward *f);
 /* DS4_PROFILE: the part just queued, to a device sync, into its sum (its kind's) */
 #include <time.h>
 static inline double fwd_now(void)

@@ -14,15 +14,23 @@ static bool repeatable(const void *fam, int start, int end, char err[OSMOS_ERR])
   if (g->cand_source >= start)
     return osmos_fail(err, "the candidate blocks' source (layer %d) inside or past it", g->cand_source);
   bool has_ix = false;
+  int first_ix = -1;
   for (int l = start; l < end; l++)
   {
     if (g->kv_source[l] || g->engram[l] || (g->compress[l] && g->kv_from[l] >= start))
       return osmos_fail(err, "layer %d keeps state of its own (a KV source, Engram's, or its compressed KV from "
                         "inside the core) - a pass cannot repeat it", l);
-    has_ix |= g->ix_source[l];
+    if (g->ix_source[l])
+    {
+      if (!has_ix)
+        first_ix = l;
+      has_ix = true;
+    }
   }
-  if (has_ix && g->compress[start] && !g->ix_source[start])
-    return osmos_fail(err, "layer %d reuses an earlier indexer selection overwritten inside the core", start);
+  if (has_ix)
+    for (int l = start; l < first_ix; l++)
+      if (g->compress[l] && !g->ix_source[l])
+        return osmos_fail(err, "layer %d reuses an earlier indexer selection overwritten inside the core", l);
   return true;
 }
 

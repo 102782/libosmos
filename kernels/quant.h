@@ -34,6 +34,8 @@ constexpr int kQ128 = 128;  // FP8_128's values a block
 constexpr int kQ32 = 32;  // Q8_0's, IQ4_NL's and Q4_0's
 constexpr int kQ64 = 64;  // Q2_0's and NVFP4's
 constexpr float kIq1Delta = 0.125f;
+constexpr int8_t kIq4nlLut[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+constexpr int8_t kMxfp4Lut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 template <Type T> struct Block;
 #define QUANT_BLOCK(name) \

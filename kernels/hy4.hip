@@ -9,6 +9,7 @@
 #include "block.h"
 #include "launch.h"
 #include "mv.h"
+#include "paged.h"
 #include "round.h"
 #include "mla_row.h"
 
@@ -274,12 +275,9 @@ __global__ __launch_bounds__(kThreads) void engram_update_kernel(float* h, const
 
 // gated MLA, absorbed: a cache row's layout mla_row.h's
 using namespace mla;
-
-inline bool pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
-inline uint32_t ctz_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
-__device__ inline uint64_t phys_row(uint32_t idx, const int32_t* bt, uint32_t shift) {
-  return bt ? (((uint64_t) (uint32_t) bt[idx >> shift] << shift) + (idx & ((1u << shift) - 1u))) : (uint64_t) idx;
-}
+using paged::ctz_u32;
+using paged::phys_row;
+inline bool pow2(uint32_t x) { return paged::is_pow2(x); }
 
 // pair i of x (x[2i], x[2i + 1]) rotated by angle pos * freqs[i]: the reference's x cos + rotate_half(x) sin
 __device__ inline void rope_pair(const float* in, float* out, uint32_t i, int32_t pos, const float* freqs) {

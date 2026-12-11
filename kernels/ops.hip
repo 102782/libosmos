@@ -254,13 +254,15 @@ __device__ inline void kv_finish_tok(float* x, uint32_t hd, const float* w, floa
   }
   __syncthreads();
   const uint32_t lane = threadIdx.x % kWave, wave = threadIdx.x / kWave;
-  uint8_t* out = ring + (uint64_t) ((uint32_t) p_tok % slots) * kv_row_bytes(KV_FP8, hd);  // its KV_FP8 row
+  uint8_t* out = ring ? ring + (uint64_t) ((uint32_t) p_tok % slots) * kv_row_bytes(KV_FP8, hd) : nullptr;
   for (uint32_t b = wave; b < hd / rnd::kFp8Block; b += kThreads / kWave) {  // the whole wave a block
     const uint32_t i = b * rnd::kFp8Block + lane;
     uint32_t code, scale;
     x[i] = rnd::fp8_block_coded(row[i], code, scale);
-    out[i] = (uint8_t) code;
-    if (!lane) out[hd + b] = (uint8_t) scale;
+    if (out) {
+      out[i] = (uint8_t) code;
+      if (!lane) out[hd + b] = (uint8_t) scale;
+    }
   }
   if (!qt || !half) return;
   if (half <= kThreads && (half & (half - 1u)) == 0) {
@@ -747,14 +749,49 @@ extern "C" bool ops_rms_x16_ctrl_many(const OpsCtrl* ctrls, const OpsRmsPart* pa
   return ok();
 }
 
+struct DraftCatPrev {
+  int32_t id[OPS_DRAFT_CAT_MAX];
+};
+
+__global__ __launch_bounds__(kThreads) void draft_cat_kernel(float* __restrict__ cat, const float* __restrict__ xc,
+                                                             uint32_t xc_stride, uint32_t d,
+                                                             const uint16_t* __restrict__ mk_embed, uint32_t rank,
+                                                             DraftCatPrev prev) {
+  const uint32_t lane = blockIdx.y;
+  const uint32_t col = blockIdx.x * kThreads + threadIdx.x;
+  const uint32_t c = d + rank;
+  if (col >= c) return;
+  float* dst = cat + (uint64_t) lane * c;
+  if (col < d) {
+    dst[col] = xc[(uint64_t) lane * xc_stride + col];
+  } else {
+    const uint16_t bf = mk_embed[(uint64_t) (uint32_t) prev.id[lane] * rank + (col - d)];
+    dst[col] = __uint_as_float((uint32_t) bf << 16);
+  }
+}
+
 extern "C" bool ops_kv_finish(float* kv, uint32_t head_dim, const float* w, float eps, uint32_t rope_dim,
                               const float* freqs, const int32_t* pos, void* ring, uint32_t slots, float* q,
                               uint32_t q_heads, uint32_t n_tok, void* stream) {
-  if (!kv || !w || !pos || (rope_dim && !freqs) || !ring || !slots || !n_tok || !head_dim ||
+  if (!kv || !w || !pos || (rope_dim && !freqs) || (ring && !slots) || !n_tok || !head_dim ||
       head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || (q && !q_heads))
     return false;
   kv_finish_kernel<<<n_tok, kThreads, 0, st(stream)>>>(kv, head_dim, w, eps, rope_dim, freqs, pos, (uint8_t*) ring,
                                                        slots, q, q_heads);
+  return ok();
+}
+
+extern "C" bool ops_draft_cat(float* cat, const float* xc, uint32_t xc_stride, uint32_t d, const uint16_t* mk_embed,
+                              uint32_t rank, const int32_t* prev, uint32_t lanes, void* stream) {
+  if (!cat || !xc || !mk_embed || !prev || !d || !rank || !lanes || lanes > OPS_DRAFT_CAT_MAX || xc_stride < d)
+    return false;
+  DraftCatPrev p{};
+  for (uint32_t i = 0; i < lanes; i++) {
+    if (prev[i] < 0) return false;
+    p.id[i] = prev[i];
+  }
+  const uint32_t gx = (d + rank + kThreads - 1) / kThreads;
+  draft_cat_kernel<<<dim3(gx, lanes), kThreads, 0, st(stream)>>>(cat, xc, xc_stride, d, mk_embed, rank, p);
   return ok();
 }
 

@@ -20,17 +20,19 @@ using launches::st;
 // a NaN offers (+inf, -1), which block_argmax's rule - the greater, the lower index among equals - carries to the top
 constexpr int kArgSplit = 64, kArgThreads = 256;
 constexpr int kArgNone = INT32_MAX;  // a thread, or a slice, with no value: after every index among equals
-__global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x, uint32_t n, uint32_t stride,
-                                                                  float* pv, int* pi) {
+template <bool ADD>
+__global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x, uint32_t stride, const float* a,
+                                                                  uint32_t a_stride, uint32_t n, float* pv, int* pi) {
   __shared__ float lds[kArgThreads];
   __shared__ int ldi[kArgThreads];
   const float* row = x + (uint64_t) blockIdx.x * stride;
+  const float* add_row = ADD ? a + (uint64_t) blockIdx.x * a_stride : nullptr;
   const uint32_t per = (n + kArgSplit - 1) / kArgSplit, lo = blockIdx.y * per, hi = lo + per < n ? lo + per : n;
   float bv = -INFINITY;
   int bi = kArgNone;
   bool nan = false;
   for (uint32_t i = lo + threadIdx.x; i < hi; i += kArgThreads) {
-    const float c = row[i];
+    const float c = ADD ? (row[i] + add_row[i]) : row[i];
     if (c != c) nan = true;
     else if (bi == kArgNone || c > bv) bv = c, bi = (int) i;  // (i ascends a thread: equals keep the lower)
   }
@@ -511,7 +513,19 @@ extern "C" bool ops_argmax(const float* x, uint32_t n, uint32_t rows, uint32_t s
   if (!x || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || stride < n) return false;
   float* pv = (float*) scratch;
   int* pi = (int*) (pv + (uint64_t) rows * kArgSplit);
-  argmax_part_kernel<<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, n, stride, pv, pi);
+  argmax_part_kernel<false><<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, stride, nullptr, 0, n, pv, pi);
+  if (!ok()) return false;
+  argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
+  return ok();
+}
+
+extern "C" bool ops_argmax_add(const float* x, uint32_t x_stride, const float* a, uint32_t a_stride, uint32_t n,
+                               uint32_t rows, int32_t* out, void* scratch, void* stream) {
+  if (!x || !a || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || x_stride < n || a_stride < n)
+    return false;
+  float* pv = (float*) scratch;
+  int* pi = (int*) (pv + (uint64_t) rows * kArgSplit);
+  argmax_part_kernel<true><<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, x_stride, a, a_stride, n, pv, pi);
   if (!ok()) return false;
   argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
   return ok();

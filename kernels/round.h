@@ -20,20 +20,13 @@ __device__ inline float bf16_round(float x) {
   return __uint_as_float(u & 0xffff0000u);
 }
 
-// E4M3 (no infinities), nearest, ties to even; |a| <= 448
+// E4M3 (no infinities), nearest, ties to even: bitwise F32 mantissa rounding (exact match to frexpf/ldexpf/rintf)
 __device__ inline float e4m3(float x) {
-  const float a = fabsf(x);
-  float q;
-  if (a < ldexpf(1.0f, kFp8MinExp)) {
-    const float step = ldexpf(1.0f, kFp8MinExp - kFp8Mant);
-    q = rintf(a / step) * step;
-  } else {
-    int e;
-    frexpf(a, &e);  // a in [2^(e-1), 2^e)
-    const float step = ldexpf(1.0f, e - 1 - kFp8Mant);
-    q = rintf(a / step) * step;
-  }
-  return copysignf(q, x);
+  const uint32_t u = __float_as_uint(x), sign = u & 0x80000000u, mag = u & 0x7fffffffu;
+  if (mag < 0x3c800000u)  // |x| < 2^-6: subnormal E4M3 grid in steps of 2^-9
+    return __uint_as_float(sign | __float_as_uint(rintf(__uint_as_float(mag) * 512.0f) * 0.001953125f));
+  if (mag >= 0x7f800000u) return x;
+  return __uint_as_float(sign | ((mag + 0x7ffffu + ((mag >> 20) & 1u)) & 0xfff00000u));
 }
 
 // E2M1 {0, 0.5, 1, 1.5, 2, 3, 4, 6}, nearest, ties to the even mantissa (ref.py _e2m1): 0.25 -> 0, 0.75 -> 1,
@@ -66,18 +59,15 @@ __device__ inline float fp8_block(float v) {
 // steps of 2^-9), E2M1 (sign, the grid's index 0..7: {0, 0.5, 1, 1.5, 2, 3, 4, 6}), UE8M0 (2^e as e + 127). -0 keeps
 // its sign
 constexpr int kE4m3Bias = 7, kUe8m0Bias = 127;
+constexpr uint32_t kE4m3Rebias = (127 - kE4m3Bias) << 23;
 __device__ inline uint32_t e4m3_code(float q) {
-  const uint32_t sign = __float_as_uint(q) >> 31 << 7;
-  const float a = fabsf(q);
-  if (a < ldexpf(1.0f, kFp8MinExp)) return sign | (uint32_t) (a * ldexpf(1.0f, kFp8Mant - kFp8MinExp));
-  int e;
-  const float m = frexpf(a, &e);  // a = m 2^e, m in [0.5, 1)
-  return sign | (uint32_t) (e - 1 + kE4m3Bias) << kFp8Mant | (uint32_t) ((m * 2.0f - 1.0f) * (1 << kFp8Mant));
+  const uint32_t u = __float_as_uint(q), sign = (u >> 24) & 0x80u, mag = u & 0x7fffffffu;
+  if (mag < 0x3c800000u) return sign | (uint32_t) (__uint_as_float(mag) * 512.0f);
+  return sign | ((mag - kE4m3Rebias) >> (23 - kFp8Mant));
 }
 constexpr uint32_t kE4m3Nan = 0x7F;  // E4M3's NaN (its only one, with the sign): a scale past 448 kept as it
 // a code's value from its bits: a normal one's exponent rebiased (127 - 7) and its mantissa moved up (23 - 3 bits);
 // a subnormal one m 2^-9 (a small integer times a power of two: exact); the sign its own bit
-constexpr uint32_t kE4m3Rebias = (127 - kE4m3Bias) << 23;
 // a value's code (never NaN's: rounding clamps to 448, code 0x7E) without a branch: both forms, one selected
 __device__ inline float e4m3_value_finite(uint32_t c) {
   const uint32_t mag = c & 0x7F, sign = (c & 0x80) << 24;
@@ -111,9 +101,9 @@ __device__ inline float e2m1_value(uint32_t c) {
   return __uint_as_float(sign | mag);
 }
 __device__ inline uint32_t ue8m0_code(float s) {
-  if (!isfinite(s) || s <= 0.0f) return 0xFFu;
-  const int e = ilogbf(s) + kUe8m0Bias;
-  return e < 0 ? 0u : e > 0xFE ? 0xFEu : (uint32_t) e;
+  const uint32_t u = __float_as_uint(s);
+  if (u == 0u || (u & 0x80000000u) || u >= 0x7f800000u) return 0xFFu;
+  return u < 0x00800000u ? 0u : (u >> 23);
 }
 // 2^(c - 127): F32's own exponent field (c 1 .. 254); 0xFF UE8M0's NaN; 0 the one subnormal, 2^-127
 __device__ inline float ue8m0_value(uint32_t c) {
