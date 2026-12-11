@@ -61,18 +61,22 @@ static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *
 /* the hc-mixed taps (sglang's qwen4_exp.py _prepare_attn_stage captures layer id + 1's hyper-connection mix, gufo's
    target_feature hc_mixed the same): b.mixed's rows as the attention reads them - the hc_attn norm's streams, gated,
    their mean - one strided copy into the tap's column of b.taps ([token][n_taps][n_embd], the step's rows: b.taps is
-   no sub-batch's view, so the rows from k0). probe "hc_mixed": the rows copied, the tests' reference */
+   no sub-batch's view, so the rows from k0) - beside a looped core on the layer's last visit alone (f->visit->later
+   false: a core layer's pass T - 1). probe "hc_mixed": the rows at every visit (the copy's on the last), the tests'
+   reference */
 bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n)
 {
   if (f->tap_feature != Q4X_DF_FEATURE_HC_MIXED)
     return true;
   const uint64_t D = (uint64_t)f->w->geo.n_embd, T = (uint64_t)f->n_taps * D;
+  const bool keep = !f->visit || !f->visit->later;
   bool ok = true;
   for (uint32_t k = 0; ok && k < f->n_taps; k++)
     if (f->tap_layer[k] + 1 == l)
     {
-      ok = hipMemcpy2DAsync(f->b.taps + (uint64_t)k0 * T + k * D, T * sizeof(float), f->b.mixed, D * sizeof(float),
-                            D * sizeof(float), n, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
+      ok = !keep || hipMemcpy2DAsync(f->b.taps + (uint64_t)k0 * T + k * D, T * sizeof(float), f->b.mixed,
+                                     D * sizeof(float), D * sizeof(float), n, hipMemcpyDeviceToDevice,
+                                     NULL) == hipSuccess;
       if (ok)
         q4x_seen(f, "hc_mixed", l, f->b.mixed, n * D);
     }

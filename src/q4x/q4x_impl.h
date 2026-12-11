@@ -329,7 +329,7 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n);
 /* hip_q4x_step.c: an HC_MIXED tap (f->tap_feature) - layer l's hc-mixed attention input, b.mixed's n rows right after
    its hc_attn mix (a sub-batch's: the step's rows k0 .. k0 + n), into b.taps where layer l - 1 is a tap; nothing for
-   another layer or a MEAN forward. a looped core's visit calls it as the stock layer does (its last pass the one kept) */
+   another layer or a MEAN forward. a looped core's visit: only its layer's last (f->visit->later false) */
 bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n);
 
 /* hip_q4x_layers.c: a layer's blocks on n tokens of b.h (the residual), its output into b.h */
