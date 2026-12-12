@@ -84,6 +84,7 @@ void hy4_weights_destroy(Hy4Weights *w);
 
 /* the Engram hash's shape (osmos/model/engram.h) from the file's metadata */
 bool hy4_engram_shape(const Hy4Weights *w, EngramShape *s, char err[OSMOS_ERR]);
+bool hy4_is_nextn_tensor(const char *name, int n_layers, int n_nextn);
 
 #endif
 

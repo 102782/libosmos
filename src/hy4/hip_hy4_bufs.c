@@ -1,0 +1,410 @@
+/* Hy4 GPU buffers, phase-aliased scratch arena, coherent mapped staging, shared KV pool, and lazy streamed-MoE
+   host/pinned buffers (hy4_impl.h) */
+#include <hip/hip_runtime_api.h>
+#include <math.h>
+#include <stdlib.h>
+
+#include "hy4_impl.h"
+#include "osmos/err.h"
+#include "osmos/gpu/hy4_ops.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
+#include "osmos/gpu/ops.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/q8.h"
+
+#define SCRATCH_ALIGN 256ull
+
+typedef struct ScratchSlice
+{
+  void **p;
+  uint64_t bytes;
+} ScratchSlice;
+
+static uint64_t align256(uint64_t n) { return (n + SCRATCH_ALIGN - 1u) & ~(SCRATCH_ALIGN - 1u); }
+static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+static uint64_t phase_bytes(uint64_t base, const ScratchSlice *s, size_t n)
+{
+  uint64_t off = align256(base);
+  for (size_t i = 0; i < n; i++)
+  {
+    if (!s[i].bytes)
+      continue;
+    off = align256(off) + s[i].bytes;
+  }
+  return off;
+}
+
+static uint64_t phase_carve(uint8_t *arena, uint64_t base, const ScratchSlice *s, size_t n)
+{
+  uint64_t off = align256(base);
+  for (size_t i = 0; i < n; i++)
+  {
+    if (!s[i].bytes)
+    {
+      *s[i].p = NULL;
+      continue;
+    }
+    off = align256(off);
+    *s[i].p = arena + off;
+    off += s[i].bytes;
+  }
+  return off;
+}
+
+bool hy4_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes)
+{
+  return gpu_bufs_mapped(b, b->ledger, host_p, bytes) &&
+         hipHostGetDevicePointer((void **)dev_p, *(void **)host_p, 0) == hipSuccess;
+}
+
+uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32)
+{
+  if (!g || !g->ix_pool || (KV_PAGE_TOKENS % g->ix_pool) != 0)
+    return 0;
+  const uint64_t cache_slab =
+      (uint64_t)KV_PAGE_TOKENS * hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, !kv_f32);
+  const uint64_t groups_slab = (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * F;
+  uint64_t page_b = 0;
+  for (int l = 0; l < g->n_layers; l++)
+    if (!g->sliding[l])
+      page_b += cache_slab + groups_slab;
+  return page_b;
+}
+
+static uint32_t sparse_max_keys(const Hy4Geometry *g)
+{
+  const uint32_t top = (uint32_t)(g->ix_topk / g->ix_pool);
+  const uint32_t rows = HY4_DFLY_DRAFTS + 1;
+  const uint64_t cap = (uint64_t)top + ((uint64_t)rows + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool + 1;
+  const uint64_t mk = cap * (uint64_t)g->ix_pool;
+  return mk < HY4_MLA_MAX_KEYS ? (uint32_t)mk : HY4_MLA_MAX_KEYS;
+}
+
+AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  const bool sw = g->sliding[l];
+  const uint32_t lat = (uint32_t)g->kv_lora, rd = (uint32_t)g->rope_dim, qk = (uint32_t)(g->nope_dim + g->rope_dim);
+  return (AttnCoreDesc){.heads = (uint32_t)g->n_heads[l],
+                        .kv_heads = 1,
+                        .dk = lat + rd,
+                        .dv = lat,
+                        .k_rows = f->kv8 ? ATTN_ROWS_MLA_Q8 : ATTN_ROWS_MLA_F32,
+                        .v_rows = f->kv8 ? ATTN_ROWS_MLA_Q8 : ATTN_ROWS_MLA_F32,
+                        .window = sw ? (uint32_t)g->window : 0,
+                        .scaling = 1.0f / sqrtf((float)qk),
+                        .term = ATTN_TERM_NONE,
+                        .sink = ATTN_SINK_HEAD,
+                        .gate = ATTN_GATE_NONE,
+                        .block = ATTN_BLOCK_HEADS,
+                        .ratio = sw ? 0 : (uint32_t)g->ix_pool,
+                        .unit = 32,
+                        .slots = sw ? f->ring : 0,
+                        .apart = true,
+                        .max_tokens = f->max_tokens,
+                        .max_keys = sw ? (uint32_t)g->window : sparse_max_keys(g),
+                        .page_size = sw ? 0 : KV_PAGE_TOKENS};
+}
+
+static bool fail_alloc(Hy4Forward *f, char *err, const char *fallback)
+{
+  const char *why = ledger_why(f->ledger);
+  return osmos_fail(err, "%s", why ? why : fallback);
+}
+
+bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  const uint64_t n = f->max_tokens, lr = f->logit_rows, D = (uint64_t)g->n_embd, hc = (uint64_t)g->hc;
+  const uint64_t qk = (uint64_t)(g->nope_dim + g->rope_dim), row = (uint64_t)(g->kv_lora + g->rope_dim);
+  const uint64_t K = (uint64_t)g->n_used, E = (uint64_t)g->n_experts;
+  const uint64_t L = (uint64_t)g->latent, ffe = (uint64_t)g->ff_exp, sh = ffe * (uint64_t)g->n_shexp;
+  const uint64_t ql = (uint64_t)g->q_lora, vd = (uint64_t)g->v_dim, lat = (uint64_t)g->kv_lora;
+  const uint64_t eg_cols = (uint64_t)(g->engram_ngram - 1) * (uint64_t)g->engram_heads;
+  const uint64_t eg_in = eg_cols * (uint64_t)g->engram_dim;
+  const uint64_t x16_t = (f->x16_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const uint64_t x16_h = ((n < MM_MAX_TOKENS ? n : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const uint64_t nk = n * K;
+  const uint64_t ecap = hy4_read_entries(n, g), scap = hy4_read_slots(n, g);
+  const uint64_t xe = L > ffe ? L : ffe;
+  const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
+  const uint64_t scores_b =
+      (n < HY4_SCORE_ROWS ? n : HY4_SCORE_ROWS) * ((uint64_t)f->max_ctx / (uint64_t)g->ix_pool + 1) * F;
+
+  uint64_t h_sw = 0, h_sp = 0;
+  f->attn_part_sw_bytes = 0, f->attn_part_sp_bytes = 0;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const AttnCoreDesc d = hy4_mla_desc(f, l);
+    const uint64_t need = attn_core_scratch(&d);
+    if (g->sliding[l])
+    {
+      if ((uint64_t)g->n_heads[l] > h_sw)
+        h_sw = (uint64_t)g->n_heads[l];
+      if (need > f->attn_part_sw_bytes)
+        f->attn_part_sw_bytes = need;
+    }
+    else
+    {
+      if ((uint64_t)g->n_heads[l] > h_sp)
+        h_sp = (uint64_t)g->n_heads[l];
+      if (need > f->attn_part_sp_bytes)
+        f->attn_part_sp_bytes = need;
+    }
+  }
+
+  /* MoE staging cap (covers both streamed host-routed and whole GPU-tiled) */
+  f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
+  Q4xExpertBounds bd;
+  q4x_expert_bounds((uint32_t)nk, (uint32_t)E, &bd);
+  const uint64_t whole_moe_cap =
+      (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + 3 * E) * 4 + 3 * (uint64_t)bd.entries * sizeof(void *) +
+      16 * MOE_STAGE_ALIGN;
+  f->moe_dev_cap = max_u64(f->moe_cap, whole_moe_cap);
+
+  /* 1. Persistent step buffers (live across sublayers or read after step) */
+  const GpuWant persist[] = {
+      {&f->h, n * hc * D * F},
+      {&f->xn, n * D * F},
+      {&f->post, n * hc * F},
+      {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
+      {&f->logits, lr * (uint64_t)g->n_vocab * F},
+      {&f->ids, lr * 4},
+      {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
+  };
+  if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
+      !hy4_pinned(&f->bufs, &f->pin_ids, lr * 4))
+    return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
+
+  /* 2. Coherent mapped controls: tok, pos, overflow+fault (zero H2D/D2H SDMA copies per step) */
+  if (!hy4_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||
+      !hy4_mapped(&f->bufs, &f->pin_pos, &f->pos, n * 4) ||
+      !hy4_mapped(&f->bufs, &f->pin_flags, &f->overflow, 8))
+    return fail_alloc(f, err, "mapped host memory refused (step controls)");
+  f->pin_flags[0] = 0, f->pin_flags[1] = 0;
+  f->fault = f->overflow + 1;
+  f->ovf = (OverflowFlag){f->overflow, 8, false, NULL};
+  if (!overflow_reset(&f->ovf, err))
+    return false;
+
+  /* 3. Phase-aliased device scratch arena */
+  const uint64_t one_eg = n * eg_cols;
+  const ScratchSlice ph_engram[] = {
+      {(void **)&f->eg_raw, one_eg * f->eg_row_bytes},
+      {(void **)&f->eg_rows, one_eg * (uint64_t)g->engram_dim * F},
+      {(void **)&f->emb, n * eg_in * F},
+      {(void **)&f->ekv, n * (hc + 1) * D * F},
+  };
+  const uint64_t lr16 = ((lr < MM_MAX_TOKENS ? lr : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const ScratchSlice ph_head[] = {
+      {(void **)&f->hx, lr * hc * D * F},
+      {(void **)&f->x16_head, lr16 * D * 2},
+  };
+  const uint64_t dense_w = max_u64(D, (uint64_t)g->n_ff);
+  const ScratchSlice ph_dense[] = {
+      {(void **)&f->dense_ga, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_up, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_act, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
+      {(void **)&f->dense_out, g->n_dense ? n * D * F : 0},
+      {(void **)&f->x16_dense, g->n_dense ? x16_t * dense_w * 2 : 0},
+      {(void **)&f->jo_dense, g->n_dense ? (uint64_t)f->joint_most * F : 0},
+  };
+
+  /* Sliding attention sub-phases: Region0=gt_sw+jo_attn_sw, Region1=max(qa_sw, ao_sw+out_sw+x16_sw3), Region2=max(SW1, SW2) */
+  const uint64_t sw1_b = max_u64(x16_t * max_u64(D, ql), x16_h * h_sw * qk) * 2;
+  const uint64_t sw3_b = max_u64(x16_t * h_sw * vd, x16_h * h_sw * lat) * 2;
+  const ScratchSlice sw_r0[] = {
+      {(void **)&f->gt_sw, h_sw ? n * h_sw * vd * F : 0},
+      {(void **)&f->jo_attn_sw, h_sw ? (uint64_t)f->joint_most * F : 0},
+  };
+  const ScratchSlice sw_r1a[] = {{(void **)&f->qa_sw, h_sw ? n * h_sw * row * F : 0}};
+  const ScratchSlice sw_r1b[] = {
+      {(void **)&f->ao_sw, h_sw ? n * h_sw * vd * F : 0},
+      {(void **)&f->out_sw, h_sw ? n * D * F : 0},
+      {(void **)&f->x16_sw3, h_sw ? sw3_b : 0},
+  };
+  const ScratchSlice sw_r2a[] = {
+      {(void **)&f->q_sw, h_sw ? n * h_sw * qk * F : 0},
+      {(void **)&f->x16_sw1, h_sw ? sw1_b : 0},
+      {(void **)&f->qr_sw, h_sw ? n * ql * F : 0},
+      {(void **)&f->qres_sw, h_sw ? n * ql * F : 0},
+      {(void **)&f->kva_sw, h_sw ? n * row * F : 0},
+  };
+  const ScratchSlice sw_r2b[] = {
+      {(void **)&f->olat_sw, h_sw ? n * h_sw * lat * F : 0},
+      {(void **)&f->attn_part_sw, f->attn_part_sw_bytes},
+  };
+  const uint64_t sw_b1 = phase_bytes(0, sw_r0, 2);
+  const uint64_t sw_b2 = max_u64(phase_bytes(sw_b1, sw_r1a, 1), phase_bytes(sw_b1, sw_r1b, 3));
+  const uint64_t sw_end = max_u64(phase_bytes(sw_b2, sw_r2a, 5), phase_bytes(sw_b2, sw_r2b, 2));
+
+  /* Sparse attention sub-phases: Region0=gt_sp+jo_attn_sp, Region1=max(qa_sp+sel+n_sel, ao_sp+out_sp+x16_sp3),
+     Region2=max(ix* + max(SP1a_tail, scores), olat_sp + attn_part_sp) */
+  const uint64_t sp1_b = max_u64(x16_t * max_u64(D, ql), x16_h * h_sp * qk) * 2;
+  const uint64_t sp3_b = max_u64(x16_t * h_sp * vd, x16_h * h_sp * lat) * 2;
+  const ScratchSlice sp_r0[] = {
+      {(void **)&f->gt_sp, h_sp ? n * h_sp * vd * F : 0},
+      {(void **)&f->jo_attn_sp, h_sp ? (uint64_t)f->joint_most * F : 0},
+  };
+  const ScratchSlice sp_r1a[] = {
+      {(void **)&f->qa_sp, h_sp ? n * h_sp * row * F : 0},
+      {(void **)&f->sel, h_sp ? n * top * 4 : 0},
+      {(void **)&f->n_sel, h_sp ? n * 4 : 0},
+  };
+  const ScratchSlice sp_r1b[] = {
+      {(void **)&f->ao_sp, h_sp ? n * h_sp * vd * F : 0},
+      {(void **)&f->out_sp, h_sp ? n * D * F : 0},
+      {(void **)&f->x16_sp3, h_sp ? sp3_b : 0},
+  };
+  const ScratchSlice sp_ix[] = {
+      {(void **)&f->ixk, h_sp ? n * (uint64_t)g->ix_dim * F : 0},
+      {(void **)&f->ixq, h_sp ? n * (uint64_t)g->ix_heads * (uint64_t)g->ix_dim * F : 0},
+      {(void **)&f->ixw, h_sp ? n * (uint64_t)g->ix_heads * F : 0},
+  };
+  const ScratchSlice sp_r2a[] = {
+      {(void **)&f->q_sp, h_sp ? n * h_sp * qk * F : 0},
+      {(void **)&f->x16_sp1, h_sp ? sp1_b : 0},
+      {(void **)&f->qr_sp, h_sp ? n * ql * F : 0},
+      {(void **)&f->qres_sp, h_sp ? n * ql * F : 0},
+      {(void **)&f->kva_sp, h_sp ? n * row * F : 0},
+  };
+  const ScratchSlice sp_r2sc[] = {{(void **)&f->scores, h_sp ? scores_b : 0}};
+  const ScratchSlice sp_r2b[] = {
+      {(void **)&f->olat_sp, h_sp ? n * h_sp * lat * F : 0},
+      {(void **)&f->attn_part_sp, f->attn_part_sp_bytes},
+  };
+  const uint64_t sp_b1 = phase_bytes(0, sp_r0, 2);
+  const uint64_t sp_b2 = max_u64(phase_bytes(sp_b1, sp_r1a, 3), phase_bytes(sp_b1, sp_r1b, 3));
+  const uint64_t sp_ix_end = phase_bytes(sp_b2, sp_ix, 3);
+  const uint64_t sp_p1_end = max_u64(phase_bytes(sp_ix_end, sp_r2a, 5), phase_bytes(sp_ix_end, sp_r2sc, 1));
+  const uint64_t sp_p2_end = phase_bytes(sp_b2, sp_r2b, 2);
+  const uint64_t sp_end = max_u64(sp_p1_end, sp_p2_end);
+
+  /* MoE phase: moe_base + slot0(eg_y/eg_g) + slot1(eg_u) + slot2(eg_h/xg) + max(Read_tail, Decode_tail) */
+  const bool has_moe = g->n_dense < g->n_layers;
+  const uint64_t moe_w = max_u64(max_u64(D, sh), L);
+  const uint64_t slot0_b = has_moe ? max_u64(nk * L, nk * ffe) * F : 0;
+  const uint64_t slot1_b = has_moe ? nk * ffe * F : 0;
+  const uint64_t slot2_b = has_moe ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * F : 0;
+  const ScratchSlice moe_base[] = {
+      {(void **)&f->sh_ga, has_moe ? n * sh * F : 0},
+      {(void **)&f->sh_up, has_moe ? n * sh * F : 0},
+      {(void **)&f->sh_act, has_moe ? n * sh * F : 0},
+      {(void **)&f->logit_r, has_moe ? n * E * F : 0},
+      {(void **)&f->wtok, has_moe ? nk * F : 0},
+      {(void **)&f->rin, has_moe ? n * L * F : 0},
+      {(void **)&f->idx, has_moe ? nk * 4 : 0},
+      {(void **)&f->sidx, has_moe ? nk * 4 : 0},
+      {(void **)&f->wsel, has_moe ? nk * F : 0},
+      {(void **)&f->rsum, has_moe ? n * L * F : 0},
+      {(void **)&f->out_moe, has_moe ? n * D * F : 0},
+      {(void **)&f->sh, has_moe ? n * D * F : 0},
+      {(void **)&f->x16_moe, has_moe ? x16_t * moe_w * 2 : 0},
+      {(void **)&f->jo_ffn, has_moe ? (uint64_t)f->joint_most * F : 0},
+      {(void **)&f->eg_y, slot0_b},
+      {(void **)&f->eg_u, slot1_b},
+      {(void **)&f->eg_h, slot2_b},
+  };
+  const ScratchSlice moe_read[] = {
+      {(void **)&f->xe16, has_moe ? scap * xe * 2 : 0},
+      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
+  };
+  const ScratchSlice moe_dec[] = {
+      {(void **)&f->xq, has_moe ? n * L : 0},
+      {(void **)&f->xqd, has_moe ? n * (L / 32) * F : 0},
+      {(void **)&f->hq, has_moe ? (nk + MV_MAX_TOKENS) * ffe : 0},
+      {(void **)&f->hqd, has_moe ? (nk + MV_MAX_TOKENS) * (ffe / 32) * F : 0},
+      {(void **)&f->gidx, has_moe ? nk * 4 : 0},
+      {(void **)&f->cnt, has_moe ? nk * 4 : 0},
+      {(void **)&f->xrow, has_moe ? nk * 4 : 0},
+      {(void **)&f->wptr, has_moe ? 3 * nk * sizeof(void *) : 0},
+  };
+  const uint64_t moe_b1 = phase_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
+  const uint64_t moe_end = max_u64(phase_bytes(moe_b1, moe_read, 2), phase_bytes(moe_b1, moe_dec, 8));
+
+  uint64_t peak = phase_bytes(0, ph_engram, 4);
+  peak = max_u64(peak, phase_bytes(0, ph_head, 2));
+  peak = max_u64(peak, phase_bytes(0, ph_dense, 6));
+  peak = max_u64(peak, sw_end);
+  peak = max_u64(peak, sp_end);
+  peak = max_u64(peak, moe_end);
+  f->scratch_bytes = align256(peak);
+
+  if (!hy4_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
+    return fail_alloc(f, err, "GPU memory refused (the phase-aliased scratch arena)");
+
+  /* Carve every phase out of f->scratch */
+  phase_carve(f->scratch, 0, ph_engram, 4);
+  phase_carve(f->scratch, 0, ph_head, 2);
+  phase_carve(f->scratch, 0, ph_dense, 6);
+  phase_carve(f->scratch, 0, sw_r0, 2);
+  phase_carve(f->scratch, sw_b1, sw_r1a, 1);
+  phase_carve(f->scratch, sw_b1, sw_r1b, 3);
+  phase_carve(f->scratch, sw_b2, sw_r2a, 5);
+  phase_carve(f->scratch, sw_b2, sw_r2b, 2);
+  phase_carve(f->scratch, 0, sp_r0, 2);
+  phase_carve(f->scratch, sp_b1, sp_r1a, 3);
+  phase_carve(f->scratch, sp_b1, sp_r1b, 3);
+  phase_carve(f->scratch, sp_b2, sp_ix, 3);
+  phase_carve(f->scratch, sp_ix_end, sp_r2a, 5);
+  phase_carve(f->scratch, sp_ix_end, sp_r2sc, 1);
+  phase_carve(f->scratch, sp_b2, sp_r2b, 2);
+  f->attn_part_sp_off = f->attn_part_sp ? (uint64_t)((uint8_t *)f->attn_part_sp - f->scratch) : f->scratch_bytes;
+  f->attn_part_sp_end = f->attn_part_sp ? align256(f->attn_part_sp_off + f->attn_part_sp_bytes) : f->scratch_bytes;
+  phase_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
+  phase_carve(f->scratch, moe_b1, moe_read, 2);
+  phase_carve(f->scratch, moe_b1, moe_dec, 8);
+  f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
+  f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
+
+  /* 4. Per-layer MLA attention cores borrowing attn_part_sw / attn_part_sp */
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const AttnCoreDesc d = hy4_mla_desc(f, l);
+    void *part = g->sliding[l] ? (void *)f->attn_part_sw : (void *)f->attn_part_sp;
+    const uint64_t pb = g->sliding[l] ? f->attn_part_sw_bytes : f->attn_part_sp_bytes;
+    if (!(f->mla[l] = attn_core_create(&d, part, pb, err)))
+      return false;
+  }
+
+  /* 5. Shared paged KV + indexer-group pool for sparse layers */
+  const uint32_t kvt = kv_tokens ? kv_tokens : f->max_ctx;
+  const uint32_t pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
+  if (!(f->kv_pool = kv_pool_create(pages, KV_PAGE_TOKENS, err)))
+    return false;
+  const uint64_t mla_row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
+  const uint64_t cache_slab = (uint64_t)pages * KV_PAGE_TOKENS * mla_row;
+  const uint64_t groups_slab = (uint64_t)pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * F;
+  for (int l = 0; l < g->n_layers; l++)
+    if (!g->sliding[l])
+    {
+      if (!hy4_alloc(&f->bufs, &f->cache_pool[l], cache_slab) ||
+          !hy4_alloc(&f->bufs, &f->groups_pool[l], groups_slab))
+        return fail_alloc(f, err, "GPU memory refused (the shared KV pool)");
+      f->kv_bytes += cache_slab + groups_slab;
+    }
+
+  if (!(f->slot = malloc(n * 4)))
+    return osmos_fail(err, "out of memory (kept slot table)");
+  return true;
+}
+
+/* Lazy streamed-MoE host/pinned buffers: allocated ONLY when !f->whole */
+bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
+{
+  const Hy4Geometry *g = &f->w->geo;
+  if (f->whole || g->n_dense >= g->n_layers)
+    return true;
+  const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K;
+  const uint64_t ecap = hy4_read_entries(n, g), scap = hy4_read_slots(n, g);
+  const bool ok = (f->h_rcnt = malloc(ecap * 4)) && (f->rkey = malloc(ecap * 8)) &&
+                  (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
+                  (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc(((size_t)g->n_experts + 1) * 4)) &&
+                  (f->h_run = malloc((size_t)g->n_experts * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
+                  (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) &&
+                  hy4_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && hy4_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
+                  hy4_pinned(&f->bufs, &f->pin_w, nk * F);
+  return ok || fail_alloc(f, err, "out of memory (streamed MoE staging)");
+}

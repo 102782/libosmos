@@ -387,7 +387,7 @@ void gate_up_fused_32_kernel(const uint8_t* const* __restrict__ wg, const uint8_
 }
 
 template <quant::Type T>
-__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(16)
+__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(kQuarters<T> ? 12 : 16)
 void gate_up_multi2_32_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                               const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                               const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,

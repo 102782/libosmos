@@ -441,6 +441,7 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
     if (!bad && !d->max_tokens) bad = "max_tokens: 0";
     if (!bad && !d->max_keys) bad = "max_keys: 0";
     if (!bad && (!scratch || scratch_bytes < attn_core_scratch(d))) bad = "max_keys: past the scratch given";
+    if (!bad && is_mla(*d) && ((uintptr_t) scratch % 16)) bad = "scratch: not 16-byte aligned";
     if (bad) return refuse(err, bad), nullptr;
     AttnCore* c = (AttnCore*) std::calloc(1, sizeof *c);
     if (!c) return refuse(err, "out of memory"), nullptr;

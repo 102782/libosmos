@@ -8,30 +8,26 @@
 #include "osmos/hy4/forward.h"
 #include "osmos/model/gguf.h"
 
-/* Tencent's Hy4-flash (hy_v4_flash) behind the engine: every weight resident but the Engram table (its rows read from
-   the model's file a step at a time), hy4's sequence. a batch is a decode's math, a prompt's read the matrix cores'
-   (two maths, as DeepSeek's and q35's), each a token's bits however its step is split or shared; the logits of the
-   kept rows alone. the drafter, when named, DFly2 (the release's model-00148-of-00148.safetensors): HY4_DFLY_DRAFTS
-   a round, verified in a decode's step */
 _Static_assert(HY4_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within a rollback's reach");
 
-/* a step's most tokens when the server names none (a prompt's chunk), and a round's most kept rows */
 #define HY4_STEP_TOKENS 2048
 #define HY4_LOGIT_ROWS OSMOS_LOGIT_ROWS
-#define HY4_MAX_FILES 16
+#define HY4_DRAFT_CUM_MIN 0.45f
 
 typedef struct Model
 {
   Gguf *g;
   Hy4Weights *w;
-  int fds[HY4_MAX_FILES]; /* the model's files, open: the Engram rows' reads */
+  int *fds;
+  int n_fds;
 } Model;
 
 typedef struct Eng
 {
-  uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
+  uint64_t draft_passes;
   Hy4Forward *f;
-  uint32_t drafts; /* a round's drafts (DFly2's), 0 without a drafter */
+  uint32_t drafts;
+  uint32_t round_tokens;
 } Eng;
 
 static void m_close(void *p)
@@ -39,9 +35,10 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
-  for (int i = 0; i < HY4_MAX_FILES; i++)
+  for (int i = 0; i < m->n_fds; i++)
     if (m->fds[i] >= 0)
       close(m->fds[i]);
+  free(m->fds);
   hy4_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
@@ -56,13 +53,14 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
-  for (int i = 0; i < HY4_MAX_FILES; i++)
-    m->fds[i] = -1;
   if (!(m->g = gguf_create(files->model, err)) || !(m->w = hy4_weights_create(m->g, err)))
     return m_close(m), NULL;
-  if (m->g->n_files > HY4_MAX_FILES)
-    return osmos_fail(err, "hy_v4_flash: more files than this build opens"), m_close(m), NULL;
-  for (int i = 0; i < m->g->n_files; i++)
+  m->n_fds = m->g->n_files;
+  if (!(m->fds = malloc((size_t)(m->n_fds ? m->n_fds : 1) * sizeof *m->fds)))
+    return osmos_fail(err, "out of memory"), m_close(m), NULL;
+  for (int i = 0; i < m->n_fds; i++)
+    m->fds[i] = -1;
+  for (int i = 0; i < m->n_fds; i++)
     if ((m->fds[i] = open(m->g->paths[i], O_RDONLY)) < 0)
       return osmos_fail(err, "hy_v4_flash: a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
   const Hy4Geometry *geo = &m->w->geo;
@@ -89,24 +87,33 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   uint32_t kv_tokens = o->kv_tokens;
   if (o->kv_bytes)
   {
-    const Hy4Geometry *g = &m->w->geo;
-    const uint64_t cache_slab = (uint64_t)KV_PAGE_TOKENS * hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, true);
-    const uint64_t groups_slab = g->ix_pool ? (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * (uint32_t)g->ix_dim * 4u : 0;
-    uint64_t page_b = 0;
-    for (int l = 0; l < g->n_layers; l++)
-      if (!g->sliding[l])
-        page_b += cache_slab + groups_slab;
+    const uint64_t page_b = hy4_kv_page_bytes(&m->w->geo, false);
     if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
-  /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Hy4Options' 0,
-     every expert resident) */
-  const Hy4Options ho = {steps, o->max_ctx, HY4_LOGIT_ROWS, false, true,
-                         o->budget, ledger, o->drafter, true, o->no_int8, kv_tokens}; /* (DFly2 Q8_0: half its reads) */
+  const Hy4Options ho = {.max_tokens = steps,
+                         .max_ctx = o->max_ctx,
+                         .logit_rows = HY4_LOGIT_ROWS,
+                         .kv_f32 = false,
+                         .head_q8 = true,
+                         .budget = o->budget,
+                         .ledger = ledger,
+                         .dfly = o->drafter,
+                         .dfly_q8 = true,
+                         .no_int8 = o->no_int8,
+                         .kv_tokens = kv_tokens};
   if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
     return e_destroy(e), NULL;
   e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
+  const Hy4Geometry *g = &m->w->geo;
+  if (hy4_forward_whole(e->f) || !g->n_used)
+    e->round_tokens = HY4_LOGIT_ROWS;
+  else
+  {
+    const uint32_t cap = g->n_experts > 1 ? (uint32_t)((g->n_experts - 1) / g->n_used) : 1u;
+    e->round_tokens = cap < 1u ? 1u : (cap < HY4_LOGIT_ROWS ? cap : HY4_LOGIT_ROWS);
+  }
   return e;
 }
 
@@ -120,7 +127,6 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = hy4_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
 }
 
-/* the batch's sequences one step (each one's consecutive tokens a run), HY4_MAX_RUNS at a time */
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
                    char err[OSMOS_ERR])
 {
@@ -129,30 +135,30 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 }
 
 static void e_kept(const void *p, KeptView *k) { hy4_kept(((const Eng *)p)->f, k); }
-
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->drafts; }
 static bool e_whole(const void *p) { return hy4_forward_whole(((const Eng *)p)->f); }
+static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 static bool e_kv_full(const void *p) { return hy4_forward_kv_full(((const Eng *)p)->f); }
+static bool s_draft_ready(const void *s) { return hy4_seq_draft_ready((const Hy4Seq *)s); }
 
 OSMOS_SEQ_WRAPPERS(hy4_seq_, hy4_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
-  (void)p, (void)s, (void)from, (void)to, (void)err;
-  return true; /* DFly2 reads the target's own state (every step keeps its snapshot): nothing to seed */
+  (void)p;
+  osmos_clear(err);
+  const Hy4Seq *seq = s;
+  if (!seq || from < 0 || from > to || to > hy4_seq_position(seq))
+    return osmos_fail(err, "hy4: invalid sequence or seed range");
+  return true; /* DFly2 uses per-step snapshots: no separate GPU seed pass */
 }
 
-/* a round's drafts while their probabilities' product is at least this: a verified token reads its own experts, so
-   an unlikely one costs more than it brings */
-#define HY4_DRAFT_CUM_MIN 0.45f
-
-/* the sequences' drafts in passes of HY4_DRAFT_LANES, a pass's lanes each the same block (hy4_seq_draft_most's: a
-   lane near its context's end its own pass; none, 0 drafts) - hy4_seq_draft_all the drafter once a pass */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
   _Static_assert(HY4_DFLY_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
+  osmos_clear(err);
   Eng *e = p;
   if (cum_min < HY4_DRAFT_CUM_MIN)
     cum_min = HY4_DRAFT_CUM_MIN;
@@ -162,8 +168,16 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
     uint32_t most[OSMOS_MAX_LANES];
     bool done[OSMOS_MAX_LANES];
     for (uint32_t i = 0; i < chunk; i++)
-      most[i] = e->drafts ? hy4_seq_draft_most(e->f, oseq_impl(seqs[base + i]), y[base + i], e->drafts) : 0,
-      done[i] = !most[i], counts[base + i] = 0;
+    {
+      Hy4Seq *sq = oseq_impl(seqs[base + i]);
+      counts[base + i] = 0;
+      if (!sq || (e->drafts && hy4_seq_position(sq) < 0))
+        return osmos_fail(err, "hy4 drafter: invalid sequence");
+      most[i] = e->drafts ? hy4_seq_draft_most(e->f, sq, y[base + i], e->drafts) : 0;
+      if (e->drafts && !most[i] && hy4_seq_draft_ready(sq))
+        return osmos_fail(err, "hy4 drafter: invalid token or broken sequence");
+      done[i] = !most[i];
+    }
     for (uint32_t i = 0; i < chunk; i++)
     {
       if (done[i])
@@ -171,7 +185,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
       Hy4Seq *s[HY4_DRAFT_LANES];
       int32_t ys[HY4_DRAFT_LANES];
       uint32_t at[HY4_DRAFT_LANES], k = 0;
-      for (uint32_t j = i; j < chunk && k < HY4_DRAFT_LANES; j++) /* the lanes of i's block, in order */
+      for (uint32_t j = i; j < chunk && k < HY4_DRAFT_LANES; j++)
         if (!done[j] && most[j] == most[i])
           at[k] = base + j, s[k] = oseq_impl(seqs[base + j]), ys[k++] = y[base + j], done[j] = true;
       int32_t d[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
@@ -196,18 +210,18 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER, /* its options (engine_impl.h) */
-    m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
-    e_step,       e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
-    s_reach,       s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
-    true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (hy4_step_read)  */
-    s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (sliding + sparse key rings; trims sparse KV pages) */
-    NULL, /* (its reads apart always) */
-    e_whole,
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER,
+    m_open, m_close, e_create, e_destroy, e_identity, e_stats,
+    e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,
+    s_reach, s_position, s_state_bytes, s_save_to, s_load_from, s_seed, s_draft_all,
+    true,
+    s_mark_bytes, s_mark_save, s_mark_load,
     NULL,
+    e_whole,
+    e_round_tokens,
     e_kv_full,
     s_pages,
     NULL,
+    s_draft_ready,
     NULL,
-    NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

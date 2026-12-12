@@ -53,6 +53,7 @@ void hy4_forward_destroy(Hy4Forward *f);
 uint64_t hy4_forward_bytes(const Hy4Forward *f);
 bool hy4_forward_whole(const Hy4Forward *f);
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f);
+uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32);
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f);
 uint32_t hy4_forward_kv_used(const Hy4Forward *f);
 bool hy4_forward_kv_full(const Hy4Forward *f);
@@ -135,6 +136,7 @@ uint64_t hy4_identity(const Hy4Forward *f);
 int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
                   float *conf, char err[OSMOS_ERR]);
 uint32_t hy4_seq_draft_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most);
+bool hy4_seq_draft_ready(const Hy4Seq *s);
 bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t most,
                        float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                        char err[OSMOS_ERR]);

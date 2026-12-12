@@ -223,6 +223,8 @@ bool ops_swiglu_lane(const float *g, const float *u, uint32_t n, float lim, cons
 bool ops_gather_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
 bool ops_gather_sum(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                     void *stream);
+bool ops_gather_sum_x16(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
+                        void *x16, int32_t *overflow, void *stream);
 bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                         const float *add, void *stream);
 bool ops_gather_sum_add_asc(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,

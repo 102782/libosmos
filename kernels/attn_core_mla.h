@@ -84,7 +84,7 @@ __device__ inline Keys keys_of(uint32_t t, const int32_t* pos, uint32_t window, 
 // at any size on this one (its bits a prompt's however it is split)
 constexpr uint32_t kMlaRow = 576;  // a row at most (Hy4-flash's 512 + 64: the LDS a 2-group block fits)
 #if !defined(__CUDACC__)
-constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys;
+constexpr uint32_t kMlaQc = (kMlaRow / 16 + 3) / 4, kMlaKeys = 16, kMlaKRow = kMlaRow + 8, kMlaVRow = kMlaKeys + 8;
 template <uint32_t G>  // head groups a block (each 16 heads, 4 waves): the key tile loaded once for all
 __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const uint8_t* cache, uint32_t slots,
                                                      const int32_t* pages, uint32_t page_shift, bool q8,
@@ -93,8 +93,12 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
                                                      const int32_t* n_sel, uint32_t sel_cap, uint32_t pool, float scale,
                                                      const int32_t* pos, float* o_lat) {
   __shared__ __attribute__((aligned(32))) _Float16 ks[kMlaKeys * kMlaKRow], vt[HY4_MLA_MAX_LATENT * kMlaVRow];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[4 * G][16 * kMlaVRow];
-  __shared__ float sp[G][4][8][32];
+  // sp (score partial sum) and ps (softmax probabilities) have disjoint lifetimes; aliasing keeps G=4 within 64 KB
+  // LDS even with bank-conflict-padded kMlaVRow = 24
+  __shared__ __attribute__((aligned(32))) union {
+    _Float16 ps[4 * G][16 * kMlaVRow];
+    float sp[G][4][8][32];
+  } sh;
   constexpr uint32_t kT = 128 * G;
   __shared__ int64_t rows[kMlaKeys];
   const uint32_t row = latent + rope_dim, nch = row / 16, t = blockIdx.y;
@@ -122,54 +126,79 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
   // the Q8_0 cache's next tile in registers while this one's computed: a thread its key's (threadIdx.x % 16: the
   // items key-fastest - V^T's writes consecutive halves, K's rows on distinct banks) 4 codes and their block's d an
   // item, and its rope part's float4s
+  constexpr bool kPrefetchQ8 = G >= 4;  // G=1/2 have 16/8 items/thread: holding prefetch live across MMA spills VGPRs
   constexpr uint32_t kQ8Items = kMlaKeys * (HY4_MLA_MAX_LATENT / 32) * 8 / kT, kRopeItems = (kMlaKeys * 16 + kT - 1) / kT;
   const uint32_t lb = latent / 32, r4 = rope_dim / 4, kk = threadIdx.x % kMlaKeys;
-  uint32_t cq[kQ8Items];
-  _Float16 dq[kQ8Items];
-  float4 rp[kRopeItems];
+  uint32_t cq[kPrefetchQ8 ? kQ8Items : 1];
+  _Float16 dq[kPrefetchQ8 ? kQ8Items : 1];
+  float4 rp[kPrefetchQ8 ? kRopeItems : 1];
   auto fetch = [&](uint32_t kb) {
-    const uint8_t* base = kb + kk < keys.n ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
-#pragma unroll
-    for (uint32_t j = 0; j < kQ8Items; j++) {
-      const uint32_t i = threadIdx.x + kT * j, b = i / kMlaKeys / 8, c = i / kMlaKeys % 8;
-      cq[j] = 0, dq[j] = (_Float16) 0.0f;
-      if (base && b < lb) {
-        const uint8_t* blk = base + (uint64_t) b * 34;
-        const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);  // (a block 34 bytes: its codes 2-aligned)
-        dq[j] = *(const _Float16*) blk, cq[j] = (uint32_t) w[0] | (uint32_t) w[1] << 16;
-      }
-    }
-#pragma unroll
-    for (uint32_t j = 0; j < kRopeItems; j++) {
-      const uint32_t d = (threadIdx.x + kT * j) / kMlaKeys;
-      rp[j] = base && d < r4 ? *(const float4*) (base + (uint64_t) lb * 34 + 16 * d) : make_float4(0, 0, 0, 0);
-    }
-  };
-  if (q8) fetch(0);
-  for (uint32_t kb = 0; kb < keys.n; kb += kMlaKeys) {
-    const uint32_t nt = keys.n - kb < kMlaKeys ? keys.n - kb : kMlaKeys;
-    __syncthreads();
-    if (q8) {  // the fetched tile to LDS: a code times its d (exact in F32) to f16
+    if constexpr (kPrefetchQ8) {
+      const uint8_t* base = kb + kk < keys.n ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
 #pragma unroll
       for (uint32_t j = 0; j < kQ8Items; j++) {
-        const uint32_t i = threadIdx.x + kT * j, b = i / kMlaKeys / 8, c = i / kMlaKeys % 8, d0 = b * 32 + 4 * c;
-        if (b >= lb) continue;
-        const float d = (float) dq[j];
-#pragma unroll
-        for (int e = 0; e < 4; e++) {
-          const _Float16 v = (_Float16) (d * (float) (int8_t) (cq[j] >> (8 * e)));
-          ks[kk * kMlaKRow + d0 + e] = v, vt[(d0 + e) * kMlaVRow + kk] = v;
+        const uint32_t i = threadIdx.x + kT * j, b = i / kMlaKeys / 8, c = i / kMlaKeys % 8;
+        cq[j] = 0, dq[j] = (_Float16) 0.0f;
+        if (base && b < lb) {
+          const uint8_t* blk = base + (uint64_t) b * 34;
+          const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);  // (a block 34 bytes: its codes 2-aligned)
+          dq[j] = *(const _Float16*) blk, cq[j] = (uint32_t) w[0] | (uint32_t) w[1] << 16;
         }
       }
 #pragma unroll
       for (uint32_t j = 0; j < kRopeItems; j++) {
         const uint32_t d = (threadIdx.x + kT * j) / kMlaKeys;
+        rp[j] = base && d < r4 ? *(const float4*) (base + (uint64_t) lb * 34 + 16 * d) : make_float4(0, 0, 0, 0);
+      }
+    }
+  };
+  if constexpr (kPrefetchQ8)
+    if (q8) fetch(0);
+  for (uint32_t kb = 0; kb < keys.n; kb += kMlaKeys) {
+    const uint32_t nt = keys.n - kb < kMlaKeys ? keys.n - kb : kMlaKeys;
+    __syncthreads();
+    if (q8) {  // the fetched tile to LDS: a code times its d (exact in F32) to f16
+      const uint8_t* base = (!kPrefetchQ8 && kb + kk < keys.n) ? cache + (uint64_t) keys.row(kb + kk) * rb : nullptr;
+#pragma unroll
+      for (uint32_t j = 0; j < kQ8Items; j++) {
+        const uint32_t i = threadIdx.x + kT * j, b = i / kMlaKeys / 8, c = i / kMlaKeys % 8, d0 = b * 32 + 4 * c;
+        if (b >= lb) continue;
+        uint32_t cqv = 0;
+        _Float16 dqv = (_Float16) 0.0f;
+        if constexpr (kPrefetchQ8) {
+          cqv = cq[j], dqv = dq[j];
+        } else if (base) {
+          const uint8_t* blk = base + (uint64_t) b * 34;
+          const uint16_t* w = (const uint16_t*) (blk + 2 + 4 * c);
+          dqv = *(const _Float16*) blk, cqv = (uint32_t) w[0] | (uint32_t) w[1] << 16;
+        }
+        uint32_t lo, hi;
+        osmos_q8_dequant4_u32(cqv, osmos_f16_splat(__builtin_bit_cast(uint16_t, dqv)), lo, hi);
+        typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+        const h2 v01 = __builtin_bit_cast(h2, lo), v23 = __builtin_bit_cast(h2, hi);
+        *(uint32_t*) (ks + kk * kMlaKRow + d0) = lo;
+        *(uint32_t*) (ks + kk * kMlaKRow + d0 + 2) = hi;
+        vt[(d0 + 0) * kMlaVRow + kk] = v01[0];
+        vt[(d0 + 1) * kMlaVRow + kk] = v01[1];
+        vt[(d0 + 2) * kMlaVRow + kk] = v23[0];
+        vt[(d0 + 3) * kMlaVRow + kk] = v23[1];
+      }
+#pragma unroll
+      for (uint32_t j = 0; j < kRopeItems; j++) {
+        const uint32_t d = (threadIdx.x + kT * j) / kMlaKeys;
         if (d >= r4) continue;
+        float4 rv;
+        if constexpr (kPrefetchQ8) {
+          rv = rp[j];
+        } else {
+          rv = base ? *(const float4*) (base + (uint64_t) lb * 34 + 16 * d) : make_float4(0, 0, 0, 0);
+        }
         _Float16* kp = ks + kk * kMlaKRow + latent + 4 * d;
-        kp[0] = (_Float16) rp[j].x, kp[1] = (_Float16) rp[j].y, kp[2] = (_Float16) rp[j].z, kp[3] = (_Float16) rp[j].w;
+        kp[0] = (_Float16) rv.x, kp[1] = (_Float16) rv.y, kp[2] = (_Float16) rv.z, kp[3] = (_Float16) rv.w;
       }
       __syncthreads();
-      if (kb + kMlaKeys < keys.n) fetch(kb + kMlaKeys);  // the next tile's loads in flight under this one's math
+      if constexpr (kPrefetchQ8)
+        if (kb + kMlaKeys < keys.n) fetch(kb + kMlaKeys);  // the next tile's loads in flight under this one's math
     } else {
       if (threadIdx.x < kMlaKeys) rows[threadIdx.x] = threadIdx.x < nt ? keys.row(kb + threadIdx.x) : -1;
       __syncthreads();
@@ -194,14 +223,16 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
       if (c < nch) sacc = osmos_mma(qf[i], osmos_load_b_s(ks + c * 16, kMlaKRow), sacc);
     }
 #pragma unroll
-    for (int j = 0; j < 8; j++) sp[grp][wave][j][lane] = sacc[j];
+    for (int j = 0; j < 8; j++) sh.sp[grp][wave][j][lane] = sacc[j];
     __syncthreads();
     float sv[8], alpha[osmos_slots];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-      const float s4 = ((sp[grp][0][j][lane] + sp[grp][1][j][lane]) + sp[grp][2][j][lane]) + sp[grp][3][j][lane];
+      const float s4 = ((sh.sp[grp][0][j][lane] + sh.sp[grp][1][j][lane]) + sh.sp[grp][2][j][lane]) +
+                       sh.sp[grp][3][j][lane];
       sv[j] = (uint32_t) osmos_acc_col(j) < nt ? s4 * scale : -INFINITY;
     }
+    __syncthreads();  // all waves in grp done reading sh.sp before writing aliased sh.ps
 #pragma unroll
     for (int r = 0; r < osmos_slots; r++) {
       float mx = -INFINITY;
@@ -215,13 +246,13 @@ __global__ __launch_bounds__(128 * G) void mla_mm_kernel(const float* qa, const 
         if (osmos_slot(j) == r) {
           const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
           sum += pv;
-          ps[wid][osmos_acc_row(j) * kMlaVRow + osmos_acc_col(j)] = (_Float16) pv;
+          sh.ps[wid][osmos_acc_row(j) * kMlaVRow + osmos_acc_col(j)] = (_Float16) pv;
         }
       alpha[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
       l[r] = l[r] * alpha[r] + osmos_row_sum(sum), m[r] = mn;
     }
     osmos_wave_barrier();
-    const osmos_fa pa = osmos_load_a(ps[wid], kMlaVRow);
+    const osmos_fa pa = osmos_load_a(sh.ps[wid], kMlaVRow);
 #pragma unroll
     for (uint32_t n = 0; n < HY4_MLA_MAX_LATENT / 64; n++) {
       if (n >= ot) break;
@@ -398,14 +429,14 @@ __global__ __launch_bounds__(WAVES * 32) void mla_split_many_kernel(MlaBatch<N> 
       sc[kk] = kk < nt ? dot * scale : -INFINITY;
       mt = fmaxf(mt, sc[kk]);
     }
-    const float alpha = expf(m - mt);
+    const float alpha = mt == -INFINITY ? 1.0f : expf(m - mt);
     l *= alpha;
 #pragma unroll
     for (uint32_t j = 0; j < kO4; j++) o[j].x *= alpha, o[j].y *= alpha, o[j].z *= alpha, o[j].w *= alpha;
 #pragma unroll
     for (uint32_t kk = 0; kk < kTileKeys; kk++) {
       if (kk < nt) {
-        const float p = expf(sc[kk] - mt);
+        const float p = mt == -INFINITY ? 0.0f : expf(sc[kk] - mt);
         l += p;
 #pragma unroll
         for (uint32_t j = 0; j < kO4; j++) {
@@ -443,7 +474,9 @@ __global__ __launch_bounds__(kMergeThreads) void mla_merge_many_kernel(
   const uint32_t h = blockIdx.x, ti = blockIdx.y, tid = threadIdx.x;
   const MlaTok& tk = b.t[ti];
   const Keys keys = keys_of(0, tk.pos, window, tk.sel, tk.n_sel, tk.sel_cap, pool, 0);
-  const uint32_t splits = (keys.n + kSplitKeys - 1) / kSplitKeys;
+  const uint32_t raw_splits = (keys.n + kSplitKeys - 1) / kSplitKeys;
+  const uint32_t max_sp = cap_splits < kMaxSplits ? cap_splits : kMaxSplits;
+  const uint32_t splits = raw_splits < max_sp ? raw_splits : max_sp;
   const uint64_t base = ((uint64_t) ti * heads + h) * cap_splits;
   float tm = tid == 0 ? sinks[h] : -INFINITY;
   for (uint32_t s = tid; s < splits; s += kMergeThreads) {
@@ -521,8 +554,8 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
                 uint32_t max_keys = HY4_MLA_MAX_KEYS) {
   if (!qa || !cache || !sinks || !pos || !o_lat || !scratch || !heads || !latent || latent > HY4_MLA_MAX_LATENT ||
       !rope_dim || rope_dim > kMaxRope || !n_tok || (window && window > HY4_MLA_MAX_KEYS) || latent % 4 ||
-      rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 ||
-      (q8 && (latent % 32 || mla_row_bytes(latent, rope_dim, true) % 16)))
+      rope_dim % 4 || (uintptr_t) cache % 16 || (uintptr_t) qa % 16 || (uintptr_t) o_lat % 16 ||
+      (uintptr_t) scratch % 16 || (q8 && (latent % 32 || mla_row_bytes(latent, rope_dim, true) % 16)))
     return false;
   if (sel && (!n_sel || window || !pool || !sel_cap || (uint64_t) sel_cap * pool > HY4_MLA_MAX_KEYS)) return false;
   if (slots && slots < window) return false;
@@ -589,9 +622,9 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
 }
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch, hipStream_t s) {
-  if (!scratch) return false;
+  if (!scratch || (uintptr_t) scratch % 16) return false;
   for (uint32_t i = 0; i < n_steps; i++)
-    if ((uintptr_t) steps[i].keys.k % 16 || (uintptr_t) steps[i].q % 16) return false;
+    if ((uintptr_t) steps[i].keys.k % 16 || (uintptr_t) steps[i].q % 16 || (uintptr_t) steps[i].out % 16) return false;
   const uint32_t row = d.dk, lat = d.dv, rope_dim = d.dk - d.dv;
   const uint32_t page_shift = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const bool q8 = d.k_rows == ATTN_ROWS_MLA_Q8;

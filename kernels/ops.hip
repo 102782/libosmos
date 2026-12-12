@@ -977,6 +977,39 @@ static uint32_t gather_block(uint32_t w) {
   return (w + (uint32_t) kWave - 1u) & ~((uint32_t) kWave - 1u);
 }
 
+// Fused ops_gather_sum + mm_x16 (y may be NULL to skip F32 DRAM write): exact float4 summation order -> tiled f16
+__global__ void gather_sum4_x16_kernel(float4* __restrict__ y, const float4* __restrict__ src,
+                                       const int32_t* __restrict__ idx, uint32_t m, uint32_t n, uint32_t rows,
+                                       uint32_t dim, _Float16* __restrict__ x16, int32_t* overflow) {
+  const uint32_t dim4 = dim >> 2;
+  const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d4 >= dim4) return;
+  const uint32_t c0 = d4 << 2;
+  for (uint32_t t = blockIdx.y; t < rows; t += gridDim.y) {
+    if (t >= n) {
+      const uint64_t o = mm::x16_at(t, c0, dim);
+      x16[o] = x16[o + 1] = x16[o + 2] = x16[o + 3] = (_Float16) 0.0f;
+      continue;
+    }
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t j = 0; j < m; j++) {
+      const float4 v = src[(uint64_t) idx[(uint64_t) t * m + j] * dim4 + d4];
+      s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+    }
+    if (y) y[(uint64_t) t * dim4 + d4] = s;
+    const float vals[4] = {s.x, s.y, s.z, s.w};
+    bool over = false;
+    _Float16 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      over |= !(fabsf(vals[j]) <= mm::kF16Max);
+      h[j] = (_Float16) vals[j];
+    }
+    if (over) atomicOr(overflow, 1);
+    __builtin_memcpy(x16 + mm::x16_at(t, c0, dim), h, sizeof h);
+  }
+}
+
 extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n, uint32_t dim,
                                void* stream) {
   if (!y || !src || !idx || !m || !n || !dim) return false;
@@ -989,6 +1022,17 @@ extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, u
     gather_sum_kernel<false><<<dim3((dim + bs - 1u) / bs, launches::grid_y(n)), bs, 0, st(stream)>>>(
         y, src, idx, m, n, dim, nullptr);
   }
+  return ok();
+}
+
+extern "C" bool ops_gather_sum_x16(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n, uint32_t dim,
+                                   void* x16, int32_t* overflow, void* stream) {
+  if (!src || !idx || !m || !n || n > MM_X16_ROWS_MAX || !dim || dim % mm::kTile || !x16 || !overflow ||
+      (uintptr_t) src % 16 || (y && (uintptr_t) y % 16))
+    return false;
+  const uint32_t d4 = dim >> 2, bs = gather_block(d4), rows = tiles(n);
+  gather_sum4_x16_kernel<<<dim3((d4 + bs - 1u) / bs, launches::grid_y(rows)), bs, 0, st(stream)>>>(
+      (float4*) y, (const float4*) src, idx, m, n, rows, dim, (_Float16*) x16, overflow);
   return ok();
 }
 
