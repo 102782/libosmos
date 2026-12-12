@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "port.h"
+
 namespace mm {
 
 constexpr int kTile = 16;
@@ -22,7 +24,24 @@ __host__ __device__ inline uint64_t x16_at(uint32_t t, uint32_t c, uint32_t xts)
 constexpr float kF16Max = 65504.0f;
 __device__ inline void x16_put(_Float16* x16, uint32_t t, uint32_t c, uint32_t xts, float v, int32_t* overflow) {
   if (!(fabsf(v) <= kF16Max)) atomicOr(overflow, 1);
+  osmos_keep(v);
   x16[x16_at(t, c, xts)] = (_Float16) v;
+}
+
+// 4 contiguous columns c .. c + 3 (c % 4 == 0) in one 8-byte store, preserving osmos_keep + single overflow atomic.
+__device__ inline void x16_put4(_Float16* x16, uint32_t t, uint32_t c, uint32_t xts, float4 v, int32_t* overflow) {
+  const float vals[4] = {v.x, v.y, v.z, v.w};
+  bool over = false;
+  _Float16 h[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    over |= !(fabsf(vals[j]) <= kF16Max);
+    float fj = vals[j];
+    osmos_keep(fj);
+    h[j] = (_Float16) fj;
+  }
+  if (over) atomicOr(overflow, 1);
+  __builtin_memcpy(x16 + x16_at(t, c, xts), h, sizeof h);
 }
 
 }  // namespace mm

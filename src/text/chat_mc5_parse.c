@@ -23,7 +23,13 @@ const char *const mchat_refused[] = {"<|im_start|>", MCHAT_BOS, "</s>", "<tool_c
                                      "</tool_response>", "<unk>", "<|thought_begin|>", "<|thought_end|>",
                                      "<|tool_call|>", "<|execute_start|>", "<|execute_end|>", NULL};
 
-/* name"> from rest: the name (not empty, no newline, '"' or '<') */
+/* map a span within `shape` onto the corresponding slice of `text` without cross-allocation pointer subtraction */
+static inline Span span_on(Span s, const char *shape, const char *text)
+{
+  return s.n ? (Span){text + (size_t)(s.p - shape), s.n} : s;
+}
+
+/* name"> from rest: the name (not empty, no NUL, CR, newline, '"' or '<') */
 static bool attr(Span *rest, Span *name)
 {
   const char *q = memchr(rest->p, '"', rest->n);
@@ -31,7 +37,8 @@ static bool attr(Span *rest, Span *name)
     return false;
   *name = (Span){rest->p, (size_t)(q - rest->p)};
   *rest = cspan_past(*rest, name->n + 1);
-  return name->n && !memchr(name->p, '\n', name->n) && !memchr(name->p, '<', name->n) && cspan_take(rest, ">");
+  return name->n && !memchr(name->p, '\n', name->n) && !memchr(name->p, '<', name->n) &&
+         !memchr(name->p, '\0', name->n) && !memchr(name->p, '\r', name->n) && cspan_take(rest, ">");
 }
 
 /* &lt; &gt; &quot; &apos; &amp; unescaped (vLLM's minicpm5xml parser's), into u */
@@ -51,12 +58,12 @@ static Span unescape(Span s, JsonBuf *u)
   return (Span){u->p ? u->p : "", u->n};
 }
 
-static bool call(Span *rest, const Json *tools, JsonBuf *calls, ptrdiff_t off, char *err)
+static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shape, const char *text, char *err)
 {
   Span fn, names[MAX_PARAMS];
   if (!cspan_take(rest, CALL_OPEN) || !attr(rest, &fn))
     return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
-  fn = cspan_real(fn, off);
+  fn = span_on(fn, shape, text);
   JsonBuf args = {0};
   size_t n = 0;
   bool ok = true;
@@ -67,26 +74,26 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, ptrdiff_t off, c
     JsonBuf u = {0};
     ok = attr(rest, &key) && n < MAX_PARAMS;
     for (size_t i = 0; ok && i < n; i++)
-      ok = !(names[i].n == key.n && !memcmp(names[i].p, cspan_real(key, off).p, key.n));
+      ok = !(names[i].n == key.n && !memcmp(names[i].p, span_on(key, shape, text).p, key.n));
     if (ok && cspan_take(rest, "<![CDATA["))
     {
       Span inner;
       ok = cspan_upto(rest, "]]>", &inner) && cspan_take(rest, "</param>");
       if (ok)
-        raw = cspan_real(inner, off);
+        raw = span_on(inner, shape, text);
     }
     else if (ok)
     {
       Span inner;
       ok = cspan_upto(rest, "</param>", &inner);
       if (ok)
-        raw = unescape(cspan_real(inner, off), &u);
+        raw = unescape(span_on(inner, shape, text), &u);
     }
     if (ok && u.oom)
       return free(u.p), free(args.p), osmos_fail(err, "out of memory");
     if (ok)
     {
-      key = cspan_real(key, off);
+      key = span_on(key, shape, text);
       json_puts(&args, n ? ", " : ""), json_dump_string(&args, key.p, key.n), json_puts(&args, ": ");
       chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, key.p, key.n));
       names[n++] = key;
@@ -98,18 +105,19 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, ptrdiff_t off, c
   json_puts(&args, "}");
   if (!cspan_take(rest, "</function>"))
     return free(args.p), osmos_fail(err, "a tool call not closed by </function>");
+  if (args.oom)
+    return free(args.p), osmos_fail(err, "out of memory");
   chat_emit_call(calls, fn.p, fn.n, args.p, args.n);
-  const bool oom = args.oom;
   free(args.p);
-  return !oom || osmos_fail(err, "out of memory");
+  return true;
 }
 
 bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!text || !shape || !out)
     return osmos_fail(err, "no completion or output");
-  const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
   const size_t en = strlen(MCHAT_EOS);
   if (len < en || memcmp(shape + len - en, MCHAT_EOS, en))
     return osmos_fail(err, "%s", "no end of turn (" MCHAT_EOS ")");
@@ -120,13 +128,13 @@ bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMod
     return osmos_fail(err, "no </think> in a thinking completion");
   const char *at = memmem(body.p, body.n, "<function", 9);
   Span content = {body.p, at ? (size_t)(at - body.p) : body.n}, rest = cspan_past(body, content.n);
-  content = cspan_real(qchat_trim(content), off), reasoning = cspan_real(qchat_trim(reasoning), off);
+  content = span_on(qchat_trim(content), shape, text), reasoning = span_on(qchat_trim(reasoning), shape, text);
   JsonBuf calls = {0};
   json_puts(&calls, "[");
   for (size_t k = 0; rest.n; k++)
   {
     json_puts(&calls, k ? ", " : "");
-    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, off, err))
+    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, shape, text, err))
       return free(calls.p), false;
     while (rest.n && *rest.p == '\n')
       rest = cspan_past(rest, 1);
@@ -134,10 +142,11 @@ bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMod
       return free(calls.p), osmos_fail(err, "text after the tool calls");
   }
   json_puts(&calls, "]");
+  if (calls.oom)
+    return free(calls.p), osmos_fail(err, "out of memory");
   chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
-  const bool oom = calls.oom || out->oom;
   free(calls.p);
-  return !oom || osmos_fail(err, "out of memory");
+  return !out->oom || osmos_fail(err, "out of memory");
 }
 
 bool mchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR])

@@ -444,6 +444,11 @@ Json *json_parse_unique(const char *text, size_t len, char err[OSMOS_ERR])
   return parse_opt(text, len, SIZE_MAX, NULL, true, err);
 }
 
+Json *json_parse_unique_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR])
+{
+  return parse_opt(text, len, budget, used, true, err);
+}
+
 void json_free(Json *j)
 {
   if (!j)

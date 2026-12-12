@@ -26,6 +26,8 @@ LANE_FN float lane_exp(float x)
 {
   if (x > LANE_EXP_HI)
     return INFINITY;
+  if (x < -104.0f)
+    return 0.0f;
   const float k = rintf(x * LANE_LOG2E);
   float r = fmaf(-k, LANE_LN2_HI, x);
   r = fmaf(-k, LANE_LN2_LO, r);
@@ -51,7 +53,11 @@ LANE_FN float lane_exp(float x)
 #define LANE_Q8_LANES(cols) ((cols) >= LANE_Q8_LONG_COLS ? 32 : 16)
 #define LANE_Q8_EIGHTH 0.125f    /* the IQ types' (2s + 1) / 8 scales, and IQ1_M's delta 1/8 as codes 8 grid +- 1 */
 
-LANE_FN float lane_q8_inv(float amax) { return amax > 0.0f ? LANE_Q8_MAX / amax : 0.0f; }
+LANE_FN float lane_q8_inv(float amax)
+{
+  const float inv = amax > 0.0f ? LANE_Q8_MAX / amax : 0.0f;
+  return isfinite(inv) ? inv : 0.0f;
+}
 LANE_FN float lane_q8_scale(float amax) { return amax / LANE_Q8_MAX; }
 LANE_FN int lane_q8_round(float x, float inv) { return (int)rintf(x * inv); }
 /* whether an expert's three matrices all have the contract's decode on both sides - the CPU lane's too: the table's

@@ -277,7 +277,7 @@ extern "C" bool route_tok_scored_q8(const float* logits, const float* bias, uint
                                     uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq, float* xqd,
                                     void* stream) {
   if (!logits || !bias || !k || k > OPS_MAX_TOPK || k > ROUTE_MAX_K || !n_exp || n_exp > OPS_MAX_EXPERTS ||
-      n_exp > ROUTE_MAX_EXPERTS || k > n_exp || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok ||
+      n_exp > ROUTE_MAX_EXPERTS || k > n_exp || !std::isfinite(scale) || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok ||
       (uint64_t) n_tok * k > 0xffffffffu || !tab || ((uint64_t) n_tok * k > kRouteThreads && (!idx || !wtok)) ||
       !gidx || !sidx || !wsel || !cnt || !xrow || !wptr || !fault ||
       (x && (!x_cols || x_cols % LANE_Q8_VALUES || !xq || !xqd)))
@@ -322,8 +322,8 @@ extern "C" bool route_tok_scored_ink2(const float* logits, const float* bias, ui
                                       int32_t* fault, uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq,
                                       float* xqd, void* stream) {
   if (!logits || !bias || !k || k > OPS_MAX_TOPK || k > ROUTE_MAX_K || !n_exp || n_exp > OPS_MAX_EXPERTS ||
-      n_exp > ROUTE_MAX_EXPERTS || k > n_exp || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok ||
-      (uint64_t) n_tok * k > 0xffffffffu || !tab || !scale_tab ||
+      n_exp > ROUTE_MAX_EXPERTS || k > n_exp || !std::isfinite(route_scale) || !chunk || chunk > ROUTE_MAX_CHUNK ||
+      !n_tok || (uint64_t) n_tok * k > 0xffffffffu || !tab || !scale_tab ||
       ((uint64_t) n_tok * k > kRouteThreads && (!idx || !wtok)) || !gidx || !sidx || !sg || !su || !a || !cnt ||
       !xrow || !wptr || !fault || (x && (!x_cols || x_cols % LANE_Q8_VALUES || !xq || !xqd)))
     return false;

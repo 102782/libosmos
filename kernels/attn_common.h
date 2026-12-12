@@ -15,7 +15,8 @@ constexpr int kIxHeads = 32;
 
 // a token's visible compressed rows: those whose ratio positions are all at or before its own
 __device__ inline uint32_t visible(const int32_t* pos, uint32_t t, uint32_t ratio) {
-  return (uint32_t) (pos[t] + 1) / ratio;
+  const int32_t p = pos[t];
+  return p < 0 ? 0u : (uint32_t) (((uint64_t) p + 1u) / ratio);
 }
 
 struct IndexItem {

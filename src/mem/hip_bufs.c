@@ -54,6 +54,16 @@ bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes)
   return one(b, l, p, bytes, true, hipHostMallocMapped | hipHostMallocCoherent);
 }
 
+bool gpu_bufs_mapped_ptr(GpuBufs *b, OsmosLedger *l, void *host_p, void *dev_p, uint64_t bytes)
+{
+  *(void **)dev_p = NULL;
+  if (!gpu_bufs_mapped(b, l, host_p, bytes))
+    return false;
+  if (hipHostGetDevicePointer((void **)dev_p, *(void **)host_p, 0) != hipSuccess)
+    return *(void **)dev_p = NULL, false;
+  return true;
+}
+
 bool gpu_bufs_adopt(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes)
 {
   b->ledger = l;

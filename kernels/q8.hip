@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "launch.h"
 #include "q8_launch.h"
 
 extern "C" {
@@ -320,7 +321,9 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
 
 bool q8::round_entries(const float* x, const int32_t* xrow, const int32_t* cnt, uint32_t n_ent, uint32_t max_cnt,
                        uint32_t cols, uint32_t xs, int8_t* q, float* d, hipStream_t s) {
-  if (!x || !xrow || !cnt || !q || !d || !n_ent || !max_cnt || !cols || cols % LANE_Q8_VALUES || xs < cols) return false;
+  if (!x || !xrow || !cnt || !q || !d || !n_ent || n_ent > launches::kMaxGridY || !max_cnt || !cols ||
+      cols % LANE_Q8_VALUES || xs < cols)
+    return false;
   const uint64_t blocks = (uint64_t) max_cnt * (cols / LANE_Q8_VALUES);
   const uint64_t gx = (blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock;
   if (gx > 0xffffffffu) return false;

@@ -341,6 +341,7 @@ __global__ __launch_bounds__(kThreads) void place_kernel(const int32_t* ids, uin
     if (f) {
       const int q = p0 + done + (int) (wpre[buf][wv] + __popc(mask & below));
       t.where[i] = q, t.gidx[s0 + q - p0] = (int32_t) (i / k), t.hidx[s0 + q - p0] = q;
+      if (t.wsel) t.wsel[q] = t.wtok[i];
     }
     done += (int) wpre[buf][kWaves];
   }
@@ -355,6 +356,27 @@ __global__ __launch_bounds__(kThreads) void swiglu_kernel(const float* g, const 
     x16_side(side, i, v);
   } else if (i < total) {
     x16_side(side, i, 0.0f);
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void swiglu_2d_vec_kernel(const float* __restrict__ g,
+                                                                 const float* __restrict__ u, uint32_t rows,
+                                                                 uint32_t rows_pad, uint32_t cols,
+                                                                 float* __restrict__ y, Q4xX16 side) {
+  const uint32_t c = (blockIdx.x * kThreads + threadIdx.x) * 4u;
+  if (c >= cols) return;
+  _Float16* x16 = (_Float16*) side.x16;
+  for (uint32_t r = blockIdx.y; r < rows_pad; r += gridDim.y) {
+    if (r < rows) {
+      const uint64_t i = (uint64_t) r * cols + c;
+      const float4 gv = *(const float4*) (g + i);
+      const float4 uv = *(const float4*) (u + i);
+      const float4 v = {silu(gv.x) * uv.x, silu(gv.y) * uv.y, silu(gv.z) * uv.z, silu(gv.w) * uv.w};
+      if (y) *(float4*) (y + i) = v;
+      mm::x16_put4(x16, side.row0 + r, c, side.cols, v, side.overflow);
+    } else {
+      *(uint2*) (x16 + mm::x16_at(side.row0 + r, c, side.cols)) = uint2{0u, 0u};
+    }
   }
 }
 
@@ -529,7 +551,7 @@ extern "C" void q4x_expert_bounds(uint32_t n, uint32_t n_exp, Q4xExpertBounds* b
 extern "C" bool q4x_expert_tiles(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim, uint32_t ff,
                                  const Q4xExpertTiles* t, void* stream) {
   if (!ids || !n || !k || n % k || !n_exp || n_exp > kMaxExperts || !dim || !ff || !t || !t->cnt || !t->gidx ||
-      !t->hidx || !t->xg || !t->yg || !t->xd || !t->yd || !t->where || !t->off)
+      !t->hidx || !t->xg || !t->yg || !t->xd || !t->yd || !t->where || !t->off || (!t->wtok) != (!t->wsel))
     return false;
   for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
     if ((!t->tab[j] && (!t->base[j] || !t->bytes[j])) || !t->ptr[j]) return false;
@@ -567,6 +589,13 @@ extern "C" bool q4x_swiglu(const float* g, const float* u, uint64_t n, float* y,
     const uint64_t rows64 = n / side->cols;
     const uint64_t pad64 = (rows64 + mm::kTile - 1) / mm::kTile * mm::kTile;
     if (pad64 <= UINT32_MAX && launches::grid_ok(side->cols)) {
+      if (side->cols % 4u == 0 && (((uintptr_t) g | (uintptr_t) u | (uintptr_t) y) & 15u) == 0 &&
+          ((uintptr_t) side->x16 & 7u) == 0) {
+        const dim3 gr(grid(side->cols / 4u), launches::grid_y((uint32_t) pad64));
+        swiglu_2d_vec_kernel<<<gr, kThreads, 0, st(stream)>>>(g, u, (uint32_t) rows64, (uint32_t) pad64, side->cols, y,
+                                                              *side);
+        return ok();
+      }
       const dim3 gr(grid(side->cols), launches::grid_y((uint32_t) pad64));
       swiglu_2d_kernel<<<gr, kThreads, 0, st(stream)>>>(g, u, (uint32_t) rows64, (uint32_t) pad64, side->cols, y,
                                                         *side);

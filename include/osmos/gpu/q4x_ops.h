@@ -279,6 +279,8 @@ typedef struct Q4xExpertTiles
   int32_t *fault;                      /* optional (NULL: off): set to 1 on out-of-range or pruned (NULL tab) pick */
   uint32_t *picks;                     /* optional (NULL: off): per-expert pick counts accumulated [n_exp] */
   uint32_t max_live;                   /* optional (0: n_exp): upper bound on active experts (pruned keep builds) */
+  const float *wtok;                   /* optional (NULL: off): pick weights [n], scattered into wsel[where[i]] */
+  float *wsel;                         /* optional (NULL: off): scattered pick weights [n], paired with wtok */
 } Q4xExpertTiles;
 
 #define Q4X_TILE_RUNS 4 /* an expert part's tiles: 1, 2, 4 or 8 (16 to 128 tokens) - a launch each */
@@ -340,6 +342,11 @@ uint64_t q4x_df_markov_scratch(uint32_t n_tok);
 bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);
 bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const float *logits, uint32_t logits_stride,
                         uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
+bool q4x_df_markov_pick_embed(uint32_t w2_type, const void *w2, uint32_t w1_type, const void *w1, const int32_t *prev,
+                              float *mrow_out, const float *logits, uint32_t logits_stride, uint32_t rows,
+                              uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
+bool q4x_df_conf_dots(uint32_t type, const void *w1, uint32_t d1, const float *x1, uint32_t n1, float *c1,
+                      const void *w2, uint32_t d2, const float *x2, uint32_t n2, float *c2, void *stream);
 uint64_t q4x_df_topk_scratch(uint32_t rows);
 bool q4x_df_topk(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx, void *stream);
 bool q4x_df_topk_fast(const float *logits, uint32_t rows, uint32_t vocab, uint32_t k, float *val, int32_t *idx,
@@ -388,11 +395,17 @@ q4x_df_ring, q4x_df_ring_runs
   more rows than the ring: only the newest ring_rows written (each slot once). q4x_df_ring_runs writes both k and v
   rings for n_runs sequences in one launch (chunked by Q4X_DF_RING_RUNS).
 
-q4x_df_markov_pick
+q4x_df_markov_pick, q4x_df_markov_pick_embed
   fused DSpark Markov step for n_tok (1 .. Q4X_DF_MARKOV_MAX_TOK) lanes: out[t] = argmax_r (logits[t * logits_stride + r]
   + dot(w[r], x[t])) for Q8_0 or BF16 w (rows x cols, cols % 32 == 0, cols <= Q4X_DF_MARKOV_MAX_COLS), matching
   mv_strided + ops_add_strided + ops_argmax bit for bit (lowest index on ties, -1 on any NaN) without writing mlog or
-  logits. scratch needs at least q4x_df_markov_scratch(n_tok) bytes.
+  logits. scratch needs at least q4x_df_markov_scratch(n_tok) bytes. q4x_df_markov_pick_embed fuses the preceding
+  ops_embed(w1_type, w1, cols, prev, n_tok, 1, mrow_out) when w1_type == w2_type (BF16-rounded decoded row into xs and
+  optionally mrow_out).
+
+q4x_df_conf_dots
+  fused DSpark confidence head dots for BF16 or F32 weights: c1[i] = dot(w1, x1[i]) (i < n1, dim d1) and c2[j] =
+  dot(w2, x2[j]) (j < n2, dim d2) in one launch, matching two mv_strided(rows=1) calls bit for bit.
 
 q4x_df_attn
   moved into the attention core (osmos/gpu/attn_core.h's ATTN_BLOCK_DRAFT: kernels/attn_core_draft.h, its bits) - a

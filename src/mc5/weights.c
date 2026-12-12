@@ -87,7 +87,7 @@ static bool applies(const Mc5Geometry *g, When w, int l)
   return w == ALL || (w == DENSE) == (l < g->n_dense);
 }
 
-/* the tensor of that name checked against its role; taken[] marks it */
+/* the tensor of that name checked against its role; taken[] marks it (NVFP4 refused: MC5 loads no tensor scales) */
 static const GgufTensor *claim(const Gguf *model, const Mc5Geometry *g, bool *taken, const Role *r, const char *name,
                                char *err)
 {
@@ -95,13 +95,17 @@ static const GgufTensor *claim(const Gguf *model, const Mc5Geometry *g, bool *ta
   int n = 0;
   for (; n < GGUF_MAX_DIMS && r->dims[n] != D_NONE; n++)
     want[n] = dim(g, r->dims[n]);
-  return gguf_claim_tensor(model, taken, name, want, n, r->path, r->types, err);
+  const GgufTensor *t = gguf_claim_tensor(model, taken, name, want, n, r->path, r->types, err);
+  if (t && t->type == QTYPE_NVFP4)
+    return osmos_fail(err, "%s: NVFP4 requires companion tensor scales not supported by minicpm5_moe", name), NULL;
+  return t;
 }
 
 void mc5_weights_destroy(Mc5Weights *w) { free(w); }
 
 Mc5Weights *mc5_weights_create(const Gguf *model, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!model)
     return osmos_fail(err, "%s: %s", "mc5_weights_create", "no model"), NULL;
   Mc5Weights *w = calloc(1, sizeof *w);

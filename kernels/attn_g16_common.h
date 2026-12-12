@@ -1,5 +1,5 @@
 // Shared GQA-16 HD=128 transposed-WMMA primitives for attn_core_dec16.h and attn_core_draft_g16.h:
-// load_q16, softmax_pack16, pv_accum16, store_partial16, merge_partial16 (100% 0-ULP identical).
+// load_q16, softmax_pack16, pv_accum16, store_partial16, merge_wave16 (100% 0-ULP identical).
 #pragma once
 #include <cstdint>
 
@@ -99,51 +99,67 @@ __device__ inline void store_partial16(float* ml, float* po, uint32_t kv_heads, 
   }
 }
 
-// coalesced [tok][kvh][chunk][dim][hrow] split-K merge -> transposed output element for (oh = kvh*16 + di, od = d0 + hrow)
-__device__ inline float merge_partial16(const float* ml, const float* po, uint32_t kv_heads, uint32_t kvh, uint32_t d0,
-                                        uint32_t di, uint32_t hrow, uint32_t chunk_base, uint32_t nc) {
+// Zero-LDS, zero-barrier 1-wave/dim split-K merge over coalesced [tok][kvh][chunk][dim][hrow] partials:
+// hf=0 and hf=1 load/exp2f even & odd chunks in parallel (8 chunks/iter pipelined) and accumulate in exact c = 0..nc-1
+// order. Valid in hf == 0 lanes (hrow = 0..15).
+__device__ inline float merge_wave16(const float* ml, const float* po, uint32_t kv_heads, uint32_t kvh, uint32_t dim,
+                                     uint32_t chunk_base, uint32_t nc, uint32_t hrow, uint32_t hf) {
   const uint64_t cslot0 = (uint64_t) chunk_base * kv_heads + (uint64_t) kvh * nc;
   const float2* ml_g = (const float2*) ml + cslot0 * kTile;
-  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) (d0 + di) * kTile + hrow;
-  __shared__ float sw[kTile][kTile + 1], sl[kTile][kTile + 1];
-  float val;
-  if (nc == 1) {
-    val = po_g[0] / ml_g[hrow].y;
-  } else {
-    float mx = -INFINITY;
-    for (uint32_t c = di; c < nc; c += kTile) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
-    sw[di][hrow] = mx;
-    __syncthreads();
-    if (di < 8) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 8][hrow]);
-    __syncthreads();
-    if (di < 4) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 4][hrow]);
-    __syncthreads();
-    if (di < 2) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 2][hrow]);
-    __syncthreads();
-    if (di == 0) sw[0][hrow] = fmaxf(sw[0][hrow], sw[1][hrow]);
-    __syncthreads();
-    mx = sw[0][hrow];
-    __syncthreads();
-    float sum = 0.0f, acc = 0.0f;
-    for (uint32_t c0 = 0; c0 < nc; c0 += kTile) {
-      const uint32_t m = nc - c0 < kTile ? nc - c0 : kTile;
-      if (di < m) {
-        const float2 p = ml_g[(uint64_t) (c0 + di) * kTile + hrow];
-        const float w = osmos_exp2f(p.x - mx);
-        sw[di][hrow] = w, sl[di][hrow] = p.y * w;
-      }
-      __syncthreads();
-      for (uint32_t i = 0; i < m; i++) {
-        sum += sl[i][hrow];
-        acc += po_g[(uint64_t) (c0 + i) * (kHead * kTile)] * sw[i][hrow];
-      }
-      __syncthreads();
+  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) dim * kTile + hrow;
+  if (nc == 1u) {
+    if (!hf) {
+      const float s = ml_g[hrow].y;
+      return s > 0.0f ? po_g[0] / s : 0.0f;
     }
-    val = acc / sum;
+    return 0.0f;
   }
-  sw[hrow][di] = val;
-  __syncthreads();
-  return sw[di][hrow];
+  float mx = -INFINITY;
+  for (uint32_t c = hf; c < nc; c += 2u) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
+  mx = fmaxf(mx, osmos_other_half(mx));
+  float sum = 0.0f, acc = 0.0f;
+  uint32_t c = 0;
+  for (; c + 8u <= nc; c += 8u) {
+    const float2 p0 = ml_g[(uint64_t) (c + 0 + hf) * kTile + hrow];
+    const float2 p1 = ml_g[(uint64_t) (c + 2 + hf) * kTile + hrow];
+    const float2 p2 = ml_g[(uint64_t) (c + 4 + hf) * kTile + hrow];
+    const float2 p3 = ml_g[(uint64_t) (c + 6 + hf) * kTile + hrow];
+    const float v0 = po_g[(uint64_t) (c + 0 + hf) * (kHead * kTile)];
+    const float v1 = po_g[(uint64_t) (c + 2 + hf) * (kHead * kTile)];
+    const float v2 = po_g[(uint64_t) (c + 4 + hf) * (kHead * kTile)];
+    const float v3 = po_g[(uint64_t) (c + 6 + hf) * (kHead * kTile)];
+    const float w0 = (mx == -INFINITY || p0.x == -INFINITY) ? 0.0f : osmos_exp2f(p0.x - mx);
+    const float w1 = (mx == -INFINITY || p1.x == -INFINITY) ? 0.0f : osmos_exp2f(p1.x - mx);
+    const float w2 = (mx == -INFINITY || p2.x == -INFINITY) ? 0.0f : osmos_exp2f(p2.x - mx);
+    const float w3 = (mx == -INFINITY || p3.x == -INFINITY) ? 0.0f : osmos_exp2f(p3.x - mx);
+    const float s0 = p0.y * w0, s1 = p1.y * w1, s2 = p2.y * w2, s3 = p3.y * w3;
+    const float a0 = v0 * w0, a1 = v1 * w1, a2 = v2 * w2, a3 = v3 * w3;
+    const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
+    const float s1o = osmos_other_half(s1), a1o = osmos_other_half(a1);
+    const float s2o = osmos_other_half(s2), a2o = osmos_other_half(a2);
+    const float s3o = osmos_other_half(s3), a3o = osmos_other_half(a3);
+    if (!hf) {
+      sum += s0, sum += s0o, acc += a0, acc += a0o;
+      sum += s1, sum += s1o, acc += a1, acc += a1o;
+      sum += s2, sum += s2o, acc += a2, acc += a2o;
+      sum += s3, sum += s3o, acc += a3, acc += a3o;
+    }
+  }
+  for (; c + 2u <= nc; c += 2u) {
+    const float2 p0 = ml_g[(uint64_t) (c + hf) * kTile + hrow];
+    const float v0 = po_g[(uint64_t) (c + hf) * (kHead * kTile)];
+    const float w0 = (mx == -INFINITY || p0.x == -INFINITY) ? 0.0f : osmos_exp2f(p0.x - mx);
+    const float s0 = p0.y * w0, a0 = v0 * w0;
+    const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
+    if (!hf) sum += s0, sum += s0o, acc += a0, acc += a0o;
+  }
+  if (c < nc && !hf) {
+    const float2 p = ml_g[(uint64_t) c * kTile + hrow];
+    const float w = (mx == -INFINITY || p.x == -INFINITY) ? 0.0f : osmos_exp2f(p.x - mx);
+    sum += p.y * w;
+    acc += po_g[(uint64_t) c * (kHead * kTile)] * w;
+  }
+  return (!hf && sum > 0.0f) ? acc / sum : 0.0f;
 }
 #endif  // !defined(__CUDACC__)
 

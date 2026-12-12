@@ -454,8 +454,9 @@ __global__ __launch_bounds__(HD) void fa_merge_kernel(const float* ml, const flo
   const uint32_t rows = n_tok * G, R = t * G + h % G, kvh = h / G;
   const uint32_t klen = keys_of(pk, t, pos0 + t, window).len;
   const uint64_t i = ((uint64_t) t * heads + h) * kHead + d;
-  out[i] = klen ? fa_merge_val<HD>(ml, po, gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, i, gate_span, d) : 0.0f;
-  x16_side(side, i + (uint64_t) t0 * heads * kHead, out[i]);  // the step's row: the piece's from its first, t0
+  const float val = klen ? fa_merge_val<HD>(ml, po, gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, i, gate_span, d) : 0.0f;
+  if (out) out[i] = val;
+  x16_side(side, i + (uint64_t) t0 * heads * kHead, val);  // the step's row: the piece's from its first, t0
 }
 
 
@@ -941,16 +942,10 @@ __global__ __launch_bounds__(W * 32) osmos_waves_per_eu(8, 8) void fa_span_t_ker
           gv = {gs, gs, gs, gs};
         }
         const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z), ov0.w * sigmoid(gv.w)};
-        *(float4*) (out + i0) = ov;
-        if (side.x16) {
-          const uint32_t row_s = side.row0 + tok, col_s = h * kHead + c * kTile + out_f4 * 4;
-          const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
-                          (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
-          if (bad) atomicOr(side.overflow, 1);
-          __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z,
-                                                        (_Float16) ov.w};
-          *(uint2*) ((_Float16*) side.x16 + mm::x16_at(row_s, col_s, side.cols)) = *(const uint2*) h4;
-        }
+        if (out) *(float4*) (out + i0) = ov;
+        if (side.x16)
+          mm::x16_put4((_Float16*) side.x16, side.row0 + tok, h * kHead + c * kTile + out_f4 * 4, side.cols, ov,
+                       side.overflow);
       }
       osmos_wave_barrier();
     }
@@ -989,8 +984,9 @@ __global__ __launch_bounds__(HD) void span_merge_kernel(const float* ml, const f
     sum += ml[at * 2 + 1] * w, acc += po[at * HD + d] * w;
   }
   const uint64_t i = ((uint64_t) t * heads + h) * HD + d;
-  out[i] = acc / sum * sigmoid(gate[i / gate_span]);
-  x16_side(side, i + (uint64_t) t0 * heads * HD, out[i]);
+  const float val = acc / sum * sigmoid(gate[i / gate_span]);
+  if (out) out[i] = val;
+  x16_side(side, i + (uint64_t) t0 * heads * HD, val);
 }
 
 // Zero-division multi-wave float4 span_merge for HD == 128 (3D grid: (G/W, kv_heads, n_tok); 1 wave = 1 head, 4
@@ -1093,15 +1089,9 @@ __global__ __launch_bounds__(W * 32) void span_merge_wide_kernel(
   }
   const float4 ov = {acc.x / sum * sigmoid(gv.x), acc.y / sum * sigmoid(gv.y), acc.z / sum * sigmoid(gv.z),
                      acc.w / sum * sigmoid(gv.w)};
-  *(float4*) (out + i0) = ov;
-  if (side.x16) {
-    const uint32_t row_s = side.row0 + t0 + t, col_s = h * HD + lane * 4;
-    const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
-                    (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
-    if (bad) atomicOr(side.overflow, 1);
-    __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z, (_Float16) ov.w};
-    *(uint2*) ((_Float16*) side.x16 + mm::x16_at(row_s, col_s, side.cols)) = *(const uint2*) h4;
-  }
+  if (out) *(float4*) (out + i0) = ov;
+  if (side.x16)
+    mm::x16_put4((_Float16*) side.x16, side.row0 + t0 + t, h * HD + lane * 4, side.cols, ov, side.overflow);
 }
 #endif  // !defined(__CUDACC__)
 
@@ -1253,9 +1243,10 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
 
 // the scratch's floats (q4x_attn_scratch's, q4x_attn_scratch_dim's): a piece of the chunk path's pairs at the
 // context's end - a head of 128's span path's too, the larger
-inline uint64_t chunk_floats(uint32_t heads, uint32_t max_ctx) {
-  const uint64_t chunks = (max_ctx + kChunk - 1) / kChunk, pairs = chunks < kPieceChunks ? kPieceChunks : chunks;
-  return pairs * heads * (kHead + 2);  // a piece of at least one token at the context's end
+inline uint64_t chunk_floats(uint32_t heads, uint32_t max_ctx, uint32_t dim = kHead) {
+  const uint64_t chunks = ((uint64_t) max_ctx + kChunk - 1) / kChunk,
+                 pairs = chunks < kPieceChunks ? kPieceChunks : chunks;
+  return pairs * heads * (dim + 2);  // a piece of at least one token at the context's end
 }
 // the span path's pairs: a piece of a group's tokens (its least) at the context's end, or the chunk path's
 inline uint64_t span_pairs(uint32_t heads, uint32_t kv_heads, uint64_t end) {
@@ -1266,8 +1257,8 @@ inline uint64_t span_pairs(uint32_t heads, uint32_t kv_heads, uint64_t end) {
 }
 
 inline uint64_t scratch_floats(uint32_t heads, uint32_t kv_heads, uint32_t dim, uint32_t max_ctx) {
-  if (dim != Q4X_QK_HEAD_NARROW || !kv_heads || heads % kv_heads) return chunk_floats(heads, max_ctx);
-  const uint64_t a = span_pairs(heads, kv_heads, max_ctx) * heads * (dim + 2), b = chunk_floats(heads, max_ctx);
+  if (dim != Q4X_QK_HEAD_NARROW || !kv_heads || heads % kv_heads) return chunk_floats(heads, max_ctx, dim);
+  const uint64_t a = span_pairs(heads, kv_heads, max_ctx) * heads * (dim + 2), b = chunk_floats(heads, max_ctx, dim);
   return a > b ? a : b;
 }
 
@@ -1606,16 +1597,8 @@ __device__ inline void fa256_d4_body(const float* __restrict__ q_tok, const uint
           }
           const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z),
                              ov0.w * sigmoid(gv.w)};
-          *(float4*) (out_tok + i0) = ov;
-          if (side.x16) {
-            const uint32_t col_s = (uint32_t) i0;
-            const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
-                            (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
-            if (bad) atomicOr(side.overflow, 1);
-            __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z,
-                                                          (_Float16) ov.w};
-            *(uint2*) ((_Float16*) side.x16 + mm::x16_at(x16_row, col_s, side.cols)) = *(const uint2*) h4;
-          }
+          if (out_tok) *(float4*) (out_tok + i0) = ov;
+          if (side.x16) mm::x16_put4((_Float16*) side.x16, x16_row, (uint32_t) i0, side.cols, ov, side.overflow);
         }
       }
       osmos_wave_barrier();
@@ -1913,16 +1896,8 @@ __global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_dense2_kernel(
         }
         const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z),
                            ov0.w * sigmoid(gv.w)};
-        *(float4*) (out + qoff + i0) = ov;
-        if (side.x16) {
-          const uint32_t col_s = (uint32_t) i0;
-          const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
-                          (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
-          if (bad) atomicOr(side.overflow, 1);
-          __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z,
-                                                        (_Float16) ov.w};
-          *(uint2*) ((_Float16*) side.x16 + mm::x16_at(side.row0 + tk_out, col_s, side.cols)) = *(const uint2*) h4;
-        }
+        if (out) *(float4*) (out + qoff + i0) = ov;
+        if (side.x16) mm::x16_put4((_Float16*) side.x16, side.row0 + tk_out, (uint32_t) i0, side.cols, ov, side.overflow);
       }
     }
     osmos_wave_barrier();
@@ -1939,7 +1914,7 @@ __global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_single_kernel(
   const Keys keys = keys_of(pk, t, pos0 + t, window, slots, pages, page_shift);
   const uint64_t qoff = (uint64_t) t * heads * Q4X_HEAD_DIM;
   fa256_d4_body<G_MAX, true>(q + qoff, kc, vc, n_tok, heads, kv_heads, keys, t, kvh, 0u, scale, nullptr, nullptr,
-                             gate + qoff / gate_span, gate_span, out + qoff, side, side.row0 + t);
+                             gate + qoff / gate_span, gate_span, out ? out + qoff : nullptr, side, side.row0 + t);
 }
 
 template <int G_MAX>
@@ -1985,8 +1960,9 @@ __global__ __launch_bounds__(Q4X_HEAD_DIM) void fa256_merge_kernel(const float* 
   const uint32_t rows = n_tok * G, R = t * G + h % G, kvh = h / G;
   const uint32_t klen = keys_of(pk, t, pos0 + t, window).len;
   const uint64_t i = ((uint64_t) t * heads + h) * HD + d;
-  out[i] = klen ? fa256_merge_val(ml, po, gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, i, gate_span, d) : 0.0f;
-  x16_side(side, i + (uint64_t) t0 * heads * HD, out[i]);
+  const float val = klen ? fa256_merge_val(ml, po, gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, i, gate_span, d) : 0.0f;
+  if (out) out[i] = val;
+  x16_side(side, i + (uint64_t) t0 * heads * HD, val);
 }
 #endif  // !defined(__CUDACC__)
 
@@ -2000,7 +1976,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     const Q4xPick pk = pick ? *pick : Q4xPick{nullptr, nullptr, 1, 0};
     const uint32_t G = heads / kv_heads;
     const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
-    const bool align_ok = ((uintptr_t) out % 16u == 0u) &&
+    const bool align_ok = (!out || (uintptr_t) out % 16u == 0u) &&
                           (sh.gate_span == HD || (sh.gate_span == 1u && (uintptr_t) gate % 16u == 0u)) && x16_ok;
     if (align_ok && !pick && !sh.window && !sh.slots && G <= 8u && n_tok >= 2u &&
         (uint64_t) ((n_tok + 1u) / 2u) * kv_heads >= 32u) {
@@ -2048,7 +2024,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       if (!ok()) return false;
       fa256_merge_kernel<<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + (uint64_t) t0 * heads * HD / sh.gate_span, n,
                                                            heads, kv_heads, p0, ppk, t0, sh.window, sh.gate_span,
-                                                           out + at, side_of(side));
+                                                           out ? out + at : nullptr, side_of(side));
       if (!ok()) return false;
     }
     return true;
@@ -2060,7 +2036,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     // (scratch_floats': a piece of at least a group at the step's end)
     const uint64_t end = (uint64_t) pos0 + n_tok, pairs = span_pairs(heads, kv_heads, end), spans = (end - 1) / span_len(G) + 1;
     const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
-    const bool wide_ok = ((uintptr_t) out % 16u == 0u) &&
+    const bool wide_ok = (!out || (uintptr_t) out % 16u == 0u) &&
                          (sh.gate_span == HD || (sh.gate_span == 1u && (uintptr_t) gate % 16u == 0u)) && x16_ok;
     if (W == kSpanWavesWide && spans == 1 && wide_ok) {
       fa_span_t_kernel<HD, kSpanWavesWide, true><<<dim3((n_tok + tt - 1) / tt, kv_heads, 1), W * 32, 0, st(stream)>>>(
@@ -2086,13 +2062,16 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       if (wide_ok && (uintptr_t) po % 16u == 0u) {
         if (G >= 8)
           span_merge_wide_kernel<8><<<dim3((G + 7) / 8, kv_heads, n), 8 * 32, 0, st(stream)>>>(
-              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span, out + at, side_of(side));
+              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span,
+              out ? out + at : nullptr, side_of(side));
         else
           span_merge_wide_kernel<4><<<dim3((G + 3) / 4, kv_heads, n), 4 * 32, 0, st(stream)>>>(
-              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span, out + at, side_of(side));
+              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span,
+              out ? out + at : nullptr, side_of(side));
       } else {
         span_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + at / sh.gate_span, n, heads, kv_heads,
-                                                                p0, t0, sh.gate_span, out + at, side_of(side));
+                                                                p0, t0, sh.gate_span, out ? out + at : nullptr,
+                                                                side_of(side));
       }
       if (!ok()) return false;
     }
@@ -2139,7 +2118,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     if (!ok()) return false;
     fa_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + (uint64_t) t0 * heads * HD / sh.gate_span, n,
                                                           heads, kv_heads, p0, ppk, t0, sh.window, sh.gate_span,
-                                                          out + at, side_of(side));
+                                                          out ? out + at : nullptr, side_of(side));
     if (!ok()) return false;
   }
   return true;
@@ -2194,7 +2173,7 @@ __global__ __launch_bounds__(HD) void fa_merge_many_kernel(ManyBatch<N> b, const
   const uint32_t klen = keys_of(pk, 0, tk.pos, window).len;
   const uint64_t hi = (uint64_t) h * kHead + d;
   const float val = klen ? fa_merge_val<HD>(ml, po, tk.gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, hi, gate_span, d) : 0.0f;
-  tk.out[hi] = val;
+  if (tk.out) tk.out[hi] = val;
   if (tk.x16) {
     const Q4xX16 side = {tk.x16, tk.overflow, heads * kHead, tk.x16_row};
     x16_side(side, hi, val);
@@ -2230,7 +2209,7 @@ __global__ __launch_bounds__(Q4X_HEAD_DIM) void fa256_merge_many_kernel(ManyBatc
   const uint32_t klen = keys_of(pk, 0, tk.pos, window).len;
   const uint64_t hi = (uint64_t) h * HD + d;
   const float val = klen ? fa256_merge_val(ml, po, tk.gate, rows, kv_heads, kvh, R, (klen - 1) / kChunk, hi, gate_span, d) : 0.0f;
-  tk.out[hi] = val;
+  if (tk.out) tk.out[hi] = val;
   if (tk.x16) {
     const Q4xX16 side = {tk.x16, tk.overflow, heads * HD, tk.x16_row};
     x16_side(side, hi, val);
@@ -2325,7 +2304,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                   (const uint8_t*) k.k,
                   (const uint8_t*) k.v,
                   stp.gate + t * gs,
-                  stp.out + t * os,
+                  stp.out ? stp.out + t * os : nullptr,
                   has_pick ? k.sel + (uint64_t) t * k.stride : nullptr,
                   has_pick ? k.npick + t : nullptr,
                   k.block_table,

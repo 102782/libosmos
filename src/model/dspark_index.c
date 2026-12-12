@@ -13,7 +13,8 @@
 /* dspark.json's keys: "tensors": [[name, type, offset, bytes, [dims ...]], ...] and, if present,
    "target_layers": [layer, ...] - parsed through json.c with duplicate/overlap/block-alignment checks */
 
-#define DSPARK_JSON_MAX (16u << 20) /* 16 MiB cap on dspark.json metadata */
+#define DSPARK_JSON_MAX (16u << 20)    /* 16 MiB cap on dspark.json metadata */
+#define DSPARK_AST_BUDGET (64u << 20)  /* 64 MiB cap on parsed JSON AST allocations */
 
 static bool uint_of(const Json *j, uint64_t *v)
 {
@@ -36,7 +37,7 @@ static bool entry(const Json *row, DsparkTensor *t, uint64_t file_bytes, char *e
     return osmos_fail(err, "dspark.json: a tensor entry it cannot read");
   memcpy(t->name, jn->s, jn->len + 1);
   const QTypeInfo *qt = qtype_named(jt->s);
-  if (!qt)
+  if (!qt || !(qt->paths & QTYPE_FILE) || qt->id >= 0x100u)
     return osmos_fail(err, "dspark.json: a tensor of a type it does not know");
   t->type = qt->id;
   if (jd->n < 1 || jd->n > DSPARK_MAX_DIMS)
@@ -128,26 +129,27 @@ DsparkIndex *dspark_index(const char *dir, char err[OSMOS_ERR])
   if (ok)
   {
     const int n = snprintf(path, sizeof path, "%s/dspark.bin", dir);
-    ok = (n > 0 && (size_t)n < sizeof path && stat(path, &st_bin) == 0 && st_bin.st_size >= 0 && (x->bin = strdup(path))) ||
+    ok = (n > 0 && (size_t)n < sizeof path && stat(path, &st_bin) == 0 && S_ISREG(st_bin.st_mode) &&
+          st_bin.st_size >= 0 && (x->bin = strdup(path))) ||
          osmos_fail(err, "no dspark.bin");
   }
   size_t len = 0;
   if (ok)
   {
     const int n = snprintf(path, sizeof path, "%s/dspark.json", dir);
-    FILE *f = n > 0 && (size_t)n < sizeof path && stat(path, &st_json) == 0 && st_json.st_size > 0 &&
-                      (uint64_t)st_json.st_size <= DSPARK_JSON_MAX
-                  ? fopen(path, "rb")
-                  : NULL;
-    len = f ? (size_t)st_json.st_size : 0;
-    ok = (f && (text = malloc(len)) && fread(text, 1, len, f) == len) || osmos_fail(err, "dspark.json could not be read");
+    FILE *f = n > 0 && (size_t)n < sizeof path ? fopen(path, "rb") : NULL;
+    const bool regular = f && fstat(fileno(f), &st_json) == 0 && S_ISREG(st_json.st_mode) && st_json.st_size > 0 &&
+                         (uint64_t)st_json.st_size <= DSPARK_JSON_MAX;
+    len = regular ? (size_t)st_json.st_size : 0;
+    ok = (regular && (text = malloc(len)) && fread(text, 1, len, f) == len && fgetc(f) == EOF) ||
+         osmos_fail(err, "dspark.json could not be read");
     if (f)
       fclose(f);
   }
   if (ok)
   {
     char jerr[OSMOS_ERR] = "";
-    root = json_parse_unique(text, len, jerr);
+    root = json_parse_unique_within(text, len, DSPARK_AST_BUDGET, NULL, jerr);
     ok = (root && root->type == JSON_OBJECT) || osmos_fail(err, "dspark.json: %s", jerr[0] ? jerr : "not a JSON object");
   }
   free(text);

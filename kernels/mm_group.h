@@ -517,6 +517,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
             const float g1 = fminf(sg, lim), u1 = fminf(fmaxf(su, -lim), lim);
             const float vv = silu(g1) * u1;
             val = scale ? vv * scale[place0 + t] : vv;
+            osmos_keep(val);
           }
           over |= !(fabsf(val) <= kF16Max);
         }
@@ -671,6 +672,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
             const float g1 = fminf(gv, lim), u1 = fminf(fmaxf(uv, -lim), lim);
             const float vv = silu(g1) * u1;
             val = scale ? vv * sc : vv;
+            osmos_keep(val);
           }
           over |= !(fabsf(val) <= kF16Max);
         }

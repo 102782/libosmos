@@ -43,6 +43,8 @@ static const DraftPack kPacks[] = {
     {"osmos-evo-inkling", "/Models/osmos/osmos-evo-inkling/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf",
      "/Models/osmos/osmos-evo-inkling/ink2-mtp-q5k.gguf", "/Models/osmos/osmos-evo-inkling/osmos-picks.bin", false,
      false, false},
+    {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf",
+     "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", nullptr, false, false, false},
 };
 constexpr uint32_t kSeqs = 4;
 constexpr uint32_t kPrompt[kSeqs] = {37, 61, 23, 90};  // each its own prompt (a seeded draw of the vocabulary)

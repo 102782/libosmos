@@ -482,9 +482,11 @@ extern "C" void attn_core_destroy(AttnCore* c) { std::free(c); }
 namespace {
 
 bool step_valid(const AttnCore& c, const AttnStep& s) {
-  if (!s.q || !s.out || !s.keys.k || !s.keys.v) return false;
+  if (!s.q || !s.keys.k || !s.keys.v) return false;
   const AttnCoreDesc& d = c.d;
   const AttnKeys& k = s.keys;
+  const bool heads_plain = d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d);
+  if (!s.out && !((heads_plain || is_df16(d)) && s.x16)) return false;
   if (d.block == ATTN_BLOCK_DRAFT)
     return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
            (!s.x16 || (is_df16(d) && s.overflow)) && s.pos0 <= (uint32_t) INT32_MAX &&

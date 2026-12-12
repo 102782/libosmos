@@ -1,28 +1,22 @@
 /* MiniCPM5's forward made (osmos/mc5/forward.h): the dense tensors uploaded, the routed experts behind the membrane
    (every one resident at these sizes, the membrane's path kept for a small budget), the paged KV, the attention core,
-   a step's buffers - destroyed in reverse */
+   phase-aliased buffers and optional DSpark drafter - destroyed in reverse */
 #define _GNU_SOURCE
-#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include <hip/hip_runtime_api.h>
 
-#include "osmos/gpu/mm.h"
-#include "osmos/gpu/mv.h"
+#include "mc5_impl.h"
+#include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/upload.h"
-#include "osmos/mem/arena.h"
-#include "osmos/mem/host_slots.h"
-#include "osmos/mem/moe_stage.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
-#include "mc5_impl.h"
-#include "osmos/err.h"
 
 #define READ_PIECE (64ull << 20)
 
@@ -35,6 +29,26 @@ static bool routed_expert(const Mc5Weights *w, const GgufTensor *t)
 }
 
 static bool not_resident(const GgufTensor *t, void *arg) { return routed_expert(((Mc5Forward *)arg)->w, t); }
+
+static uint64_t compute_identity(const Mc5Weights *w)
+{
+  const Mc5Geometry *g = &w->geo;
+  const uint64_t fields[] = {
+      (uint64_t)g->n_layers,   (uint64_t)g->n_dense,   (uint64_t)g->n_embd,   (uint64_t)g->n_vocab,
+      (uint64_t)g->n_heads,    (uint64_t)g->n_kv_heads,(uint64_t)g->head_dim, (uint64_t)g->rope_dim,
+      (uint64_t)g->n_ff,       (uint64_t)g->n_experts, (uint64_t)g->n_used,   (uint64_t)g->ff_exp,
+      (uint64_t)g->n_shexp,    (uint64_t)g->native_ctx,
+  };
+  uint64_t h = fnv(fields, sizeof fields, FNV_SEED);
+  uint32_t fb[3];
+  memcpy(&fb[0], &g->rms_eps, 4);
+  memcpy(&fb[1], &g->rope_base, 4);
+  memcpy(&fb[2], &g->expert_scale, 4);
+  h = fnv(fb, sizeof fb, h);
+  for (int i = 0; i < w->model->n_files; i++)
+    h = fnv_file(w->model->paths[i], h);
+  return h;
+}
 
 /* the routed experts behind the membrane: the MoE layers' units, sized to the budget (experts_plan), read in;
    every one resident: their addresses' device table for route_tok */
@@ -53,6 +67,57 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
   return experts_setup_tensors(&s, err);
 }
 
+static void print_profile(const Mc5Forward *f)
+{
+  if (f->pf.on <= 0)
+    return;
+  if (f->pf.dec_steps || f->pf.read_steps || f->pf.seed_calls || f->pf.draft_calls)
+  {
+    fprintf(stderr, "mc5 profile (MC5_PROFILE=%d):\n", f->pf.on);
+    if (f->pf.dec_steps)
+      fprintf(stderr, "  decode steps: %llu, avg %.3f ms\n", (unsigned long long)f->pf.dec_steps,
+              1e3 * f->pf.dec_wall_s / (double)f->pf.dec_steps);
+    if (f->pf.read_steps)
+      fprintf(stderr, "  read steps:   %llu, avg %.3f ms\n", (unsigned long long)f->pf.read_steps,
+              1e3 * f->pf.read_wall_s / (double)f->pf.read_steps);
+    if (f->pf.seed_calls)
+      fprintf(stderr, "  dspark seed:  %llu, avg %.3f ms\n", (unsigned long long)f->pf.seed_calls,
+              1e3 * f->pf.seed_wall_s / (double)f->pf.seed_calls);
+    if (f->pf.draft_calls)
+      fprintf(stderr, "  dspark draft: %llu, avg %.3f ms\n", (unsigned long long)f->pf.draft_calls,
+              1e3 * f->pf.draft_wall_s / (double)f->pf.draft_calls);
+  }
+  if (f->pf.on < 2)
+    return;
+  static const char *const part[MC5_PARTS] = {"attn q, gate, k, v", "qk rope, kv put", "attention", "attn out",
+                                              "residual + norm",    "router",          "routed experts",
+                                              "gather sum",         "shared expert",   "dense ffn",
+                                              "embed, head"};
+  const struct
+  {
+    const char *label;
+    uint64_t steps;
+    const double *s;
+  } modes[2] = {
+      {"decode", f->pf.dec_steps, f->pf.dec_part_s},
+      {"read", f->pf.read_steps, f->pf.read_part_s},
+  };
+  for (int m = 0; m < 2; m++)
+  {
+    if (!modes[m].steps)
+      continue;
+    double sum = 0.0;
+    for (int k = 0; k < MC5_PARTS; k++)
+      sum += modes[m].s[k];
+    if (!(sum > 0.0))
+      continue;
+    fprintf(stderr, "  [%s breakdown, %llu steps]\n", modes[m].label, (unsigned long long)modes[m].steps);
+    for (int k = 0; k < MC5_PARTS; k++)
+      fprintf(stderr, "    %-20s %7.3f ms (%4.1f%%)\n", part[k], 1e3 * modes[m].s[k] / (double)modes[m].steps,
+              100.0 * modes[m].s[k] / sum);
+  }
+}
+
 void mc5_forward_destroy(Mc5Forward *f)
 {
   if (!f)
@@ -65,23 +130,12 @@ void mc5_forward_destroy(Mc5Forward *f)
     (void)hipEventDestroy(f->e_sh_in);
   if (f->e_sh_out)
     (void)hipEventDestroy(f->e_sh_out);
-  if (f->pf.on > 1 && f->pf.steps)
-  {
-    static const char *const part[MC5_PARTS] = {"attn q, gate, k, v", "qk rope, kv put", "attention", "attn out",
-                                                "residual + norm", "router", "routed experts", "gather sum",
-                                                "shared expert", "combine", "dense ffn", "embed, head"};
-    double sum = 0;
-    for (int k = 0; k < MC5_PARTS; k++)
-      sum += f->pf.part_s[k];
-    for (int k = 0; k < MC5_PARTS; k++)
-      fprintf(stderr, "  %-20s %7.3f ms a decode step (%4.1f%%)\n", part[k], 1e3 * f->pf.part_s[k] / (double)f->pf.steps,
-              100 * f->pf.part_s[k] / sum);
-  }
+  print_profile(f);
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn);
-  df_buffers_free(&f->d);
+  df_buffers_free(&f->d); /* before gpu_bufs_free: d->attn borrows f->scratch */
   if (f->df)
-    gpu_free_table(f->ledger, f->df->model, f->df_dev, NULL);
+    gpu_free_table(f->ledger, f->df->model, f->df_dev, f->df_in_joint);
   experts_destroy(&f->ex); /* its readers stopped, then its memory */
   for (int i = 0; f->xfds && i < f->w->model->n_files; i++)
     if (f->xfds[i] >= 0)
@@ -91,97 +145,45 @@ void mc5_forward_destroy(Mc5Forward *f)
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->joints), free(f->in_joint), free(f->df_type);
+  free(f->joints), free(f->in_joint), free(f->df_type), free(f->df_in_joint);
   free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->rkey), free(f->h_rgidx), free(f->h_rhidx);
   free(f->moe_build), free(f->h_estart), free(f->h_run), free(f->h_ent);
   free(f);
 }
 
-/* every layer's: GQA over the paged Q8_0 rows, sigmoid(gate) a value, on the matrix cores - a prompt's by spans (its
-   tokens sharing a span's keys); a decode's core the same desc with a window the whole context (attn_desc's users) */
-static AttnCoreDesc attn_desc(const Mc5Forward *f)
-{
-  const Mc5Geometry *g = &f->w->geo;
-  return (AttnCoreDesc){.heads = (uint32_t)g->n_heads, .kv_heads = (uint32_t)g->n_kv_heads,
-                        .dk = (uint32_t)g->head_dim, .dv = (uint32_t)g->head_dim, .k_rows = ATTN_ROWS_Q8_0,
-                        .v_rows = ATTN_ROWS_Q8_0, .scaling = 1.0f / sqrtf((float)g->head_dim),
-                        .term = ATTN_TERM_NONE, .gate = ATTN_GATE_VALUE, .block = ATTN_BLOCK_HEADS, .unit = 128,
-                        .apart = false, .max_tokens = f->max_tokens, .max_keys = f->max_ctx,
-                        .page_size = KV_PAGE_TOKENS};
-}
-
-static bool kv_make(Mc5Forward *f, uint32_t kv_tokens, char *err)
-{
-  const Mc5Geometry *g = &f->w->geo;
-  const uint32_t pages = kv_pages_for(kv_tokens ? kv_tokens : f->max_ctx, KV_PAGE_TOKENS);
-  if (!(f->kv_pool = kv_pool_create(pages ? pages : 1u, KV_PAGE_TOKENS, err)))
-    return false;
-  const uint64_t slab = kv_pool_total(f->kv_pool) * KV_PAGE_TOKENS *
-                        q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
-  for (int l = 0; l < g->n_layers; l++)
-    if (!mc5_alloc(&f->bufs, &f->kc[l], slab) || !mc5_alloc(&f->bufs, &f->vc[l], slab))
-      return osmos_fail(err, "GPU memory refused (the KV cache pool)");
-  f->kv_bytes = 2 * (uint64_t)g->n_layers * slab;
-  return true;
-}
-
 Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!w || !o || !o->max_tokens || o->max_tokens > o->max_ctx)
     return osmos_fail(err, "no weights or options, or a step past the context"), NULL;
+  const Mc5Geometry *g = &w->geo;
+  if (o->max_ctx > OPS_ATTN_MAX_KEYS)
+    return osmos_fail(err, "max_ctx past OPS_ATTN_MAX_KEYS"), NULL;
+  if (o->max_ctx > g->native_ctx)
+    return osmos_fail(err, "a context past the model's native one (no YaRN here)"), NULL;
+  if (g->n_layers > g->n_dense)
+  {
+    const uint64_t nk = (uint64_t)o->max_tokens * (uint64_t)g->n_used;
+    const uint64_t scap = mc5_read_slots(o->max_tokens, g);
+    const uint64_t max_w = (uint64_t)g->n_embd > (uint64_t)g->ff_exp ? (uint64_t)g->n_embd : (uint64_t)g->ff_exp;
+    if (nk > (uint64_t)INT32_MAX || scap > (uint64_t)UINT32_MAX / max_w)
+      return osmos_fail(err, "max_tokens past MoE slot/index bounds"), NULL;
+  }
   Mc5Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
-  const Mc5Geometry *g = &w->geo;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8;
-  f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0; /* (Hy4's HY4_PROFILE's: a measurement's) */
+  f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0;
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
-  const uint64_t n = o->max_tokens, lr = f->logit_rows, D = (uint64_t)g->n_embd, V = (uint64_t)g->n_vocab;
-  const uint64_t q = (uint64_t)g->n_heads * g->head_dim, kv = (uint64_t)g->n_kv_heads * g->head_dim;
-  const uint64_t K = (uint64_t)g->n_used, ffe = (uint64_t)g->ff_exp, E = (uint64_t)g->n_experts;
-  const uint64_t ff = (uint64_t)g->n_ff > ffe * g->n_shexp ? (uint64_t)g->n_ff : ffe * g->n_shexp;
-  const uint64_t nk = n * K, ecap = mc5_read_entries(n, g), scap = mc5_read_slots(n, g);
-  uint64_t wide = ff > q ? ff : q;
-  wide = wide > D ? wide : D;
-  if (o->dspark)
-  {
-    const Q4xDflashGeometry *dg = &o->dspark->geo;
-    const uint64_t dt = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd,
-                   dq = (uint64_t)dg->n_heads * (uint64_t)dg->head_dim, df = (uint64_t)dg->ff;
-    if (dt > wide)
-      wide = dt;
-    if (dq > wide)
-      wide = dq;
-    if (df > wide)
-      wide = df;
-  }
-  f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-  const AttnCoreDesc ad = attn_desc(f);
-  const uint64_t scratch = attn_core_scratch(&ad);
-  const uint64_t n16 = (n + MM_TILE - 1) / MM_TILE * MM_TILE;
-  const uint64_t x16_rows = n16 <= MM_MAX_TOKENS ? (uint64_t)MM_MAX_TOKENS
-                                                 : (n16 < MM_X16_ROWS_MAX ? n16 : (uint64_t)MM_X16_ROWS_MAX);
-  f->x16_rows = (uint32_t)x16_rows;
-  /* (xg and eg_h a chunk's rows past the last: the matvec path's mv_group_tok reads an entry's MV_MAX_TOKENS rows) */
-  const GpuWant want[] = {
-      {&f->tok, n * 4}, {&f->h, n * D * F}, {&f->xn, n * D * F}, {&f->y, n * D * F}, {&f->q, n * q * F},
-      {&f->gate, n * q * F}, {&f->k, n * kv * F}, {&f->v, n * kv * F}, {&f->qr, n * q * F}, {&f->kr, n * kv * F},
-      {&f->att, n * q * F}, {&f->ga, n * ff * F}, {&f->up, n * ff * F}, {&f->act, n * ff * F},
-      {&f->logit_r, n * E * F}, {&f->wtok, nk * F}, {&f->xg, (nk + MV_MAX_TOKENS) * D * F},
-      {&f->eg_g, nk * ffe * F}, {&f->eg_u, nk * ffe * F}, {&f->eg_h, (nk + MV_MAX_TOKENS) * ffe * F},
-      {&f->eg_y, nk * D * F}, {&f->wsel, nk * F}, {&f->sh, n * D * F},
-      {&f->xq, n * D}, {&f->xqd, n * (D / 32) * F}, {&f->hq, (nk + MV_MAX_TOKENS) * ffe},
-      {&f->hqd, (nk + MV_MAX_TOKENS) * (ffe / 32) * F}, {&f->idx, nk * 4}, {&f->gidx, nk * 4}, {&f->sidx, nk * 4},
-      {&f->cnt, nk * 4}, {&f->xrow, nk * 4}, {&f->wptr, 3 * nk * sizeof(void *)}, {&f->hk, lr * D * F},
-      {&f->xf, lr * D * F}, {&f->logits, lr * V * F}, {&f->ids, lr * 4}, {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
-      {&f->attn_scratch, scratch}, {&f->x16, x16_rows * wide * 2},
-      {&f->xe16, scap * (D > ffe ? D : ffe) * 2}, {&f->overflow, 8}, {&f->moe_dev, f->moe_cap},
-  };
-  bool ok = q4x_rope((uint32_t)g->head_dim, (uint32_t)g->rope_dim / 2, g->rope_base, g->native_ctx,
-                     o->max_ctx < g->native_ctx ? o->max_ctx : g->native_ctx, Q4X_THETA_HF, &f->rope) ||
-            osmos_fail(err, "the rope refused");
-  ok = ok && (o->max_ctx <= g->native_ctx || osmos_fail(err, "a context past the model's native one (no YaRN here)"));
+  f->identity = compute_identity(w);
+
+  Q4xDflashGeometry df_gw = {0};
+  uint64_t df_scratch = 0;
+  bool ok = mc5_df_validate(f, o->dspark, o->dspark_window, &df_gw, &df_scratch, err);
+  ok = ok && (q4x_rope((uint32_t)g->head_dim, (uint32_t)g->rope_dim / 2, g->rope_base, g->native_ctx,
+                       o->max_ctx < g->native_ctx ? o->max_ctx : g->native_ctx, Q4X_THETA_HF, &f->rope) ||
+              osmos_fail(err, "the rope refused"));
   ok = ok && ((hipStreamCreate((hipStream_t *)&f->st) == hipSuccess &&
                hipStreamCreateWithFlags((hipStream_t *)&f->s2, hipStreamNonBlocking) == hipSuccess &&
                hipEventCreateWithFlags(&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
@@ -190,23 +192,16 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
   ok = ok && gpu_upload_table(f->ledger, w->model, READ_PIECE, not_resident, f, &f->dev, err);
   ok = ok && (mc5_joints_make(f) || osmos_fail(err, "the joint matrices not made (GPU memory)"));
-  ok = ok && kv_make(f, o->kv_tokens, err);
-  ok = ok && (gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
-              osmos_fail(err, "GPU memory refused (a step's buffers)"));
-  ok = ok && mc5_pinned(&f->bufs, &f->pin_flags, 8) &&
-       (f->ovf = (OverflowFlag){f->overflow, 8, false, f->pin_flags}, overflow_reset(&f->ovf, err)) &&
-       (f->fault = f->overflow + 1) && mc5_pinned(&f->bufs, &f->pin_tok, n * 4) &&
-       mc5_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && mc5_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
-       mc5_pinned(&f->bufs, &f->pin_w, nk * F) && (f->slot = malloc(n * 4)) && (f->h_sidx = malloc(nk * 4)) &&
-       (f->h_by = malloc(nk * 4)) && (f->h_rcnt = malloc(ecap * 4)) && (f->rkey = malloc(ecap * 8)) &&
-       (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) && (f->moe_build = malloc(f->moe_cap)) &&
-       (f->h_estart = malloc((E + 1) * 4)) && (f->h_run = malloc(E * 16)) &&
-       (f->h_ent = malloc(ecap * sizeof *f->h_ent)) && hipDeviceSynchronize() == hipSuccess;
-  ok = ok && (f->attn = attn_core_create(&ad, f->attn_scratch, scratch, err)) != NULL;
-  ok = ok && mc5_df_make(f, o->dspark, o->dspark_window, o->dspark_q8, err); /* (before the experts: its bytes the fixed part's) */
+  ok = ok && mc5_kv_make(f, o->kv_tokens, err);
+  ok = ok && mc5_bufs_make(f, o->dspark ? &df_gw : NULL, df_scratch, err);
+  ok = ok && mc5_df_make(f, o->dspark, &df_gw, o->dspark_q8, err);
+  ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed at create"));
   if (ok)
     f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
+  ok = ok && mc5_stream_bufs_make(f, err);
+  if (ok) /* include exp_tab and any streamed staging buffers added to f->bufs by mc5_experts / mc5_stream_bufs_make */
+    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
   if (!ok)
     return mc5_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   return f;
@@ -224,12 +219,4 @@ void mc5_forward_kv_shuffle(Mc5Forward *f, uint64_t seed)
     kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
 }
 
-uint64_t mc5_identity(const Mc5Forward *f)
-{
-  if (!f)
-    return 0;
-  uint64_t h = fnv(&f->w->geo, sizeof f->w->geo, FNV_SEED);
-  for (int i = 0; i < f->w->model->n_files; i++)
-    h = fnv_file(f->w->model->paths[i], h);
-  return h;
-}
+uint64_t mc5_identity(const Mc5Forward *f) { return f ? f->identity : 0; }

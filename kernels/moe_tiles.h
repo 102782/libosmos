@@ -50,7 +50,10 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     for (int r = 0; r < Q4X_TILE_RUNS; r++)
       for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
     for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
-    for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) t.where[i] = 0;
+    for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) {
+      t.where[i] = 0;
+      if (t.wsel) t.wsel[i] = 0.0f;
+    }
     if (threadIdx.x == 0 && t.fault) *t.fault = 1;
   };
   if (bad) {
@@ -124,7 +127,11 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     if (n <= kPlaceInline) {  // the picks in pick order from LDS cache, this thread's expert's
       int q = p0;
       for (uint32_t i = 0; i < n && q < p0 + c; i++)
-        if (s_ids[i] == (int32_t) e) t.where[i] = q, t.gidx[s0 + q - p0] = (int32_t) (i / k), t.hidx[s0 + q - p0] = q, q++;
+        if (s_ids[i] == (int32_t) e) {
+          t.where[i] = q, t.gidx[s0 + q - p0] = (int32_t) (i / k), t.hidx[s0 + q - p0] = q;
+          if (t.wsel) t.wsel[q] = t.wtok[i];
+          q++;
+        }
     }
     for (int s = s0 + c; s < s0 + own(e, 1); s++) t.gidx[s] = -1, t.hidx[s] = -1;
     int at[Q4X_TILE_RUNS];

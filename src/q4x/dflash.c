@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +139,9 @@ static bool dspark_geometry(const Gguf *gg, const Q4xDflashTarget *t, int valid,
       !in(&m, "tokenizer.ggml.mask_token_id", 0, valid - 1, "not a token of the vocabulary", &g->mask_token) ||
       !meta_real(&m, SP("attention.layer_norm_rms_epsilon"), &g->eps) || !meta_real(&m, SP("rope.freq_base"), &g->rope_base))
     return false;
+  if (!(g->rope_base > 1.0f && isfinite(g->rope_base)) ||
+      !isfinite(1.0 / pow((double)g->rope_base, (double)(Q4X_DFLASH_HEAD_DIM - 2) / (double)Q4X_DFLASH_HEAD_DIM)))
+    return meta_fail(&m, SP("rope.freq_base"), "not > 1 or overflows rotary frequencies");
   if (!meta_flag_set(&m, SP("sample_from_anchor")))
     return meta_fail(&m, SP("sample_from_anchor"), "false or missing: this build drafts from the anchor alone");
   if (!meta_flag_set(&m, SP("has_confidence_head")))
@@ -258,6 +262,7 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 
 Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!g || !target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
   Q4xDflash *d = calloc(1, sizeof *d);

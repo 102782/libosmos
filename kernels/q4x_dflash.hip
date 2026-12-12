@@ -8,6 +8,7 @@
 #include "block.h"
 #include "launch.h"
 #include "quant.h"
+#include "round.h"
 
 extern "C" {
 #include "osmos/gpu/q4x_ops.h"
@@ -24,12 +25,32 @@ using launches::ok;
 constexpr uint32_t kHalf = Q4X_DF_HEAD / 2;
 constexpr uint32_t kRopeHeadsPerBlock = 4;
 
-// 2D (tokens, head-groups): computes FP64 inv_freq and sin/cos once per kRopeHeadsPerBlock heads (4x fewer trig calls)
+// host-precomputed inv_freq = (float)(1.0 / pow((double)base, 2.0 * d / 128)): eliminates GPU FP64 pow per launch
+struct DfInvFreq {
+  float f[kHalf];
+};
+
+static inline DfInvFreq df_inv_freq(float base) {
+  thread_local uint32_t cached_bits = 0;
+  thread_local bool has_cache = false;
+  thread_local DfInvFreq cached{};
+  uint32_t bits = 0;
+  __builtin_memcpy(&bits, &base, sizeof bits);
+  if (!has_cache || cached_bits != bits) {
+    for (uint32_t d = 0; d < kHalf; d++)
+      cached.f[d] = (float) (1.0 / std::pow((double) base, 2.0 * d / Q4X_DF_HEAD));
+    cached_bits = bits;
+    has_cache = true;
+  }
+  return cached;
+}
+
+// 2D (tokens, head-groups): computes sin/cos once per kRopeHeadsPerBlock heads (4x fewer trig calls)
 __global__ __launch_bounds__(kHalf) void rope_kernel(float* __restrict__ x, uint32_t n_tok, uint32_t heads,
                                                      uint32_t stride, const int32_t* __restrict__ pos, int32_t pos0,
-                                                     float base) {
+                                                     DfInvFreq freq) {
   const uint32_t d = threadIdx.x, h0 = blockIdx.x * kRopeHeadsPerBlock;
-  const float inv = (float) (1.0 / pow((double) base, 2.0 * d / Q4X_DF_HEAD)); /* its frequency rounded once */
+  const float inv = freq.f[d];
   for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
     const int32_t p = pos ? pos[t] : pos0 + (int32_t) t;
     const float a = (float) p * inv;
@@ -118,11 +139,11 @@ constexpr uint32_t kQkHeadsPerBlock = 4;
 __global__ __launch_bounds__(kHalf) void qk_rms_rope_kernel(float* q, float* k, uint32_t hq, uint32_t hk,
                                                             uint32_t q_stride, uint32_t k_stride, const float* wq,
                                                             const float* wk, float eps, const int32_t* pos,
-                                                            int32_t pos0, float base) {
+                                                            int32_t pos0, DfInvFreq freq) {
   __shared__ float lds[32];
   const uint32_t d = threadIdx.x, t = blockIdx.x, h0 = blockIdx.y * kQkHeadsPerBlock;
   const int32_t p = pos ? pos[t] : pos0 + (int32_t) t;
-  const float a = (float) p * (float) (1.0 / pow((double) base, 2.0 * d / Q4X_DF_HEAD));
+  const float a = (float) p * freq.f[d];
   const float c = cosf(a), s = sinf(a);
   const uint32_t total = hq + hk;
 #pragma unroll
@@ -145,7 +166,7 @@ constexpr uint32_t kSeedTokPerBlock = 8;
 
 __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr, const float* k, const float* v,
                                                                     uint32_t hk, uint32_t kv_stride, const float* wk,
-                                                                    float eps, float base) {
+                                                                    float eps, DfInvFreq freq) {
   __shared__ float lds[32];
   const Q4xDfRingRun& rn = rr.r[blockIdx.y];
   const uint32_t d = threadIdx.x;
@@ -153,7 +174,7 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
   if (t_base >= rn.n) return;
   const uint32_t skip = rn.n > rn.ring_rows ? rn.n - rn.ring_rows : 0u;
   if (t_base + kSeedTokPerBlock <= skip) return;
-  const float inv = (float) (1.0 / pow((double) base, 2.0 * d / Q4X_DF_HEAD));
+  const float inv = freq.f[d];
   const float wd0 = wk[d], wd1 = wk[d + kHalf];
   _Float16* rk = (_Float16*) rn.rk;
   _Float16* rv = (_Float16*) rn.rv;
@@ -170,8 +191,11 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
       const float x1 = ks[d], x2 = ks[d + kHalf];
       const float r = head_rms_inv(x1, x2, eps, lds);
       const float nx1 = (x1 * r) * wd0, nx2 = (x2 * r) * wd1;
-      rk[dst_row + h_off + d] = (_Float16) (nx1 * c - nx2 * s);
-      rk[dst_row + h_off + d + kHalf] = (_Float16) (nx2 * c + nx1 * s);
+      float rk0 = nx1 * c - nx2 * s, rk1 = nx2 * c + nx1 * s;
+      osmos_keep(rk0);
+      osmos_keep(rk1);
+      rk[dst_row + h_off + d] = (_Float16) rk0;
+      rk[dst_row + h_off + d + kHalf] = (_Float16) rk1;
       const float* vs = v + src_row + h_off;
       rv[dst_row + h_off + d] = (_Float16) vs[d];
       rv[dst_row + h_off + d + kHalf] = (_Float16) vs[d + kHalf];
@@ -187,34 +211,70 @@ constexpr int kMarkovSplit = 160;  // 4 blocks/CU on 40-CU gfx1151
 constexpr int kMarkovMerge = 256;  // power of 2 >= kMarkovSplit for block_argmax
 constexpr int kMarkovNone = INT32_MAX;
 
-template <quant::Type T, int WAVE_W>
-__global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(const uint8_t* __restrict__ w,
-                                                                     const float* __restrict__ x,
-                                                                     const float* __restrict__ logits,
-                                                                     uint32_t logits_stride, uint32_t rows,
-                                                                     uint32_t cols, uint32_t n_tok,
-                                                                     float* __restrict__ pv, int* __restrict__ pi) {
+template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED>
+__global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, const uint8_t* __restrict__ w1,
+    const int32_t* __restrict__ prev, float* __restrict__ mrow_out, const float* __restrict__ logits,
+    uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok, float* __restrict__ pv,
+    int* __restrict__ pi) {
   constexpr int kRowsStep = kMarkovThreads / WAVE_W;
   constexpr int kUnroll = kMarkovTile / kRowsStep;
-  __shared__ float xs[Q4X_DF_MARKOV_MAX_TOK][Q4X_DF_MARKOV_MAX_COLS];
-  __shared__ float lg[Q4X_DF_MARKOV_MAX_TOK][kMarkovTile];
+  __shared__ float xs[MAX_T][Q4X_DF_MARKOV_MAX_COLS];
+  __shared__ float lg[MAX_T][kMarkovTile];
   __shared__ float sv[kRowsStep];
   __shared__ int si[kRowsStep];
   const uint32_t tid = threadIdx.x;
   const uint32_t hw = tid / WAVE_W, ll = tid % WAVE_W;
   const uint32_t chunks = cols / quant::kChunk;
-  for (uint32_t i = tid; i < n_tok * cols; i += kMarkovThreads) xs[i / cols][i % cols] = x[i];
+  const uint32_t nt = MAX_T == 1 ? 1u : n_tok;
+  if constexpr (FUSE_EMBED) {
+    using B = quant::Block<T>;
+    constexpr int per = B::values / quant::kChunk;
+    if (tid < nt * chunks) {
+      const uint32_t t = tid / chunks, c = tid % chunks;
+      const int32_t id = prev[t];
+      float v[quant::kChunk];
+      if (id < 0) {
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++) v[j] = 0.0f;
+      } else {
+        const uint8_t* row = w1 + (uint64_t) (uint32_t) id * (cols / B::values) * B::bytes;
+        quant::decode<T>(row + (c / per) * B::bytes, (int) (c % per), v);
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++) v[j] = rnd::bf16_round(v[j]);
+      }
+#pragma unroll
+      for (int j = 0; j < quant::kChunk; j++) {
+        xs[t][c * quant::kChunk + j] = v[j];
+        if (blockIdx.x == 0 && mrow_out) mrow_out[(uint64_t) t * cols + c * quant::kChunk + j] = v[j];
+      }
+    }
+  } else {
+    for (uint32_t i = tid; i < nt * cols; i += kMarkovThreads) xs[i / cols][i % cols] = x[i];
+  }
+  float x0[quant::kChunk];
+  if constexpr (MAX_T == 1) {
+    __syncthreads();
+    if (ll < chunks) {
+#pragma unroll
+      for (int j = 0; j < quant::kChunk; j++) x0[j] = xs[0][ll * quant::kChunk + j];
+    }
+  }
   const uint32_t per = (rows + kMarkovSplit - 1) / kMarkovSplit;
   const uint32_t lo = blockIdx.x * per, hi = lo + per < rows ? lo + per : rows;
-  float bv[Q4X_DF_MARKOV_MAX_TOK];
-  int bi[Q4X_DF_MARKOV_MAX_TOK];
+  float bv[MAX_T];
+  int bi[MAX_T];
 #pragma unroll
-  for (int t = 0; t < Q4X_DF_MARKOV_MAX_TOK; t++) bv[t] = -INFINITY, bi[t] = kMarkovNone;
+  for (int t = 0; t < MAX_T; t++) bv[t] = -INFINITY, bi[t] = kMarkovNone;
   for (uint32_t r0 = lo; r0 < hi; r0 += kMarkovTile) {
     const uint32_t nr = hi - r0 < kMarkovTile ? hi - r0 : kMarkovTile;
-    for (uint32_t i = tid; i < n_tok * kMarkovTile; i += kMarkovThreads) {
-      const uint32_t t = i / kMarkovTile, off = i % kMarkovTile;
-      if (off < nr) lg[t][off] = logits[(uint64_t) t * logits_stride + r0 + off];
+    if constexpr (MAX_T == 1) {
+      if (tid < nr) lg[0][tid] = logits[r0 + tid];
+    } else {
+      for (uint32_t i = tid; i < nt * kMarkovTile; i += kMarkovThreads) {
+        const uint32_t t = i / kMarkovTile, off = i % kMarkovTile;
+        if (off < nr) lg[t][off] = logits[(uint64_t) t * logits_stride + r0 + off];
+      }
     }
     __syncthreads();
     for (uint32_t u = 0; u < (uint32_t) kUnroll; u++) {
@@ -229,10 +289,10 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(const uint8
         const uint8_t* b = quant::chunk_at<T>(base, r, ll, &k);
         quant::decode<T>(b, k, vv);
       }
-      for (uint32_t t = 0; t < n_tok; t++) {
+      for (uint32_t t = 0; t < nt; t++) {
         float s = 0.0f;
         if (active && ll < chunks) {
-          const float* xp = xs[t] + ll * quant::kChunk;
+          const float* xp = (MAX_T == 1) ? x0 : (xs[t] + ll * quant::kChunk);
           s = fmaf(vv[0], xp[0], s);
           s = fmaf(vv[1], xp[1], s);
           s = fmaf(vv[2], xp[2], s);
@@ -263,7 +323,7 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(const uint8
     }
     __syncthreads();
   }
-  for (uint32_t t = 0; t < n_tok; t++) {
+  for (uint32_t t = 0; t < nt; t++) {
     if (ll == 0) sv[hw] = bv[t], si[hw] = bi[t];
     __syncthreads();
     if (tid < 32) {  // full wave 0 active: zero divergent shuffle under CUDA/ROCm
@@ -276,7 +336,7 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(const uint8
       }
       if (tid == 0) pv[(uint64_t) t * kMarkovSplit + blockIdx.x] = v, pi[(uint64_t) t * kMarkovSplit + blockIdx.x] = idx;
     }
-    __syncthreads();
+    if constexpr (MAX_T > 1) __syncthreads();
   }
 }
 
@@ -292,23 +352,77 @@ __global__ __launch_bounds__(kMarkovMerge) void markov_merge_kernel(const float*
   if (!tid) out[blockIdx.x] = best;
 }
 
-template <quant::Type T, int WAVE_W>
-bool launch_markov_w(const void* w, const float* x, const float* logits, uint32_t logits_stride, uint32_t rows,
-                     uint32_t cols, uint32_t n_tok, int32_t* out, void* scratch, hipStream_t s) {
+template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED>
+bool launch_markov_t(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
+                     const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                     int32_t* out, void* scratch, hipStream_t s) {
   float* pv = (float*) scratch;
   int* pi = (int*) (pv + (uint64_t) n_tok * kMarkovSplit);
-  markov_part_kernel<T, WAVE_W><<<kMarkovSplit, kMarkovThreads, 0, s>>>((const uint8_t*) w, x, logits, logits_stride,
-                                                                        rows, cols, n_tok, pv, pi);
+  markov_part_kernel<T, WAVE_W, MAX_T, FUSE_EMBED><<<kMarkovSplit, kMarkovThreads, 0, s>>>(
+      (const uint8_t*) w, x, (const uint8_t*) w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, pv, pi);
   if (!ok()) return false;
   markov_merge_kernel<<<n_tok, kMarkovMerge, 0, s>>>(pv, pi, out);
   return ok();
 }
 
+template <quant::Type T, int WAVE_W, bool FUSE_EMBED>
+bool launch_markov_w(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
+                     const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                     int32_t* out, void* scratch, hipStream_t s) {
+  if (n_tok == 1)
+    return launch_markov_t<T, WAVE_W, 1, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
+                                                     out, scratch, s);
+  if (n_tok <= 4)
+    return launch_markov_t<T, WAVE_W, 4, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
+                                                     out, scratch, s);
+  return launch_markov_t<T, WAVE_W, Q4X_DF_MARKOV_MAX_TOK, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride,
+                                                                       rows, cols, n_tok, out, scratch, s);
+}
+
+template <quant::Type T, bool FUSE_EMBED>
+bool launch_markov(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
+                   const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                   int32_t* out, void* scratch, hipStream_t s) {
+  if (cols <= 128)
+    return launch_markov_w<T, 16, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out,
+                                              scratch, s);
+  return launch_markov_w<T, 32, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out,
+                                            scratch, s);
+}
+
+// fused DSpark confidence dots (c1 + c2): 1 wave (32 lanes) per row, exact mv::rows_of fmaf + shfl_xor order (0-ULP)
 template <quant::Type T>
-bool launch_markov(const void* w, const float* x, const float* logits, uint32_t logits_stride, uint32_t rows,
-                   uint32_t cols, uint32_t n_tok, int32_t* out, void* scratch, hipStream_t s) {
-  if (cols <= 128) return launch_markov_w<T, 16>(w, x, logits, logits_stride, rows, cols, n_tok, out, scratch, s);
-  return launch_markov_w<T, 32>(w, x, logits, logits_stride, rows, cols, n_tok, out, scratch, s);
+__global__ __launch_bounds__(32) void conf_dots_kernel(const uint8_t* __restrict__ w1, uint32_t d1,
+                                                       const float* __restrict__ x1, uint32_t n1,
+                                                       float* __restrict__ c1, const uint8_t* __restrict__ w2,
+                                                       uint32_t d2, const float* __restrict__ x2, float* __restrict__ c2) {
+  const uint32_t bid = blockIdx.x, lane = threadIdx.x;
+  const bool first = bid < n1;
+  const uint8_t* w = first ? w1 : w2;
+  const uint32_t cols = first ? d1 : d2;
+  const uint32_t r = first ? bid : bid - n1;
+  const float* x_row = (first ? x1 : x2) + (uint64_t) r * cols;
+  float* out = first ? (c1 + r) : (c2 + r);
+  const uint32_t chunks = cols / quant::kChunk;
+  float s = 0.0f;
+  for (uint32_t c0 = lane; c0 < chunks; c0 += 32u) {
+    int k;
+    const uint8_t* b = quant::chunk_at<T>(w, 0, c0, &k);
+    float vv[quant::kChunk];
+    quant::decode<T>(b, k, vv);
+    const float4* xp = (const float4*) (x_row + (uint64_t) c0 * quant::kChunk);
+    const float4 a = xp[0], bv = xp[1];
+    s = fmaf(vv[0], a.x, s);
+    s = fmaf(vv[1], a.y, s);
+    s = fmaf(vv[2], a.z, s);
+    s = fmaf(vv[3], a.w, s);
+    s = fmaf(vv[4], bv.x, s);
+    s = fmaf(vv[5], bv.y, s);
+    s = fmaf(vv[6], bv.z, s);
+    s = fmaf(vv[7], bv.w, s);
+  }
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+  if (lane == 0) *out = s;
 }
 
 __device__ inline bool better(float a, int32_t ia, float b, int32_t ib) { return a > b || (a == b && ia < ib); }
@@ -529,7 +643,8 @@ extern "C" bool q4x_df_rope(float* x, uint32_t n_tok, uint32_t heads, uint32_t s
       !(base > 0.0f))
     return false;
   const uint32_t gx = (uint32_t) (((uint64_t) heads + kRopeHeadsPerBlock - 1) / kRopeHeadsPerBlock);
-  rope_kernel<<<dim3(gx, launches::grid_y(n_tok)), kHalf, 0, st(stream)>>>(x, n_tok, heads, stride, pos, 0, base);
+  rope_kernel<<<dim3(gx, launches::grid_y(n_tok)), kHalf, 0, st(stream)>>>(x, n_tok, heads, stride, pos, 0,
+                                                                           df_inv_freq(base));
   return ok();
 }
 
@@ -539,7 +654,8 @@ extern "C" bool q4x_df_rope_from(float* x, uint32_t n_tok, uint32_t heads, uint3
       (uint64_t) pos0 + n_tok > (uint64_t) INT32_MAX || !std::isfinite(base) || !(base > 0.0f))
     return false;
   const uint32_t gx = (uint32_t) (((uint64_t) heads + kRopeHeadsPerBlock - 1) / kRopeHeadsPerBlock);
-  rope_kernel<<<dim3(gx, launches::grid_y(n_tok)), kHalf, 0, st(stream)>>>(x, n_tok, heads, stride, nullptr, pos0, base);
+  rope_kernel<<<dim3(gx, launches::grid_y(n_tok)), kHalf, 0, st(stream)>>>(x, n_tok, heads, stride, nullptr, pos0,
+                                                                           df_inv_freq(base));
   return ok();
 }
 
@@ -590,29 +706,37 @@ extern "C" bool q4x_df_ring_runs(const Q4xDfRingRun* runs, uint32_t n_runs, cons
   return true;
 }
 
+static inline bool df_base_ok(float base) {
+  if (!std::isfinite(base) || !(base > 1.0f)) return false;
+  const float f = (float) (1.0 / std::pow((double) base, 2.0 * (kHalf - 1) / Q4X_DF_HEAD));
+  return std::isfinite(f) && f > 0.0f;
+}
+
 extern "C" bool q4x_df_qk_rms_rope(float* q, float* k, uint32_t n_tok, uint32_t hq, uint32_t hk, uint32_t q_stride,
                                    uint32_t k_stride, const float* wq, const float* wk, float eps, const int32_t* pos,
                                    int32_t pos0, float base, void* stream) {
   if (!q || !k || !wq || !wk || !n_tok || !hq || !hk || q_stride < (uint64_t) hq * Q4X_DF_HEAD ||
-      k_stride < (uint64_t) hk * Q4X_DF_HEAD ||
-      (!pos && (pos0 < 0 || (uint64_t) pos0 + n_tok > (uint64_t) INT32_MAX)) || !std::isfinite(base) || !(base > 0.0f))
+      k_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) || eps < 0.0f ||
+      (!pos && (pos0 < 0 || (uint64_t) pos0 + n_tok > (uint64_t) INT32_MAX)) || !df_base_ok(base))
     return false;
-  const uint32_t groups = (uint32_t) (((uint64_t) hq + hk + kQkHeadsPerBlock - 1) / kQkHeadsPerBlock);
-  qk_rms_rope_kernel<<<dim3(n_tok, groups), kHalf, 0, st(stream)>>>(q, k, hq, hk, q_stride, k_stride, wq, wk, eps, pos,
-                                                                    pos0, base);
+  const uint64_t groups = ((uint64_t) hq + hk + kQkHeadsPerBlock - 1) / kQkHeadsPerBlock;
+  if (groups > launches::kMaxGridY) return false;
+  qk_rms_rope_kernel<<<dim3(n_tok, (uint32_t) groups), kHalf, 0, st(stream)>>>(q, k, hq, hk, q_stride, k_stride, wq,
+                                                                               wk, eps, pos, pos0, df_inv_freq(base));
   return ok();
 }
 
 extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_runs, const float* k, const float* v,
                                            uint32_t hk, uint32_t kv_stride, const float* wk, float eps, float base,
                                            void* stream) {
-  if (!runs || !k || !v || !wk || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(base) ||
-      !(base > 0.0f))
+  if (!runs || !k || !v || !wk || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) ||
+      eps < 0.0f || !df_base_ok(base))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].rk || !runs[i].rv || !runs[i].ring_rows || runs[i].pos0 < 0 ||
         (uint64_t) runs[i].pos0 + runs[i].n > (uint64_t) INT32_MAX)
       return false;
+  const DfInvFreq freq = df_inv_freq(base);
   for (uint32_t at = 0; at < n_runs; at += Q4X_DF_RING_RUNS) {
     RingRuns rr = {};
     uint32_t max_n = 0;
@@ -622,8 +746,10 @@ extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_
       if (rr.r[j].n > max_n) max_n = rr.r[j].n;
     }
     if (!max_n) continue;
-    const uint32_t gx = (uint32_t) (((uint64_t) max_n + kSeedTokPerBlock - 1) / kSeedTokPerBlock);
-    k_rms_rope_ring_f16_kernel<<<dim3(gx, cnt), kHalf, 0, st(stream)>>>(rr, k, v, hk, kv_stride, wk, eps, base);
+    const uint64_t gx = ((uint64_t) max_n + kSeedTokPerBlock - 1) / kSeedTokPerBlock;
+    if (gx > 0xffffffffull) return false;
+    k_rms_rope_ring_f16_kernel<<<dim3((uint32_t) gx, cnt), kHalf, 0, st(stream)>>>(rr, k, v, hk, kv_stride, wk, eps,
+                                                                                   freq);
     if (!ok()) return false;
   }
   return true;
@@ -645,8 +771,40 @@ extern "C" bool q4x_df_markov_pick(uint32_t type, const void* w, const float* x,
       rows >= (uint32_t) kMarkovNone || logits_stride < rows)
     return false;
   if (type == QTYPE_Q8_0)
-    return launch_markov<quant::kQ8_0>(w, x, logits, logits_stride, rows, cols, n_tok, out, scratch, st(stream));
-  return launch_markov<quant::kBF16>(w, x, logits, logits_stride, rows, cols, n_tok, out, scratch, st(stream));
+    return launch_markov<quant::kQ8_0, false>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols, n_tok,
+                                              out, scratch, st(stream));
+  return launch_markov<quant::kBF16, false>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols, n_tok,
+                                            out, scratch, st(stream));
+}
+
+extern "C" bool q4x_df_markov_pick_embed(uint32_t w2_type, const void* w2, uint32_t w1_type, const void* w1,
+                                         const int32_t* prev, float* mrow_out, const float* logits,
+                                         uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                                         int32_t* out, void* scratch, void* stream) {
+  if (w1_type != w2_type || !q4x_df_markov_takes(w2_type, cols, n_tok) || !w2 || !w1 || !prev || !logits || !out ||
+      !scratch || !rows || rows >= (uint32_t) kMarkovNone || logits_stride < rows)
+    return false;
+  if (w2_type == QTYPE_Q8_0)
+    return launch_markov<quant::kQ8_0, true>(w2, nullptr, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
+                                             out, scratch, st(stream));
+  return launch_markov<quant::kBF16, true>(w2, nullptr, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
+                                           out, scratch, st(stream));
+}
+
+extern "C" bool q4x_df_conf_dots(uint32_t type, const void* w1, uint32_t d1, const float* x1, uint32_t n1, float* c1,
+                                 const void* w2, uint32_t d2, const float* x2, uint32_t n2, float* c2, void* stream) {
+  if ((type != QTYPE_BF16 && type != QTYPE_F32) || !w1 || !w2 || !x1 || !x2 || !c1 || !c2 || !d1 || !d2 ||
+      d1 % quant::kChunk || d2 % quant::kChunk || !n1 || !n2 || (uint64_t) n1 + n2 > UINT32_MAX ||
+      ((uintptr_t) x1 & 15u) || ((uintptr_t) x2 & 15u))
+    return false;
+  const uint32_t total = n1 + n2;
+  if (type == QTYPE_BF16)
+    conf_dots_kernel<quant::kBF16><<<total, 32, 0, st(stream)>>>((const uint8_t*) w1, d1, x1, n1, c1,
+                                                                 (const uint8_t*) w2, d2, x2, c2);
+  else
+    conf_dots_kernel<quant::kF32><<<total, 32, 0, st(stream)>>>((const uint8_t*) w1, d1, x1, n1, c1,
+                                                                (const uint8_t*) w2, d2, x2, c2);
+  return ok();
 }
 
 extern "C" uint64_t q4x_df_topk_scratch(uint32_t rows) {

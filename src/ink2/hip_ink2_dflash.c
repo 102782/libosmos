@@ -184,7 +184,8 @@ static DfHost make_host(DfCtx *ctx)
                   all_mm ? f->x16 : NULL,
                   all_mm ? f->df_overflow : NULL,
                   all_mm ? h_mat_n : NULL,
-                  all_mm ? h_head_ready : NULL};
+                  all_mm ? h_head_ready : NULL,
+                  0u};
 }
 
 static DfRings make_rings(const Ink2Forward *f, Ink2Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

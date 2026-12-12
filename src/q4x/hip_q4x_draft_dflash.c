@@ -114,7 +114,8 @@ static DfHost host(Q4xDfCtx *ctx)
                   all_mm ? f->b.x16 : NULL,
                   all_mm ? f->df_overflow : NULL,
                   all_mm ? h_mat_n : NULL,
-                  all_mm ? h_head_ready : NULL};
+                  all_mm ? h_head_ready : NULL,
+                  0u};
 }
 
 static DfRings rings(const Q4xForward *f, Q4xSeq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

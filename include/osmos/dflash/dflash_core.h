@@ -43,6 +43,7 @@ typedef struct DfBuf
   int32_t *pin_tok, *pin_path, *pin_idx; /* pinned: the block's anchor in; its path, the top-k's ids, values, p out */
   float *pin_val, *pin_p;
   GpuBufs bufs;        /* the device buffers' record (osmos/gpu/bufs.h: its ledger the pinned ones' too) */
+  uint8_t *scratch;    /* owned scratch arena when not borrowing caller's, else NULL */
   float *attn_scratch; /* split-K scratch for DSpark's GQA-16 attention, or NULL (DFlash2 uses LDS) */
   AttnCore *attn;      /* the layers' attention (the core's draft block: the rings' ring rows, the window) */
   void *wait_ev;       /* spin-wait event for low-latency draft completion (osmos/run/gpu.h) */
@@ -72,6 +73,7 @@ typedef struct DfHost
   bool (*mat_n)(void *ctx, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
                 uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
   bool (*head_ready)(void *ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);
+  uint32_t x16_rows; /* caller's x16 row capacity (0: defaults to MM_MAX_TOKENS) */
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */
@@ -81,6 +83,9 @@ typedef struct DfRings
   uint32_t ring;
 } DfRings;
 
+uint64_t df_buffers_scratch_bytes(const Q4xDflashGeometry *g, uint32_t max_tokens, uint32_t max_ctx, uint32_t ring);
+bool df_buffers_on(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t max_tokens, uint32_t max_ctx,
+                   uint32_t ring, void *scratch, uint64_t scratch_bytes);
 bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t max_tokens, uint32_t max_ctx,
                 uint32_t ring);
 void df_buffers_free(DfBuf *d);

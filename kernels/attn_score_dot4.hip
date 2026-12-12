@@ -282,10 +282,10 @@ __device__ inline void index_score_dot4_body(
         for (int off = 4; off > 0; off >>= 1) z = z + __shfl_xor(z, off, kWave);
         if constexpr (GATHER) {
           const uint32_t r = row_of(r0 + rg[tt] + c);
-          if (j == 0 && t < n_tok && r != UINT32_MAX) score[(uint64_t) t * stride + r] = z;
+          if (j == 0 && t < n_tok && r != UINT32_MAX && r < stride) score[(uint64_t) t * stride + r] = z;
         } else {
           const uint32_t r = r0 + rg[tt] + c;
-          if (j == 0 && t < n_tok && r < vis_t[tt]) score[(uint64_t) t * stride + r] = z;
+          if (j == 0 && t < n_tok && r < vis_t[tt] && r < stride) score[(uint64_t) t * stride + r] = z;
         }
       }
     }
@@ -382,26 +382,29 @@ extern "C" bool ops_index_score_dot4_paged(const float* q, const void* keys, con
                                            uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
                                            const int32_t* block_table, uint32_t page_rows, void* stream) {
   if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
-      head_dim != (uint32_t) kDHd || !n_tok || (n_tok + kDTok - 1) / kDTok > launches::kMaxGridY ||
+      head_dim != (uint32_t) kDHd || !n_tok || ((uint64_t) n_tok + kDTok - 1u) / kDTok > launches::kMaxGridY ||
       (block_table && !is_pow2(page_rows)))
     return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   if (n_tok == 1 && !g_dot4_four) {  // decode's step: 1-tile blocks up to 8K for 2x CU occupancy on S=1
     if (max_n <= 8192) {
       constexpr int span = 1 * 4 * kDRows;
-      index_score_dot4_kernel<1, 1><<<dim3((max_n + span - 1) / span, 1), kDThreads, 0, st(stream)>>>(
+      index_score_dot4_kernel<1, 1><<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span), 1), kDThreads, 0,
+                                      st(stream)>>>(
           q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks, block_table, shift);
       return ok();
     }
     constexpr int span = kDTilesOne * 4 * kDRows;
-    index_score_dot4_kernel<kDTilesOne, 1><<<dim3((max_n + span - 1) / span, 1), kDThreads, 0, st(stream)>>>(
+    index_score_dot4_kernel<kDTilesOne, 1><<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span), 1), kDThreads, 0,
+                                             st(stream)>>>(
         q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks, block_table, shift);
     return ok();
   }
   constexpr int span = kDTiles * kDRows;
-  index_score_dot4_kernel<kDTiles, kDTok><<<dim3((max_n + span - 1) / span, (n_tok + kDTok - 1) / kDTok), kDThreads,
-                                            0, st(stream)>>>(q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok,
-                                                             score, stride, fallbacks, block_table, shift);
+  index_score_dot4_kernel<kDTiles, kDTok>
+      <<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span), (uint32_t) (((uint64_t) n_tok + kDTok - 1u) / kDTok)),
+         kDThreads, 0, st(stream)>>>(q, (const uint8_t*) keys, w, pos, ratio, heads, n_tok, score, stride, fallbacks,
+                                     block_table, shift);
   return ok();
 }
 
@@ -418,7 +421,7 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
   uint32_t live = 0, last_live = 0;
   for (uint32_t i = 0; i < n_runs; i++) {
     if (!runs[i].q || !runs[i].keys || !runs[i].w || !runs[i].pos || !runs[i].score || !runs[i].n_tok ||
-        (runs[i].n_tok + kDTok - 1) / kDTok > launches::kMaxGridY || runs[i].max_n > stride ||
+        ((uint64_t) runs[i].n_tok + kDTok - 1u) / kDTok > launches::kMaxGridY || runs[i].max_n > stride ||
         (runs[i].block_table && !is_pow2(runs[i].page_rows)))
       return false;
     if (runs[i].max_n) live++, last_live = i;
@@ -441,18 +444,21 @@ extern "C" bool ops_index_score_dot4_runs(const OpsIndexRun* runs, uint32_t n_ru
       if (max_tok == 1 && !g_dot4_four) {
         if (max_n <= 4096) {
           constexpr uint32_t span = 1 * 4 * kDRows;
-          index_score_dot4_runs_kernel<1, 1, N><<<dim3((max_n + span - 1) / span, 1, m), kDThreads, 0, ss>>>(
-              b, ratio, heads, stride, fallbacks);
+          index_score_dot4_runs_kernel<1, 1, N>
+              <<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span), 1, m), kDThreads, 0, ss>>>(
+                  b, ratio, heads, stride, fallbacks);
         } else {
           constexpr uint32_t span = kDTilesOne * 4 * kDRows;
-          index_score_dot4_runs_kernel<kDTilesOne, 1, N><<<dim3((max_n + span - 1) / span, 1, m), kDThreads, 0, ss>>>(
-              b, ratio, heads, stride, fallbacks);
+          index_score_dot4_runs_kernel<kDTilesOne, 1, N>
+              <<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span), 1, m), kDThreads, 0, ss>>>(
+                  b, ratio, heads, stride, fallbacks);
         }
       } else {
         constexpr uint32_t span = kDTiles * kDRows;
         index_score_dot4_runs_kernel<kDTiles, kDTok, N>
-            <<<dim3((max_n + span - 1) / span, (max_tok + kDTok - 1) / kDTok, m), kDThreads, 0, ss>>>(
-                b, ratio, heads, stride, fallbacks);
+            <<<dim3((uint32_t) (((uint64_t) max_n + span - 1u) / span),
+                    (uint32_t) (((uint64_t) max_tok + kDTok - 1u) / kDTok), m),
+               kDThreads, 0, ss>>>(b, ratio, heads, stride, fallbacks);
       }
       return ok();
     });

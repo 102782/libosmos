@@ -146,7 +146,8 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
     ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
          q4x_kv_put(tmp, NULL, m, D, (uint8_t *)q + (uint64_t)r * rb, NULL, NULL);
   }
-  ok = ok && hipDeviceSynchronize() == hipSuccess;
+  if (hipDeviceSynchronize() != hipSuccess)
+    ok = false;
   if (tmp)
     ledger_free(l, tmp);
   if (!ok && q)

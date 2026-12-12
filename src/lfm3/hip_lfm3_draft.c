@@ -41,7 +41,7 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
 
 static DfHost host(Lfm3Forward *f)
 {
-  return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+  return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0u};
 }
 
 static DfRings rings(const Lfm3Forward *f, Lfm3Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

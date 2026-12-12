@@ -193,7 +193,7 @@ __device__ inline void index_score_body(
   for (int o = threadIdx.x; o < TOK * kIxRows; o += kIxThreads) {
     const int tt = o / kIxRows, c = o % kIxRows;
     const uint32_t t = t0 + tt, r = GATHER ? row_of((uint32_t) c) : c0 + c;
-    if (t >= n_tok || r == UINT32_MAX || r >= visible(pos, t, ratio)) continue;
+    if (t >= n_tok || r == UINT32_MAX || r >= visible(pos, t, ratio) || r >= stride) continue;
     float x[kIxHeads];
     for (int h = 0; h < kIxHeads; h++) x[h] = vs[tt * kIxHeads + h][c];
     for (int off = kIxHeads / 2; off > 0; off >>= 1)
@@ -231,12 +231,13 @@ extern "C" bool ops_index_score(const float* q, const void* keys, uint32_t keys_
                                 uint32_t ratio, uint32_t max_n, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
                                 float* score, uint32_t stride, void* stream) {
   if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
-      !head_dim || !n_tok || (n_tok + kIxTok - 1) / kIxTok > launches::kMaxGridY)
+      !head_dim || !n_tok || ((uint64_t) n_tok + kIxTok - 1u) / kIxTok > launches::kMaxGridY)
     return false;
   if (head_dim % kIxStep || keys_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) keys_fmt)) return false;
   constexpr int threads = (kIxHeads * kIxTok / kIxR) * (kIxRows / kIxC);
-  index_score_kernel<kIxTok, false, false><<<dim3((max_n + kIxRows - 1) / kIxRows, (n_tok + kIxTok - 1) / kIxTok),
-                                             threads, 0, st(stream)>>>(
+  const uint32_t gx = (uint32_t) (((uint64_t) max_n + kIxRows - 1u) / kIxRows);
+  const uint32_t gy = (uint32_t) (((uint64_t) n_tok + kIxTok - 1u) / kIxTok);
+  index_score_kernel<kIxTok, false, false><<<dim3(gx, gy), threads, 0, st(stream)>>>(
       q, (const uint8_t*) keys, keys_fmt, w, pos, ratio, heads, head_dim, n_tok, score, stride, nullptr, nullptr, 0, 1);
   return ok();
 }
@@ -246,14 +247,15 @@ extern "C" bool ops_index_score_fp4_paged(const float* q, const void* keys, cons
                                           uint32_t n_tok, float* score, uint32_t stride, uint32_t* fallbacks,
                                           const int32_t* block_table, uint32_t page_rows, void* stream) {
   if (!q || !keys || !w || !pos || !score || !ratio || !max_n || max_n > stride || !heads || heads > (uint32_t) kWave ||
-      !head_dim || !n_tok || (n_tok + kIxTokFp4 - 1) / kIxTokFp4 > launches::kMaxGridY)
+      !head_dim || !n_tok || ((uint64_t) n_tok + kIxTokFp4 - 1u) / kIxTokFp4 > launches::kMaxGridY)
     return false;
   if (head_dim % kIxStep || head_dim % kv_block(KV_FP4_POW2)) return false;
   if (block_table && !is_pow2(page_rows)) return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   constexpr int threads = (kIxHeads * kIxTokFp4 / kIxR) * (kIxRows / kIxC);
-  index_score_kernel<kIxTokFp4, false, true>
-      <<<dim3((max_n + kIxRows - 1) / kIxRows, (n_tok + kIxTokFp4 - 1) / kIxTokFp4), threads, 0, st(stream)>>>(
+  const uint32_t gx = (uint32_t) (((uint64_t) max_n + kIxRows - 1u) / kIxRows);
+  const uint32_t gy = (uint32_t) (((uint64_t) n_tok + kIxTokFp4 - 1u) / kIxTokFp4);
+  index_score_kernel<kIxTokFp4, false, true><<<dim3(gx, gy), threads, 0, st(stream)>>>(
           q, (const uint8_t*) keys, KV_FP4_POW2, w, pos, ratio, heads, head_dim, n_tok, score, stride, nullptr, nullptr,
           0, 1, fallbacks, block_table, shift);
   return ok();

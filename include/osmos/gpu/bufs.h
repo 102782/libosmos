@@ -43,11 +43,56 @@ bool gpu_bufs_host(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 /* pinned host memory mapped and coherent (the GPU reads what the CPU wrote, uncached: hipHostMallocMapped |
    hipHostMallocCoherent), recorded alike */
 bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
+/* coherent mapped host memory paired with its GPU device alias (*dev_p via hipHostGetDevicePointer; ONLY *host_p is
+   registered in b, never the device alias). on failure *dev_p is NULL */
+bool gpu_bufs_mapped_ptr(GpuBufs *b, OsmosLedger *l, void *host_p, void *dev_p, uint64_t bytes);
 /* a device buffer made through l elsewhere (gpu_read_tensor's: p its pointer's address, bytes its size)
    recorded as if made here; false (nothing recorded: the caller frees it) without memory for the record */
 bool gpu_bufs_adopt(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 /* every recorded buffer freed, the last made first, its pointer NULL; the record gone - before the memory holding the
    pointers is (the record writes NULL to each) */
 void gpu_bufs_free(GpuBufs *b);
+
+/* phase-aliased device scratch arena carving (256-byte aligned slices across disjoint execution phases) */
+#define GPU_ARENA_ALIGN 256ull
+
+typedef struct GpuArenaSlice
+{
+  void **p;       /* pointer variable to receive the carved slice address (NULL if bytes == 0) */
+  uint64_t bytes; /* 0: slice skipped (*p set to NULL) */
+} GpuArenaSlice;
+
+static inline uint64_t gpu_arena_align(uint64_t n) { return (n + GPU_ARENA_ALIGN - 1u) & ~(GPU_ARENA_ALIGN - 1u); }
+
+static inline uint64_t gpu_arena_bytes(uint64_t base, const GpuArenaSlice *s, size_t n)
+{
+  uint64_t off = gpu_arena_align(base);
+  for (size_t i = 0; i < n; i++)
+  {
+    if (!s[i].bytes)
+      continue;
+    off = gpu_arena_align(off) + s[i].bytes;
+  }
+  return off;
+}
+
+static inline uint64_t gpu_arena_carve(uint8_t *arena, uint64_t base, const GpuArenaSlice *s, size_t n)
+{
+  uint64_t off = gpu_arena_align(base);
+  for (size_t i = 0; i < n; i++)
+  {
+    if (!s[i].bytes)
+    {
+      if (s[i].p)
+        *s[i].p = NULL;
+      continue;
+    }
+    off = gpu_arena_align(off);
+    if (s[i].p)
+      *s[i].p = arena + off;
+    off += s[i].bytes;
+  }
+  return off;
+}
 
 #endif

@@ -34,6 +34,10 @@ bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w
 /* ops_rms_add_rms, writing beside xn the int8 blocks q8_round(xn) would make (lane.h's contract, dim % 32 == 0) */
 bool ops_rms_add_rms_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                         uint32_t rows, float *xn, int8_t *xq, float *xqd, void *stream);
+/* ops_rms_add_rms writing BOTH tiled f16 (x16) and int8 blocks (xq/xqd) in one launch (0-ULP exact with both) */
+bool ops_rms_add_rms_x16_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                            uint32_t rows, float *xn, void *x16, int32_t *overflow, int8_t *xq, float *xqd,
+                            void *stream);
 bool ops_rms_x16(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
                  uint32_t y_stride, void *x16, int32_t *overflow, void *stream);
 /* Inkling's loop control then a norm in one launch: row t's values out = x - tanh(forget) x + tanh(gain) m
@@ -229,6 +233,12 @@ bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t
                         const float *add, void *stream);
 bool ops_gather_sum_add_asc(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                             const float *add, void *stream);
+/* Fused ops_gather_sum_add + residual add into h + optional strided tap write + optional next RMSNorm (+ optional x16):
+   exact same per-element summation and RMS reduction order (0-ULP identical), eliminating f->y DRAM round-trip and
+   separate tap D2D copies */
+bool ops_gather_sum_add_rms_x16(float *h, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
+                                const float *add, const float *w_next, float eps, float *xn, void *x16,
+                                int32_t *overflow, float *tap_dst, uint32_t tap_stride, void *stream);
 bool ops_scale(float *x, uint64_t n, float s, void *stream);
 bool ops_softcap(float *x, uint64_t n, float cap, void *stream);
 bool ops_add(float *y, const float *a, uint64_t n, void *stream);

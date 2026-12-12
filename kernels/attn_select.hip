@@ -215,10 +215,10 @@ __global__ void block_max_kernel(const float* score, uint32_t stride, const int3
 
 // direct 0..vis-1 selection when every token has visible(pos, t, ratio) <= k (matches select_core's n <= k path)
 __global__ void iota_sel_kernel(const int32_t* pos, uint32_t ratio, int32_t* sel, uint32_t sel_stride, int32_t* n_sel) {
-  const uint32_t t = blockIdx.x, vis = visible(pos, t, ratio);
+  const uint32_t t = blockIdx.x, vis = visible(pos, t, ratio), n = vis < sel_stride ? vis : sel_stride;
   int32_t* s = sel + (uint64_t) t * sel_stride;
-  for (uint32_t c = threadIdx.x; c < vis; c += kThreads) s[c] = (int32_t) c;
-  if (threadIdx.x == 0) n_sel[t] = (int32_t) vis;
+  for (uint32_t c = threadIdx.x; c < n; c += kThreads) s[c] = (int32_t) c;
+  if (threadIdx.x == 0) n_sel[t] = (int32_t) n;
 }
 
 }  // namespace
@@ -251,7 +251,7 @@ extern "C" bool ops_topk(const float* score, uint32_t stride, const int32_t* pos
                          const uint32_t* keep, uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t* sel,
                          uint32_t sel_stride, int32_t* n_sel, void* scratch, uint64_t scratch_bytes, void* stream) {
   if (!score || !stride || !pos || !sel || !n_sel || !ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok ||
-      (keep && (!block || keep_words < ((stride + block - 1) / block + 31) / 32)))
+      (keep && (!block || keep_words < (((uint64_t) stride + block - 1u) / block + 31u) / 32u)))
     return false;
   if (n_tok <= launches::kMaxGridY && scratch && scratch_bytes >= chunk_words(n_tok, k) * sizeof(uint32_t) &&
       chunked(n_tok, stride, k)) {
@@ -293,16 +293,16 @@ extern "C" bool ops_cand_blocks_max(const float* score, uint32_t stride, const i
                                     uint32_t block, uint32_t topk_blocks, uint32_t n_tok, uint32_t* keep,
                                     uint32_t keep_words, float* bmax, uint32_t bstride, void* scratch,
                                     uint64_t scratch_bytes, void* stream) {
-  if (!score || !stride || !pos || !ratio || !block || !topk_blocks || !n_tok || !keep ||
-      keep_words < ((stride + block - 1) / block + 31) / 32)
-    return false;
-  if (bmax && bstride < (stride + block - 1) / block) return false;
+  if (!score || !stride || !pos || !ratio || !block || !topk_blocks || !n_tok || !keep) return false;
+  const uint64_t nb64 = ((uint64_t) stride + block - 1u) / block;
+  if (nb64 > 0xffffffffull || keep_words < (nb64 + 31u) / 32u) return false;
+  if (bmax && bstride < nb64) return false;
   if (bmax) {
     block_max_kernel<<<dim3(64, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(score, stride, pos, ratio, block,
                                                                                      n_tok, bmax, bstride);
     if (!ok()) return false;
   }
-  const uint32_t nb = (stride + block - 1) / block;
+  const uint32_t nb = (uint32_t) nb64;
   if (n_tok <= launches::kMaxGridY && scratch && scratch_bytes >= chunk_words(n_tok, topk_blocks) * sizeof(uint32_t) &&
       chunked(n_tok, nb, topk_blocks)) {
     uint32_t* ck = (uint32_t*) scratch;

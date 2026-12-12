@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "osmos/err.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
@@ -44,6 +45,18 @@ typedef struct MoeHostScratch
   uint64_t moe_cap;
   const void *(*h_ex)[3];
 } MoeHostScratch;
+
+/* upper bounds for prefill MoE routing entries and MM_TILE-rounded padded slots */
+static inline uint64_t moe_read_entries(uint64_t n, uint32_t n_used, uint32_t n_experts)
+{
+  return n * (uint64_t)n_used + (uint64_t)n_experts;
+}
+
+static inline uint64_t moe_read_slots(uint64_t n, uint32_t n_used, uint32_t n_experts)
+{
+  const uint64_t raw = n * (uint64_t)n_used + (uint64_t)n_experts * (MM_TILE - 1u);
+  return (raw + MM_TILE - 1u) / MM_TILE * MM_TILE;
+}
 
 /* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole, else membrane visit/score/hold/wait */
 bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
