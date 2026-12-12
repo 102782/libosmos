@@ -352,8 +352,10 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
 template <quant::Type T, int R, int NW>
 bool narrow_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                    uint32_t ys, hipStream_t s) {
-  const uint32_t per_block = kWavesPerBlock * NW;
-  narrow_kernel<T, R, NW><<<(n_tok + per_block - 1) / per_block, kWave * kWavesPerBlock, 0, s>>>(
+  const uint64_t per_block = (uint64_t) kWavesPerBlock * NW;
+  const uint64_t gx = ((uint64_t) n_tok + per_block - 1u) / per_block;
+  if (!gx || gx > 0xffffffffull) return false;
+  narrow_kernel<T, R, NW><<<(uint32_t) gx, kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
   return hipGetLastError() == hipSuccess;
 }
@@ -361,9 +363,11 @@ bool narrow_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, 
 template <quant::Type T, int R, int NW>
 bool wide_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                  uint32_t ys, hipStream_t s) {
-  const uint32_t per_block = kWavesPerBlock * R, gy = (n_tok + NW - 1) / NW;
-  if (!gy || gy > 65535u) return false;
-  wide_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, gy), kWave * kWavesPerBlock, 0, s>>>(
+  const uint64_t per_block = (uint64_t) kWavesPerBlock * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
+  if (!gx || gx > 0xffffffffull || !gy || gy > 65535u) return false;
+  wide_kernel<T, R, NW><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
   return hipGetLastError() == hipSuccess;
 }
@@ -371,9 +375,11 @@ bool wide_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, ui
 template <quant::Type T, int R, int NW>
 bool wide_joint_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
                        const JointOut& out, hipStream_t s) {
-  const uint32_t per_block = kWavesPerBlock * R, gy = (n_tok + NW - 1) / NW;
-  if (!gy || gy > 65535u) return false;
-  wide_joint_kernel<T, R, NW><<<dim3((rows + per_block - 1) / per_block, gy), kWave * kWavesPerBlock, 0, s>>>(
+  const uint64_t per_block = (uint64_t) kWavesPerBlock * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
+  if (!gx || gx > 0xffffffffull || !gy || gy > 65535u) return false;
+  wide_joint_kernel<T, R, NW><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t*) w, rows, cols, x, xs, n_tok, out);
   return hipGetLastError() == hipSuccess;
 }
@@ -427,18 +433,20 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void group_tok_exact_kernel(
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
 bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys,
             hipStream_t s) {
-  const uint32_t per_block = WPB * R;
-  kernel<T, NT, R, U, WPB><<<(rows + per_block - 1) / per_block, kWave * WPB, 0, s>>>((const uint8_t*) w, rows, cols,
-                                                                                    x, xs, y, ys);
+  const uint64_t per_block = (uint64_t) WPB * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  if (!gx || gx > 0xffffffffull) return false;
+  kernel<T, NT, R, U, WPB><<<(uint32_t) gx, kWave * WPB, 0, s>>>((const uint8_t*) w, rows, cols, x, xs, y, ys);
   return hipGetLastError() == hipSuccess;
 }
 
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
 bool joint_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const JointOut& out,
                   hipStream_t s) {
-  const uint32_t per_block = WPB * R;
-  joint_kernel<T, NT, R, U, WPB><<<(rows + per_block - 1) / per_block, kWave * WPB, 0, s>>>((const uint8_t*) w, rows,
-                                                                                          cols, x, xs, out);
+  const uint64_t per_block = (uint64_t) WPB * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  if (!gx || gx > 0xffffffffull) return false;
+  joint_kernel<T, NT, R, U, WPB><<<(uint32_t) gx, kWave * WPB, 0, s>>>((const uint8_t*) w, rows, cols, x, xs, out);
   return hipGetLastError() == hipSuccess;
 }
 

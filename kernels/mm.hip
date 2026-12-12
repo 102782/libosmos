@@ -175,6 +175,7 @@ __global__ void x16_attn_kernel(const float* x, uint32_t xs, uint32_t n, uint32_
       v = rnd::fp8_block(v);
     }
     over |= !(fabsf(v) <= kF16Max);
+    osmos_keep(v);
     x16[mm::x16_at(t, c, cols)] = (_Float16) v;
   }
   if (over) atomicOr(overflow, 1);
@@ -1001,6 +1002,67 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
                                                                   overflow, s);
 }
 #endif
+
+#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kBF16) F(kQ4_0)
+
+constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
+
+template <quant::Type T>
+bool dense_swiglu_ok(uint32_t rows, uint32_t cols) {
+  constexpr uint32_t BM = mm::kTile * kSwiRm * kSwiWr;
+  if (!rows || rows % BM || !cols || cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    return cols % S::kSlab == 0 && (S::kSlab == 128 || S::kSlab == 64 || S::kSlab == 32);
+  });
+}
+
+template <quant::Type T>
+bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
+                         float lim, void* xe16, int32_t* overflow, hipStream_t s) {
+  constexpr uint32_t BM = mm::kTile * kSwiRm * kSwiWr, BN = mm::kTile * kSwiRn * kSwiWc;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    mm::gemm_swiglu_kernel<T, S, kSwiRm, kSwiRn, kSwiWr, kSwiWc>
+        <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
+                                                            (const _Float16*) x16, n, lim, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  });
+}
+
+extern "C" bool mm_swiglu_x16_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+  switch (type) {
+#define DSWOK(t) case quant::t: return dense_swiglu_ok<quant::t>(rows, cols);
+    MM_DENSE_SWIGLU_TYPES(DSWOK)
+#undef DSWOK
+    default: return false;
+  }
+}
+
+extern "C" bool mm_tokens_swiglu_x16(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
+                                     const void* x16, uint32_t n, float lim, void* xe16, int32_t* overflow,
+                                     void* stream) {
+  if (!wg || !wu || !x16 || !xe16 || x16 == xe16 || !overflow || !n || n > MM_X16_ROWS_MAX ||
+      !mm_swiglu_x16_ok(type, rows, cols))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  for (uint32_t t0 = 0; t0 < n; t0 += MM_MAX_TOKENS) {
+    const uint32_t m = n - t0 < MM_MAX_TOKENS ? n - t0 : MM_MAX_TOKENS;
+    const _Float16* xi = (const _Float16*) x16 + (uint64_t) t0 * cols;
+    _Float16* xo = (_Float16*) xe16 + (uint64_t) t0 * rows;
+    bool ok = false;
+    switch (type) {
+#define DSWRUN(t)                                                                                                      \
+  case quant::t: ok = dense_swiglu_launch<quant::t>(wg, wu, rows, cols, xi, m, lim, xo, overflow, s); break;
+      MM_DENSE_SWIGLU_TYPES(DSWRUN)
+#undef DSWRUN
+      default: return false;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
 
 extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {
 #if defined(__HIP__)

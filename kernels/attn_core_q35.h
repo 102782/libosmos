@@ -29,27 +29,44 @@ namespace attn_q35 {
 constexpr int kGMax = Q35_ATTN_GQA_MAX, kWarps = 4;
 constexpr int kHeadWide = Q4X_HEAD_DIM, kHeadNarrow = Q4X_QK_HEAD_NARROW;  // Qwen's 256, LFM3's 128
 
-// a lane's L values of a cache row's head kvh (c = kvh dim + L lane): the block's scale times its int8s (L 8 or 4:
-// one load within one Q8_0 block)
+// a lane's L values of a cache row's head kvh (cache_blk already offset by (c / 32) * 34, sub = 2 + c % 32):
+// single 32-bit memcpy per 4 int8s (1 global_load_b32 on gfx1151, alignment-safe on CUDA), exact float products
 template <int L>
-__device__ inline void row_vals(const uint8_t* cache, uint64_t row, uint64_t at, uint32_t c, float* v) {
-  static_assert(L % 2 == 0 && Q4X_KV_BLOCK % L == 0, "a lane's dims one load within one Q8_0 block");
-  const uint8_t* b = cache + at * row + (uint64_t) (c / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+__device__ inline void row_vals_blk(const uint8_t* cache_blk, uint64_t row, uint64_t at, uint32_t sub, float* v) {
+  static_assert(L % 4 == 0 && Q4X_KV_BLOCK % L == 0, "a lane's dims 4 or 8 within one Q8_0 block");
+  const uint8_t* b = cache_blk + at * row;
   const float d = (float) *(const _Float16*) b;
-  const uint16_t* q = (const uint16_t*) (b + 2 + c % Q4X_KV_BLOCK);  // a block 34 bytes: its int8s 2-byte aligned
 #pragma unroll
-  for (int j = 0; j < L / 2; j++) {
-    const uint16_t u = q[j];
-    v[2 * j] = d * (float) (int8_t) (u & 0xFF), v[2 * j + 1] = d * (float) (int8_t) (u >> 8);
+  for (int j = 0; j < L / 4; j++) {
+    uint32_t w;
+    __builtin_memcpy(&w, b + sub + (uint32_t) j * 4u, 4);
+    v[4 * j + 0] = d * (float) (int8_t) (w & 0xFFu);
+    v[4 * j + 1] = d * (float) (int8_t) ((w >> 8) & 0xFFu);
+    v[4 * j + 2] = d * (float) (int8_t) ((w >> 16) & 0xFFu);
+    v[4 * j + 3] = d * (float) (int8_t) (w >> 24);
   }
+}
+
+// Exact-order warp sum matching `for (off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off)` via permlanex16 + DPP VALU
+__device__ inline float warp_sum_exact(float s) {
+  s += osmos_other_half(s);
+  s += osmos_xor16<8>(s);
+  s += osmos_xor16<4>(s);
+  s += osmos_xor16<2>(s);
+  s += osmos_xor16<1>(s);
+  return s;
 }
 
 // a token's keys: positions lo .. its own (lo past 0 under a window), or (list: one token) the read's, entry k list[k]
 struct Keys {
   uint32_t lo, n;
 };
-__device__ inline Keys keys_of(uint32_t pos, uint32_t window, const uint32_t* list_len) {
-  if (list_len) return {0, *list_len};
+__device__ inline Keys keys_of(uint32_t pos, uint32_t window, const uint32_t* list_len, uint32_t list_max) {
+  if (list_len) {
+    const int32_t raw = (int32_t) *list_len;
+    const uint32_t n = raw <= 0 ? 0u : ((uint32_t) raw > list_max ? list_max : (uint32_t) raw);
+    return {0, n};
+  }
   const uint32_t lo = window && pos + 1 > window ? pos + 1 - window : 0;
   return {lo, pos + 1 - lo};
 }
@@ -67,22 +84,19 @@ __device__ inline uint32_t token_len(uint32_t pos, uint32_t window, uint32_t lis
 }
 
 template <int HD, int G>
-__device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
-                                   uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots,
-                                   const int32_t* pages, uint32_t page_shift, float scale, uint32_t list_max,
-                                   uint32_t parts, const uint32_t* list, const uint32_t* list_len, uint32_t ti,
-                                   float* ml, float* po) {
+__device__ inline void decode_part(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
+                                   uint32_t kvh, const Keys& keys, uint32_t k0, uint32_t k1, uint32_t slots,
+                                   const int32_t* pages, uint32_t page_shift, float scale, const uint32_t* list,
+                                   float (&o)[G][HD / 32], float (&m)[G], float (&l)[G]) {
   constexpr int L = HD / 32;
-  const uint32_t lane = threadIdx.x % 32, kvh = blockIdx.x;
-  const uint32_t part = blockIdx.y * kWarps + threadIdx.x / 32;
-  const Keys keys = keys_of(pos, window, list ? list_len : nullptr);
-  const uint32_t len_t = token_len(pos, window, list ? list_max : 0), per = part_keys(len_t);
-  const uint32_t parts_t = (len_t + per - 1) / per;  // (parts: the stride, the call's most)
-  if (part >= parts_t) return;
-  const uint32_t k0 = part * per, k1 = k0 + per < keys.n ? k0 + per : keys.n;
+  const uint32_t lane = threadIdx.x & 31u;
   const uint64_t row = (uint64_t) kv_heads * HD / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
   const uint32_t c = kvh * HD + lane * L;
-  float qv[G][L], o[G][L], m[G], l[G];
+  const uint64_t blk_off = (uint64_t) (c / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint32_t sub = 2u + (c & (Q4X_KV_BLOCK - 1u));
+  const uint8_t* kc_blk = kc + blk_off;
+  const uint8_t* vc_blk = vc + blk_off;
+  float qv[G][L];
 #pragma unroll
   for (int h = 0; h < G; h++) {
     const float* qh = q_tok + (uint64_t) (kvh * G + h) * HD + lane * L;
@@ -91,26 +105,59 @@ __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const 
     m[h] = -INFINITY, l[h] = 0.0f;
   }
   const uint32_t page_mask = pages ? (1u << page_shift) - 1u : 0u;
+  uint32_t ring_at = (!list && !pages && slots) ? (uint32_t) (((uint64_t) keys.lo + k0) % slots) : 0u;
+  uint32_t cached_lp = ~0u;
+  uint64_t cached_phys = 0u;
   for (uint32_t k = k0; k < k1; k++) {
     float kv[L], vv[L];
-    const uint64_t p = list ? list[k] : keys.lo + k;
-    const uint64_t at = pages ? (((uint64_t) (uint32_t) pages[p >> page_shift] << page_shift) + (p & page_mask))
-                              : (slots ? p % slots : p);
-    row_vals<L>(kc, row, at, c, kv);
-    row_vals<L>(vc, row, at, c, vv);
+    uint64_t at;
+    if (pages) {
+      const uint32_t p = list ? list[k] : (keys.lo + k);
+      const uint32_t lp = p >> page_shift;
+      if (lp != cached_lp) {
+        cached_lp = lp;
+        cached_phys = (uint64_t) (uint32_t) osmos_readfirstlane(pages[lp]) << page_shift;
+      }
+      at = cached_phys + (p & page_mask);
+    } else if (!list && slots) {
+      at = ring_at;
+      if (++ring_at == slots) ring_at = 0u;
+    } else {
+      const uint64_t p = list ? (uint64_t) list[k] : (uint64_t) keys.lo + k;
+      at = slots ? p % slots : p;
+    }
+    row_vals_blk<L>(kc_blk, row, at, sub, kv);
+    row_vals_blk<L>(vc_blk, row, at, sub, vv);
 #pragma unroll
     for (int h = 0; h < G; h++) {
       float s = 0.0f;
 #pragma unroll
       for (int j = 0; j < L; j++) s = __fmaf_rn(qv[h][j], kv[j], s);
-#pragma unroll
-      for (int off = 16; off > 0; off >>= 1) s += __shfl_xor(s, off);
+      s = warp_sum_exact(s);
       const float mn = fmaxf(m[h], s), a = expf(m[h] - mn), p = expf(s - mn);
       l[h] = l[h] * a + p, m[h] = mn;
 #pragma unroll
       for (int j = 0; j < L; j++) o[h][j] = __fmaf_rn(p, vv[j], o[h][j] * a);
     }
   }
+}
+
+template <int HD, int G>
+__device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t heads,
+                                   uint32_t kv_heads, uint32_t pos, uint32_t window, uint32_t slots,
+                                   const int32_t* pages, uint32_t page_shift, float scale, uint32_t list_max,
+                                   uint32_t parts, const uint32_t* list, const uint32_t* list_len, uint32_t ti,
+                                   float* ml, float* po) {
+  constexpr int L = HD / 32;
+  const uint32_t lane = threadIdx.x & 31u, kvh = blockIdx.x;
+  const uint32_t part = blockIdx.y * kWarps + (threadIdx.x >> 5);
+  const Keys keys = keys_of(pos, window, list ? list_len : nullptr, list_max);
+  const uint32_t len_t = token_len(pos, window, list ? list_max : 0), per = part_keys(len_t);
+  const uint32_t parts_t = (len_t + per - 1) / per;  // (parts: the stride, the call's most)
+  if (part >= parts_t) return;
+  const uint32_t k0 = part * per, k1 = k0 + per < keys.n ? k0 + per : keys.n;
+  float o[G][L], m[G], l[G];
+  decode_part<HD, G>(q_tok, kc, vc, kv_heads, kvh, keys, k0, k1, slots, pages, page_shift, scale, list, o, m, l);
   // a part past the keys (k0 >= its count) writes (-inf, 0): the merge weighs it 0
   const uint64_t base = ((uint64_t) ti * heads + kvh * G) * parts + part;
 #pragma unroll
@@ -120,6 +167,73 @@ __device__ inline void decode_body(const float* q_tok, const uint8_t* kc, const 
 #pragma unroll
     for (int j = 0; j < L; j++) po[at * HD + lane * L + j] = o[h][j];
   }
+}
+
+// Single-block LDS fused decode+merge for small parts <= NW (NW in {4, 8, 16}, HD == 128, G <= 4):
+// Eliminates ml/po scratch DRAM round-trip and second kernel launch while preserving exact 0-ULP arithmetic.
+template <int HD, int G, uint32_t NW>
+__device__ inline void decode_merge_body(const float* q_tok, const uint8_t* kc, const uint8_t* vc, uint32_t kv_heads,
+                                         uint32_t pos, uint32_t window, uint32_t slots, const int32_t* pages,
+                                         uint32_t page_shift, uint32_t gate_span, float scale, uint32_t list_max,
+                                         const uint32_t* list, const uint32_t* list_len, const float* gate_tok,
+                                         float* out_tok) {
+  constexpr int L = HD / 32;
+  __shared__ float s_m[G][NW];
+  __shared__ float s_l[G][NW];
+  __shared__ float s_w[G][NW];
+  __shared__ float s_o[G][NW][HD];
+  const uint32_t lane = threadIdx.x & 31u, part = threadIdx.x >> 5, kvh = blockIdx.x;
+  const Keys keys = keys_of(pos, window, list ? list_len : nullptr, list_max);
+  const uint32_t len_t = token_len(pos, window, list ? list_max : 0), per = part_keys(len_t);
+  const uint32_t parts_t = (len_t + per - 1) / per;
+  if (part < parts_t) {
+    const uint32_t k0 = part * per, k1 = k0 + per < keys.n ? k0 + per : keys.n;
+    float o[G][L], m[G], l[G];
+    decode_part<HD, G>(q_tok, kc, vc, kv_heads, kvh, keys, k0, k1, slots, pages, page_shift, scale, list, o, m, l);
+#pragma unroll
+    for (int h = 0; h < G; h++) {
+      if (lane == 0u) s_m[h][part] = m[h], s_l[h][part] = l[h];
+#pragma unroll
+      for (int j = 0; j < L; j++) s_o[h][part][lane * L + j] = o[h][j];
+    }
+  }
+  __syncthreads();
+  // One warp per query head in the KV group computes mx and expf(mp - mx) in parallel (G <= 4 <= NW)
+  if (part < (uint32_t) G) {
+    float mx = -INFINITY;
+    if (lane == 0u) {
+      for (uint32_t p = 0; p < parts_t; p++) mx = fmaxf(mx, s_m[part][p]);
+    }
+    mx = osmos_shfl_f(mx, 0);
+    if (lane < parts_t) {
+      const float mp = s_m[part][lane], lp = s_l[part][lane];
+      s_w[part][lane] = (mp == -INFINITY && lp == 0.0f) ? -1.0f : expf(mp - mx);
+    }
+  }
+  __syncthreads();
+  for (uint32_t idx = threadIdx.x; idx < (uint32_t) G * HD; idx += NW * 32u) {
+    const uint32_t h = idx / HD, d = idx % HD;
+    float sum = 0.0f, acc = 0.0f;
+    for (uint32_t p = 0; p < parts_t; p++) {
+      const float w = s_w[h][p];
+      if (w == -1.0f) continue;
+      sum += s_l[h][p] * w;
+      acc += s_o[h][p][d] * w;
+    }
+    const uint64_t oi = (uint64_t) (kvh * G + h) * HD + d;
+    out_tok[oi] = sum == 0.0f ? 0.0f : acc / sum * sigmoid(gate_tok[oi / gate_span]);
+  }
+}
+
+template <int HD, int G, uint32_t NW>
+__global__ __launch_bounds__(32 * NW) void decode_merge_kernel(
+    const float* q, const uint8_t* kc, const uint8_t* vc, uint32_t heads, uint32_t kv_heads, uint32_t pos0,
+    uint32_t window, uint32_t slots, const int32_t* pages, uint32_t page_shift, uint32_t gate_span, float scale,
+    uint32_t list_max, const uint32_t* list, const uint32_t* list_len, const float* gate, float* out) {
+  const uint32_t t = blockIdx.y;
+  decode_merge_body<HD, G, NW>(q + (uint64_t) t * heads * HD, kc, vc, kv_heads, pos0 + t, window, slots, pages,
+                               page_shift, gate_span, scale, list_max, list, list_len,
+                               gate + (uint64_t) t * heads * HD / gate_span, out + (uint64_t) t * heads * HD);
 }
 
 template <int HD, int G>
@@ -134,27 +248,53 @@ __global__ __launch_bounds__(32 * kWarps) void decode_kernel(const float* q, con
                      page_shift, scale, list_max, parts, list, list_len, t, ml, po);
 }
 
-// a block a (token, query head), a thread a dim: the parts in order, the gate's sigmoid on the result - a gate a
-// value (span 1) or a head (span HD)
+// a block a (token, query head), a thread a dim: cooperative parallel max + expf + active-part compaction in LDS
+// (eliminates HD-fold redundant expf and ml loads), then exact sequential sum/acc order -> 0-ULP identical
 template <int HD>
 __device__ inline void merge_body(const float* ml, const float* po, const float* gate_tok, uint32_t th, uint32_t h_idx,
                                   uint32_t parts, uint32_t gate_span, uint32_t pos, uint32_t window, uint32_t list_max,
                                   float* out_tok) {
+  __shared__ float s_w[Q35_ATTN_PARTS];
+  __shared__ float s_lp[Q35_ATTN_PARTS];
+  __shared__ uint16_t s_idx[Q35_ATTN_PARTS];
+  __shared__ float s_lds[HD];
+  __shared__ float s_sum;
+  __shared__ uint32_t s_na;
   const uint32_t d = threadIdx.x;
   const uint32_t len_t = token_len(pos, window, list_max), per = part_keys(len_t);
   const uint32_t parts_t = (len_t + per - 1) / per;  // its own parts, at the call's stride
   const uint64_t base = (uint64_t) th * parts;
-  float mx = -INFINITY;
-  for (uint32_t p = 0; p < parts_t; p++) mx = fmaxf(mx, ml[(base + p) * 2]);
-  float sum = 0.0f, acc = 0.0f;
-  for (uint32_t p = 0; p < parts_t; p++) {
+  float local_mx = -INFINITY;
+  for (uint32_t p = d; p < parts_t; p += HD) local_mx = fmaxf(local_mx, ml[(base + p) * 2]);
+  const float mx = block_max<HD>(local_mx, s_lds);
+  for (uint32_t p = d; p < parts_t; p += HD) {
     const float mp = ml[(base + p) * 2];
-    if (mp == -INFINITY) continue;
-    const float w = expf(mp - mx);
-    sum += ml[(base + p) * 2 + 1] * w, acc += po[(base + p) * HD + d] * w;
+    const float lp = ml[(base + p) * 2 + 1];
+    s_lp[p] = lp;
+    s_w[p] = (mp == -INFINITY && lp == 0.0f) ? -1.0f : expf(mp - mx);
   }
+  __syncthreads();
+  if (d == 0u) {
+    float sum = 0.0f;
+    uint32_t na = 0u;
+    for (uint32_t p = 0; p < parts_t; p++) {
+      const float w = s_w[p];
+      if (w == -1.0f) continue;
+      sum += s_lp[p] * w;
+      s_idx[na] = (uint16_t) p;
+      s_w[na] = w;
+      na++;
+    }
+    s_sum = sum;
+    s_na = na;
+  }
+  __syncthreads();
+  const float sum = s_sum;
+  const uint32_t na = s_na;
+  float acc = 0.0f;
+  for (uint32_t j = 0; j < na; j++) acc += po[(base + s_idx[j]) * HD + d] * s_w[j];
   const uint64_t i = (uint64_t) h_idx * HD + d;
-  out_tok[i] = sum > 0.0f ? acc / sum * sigmoid(gate_tok[i / gate_span]) : 0.0f;
+  out_tok[i] = sum == 0.0f ? 0.0f : acc / sum * sigmoid(gate_tok[i / gate_span]);
 }
 
 template <int HD>
@@ -187,6 +327,28 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
     per = per < 16 ? 16 : per;
     parts = (len_t + per - 1) / per > parts ? (len_t + per - 1) / per : parts;
   }
+  const uint32_t g = heads / kv_heads;
+  if constexpr (HD == kHeadNarrow) {
+    if (parts <= 16u && (g == 1u || g == 2u || g == 4u)) {
+      const dim3 fgrid(kv_heads, n_tok);
+#define Q35_FUSED(G, NW)                                                                                          \
+  decode_merge_kernel<HD, G, NW><<<fgrid, 32 * NW, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots,       \
+                                                           pages, page_shift, gate_span, scale, list_max, list,   \
+                                                           list_len, gate, out)
+#define Q35_FUSED_G(G)                         \
+  do {                                         \
+    if (parts <= 4u) Q35_FUSED(G, 4);          \
+    else if (parts <= 8u) Q35_FUSED(G, 8);     \
+    else Q35_FUSED(G, 16);                     \
+  } while (0)
+      if (g == 1u) Q35_FUSED_G(1);
+      else if (g == 2u) Q35_FUSED_G(2);
+      else Q35_FUSED_G(4);
+#undef Q35_FUSED_G
+#undef Q35_FUSED
+      return launches::ok();
+    }
+  }
   const uint32_t blocks = (parts + kWarps - 1) / kWarps;
   float* ml = scratch;
   float* po = scratch + (uint64_t) n_tok * heads * parts * 2;
@@ -194,7 +356,7 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
 #define Q35_DECODE(G)                                                                                              \
   decode_kernel<HD, G><<<grid, 32 * kWarps, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots, pages,        \
                                                      page_shift, scale, list_max, parts, list, list_len, ml, po)
-  switch (heads / kv_heads) {
+  switch (g) {
     case 1: Q35_DECODE(1); break;
     case 2: Q35_DECODE(2); break;
     case 4: Q35_DECODE(4); break;
@@ -217,7 +379,8 @@ inline bool run(const float* q, const void* kc, const void* vc, uint32_t n_tok, 
       heads % kv_heads || heads / kv_heads > kGMax || heads / kv_heads == 0 || !std::isfinite(scale) ||
       !(scale > 0.0f) || (list && (n_tok != 1 || !list_len || !list_max || sh.window || sh.slots)) ||
       (dim != (uint32_t) kHeadWide && dim != (uint32_t) kHeadNarrow) || (sh.gate_span != 1 && sh.gate_span != dim) ||
-      (sh.slots && (!sh.window || sh.slots < sh.window + n_tok - 1)))
+      (!list && (uint64_t) pos0 + n_tok > UINT32_MAX) ||
+      (sh.slots && (!sh.window || (uint64_t) sh.slots < (uint64_t) sh.window + n_tok - 1u)))
     return false;
   // the longest key list: the last token's (a window's at most), or a read's bound
   uint32_t len = list ? list_max : pos0 + n_tok;
@@ -272,10 +435,41 @@ __global__ __launch_bounds__(HD) void merge_many_kernel(Q35Batch<N> b, const flo
   merge_body<HD>(ml, po, tk.gate, th, h, parts, gate_span, tk.pos, window, tk.list ? tk.list_max : 0, tk.out);
 }
 
+template <int HD, int G, uint32_t N, uint32_t NW>
+__global__ __launch_bounds__(32 * NW) void decode_merge_many_kernel(Q35Batch<N> b, uint32_t kv_heads, uint32_t window,
+                                                                    uint32_t slots, uint32_t page_shift,
+                                                                    uint32_t gate_span, float scale) {
+  const uint32_t ti = blockIdx.y;
+  const Q35Tok& tk = b.tok[ti];
+  decode_merge_body<HD, G, NW>(tk.q, tk.kc, tk.vc, kv_heads, tk.pos, window, slots, tk.pages, page_shift, gate_span,
+                               scale, tk.list ? tk.list_max : 0, tk.list, tk.list_len, tk.gate, tk.out);
+}
+
 template <int HD, uint32_t N>
 inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, uint32_t kv_heads, uint32_t window,
                           uint32_t slots, uint32_t page_shift, uint32_t gate_span, float scale, uint32_t parts,
                           float* scratch, hipStream_t s) {
+  const uint32_t g = heads / kv_heads;
+  if constexpr (HD == kHeadNarrow) {
+    if (parts <= 16u && (g == 1u || g == 2u || g == 4u)) {
+      const dim3 fgrid(kv_heads, n_tok);
+#define Q35_FUSED_MANY(G, NW)                                                                                     \
+  decode_merge_many_kernel<HD, G, N, NW><<<fgrid, 32 * NW, 0, s>>>(b, kv_heads, window, slots, page_shift,        \
+                                                                   gate_span, scale)
+#define Q35_FUSED_MANY_G(G)                       \
+  do {                                            \
+    if (parts <= 4u) Q35_FUSED_MANY(G, 4);        \
+    else if (parts <= 8u) Q35_FUSED_MANY(G, 8);   \
+    else Q35_FUSED_MANY(G, 16);                   \
+  } while (0)
+      if (g == 1u) Q35_FUSED_MANY_G(1);
+      else if (g == 2u) Q35_FUSED_MANY_G(2);
+      else Q35_FUSED_MANY_G(4);
+#undef Q35_FUSED_MANY_G
+#undef Q35_FUSED_MANY
+      return launches::ok();
+    }
+  }
   const uint32_t blocks = (parts + kWarps - 1) / kWarps;
   float* ml = scratch;
   float* po = scratch + (uint64_t) n_tok * heads * parts * 2;
@@ -283,7 +477,7 @@ inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, 
 #define Q35_DECODE_MANY(G)                                                                                         \
   decode_many_kernel<HD, G, N><<<grid, 32 * kWarps, 0, s>>>(b, heads, kv_heads, window, slots, page_shift, scale,  \
                                                             parts, ml, po)
-  switch (heads / kv_heads) {
+  switch (g) {
     case 1: Q35_DECODE_MANY(1); break;
     case 2: Q35_DECODE_MANY(2); break;
     case 4: Q35_DECODE_MANY(4); break;

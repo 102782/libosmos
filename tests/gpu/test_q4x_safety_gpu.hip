@@ -183,7 +183,7 @@ static void check_kernel_bounds_and_edge_cases() {
   Q4xIxQRun ixr = {df, df, 4, INT32_MAX - 1, nullptr};
   CHECK(!q4x_ix_q_runs(&ixr, 1, 1, &rope, df, 1e-6f, nullptr));
 
-  // K7: q8_0_wave_store all-NaN parity with q8_0_block (d must be +0.0f, not NaN)
+  // K7: q8_0_wave_store all-NaN parity with q8_0_block (both propagate NaN as f16 NaN scale, never swallowing NaN)
   {
     std::vector<float> nans(Q4X_HEAD_DIM, (float) NAN);
     CHECK(hipMemcpy(df, nans.data(), nans.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
@@ -200,11 +200,11 @@ static void check_kernel_bounds_and_edge_cases() {
     std::vector<uint8_t> hw(rb), hb(rb);
     CHECK(hipMemcpy(hw.data(), kc_wave, rb, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(hipMemcpy(hb.data(), kc_blk, rb, hipMemcpyDeviceToHost) == hipSuccess);
-    // Check every Q8_0 block header (2-byte f16 scale d) is 0x0000 (not NaN) and matches q8_0_block
+    // Check every Q8_0 block header (2-byte f16 scale d) is NaN and matches q8_0_block bit-for-bit
     for (uint32_t b = 0; b < Q4X_HEAD_DIM / Q4X_KV_BLOCK; b++) {
       const uint16_t dw = (uint16_t) hw[b * Q4X_KV_BLOCK_BYTES] | ((uint16_t) hw[b * Q4X_KV_BLOCK_BYTES + 1] << 8);
       const uint16_t db = (uint16_t) hb[b * Q4X_KV_BLOCK_BYTES] | ((uint16_t) hb[b * Q4X_KV_BLOCK_BYTES + 1] << 8);
-      CHECK(dw == 0 && db == 0);
+      CHECK((dw & 0x7FFFu) > 0x7C00u && dw == db);
     }
     CHECK(hipFree(kc_blk) == hipSuccess);
     CHECK(hipFree(kc_wave) == hipSuccess);

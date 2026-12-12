@@ -29,9 +29,14 @@
 /* out = normalize(x W) (W: in x LSA_DIM, row major), BF16-rounded when bf16 (a key's, as lsa.py keeps them) */
 void lsa_index(const float *x, uint32_t in, const float *W, bool bf16, float *out);
 
+typedef struct LsaWork LsaWork;
+LsaWork *lsa_work_create(void);
+void lsa_work_destroy(LsaWork *w);
+
 /* one closed block's buckets: ik its LSA_WINDOW index vectors; cent LSA_BUCKETS x LSA_DIM, members LSA_BUCKETS x
    LSA_CAP (positions block * LSA_WINDOW + i ascending, -1 past a bucket's keys). false when Ward stops short of the
-   bucket count (a block the cap leaves no merge for) */
+   bucket count (a block the cap leaves no merge for). lsa_block_with reuses caller-owned scratch w (NULL: allocates) */
+bool lsa_block_with(const float *ik, uint32_t block, float *cent, int32_t *members, LsaWork *w);
 bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members);
 
 /* the read at position p over the first `blocks` closed blocks' buckets (cent, members: lsa_block's, block after

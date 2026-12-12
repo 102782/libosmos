@@ -330,7 +330,8 @@ const char* heads_bad(const AttnCoreDesc& d) {
          : d.term != ATTN_TERM_NONE ? "term: a heads block's none"
          : d.sink != ATTN_SINK_NONE ? "sink: a heads block's none"
          : d.gate == ATTN_GATE_NONE ? "gate: a heads block's a value's or a head's"
-         : d.slots && (!d.window || d.slots < d.window + d.max_tokens - 1) ? "slots: a ring of the window and a step past it"
+         : d.slots && (!d.window || (uint64_t) d.slots < (uint64_t) d.window + d.max_tokens - 1u)
+               ? "slots: a ring of the window and a step past it"
          : d.page_size && (!pow2(d.page_size) || d.page_size < (uint32_t) attn_q4x::kChunk)
                ? "page_size: a power of two, at least 128"
          : d.page_size && d.slots ? "page_size: not with a ring's slots"
@@ -376,9 +377,10 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
     }
     if (d.dk != Q4X_QK_HEAD_NARROW || d.heads / d.kv_heads > (uint32_t) attn_q4x::kListGqa || d.window || d.slots)
       return false;
+    const Q4xX16 side = {s.x16, s.overflow, d.heads * d.dv, s.x16_row0};
     attn_q4x::fa_list_kernel<<<dim3(s.n_tok, d.kv_heads), 32, 0, stream>>>(
         s.q, (const uint8_t*) k.k, (const uint8_t*) k.v, d.heads, d.kv_heads, k.lists, k.counts, k.stride,
-        k.block_table, psh, s.gate, span, d.scaling, s.out);
+        k.block_table, psh, s.gate, span, d.scaling, s.out, s.x16 ? side : Q4xX16{nullptr, nullptr, 1, 0});
     return hipGetLastError() == hipSuccess;
   }
   if (d.apart && !s.read) {
@@ -504,10 +506,11 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   if (d.block == ATTN_BLOCK_HEADS) {
     if (!s.n_tok || s.n_tok > d.max_tokens || k.key0 || k.n_keys > d.max_keys || !s.gate ||
         (k.block_table != nullptr) != (d.page_size != 0) ||
+        (!k.lists && (uint64_t) s.pos0 + s.n_tok > UINT32_MAX) ||
         (!k.lists && !d.slots && (uint64_t) s.pos0 + s.n_tok > k.n_keys) ||
         (k.lists && (!k.counts || !k.stride || k.sel)) ||
         (k.sel != nullptr) != (k.npick != nullptr) || (k.sel && (!d.ratio || !k.stride)) || (s.x16 && !s.overflow) ||
-        (s.x16 && (k.lists || (d.apart && !s.read))))
+        (s.x16 && d.apart && !s.read))
       return false;
     if (k.lists && (d.window || d.slots)) return false;
     if (k.lists && !(d.apart && !s.read) &&

@@ -36,25 +36,6 @@ struct QkKvBatch {
   Q4xQkKvRun r[N];
 };
 
-__device__ inline void q8_0_wave_store(float v, uint8_t* blk, uint32_t lane) {
-  const bool any_nan = __ballot(isnan(v)) != 0u;
-  float amax = fmaxf(0.0f, fabsf(v));
-  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
-  if (any_nan) {
-    blk[2 + lane] = 0u;
-    if (lane == 0) *(_Float16*) blk = (_Float16) NAN;
-    return;
-  }
-  const float d = amax / 127.0f;
-  const float inv = d != 0.0f ? 1.0f / d : 0.0f;
-  const float id = isfinite(inv) ? inv : 0.0f;
-  const float q = isfinite(v) ? v * id : (v > 0.0f ? 127.0f : -127.0f);
-  blk[2 + lane] = (uint8_t) (int8_t) roundf(q);
-  float dk = d;
-  osmos_keep(dk);
-  if (lane == 0) *(_Float16*) blk = (_Float16) dk;
-}
-
 template <int H>
 __device__ inline float qk_norm_rope_cs(bool is_q, uint32_t h, uint32_t g, uint32_t t, uint32_t heads,
                                         uint32_t kv_heads, const float* qfull, float* gate, const float* k,
@@ -310,6 +291,97 @@ __global__ __launch_bounds__(64) void qk_kv_put_nonorm128_kernel(QkKvBatch<N> b,
   }
 }
 
+// 64-thread (2-wave), 2-barrier, 264-byte LDS specialization for HD=128 with QK-norm and no interleaved gate (LFM3):
+// Each thread i in [0, 64) owns rotary pair (i, i+64). Wave 0 computes x[lane]^2 + x[lane+64]^2, Wave 1 computes
+// x[lane+32]^2 + x[lane+96]^2 into ping-pong LDS; Barrier 1; Wave 0 finishes the exact block_sum<128> tree
+// ((lds[lane]+lds[lane+64]) + (lds[lane+32]+lds[lane+96]), then __shfl_down 16..1); Barrier 2.
+// Wave 1 skips rope_cs completely on partial RoPE (rope.pairs == 32). In-place q==qfull & k_out==k are race-free.
+template <uint32_t N, uint32_t GQ>
+__global__ __launch_bounds__(64) void qk_kv_put_norm128_kernel(QkKvBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                                                               Q4xRope rope, const float* __restrict__ q_norm,
+                                                               const float* __restrict__ k_norm, float eps) {
+  constexpr uint32_t kH = Q4X_QK_HEAD_NARROW;
+  constexpr uint32_t kHalf = kH / 2u;  // 64
+  __shared__ float lds[2][32];
+  __shared__ float r_lds[2];
+  const Q4xQkKvRun& run = b.r[blockIdx.z];
+  const uint32_t blk = blockIdx.x, i = threadIdx.x;
+  const uint32_t wave = i >> 5, lane = i & 31u;
+  const uint32_t q_blks = (heads + GQ - 1u) / GQ;
+  const uint32_t k_blks = (kv_heads + GQ - 1u) / GQ;
+  const uint32_t bpr = kv_heads * (kH / Q4X_KV_BLOCK);
+  const uint32_t pshift = run.block_table ? paged::ctz_u32(run.page_size) : 0u;
+  if (blk >= q_blks + k_blks) {
+    if (!run.v) return;
+    const uint32_t g0 = (blk - q_blks - k_blks) * GQ;
+    for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y) {
+      const uint64_t pt = run.block_table ? paged::phys_row((uint32_t) run.pos0 + t, run.block_table, pshift) : t;
+#pragma unroll
+      for (uint32_t u = 0; u < GQ; u++) {
+        const uint32_t g = g0 + u;
+        if (g >= kv_heads) break;
+        const uint64_t off = ((uint64_t) t * kv_heads + g) * kH;
+        const float v0 = run.v[off + i], v1 = run.v[off + i + kHalf];
+        const uint32_t bi0 = g * 4u + wave, bi1 = g * 4u + 2u + wave;
+        q8_0_wave_store(v0, (uint8_t*) run.vc + (pt * bpr + bi0) * Q4X_KV_BLOCK_BYTES, lane);
+        q8_0_wave_store(v1, (uint8_t*) run.vc + (pt * bpr + bi1) * Q4X_KV_BLOCK_BYTES, lane);
+      }
+    }
+    return;
+  }
+  const bool is_q = blk < q_blks;
+  const uint32_t h0 = is_q ? blk * GQ : (blk - q_blks) * GQ;
+  const uint32_t lim = is_q ? heads : kv_heads;
+  const float* w = is_q ? q_norm : k_norm;
+  const float w0 = w[i], w1 = w[i + kHalf];
+  const bool rot = i < rope.pairs;
+  uint32_t slot = 0u;
+  for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y) {
+    float c = 1.0f, s = 0.0f;
+    if (rot)
+      rope_cs(rope, rope_at(rope, run.mpos ? run.mpos + (uint64_t) t * 3 : nullptr, (float) (run.pos0 + (int32_t) t), i),
+              i, &c, &s);
+    const uint64_t pt =
+        (!is_q && run.block_table) ? paged::phys_row((uint32_t) run.pos0 + t, run.block_table, pshift) : t;
+#pragma unroll
+    for (uint32_t u = 0; u < GQ; u++) {
+      const uint32_t idx = h0 + u;
+      if (idx >= lim) break;
+      const uint64_t off = ((uint64_t) t * lim + idx) * kH;
+      const float* src = is_q ? run.qfull : run.k;
+      const float x0 = src[off + i], x1 = src[off + i + kHalf];
+      const float pair_sum = x0 * x0 + x1 * x1;
+      const uint32_t p = (slot++) & 1u;
+      if (wave == 1u) lds[p][lane] = pair_sum;
+      __syncthreads();
+      if (wave == 0u) {
+        float sum = pair_sum + lds[p][lane];
+#pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) sum += __shfl_down(sum, sh, 32);
+        if (lane == 0u) r_lds[p] = 1.0f / sqrtf(sum / (float) kH + eps);
+      }
+      __syncthreads();
+      const float r = r_lds[p];
+      const float y0 = (x0 * r) * w0;
+      const float y1 = (x1 * r) * w1;
+      const float v0 = rot ? (y0 * c - y1 * s) : (y0 * rope.mscale);
+      const float v1 = rot ? (y0 * s + y1 * c) : (y1 * rope.mscale);
+      if (is_q) {
+        run.q[off + i] = v0;
+        run.q[off + i + kHalf] = v1;
+      } else {
+        if (run.k_out) {
+          run.k_out[off + i] = v0;
+          run.k_out[off + i + kHalf] = v1;
+        }
+        const uint32_t bi0 = idx * 4u + wave, bi1 = idx * 4u + 2u + wave;
+        q8_0_wave_store(v0, (uint8_t*) run.kc + (pt * bpr + bi0) * Q4X_KV_BLOCK_BYTES, lane);
+        q8_0_wave_store(v1, (uint8_t*) run.kc + (pt * bpr + bi1) * Q4X_KV_BLOCK_BYTES, lane);
+      }
+    }
+  }
+}
+
 template <uint32_t N>
 bool launch_qk_kv_n(const Q4xQkKvRun* runs, uint32_t m, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                     const Q4xRope& rope, const float* q_norm, const float* k_norm, float eps, hipStream_t s) {
@@ -335,6 +407,21 @@ bool launch_qk_kv_n(const Q4xQkKvRun* runs, uint32_t m, uint32_t heads, uint32_t
     } else {
       const uint32_t qb = (heads + 1u) / 2u, kb = (kv_heads + 1u) / 2u;
       qk_kv_put_nonorm128_kernel<N, 2><<<dim3(qb + (has_v ? 2u * kb : kb), gy, m), 64, 0, s>>>(b, heads, kv_heads, rope);
+    }
+    return ok();
+  }
+  if (dim == Q4X_QK_HEAD_NARROW && (!heads || q_norm) && k_norm && !any_gate && rope.dim == Q4X_QK_HEAD_NARROW) {
+    if (sum_tok <= 2u) {
+      qk_kv_put_norm128_kernel<N, 1><<<dim3(heads + (has_v ? 2u * kv_heads : kv_heads), gy, m), 64, 0, s>>>(
+          b, heads, kv_heads, rope, q_norm, k_norm, eps);
+    } else if (sum_tok <= 16u) {
+      const uint32_t qb = (heads + 1u) / 2u, kb = (kv_heads + 1u) / 2u;
+      qk_kv_put_norm128_kernel<N, 2><<<dim3(qb + (has_v ? 2u * kb : kb), gy, m), 64, 0, s>>>(
+          b, heads, kv_heads, rope, q_norm, k_norm, eps);
+    } else {
+      const uint32_t qb = (heads + 3u) / 4u, kb = (kv_heads + 3u) / 4u;
+      qk_kv_put_norm128_kernel<N, 4><<<dim3(qb + (has_v ? 2u * kb : kb), gy, m), 64, 0, s>>>(
+          b, heads, kv_heads, rope, q_norm, k_norm, eps);
     }
     return ok();
   }
@@ -377,8 +464,13 @@ bool launch_kv_put_n(const Q4xKvPutRun* runs, uint32_t m, uint32_t bpr, hipStrea
 
 bool rope_valid(const Q4xRope* r, uint32_t dim, bool has_mpos) {
   if (!r || !r->dim || r->dim > dim || r->dim % 2 || !r->pairs || r->pairs > r->dim / 2 ||
-      (r->theta != Q4X_THETA_GGML && r->theta != Q4X_THETA_HF))
+      (r->theta != Q4X_THETA_GGML && r->theta != Q4X_THETA_HF) || !std::isfinite(r->theta_scale) ||
+      !std::isfinite(r->freq_scale) || !std::isfinite(r->ext_factor) || !std::isfinite(r->corr_lo) ||
+      !std::isfinite(r->corr_hi) || !std::isfinite(r->mscale) || !(r->mscale > 0.0f))
     return false;
+  if (r->theta == Q4X_THETA_HF)
+    for (uint32_t i = 0; i < r->pairs; i++)
+      if (!std::isfinite(r->inv_freq[i])) return false;
   if (has_mpos)
     for (uint32_t i = 0; i < r->pairs; i++)
       if (r->axis[i] >= 3) return false;

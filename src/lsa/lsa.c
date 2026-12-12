@@ -3,6 +3,7 @@
    read one answer, the one the GPU's read is held to */
 #include "osmos/lsa.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,15 +14,22 @@ static float bf16(float v)
 {
   uint32_t u;
   memcpy(&u, &v, 4);
-  if ((u & 0x7F800000u) != 0x7F800000u) /* finite: to nearest, ties to even */
-    u += 0x7FFFu + ((u >> 16) & 1u);
-  u &= 0xFFFF0000u;
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) /* preserve sNaN as qNaN (never turn sNaN into +Inf) */
+    u = (u | 0x00400000u) & 0xFFFF0000u;
+  else
+  {
+    if ((u & 0x7F800000u) != 0x7F800000u) /* finite: to nearest, ties to even */
+      u += 0x7FFFu + ((u >> 16) & 1u);
+    u &= 0xFFFF0000u;
+  }
   memcpy(&v, &u, 4);
   return v;
 }
 
 void lsa_index(const float *x, uint32_t in, const float *W, bool round_bf16, float *out)
 {
+  if (!x || !in || !W || !out)
+    return;
   double y[LSA_DIM] = {0}, n = 0;
   for (uint32_t i = 0; i < in; i++)
     for (int d = 0; d < LSA_DIM; d++)
@@ -177,9 +185,17 @@ static bool ward(LsaWork *w, int *label)
   return true;
 }
 
-bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
+LsaWork *lsa_work_create(void) { return malloc(sizeof(LsaWork)); }
+void lsa_work_destroy(LsaWork *w) { free(w); }
+
+bool lsa_block_with(const float *ik, uint32_t block, float *cent, int32_t *members, LsaWork *work)
 {
-  LsaWork *w = malloc(sizeof *w);
+  if (!ik || !cent || !members || (uint64_t)block * LSA_WINDOW + (LSA_WINDOW - 1u) > (uint64_t)INT_MAX)
+    return false;
+  for (uint64_t i = 0; i < (uint64_t)LSA_WINDOW * LSA_DIM; i++)
+    if (!isfinite(ik[i]))
+      return false;
+  LsaWork *w = work ? work : malloc(sizeof *w);
   if (!w)
     return false;
   for (int p = 0; p < POOLS; p++)
@@ -192,7 +208,8 @@ bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
     }
   int label[POOLS];
   const bool ok = ward(w, label);
-  free(w);
+  if (!work)
+    free(w);
   if (!ok)
     return false;
   double c[LSA_BUCKETS][LSA_DIM];
@@ -219,27 +236,46 @@ bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
   return true;
 }
 
+bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
+{
+  return lsa_block_with(ik, block, cent, members, NULL);
+}
+
 typedef struct
 {
   double s;
   uint32_t b;
 } Pick;
 
-static int by_score(const void *x, const void *y) /* best first, a tie the lower bucket (lsa.py's stable sort) */
+static int by_score(const void *x, const void *y) /* best first, NaN last (GPU ordered()), tie: lower bucket */
 {
   const Pick *a = x, *b = y;
-  return a->s > b->s ? -1 : a->s < b->s ? 1 : (a->b > b->b) - (a->b < b->b);
+  const bool an = isnan(a->s), bn = isnan(b->s);
+  if (an != bn)
+    return an ? 1 : -1;
+  if (!an && a->s != b->s)
+    return a->s > b->s ? -1 : 1;
+  return (a->b > b->b) - (a->b < b->b);
 }
 
 uint32_t lsa_read(const float *iq, uint32_t p, const float *cent, const int32_t *members, uint32_t blocks,
                   uint32_t *out)
 {
+  if (!iq || !out || p == UINT32_MAX)
+    return 0;
   const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
-  uint32_t visible = p / LSA_WINDOW * LSA_BUCKETS, n = 0;
-  visible = visible < blocks * LSA_BUCKETS ? visible : blocks * LSA_BUCKETS;
+  const uint64_t vis_p = (uint64_t)(p / LSA_WINDOW) * LSA_BUCKETS;
+  const uint64_t vis_b = (uint64_t)blocks * LSA_BUCKETS;
+  const uint64_t vis64 = vis_p < vis_b ? vis_p : vis_b;
+  if (vis64 > UINT32_MAX)
+    return 0;
+  const uint32_t visible = (uint32_t)vis64;
+  uint32_t n = 0;
   if (visible)
   {
-    Pick *pk = malloc(visible * sizeof *pk);
+    if (!cent || !members)
+      return 0;
+    Pick *pk = malloc((size_t)visible * sizeof *pk);
     if (!pk)
       return 0;
     for (uint32_t b = 0; b < visible; b++)

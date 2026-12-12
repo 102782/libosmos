@@ -26,6 +26,11 @@ bool mm_tokens(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_
    mm_tokens converting x. x16's buffer the caller's: n rows (whole tiles) of cols */
 bool mm_tokens_x16(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_t ys0, const void *w1, uint32_t rows1,
                    float *y1, uint32_t ys1, uint32_t cols, const void *x16, uint32_t n, void *stream);
+/* Fused dense gate + up + SwiGLU from tiled x16 directly into tiled xe16 (zero F32 ga/up DRAM traffic, 0-ULP exact
+   with mm_tokens_x16(wg, wu) + ops_swiglu_x16; xe16 must not alias x16) */
+bool mm_swiglu_x16_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_tokens_swiglu_x16(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const void *x16,
+                          uint32_t n, float lim, void *xe16, int32_t *overflow, void *stream);
 /* x's n rows (any n, to MM_X16_ROWS_MAX) to x16 whole - mm_x16 MM_MAX_TOKENS rows at a time into its slices, the same
    bytes: then any matrices on x by mm_tokens_x16, x converted once (each mm_tokens converts its own) */
 bool mm_x16_whole(const float *x, uint32_t xs, uint32_t n, uint32_t cols, void *x16, int32_t *overflow, void *stream);

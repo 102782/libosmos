@@ -71,7 +71,7 @@ constexpr int pick_q8_wide(uint32_t n_tok) {
   return (n_tok + 19) / 20 < (n_tok + 15) / 16 ? 20 : 16;
 }
 
-constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
+constexpr uint64_t kQ8Wide = 4u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
 
 // the device's CUs (0: not read)
 static uint32_t cus() {
@@ -127,20 +127,20 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   if constexpr (T == quant::kBF16 && NT == 1)
     if (cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
   // a large Q8_0 matrix, one token: 8 chunks in flight on wide rows (cols >= 4096, rows < cols: attn_out, ffn_down ->
-  // 162 -> 210 GB/s on gfx1151), else 4 chunks in flight (under kQ8Wide: 1). the same bits
+  // 162 -> 210 GB/s on gfx1151) and on 2048-col rows (whole row in flight at once), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
-      if (cols >= 4096 && rows < cols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      if ((cols >= 4096 && rows < cols) || cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     }
-  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for rows <= 16384),
-  // tune's past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
+  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for >= 8M, rows <= 16384),
+  // tune's {2, 1} past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
         if constexpr (NT <= 4) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
         if constexpr (NT == 8)
-          if (rows <= 16384) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+          if ((uint64_t) rows * cols >= (8u << 20) && rows <= 16384) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
       } else if constexpr (NT <= 4) return call_nt<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 5) return call_nt<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 6) return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);

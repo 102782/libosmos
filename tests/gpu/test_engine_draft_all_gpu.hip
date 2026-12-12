@@ -45,6 +45,8 @@ static const DraftPack kPacks[] = {
      false, false},
     {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf",
      "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", nullptr, false, false, false},
+    {"osmos1.7b", "/Models/osmos1.7b/osmos1.7b-Q4_0.gguf",
+     "/Models/osmos1.7b/osmos1.7b-dflash2-Q4_0.gguf", nullptr, false, false, false},
 };
 constexpr uint32_t kSeqs = 4;
 constexpr uint32_t kPrompt[kSeqs] = {37, 61, 23, 90};  // each its own prompt (a seeded draw of the vocabulary)

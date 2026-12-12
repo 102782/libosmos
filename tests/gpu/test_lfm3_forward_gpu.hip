@@ -411,7 +411,48 @@ int main() {
         CHECK(std::memcmp(lfm3_logits(fs), sp.data() + (size_t) (last - tail) * V, (size_t) tail * V * 4) == 0);
         std::printf("  sparse mark across LSA block close (500 -> 520 detour -> 500 -> %u): pages 2 -> 1, bit-exact\n",
                     T);
+        // C6: mark integrity checksum — flipping a byte in the mark MUST be refused!
+        {
+          std::vector<uint8_t> bad_mk = mk;
+          bad_mk[bad_mk.size() / 2] ^= 0x5Au;
+          osmos_clear(err);
+          CHECK(!lfm3_seq_mark_load(sm, bad_mk.data(), bad_mk.size(), err));
+          std::printf("  corrupted mark refused (%s)\n", err);
+        }
         lfm3_seq_destroy(sm);
+      }
+      // C6 + C10: LSA decode (!read) split-invariance across sparse_from boundary (P=1022 < 1024 < 1026) & multi-lane decode
+      {
+        osmos_clear(err);
+        Lfm3Seq *da = lfm3_seq_create(fs, err), *db = lfm3_seq_create(fs, err);
+        CHECK(da && db);
+        CHECK(lfm3_step(fs, da, ids.data(), 1022, 1, err));
+        CHECK(lfm3_step(fs, db, ids.data(), 1022, 1, err));
+        // da: 4 decode tokens [1022..1025] in one decode step (crosses sparse_from=1024!)
+        CHECK(lfm3_step(fs, da, ids.data() + 1022, 4, 4, err));
+        const std::vector<float> da_log(lfm3_logits(fs), lfm3_logits(fs) + (size_t) 4 * V);
+        // db: 4 single-token decode steps (1022, 1023 dense; 1024, 1025 sparse)
+        for (uint32_t k = 0; k < 4; k++) {
+          CHECK(lfm3_step(fs, db, ids.data() + 1022 + k, 1, 1, err));
+          CHECK(std::memcmp(lfm3_logits(fs), da_log.data() + (size_t) k * V, (size_t) V * 4) == 0);
+        }
+        // Multi-lane LSA decode: da + db together at pos 1026 vs dc alone at pos 1026 (same decode history, bit-exact)
+        Lfm3Seq *dc = lfm3_seq_create(fs, err);
+        CHECK(dc && lfm3_step(fs, dc, ids.data(), 1022, 1, err) && lfm3_step(fs, dc, ids.data() + 1022, 4, 1, err));
+        CHECK(lfm3_step(fs, dc, ids.data() + 1026, 1, 1, err));
+        const std::vector<float> solo_log(lfm3_logits(fs), lfm3_logits(fs) + V);
+        Lfm3Seq *pair[2] = {da, db};
+        const uint32_t lens[2] = {1, 1};
+        const int32_t toks[2] = {ids[1026], ids[1026]};
+        CHECK(lfm3_step_runs(fs, pair, lens, 2, toks, err));
+        std::vector<float> r0(V), r1(V);
+        CHECK(lfm3_row_logits(fs, 0) && lfm3_row_logits(fs, 1));
+        CHECK(hipMemcpy(r0.data(), lfm3_row_logits(fs, 0), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(r1.data(), lfm3_row_logits(fs, 1), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(std::memcmp(r0.data(), solo_log.data(), V * 4) == 0);
+        CHECK(std::memcmp(r1.data(), solo_log.data(), V * 4) == 0);
+        std::printf("  LSA decode boundary split-invariance (1022..1025 across 1024) & multi-lane decode bit-exact\n");
+        lfm3_seq_destroy(dc), lfm3_seq_destroy(db), lfm3_seq_destroy(da);
       }
       lfm3_forward_destroy(fs);
     } else {

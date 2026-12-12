@@ -182,15 +182,21 @@ bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSM
    sequence's last step's taps, and draft up to max tokens after y (the token at the sequence's position) -
    q4x_dflash_seed / q4x_dflash_draft's contracts, the drafts capped where their verify would leave the reach
    (lfm3_seq_reach). neither moves a bit of the sequence's own state */
+#define LFM3_DRAFT_LANES 8
 bool lfm3_dflash_seed(Lfm3Forward *f, Lfm3Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool lfm3_dflash_seed_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
+                          char err[OSMOS_ERR]);
 int lfm3_dflash_draft(Lfm3Forward *f, Lfm3Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min,
                       int32_t *drafts, float *conf, char err[OSMOS_ERR]);
+bool lfm3_dflash_draft_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
+                           float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                           char err[OSMOS_ERR]);
+bool lfm3_dflash_ready(const Lfm3Seq *s);
 
 /* the sequence's YaRN stage (0: plain rope) */
 uint32_t lfm3_seq_stage(const Lfm3Seq *s);
 
-/* a tap, when set, gets each layer's named outputs on the GPU, n x n_embd: "operator" (the conv's or attention's,
-   before its post-norm) and "residual" (the layer's output) */
+/* a tap, when set, gets each layer's residual output on the GPU, n x n_embd ("residual") */
 typedef void (*lfm3_tap_fn)(void *arg, int layer, const char *what, const float *dev, uint32_t n, uint32_t dim);
 void lfm3_forward_tap(Lfm3Forward *f, lfm3_tap_fn fn, void *arg);
 

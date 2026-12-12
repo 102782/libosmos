@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "port.h"
+
 // the sum of each thread's v over a block of NT threads, by a fixed tree (every thread gets it);
 // wave-0 __shfl_down preserves the exact left-to-right binary tree order (0-ULP) with 0 LDS/barriers for NT <= 32
 // and folds s=64/32 directly into wave-0 registers for NT >= 64
@@ -167,13 +169,47 @@ __device__ inline float silu(float x) { return x / (1.0f + expf(-x)); }
 // ggml's Q8_0 block (quantize_row_q8_0): N values v[0], v[stride], ...: amax, d = amax / 127, q = round(x * (1 / d))
 // (half away from zero) into q[0 .. N); d returned for the caller to store as f16 where its record keeps it
 template <int N> __device__ inline float q8_0_block(const float* v, uint64_t stride, uint8_t* q) {
+  bool any_nan = false;
   float amax = 0.0f;
-  for (int j = 0; j < N; j++) amax = fmaxf(amax, fabsf(v[j * stride]));
+  for (int j = 0; j < N; j++) {
+    const float x = v[j * stride];
+    if (isnan(x)) any_nan = true;
+    amax = fmaxf(amax, fabsf(x));
+  }
+  if (any_nan) {
+    for (int j = 0; j < N; j++) q[j] = 0u;
+    return NAN;
+  }
   const float d = amax / 127.0f;
-  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  const float inv = d != 0.0f ? 1.0f / d : 0.0f;
   const float id = isfinite(inv) ? inv : 0.0f;
-  for (int j = 0; j < N; j++) q[j] = (uint8_t) (int8_t) roundf(v[j * stride] * id);
-  return d;
+  for (int j = 0; j < N; j++) {
+    const float x = v[j * stride];
+    const float qv = isfinite(x) ? x * id : (x > 0.0f ? 127.0f : -127.0f);
+    q[j] = (uint8_t) (int8_t) roundf(qv);
+  }
+  float dk = d;
+  osmos_keep(dk);
+  return dk;
+}
+// wave-parallel Q8_0 block store (32 lanes, one lane per value): NaN/Inf-safe, IEEE double-rounded f16 scale via osmos_keep
+__device__ inline void q8_0_wave_store(float v, uint8_t* blk, uint32_t lane) {
+  const bool any_nan = __ballot(isnan(v)) != 0u;
+  float amax = fmaxf(0.0f, fabsf(v));
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+  if (any_nan) {
+    blk[2 + lane] = 0u;
+    if (lane == 0) *(_Float16*) blk = (_Float16) NAN;
+    return;
+  }
+  const float d = amax / 127.0f;
+  const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+  const float id = isfinite(inv) ? inv : 0.0f;
+  const float q = isfinite(v) ? v * id : (v > 0.0f ? 127.0f : -127.0f);
+  blk[2 + lane] = (uint8_t) (int8_t) roundf(q);
+  float dk = d;
+  osmos_keep(dk);
+  if (lane == 0) *(_Float16*) blk = (_Float16) dk;
 }
 // F.softplus (and ggml's): above the threshold, x
 constexpr float kSoftplusLinear = 20.0f;

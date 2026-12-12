@@ -383,6 +383,27 @@ __global__ void swiglu_kernel(const float* g, const float* u, uint32_t n, float 
   }
 }
 
+// float4 vectorized SwiGLU (64 threads/block -> 32 blocks at n=8192 S=1 for high CU fill, 4x fewer memory ops, 0-ULP)
+constexpr uint32_t kSwi4Threads = 64;
+__global__ __launch_bounds__(kSwi4Threads) void swiglu4_kernel(const float4* __restrict__ g,
+                                                               const float4* __restrict__ u, uint32_t n4, float lim,
+                                                               const float* __restrict__ scale, uint32_t n_tok,
+                                                               float4* __restrict__ h) {
+  const uint32_t c4 = blockIdx.x * kSwi4Threads + threadIdx.x;
+  if (c4 >= n4) return;
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
+    const uint64_t i = (uint64_t) t * n4 + c4;
+    const float4 gv = g[i], uv = u[i];
+    const float sc = scale ? scale[t] : 1.0f;
+    const auto op = [&](float a, float b) -> float {
+      const float g1 = fminf(a, lim), u1 = fminf(fmaxf(b, -lim), lim);
+      const float v = silu(g1) * u1;
+      return scale ? v * sc : v;
+    };
+    h[i] = make_float4(op(gv.x, uv.x), op(gv.y, uv.y), op(gv.z, uv.z), op(gv.w, uv.w));
+  }
+}
+
 // Fused ops_swiglu + mm_x16_rows (when idx != NULL) or dense ops_swiglu_x16 with h == NULL (idx == NULL):
 // 8 adjacent columns per thread in tiled order (coalesced 16-byte stores, float4 loads), bit-exact.
 constexpr uint32_t kSwiRun = 8;
@@ -717,11 +738,12 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
   }
 }
 
-// Vectorized float4 pre-norm variant (POST == false, dim <= 2048, 16-byte aligned):
+// Vectorized float4 RMS-add-RMS variant (dim <= 2048, 16-byte aligned, both POST == false and POST == true):
 // 4x fewer memory instructions (b128 loads/stores, b64 x16 stores, b32 q8 stores) while using 8 KiB sq_lds
 // to sum squares in the exact scalar (tid + j * 256) order -> 0-ULP bit-exact with rms_add_rms_kernel.
-template <bool X16, bool Q8>
-__global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restrict__ h, const float4* __restrict__ y,
+template <bool POST, bool X16, bool Q8>
+__global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restrict__ h, float4* __restrict__ y,
+                                                                const float4* __restrict__ w_post,
                                                                 const float4* __restrict__ w_next, float eps,
                                                                 uint32_t n, uint32_t rows, float4* __restrict__ xn,
                                                                 _Float16* __restrict__ x16, int32_t* __restrict__ overflow,
@@ -742,7 +764,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
   __shared__ float sq_lds[kRmsAddNarrow * kThreads];
   __shared__ float lds[kThreads];
   float4* hr = h + (uint64_t) blockIdx.x * dim4;
-  const float4* yr = y + (uint64_t) blockIdx.x * dim4;
+  float4* yr = y + (uint64_t) blockIdx.x * dim4;
   float4 hv[kV4], yv[kV4];
 #pragma unroll
   for (uint32_t v = 0; v < kV4; v++) {
@@ -750,19 +772,62 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
     hv[v] = i4 < dim4 ? hr[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     yv[v] = i4 < dim4 ? yr[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
+  if constexpr (POST) {
+    float4 wp[kV4];
 #pragma unroll
-  for (uint32_t v = 0; v < kV4; v++) {
-    const uint32_t i4 = threadIdx.x + v * kThreads;
-    if (i4 < dim4) {
-      const float4 nv = make_float4(hv[v].x + yv[v].x, hv[v].y + yv[v].y, hv[v].z + yv[v].z, hv[v].w + yv[v].w);
-      hv[v] = nv;
-      hr[i4] = nv;
-      if (w_next) {
+    for (uint32_t v = 0; v < kV4; v++) {
+      const uint32_t i4 = threadIdx.x + v * kThreads;
+      wp[v] = i4 < dim4 ? w_post[i4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (i4 < dim4) {
         const uint32_t c0 = i4 << 2;
-        sq_lds[c0] = nv.x * nv.x;
-        sq_lds[c0 + 1u] = nv.y * nv.y;
-        sq_lds[c0 + 2u] = nv.z * nv.z;
-        sq_lds[c0 + 3u] = nv.w * nv.w;
+        sq_lds[c0] = yv[v].x * yv[v].x;
+        sq_lds[c0 + 1u] = yv[v].y * yv[v].y;
+        sq_lds[c0 + 2u] = yv[v].z * yv[v].z;
+        sq_lds[c0 + 3u] = yv[v].w * yv[v].w;
+      }
+    }
+    __syncthreads();
+    float ss = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kRmsAddNarrow; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < n) ss += sq_lds[i];
+    }
+    const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) n + eps);
+#pragma unroll
+    for (uint32_t v = 0; v < kV4; v++) {
+      const uint32_t i4 = threadIdx.x + v * kThreads;
+      if (i4 < dim4) {
+        const float4 ov = make_float4((yv[v].x * r) * wp[v].x, (yv[v].y * r) * wp[v].y,
+                                      (yv[v].z * r) * wp[v].z, (yv[v].w * r) * wp[v].w);
+        const float4 nv = make_float4(hv[v].x + ov.x, hv[v].y + ov.y, hv[v].z + ov.z, hv[v].w + ov.w);
+        yr[i4] = ov;
+        hv[v] = nv;
+        hr[i4] = nv;
+        if (w_next) {
+          const uint32_t c0 = i4 << 2;
+          sq_lds[c0] = nv.x * nv.x;
+          sq_lds[c0 + 1u] = nv.y * nv.y;
+          sq_lds[c0 + 2u] = nv.z * nv.z;
+          sq_lds[c0 + 3u] = nv.w * nv.w;
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (uint32_t v = 0; v < kV4; v++) {
+      const uint32_t i4 = threadIdx.x + v * kThreads;
+      if (i4 < dim4) {
+        const float4 nv = make_float4(hv[v].x + yv[v].x, hv[v].y + yv[v].y, hv[v].z + yv[v].z, hv[v].w + yv[v].w);
+        hv[v] = nv;
+        hr[i4] = nv;
+        if (w_next) {
+          const uint32_t c0 = i4 << 2;
+          sq_lds[c0] = nv.x * nv.x;
+          sq_lds[c0 + 1u] = nv.y * nv.y;
+          sq_lds[c0 + 2u] = nv.z * nv.z;
+          sq_lds[c0 + 3u] = nv.w * nv.w;
+        }
       }
     }
   }
@@ -812,20 +877,25 @@ template <bool X16, bool Q8>
 static bool launch_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
                                uint32_t rows, uint32_t grid_rows, float* xn, _Float16* x16, int32_t* overflow,
                                int8_t* xq, float* xqd, hipStream_t s) {
+  const bool vec4 = dim <= kRmsAddNarrow * kThreads && (dim % 4u == 0) && ((uintptr_t) h % 16u == 0) &&
+                    ((uintptr_t) y % 16u == 0) && (!w_post || (uintptr_t) w_post % 16u == 0) &&
+                    (!w_next || (uintptr_t) w_next % 16u == 0) && (!xn || (uintptr_t) xn % 16u == 0) &&
+                    (!Q8 || (uintptr_t) xq % 4u == 0);
   if (w_post) {
-    if (dim <= kRmsAddNarrow * kThreads)
+    if (vec4)
+      rms_add_rms4_kernel<true, X16, Q8><<<grid_rows, kThreads, 0, s>>>(
+          (float4*) h, (float4*) y, (const float4*) w_post, (const float4*) w_next, eps, dim, rows, (float4*) xn, x16,
+          overflow, (uint32_t*) xq, xqd);
+    else if (dim <= kRmsAddNarrow * kThreads)
       rms_add_rms_kernel<true, X16, Q8, kRmsAddNarrow><<<grid_rows, kThreads, 0, s>>>(
           h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
     else
       rms_add_rms_kernel<true, X16, Q8, kRmsAddRegs><<<grid_rows, kThreads, 0, s>>>(
           h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
   } else {
-    const bool vec4 = dim <= kRmsAddNarrow * kThreads && (dim % 4u == 0) && ((uintptr_t) h % 16u == 0) &&
-                      ((uintptr_t) y % 16u == 0) && (!w_next || (uintptr_t) w_next % 16u == 0) &&
-                      (!xn || (uintptr_t) xn % 16u == 0) && (!Q8 || (uintptr_t) xq % 4u == 0);
     if (vec4)
-      rms_add_rms4_kernel<X16, Q8><<<grid_rows, kThreads, 0, s>>>(
-          (float4*) h, (const float4*) y, (const float4*) w_next, eps, dim, rows, (float4*) xn, x16, overflow,
+      rms_add_rms4_kernel<false, X16, Q8><<<grid_rows, kThreads, 0, s>>>(
+          (float4*) h, (float4*) y, nullptr, (const float4*) w_next, eps, dim, rows, (float4*) xn, x16, overflow,
           (uint32_t*) xq, xqd);
     else if (dim <= kRmsAddNarrow * kThreads)
       rms_add_rms_kernel<false, X16, Q8, kRmsAddNarrow><<<grid_rows, kThreads, 0, s>>>(
@@ -1136,7 +1206,17 @@ extern "C" bool ops_swiglu_lane(const float* g, const float* u, uint32_t n, floa
 extern "C" bool ops_swiglu(const float* g, const float* u, uint32_t n, float lim, const float* scale, uint32_t n_tok,
                            float* h, void* stream) {
   if (!g || !u || !h || !n || !n_tok) return false;
-  swiglu_kernel<<<dim3((n + kThreads - 1u) / kThreads, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
+  if ((n % 4u == 0) && ((uintptr_t) g % 16u == 0) && ((uintptr_t) u % 16u == 0) && ((uintptr_t) h % 16u == 0)) {
+    const uint32_t n4 = n >> 2;
+    const uint64_t gx = ((uint64_t) n4 + kSwi4Threads - 1u) / kSwi4Threads;
+    if (gx > 0xffffffffull) return false;
+    swiglu4_kernel<<<dim3((uint32_t) gx, launches::grid_y(n_tok)), kSwi4Threads, 0, st(stream)>>>(
+        (const float4*) g, (const float4*) u, n4, lim, scale, n_tok, (float4*) h);
+    return ok();
+  }
+  const uint64_t gx = ((uint64_t) n + kThreads - 1u) / kThreads;
+  if (gx > 0xffffffffull) return false;
+  swiglu_kernel<<<dim3((uint32_t) gx, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       g, u, n, lim, scale, n_tok, n_tok, h, nullptr, nullptr);
   return ok();
 }
@@ -1146,12 +1226,16 @@ extern "C" bool ops_swiglu_x16(const float* g, const float* u, uint32_t n, float
   if (!g || !u || !n || n % mm::kTile || !n_tok || n_tok > MM_X16_ROWS_MAX || !x16 || !overflow) return false;
   if (!h && (uintptr_t) g % 16 == 0 && (uintptr_t) u % 16 == 0) {
     const uint64_t runs = (uint64_t) tiles(n_tok) * n / kSwiRun;
-    swiglu_x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
+    const uint64_t gx = (runs + kThreads - 1u) / kThreads;
+    if (gx > 0xffffffffull) return false;
+    swiglu_x16_rows_kernel<<<(uint32_t) gx, kThreads, 0, st(stream)>>>(
         g, u, n, lim, scale, nullptr, n_tok, (_Float16*) x16, overflow);
     return ok();
   }
   const uint32_t rows = tiles(n_tok);
-  swiglu_kernel<<<dim3((n + kThreads - 1u) / kThreads, launches::grid_y(rows)), kThreads, 0, st(stream)>>>(
+  const uint64_t gx = ((uint64_t) n + kThreads - 1u) / kThreads;
+  if (gx > 0xffffffffull) return false;
+  swiglu_kernel<<<dim3((uint32_t) gx, launches::grid_y(rows)), kThreads, 0, st(stream)>>>(
       g, u, n, lim, scale, n_tok, rows, h, (_Float16*) x16, overflow);
   return ok();
 }

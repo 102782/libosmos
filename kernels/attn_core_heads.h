@@ -44,15 +44,20 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 // a window's (AttnShape's): dense keys from the window's first position (lo), each position's cache row pos % slots
 struct Keys {
   const int32_t* sel;  // the token's picked blocks, or NULL: entry i position lo + i
-  uint32_t ratio, np, nv, len, lo, slots;
+  uint32_t ratio, np, nv, len, slots;
+  uint64_t lo;
   const int32_t* pages;
   uint32_t page_shift;
   __device__ uint32_t at(uint32_t i) const {
-    if (!sel) return lo + i;
+    if (!sel) return (uint32_t) lo + i;
     if (ratio == 4u) return i < (np << 2) ? ((uint32_t) sel[i >> 2] << 2) + (i & 3u) : (nv << 2) + (i - (np << 2));
     return i < ratio * np ? ratio * (uint32_t) sel[i / ratio] + i % ratio : ratio * nv + (i - ratio * np);
   }
   __device__ uint64_t row_of(uint32_t i) const {
+    if (!sel && !pages) {
+      if (slots) return ((uint32_t) lo + i) % slots;
+      return lo + (uint64_t) i;
+    }
     const uint32_t p = at(i);
     if (pages) {
       const uint32_t mask = (1u << page_shift) - 1u;
@@ -66,13 +71,13 @@ __device__ inline Keys keys_of(const Q4xPick& pk, uint32_t t, uint32_t top, uint
                                const int32_t* pages = nullptr, uint32_t page_shift = 0) {
   if (!pk.npick) {
     const uint32_t lo = window && top + 1 > window ? top + 1 - window : 0;
-    return Keys{nullptr, 1, 0, 0, top + 1 - lo, lo, slots, pages, page_shift};
+    return Keys{nullptr, 1, 0, 0, top + 1 - lo, slots, (uint64_t) lo, pages, page_shift};
   }
   const uint32_t nv = (top + 1) / pk.ratio;
   const int32_t np_i = pk.npick[t];
   const uint32_t np = np_i > 0 ? (uint32_t) np_i : 0u;
   return Keys{np == nv ? nullptr : pk.sel + (uint64_t) t * pk.blocks, pk.ratio, np, nv,
-              pk.ratio * np + (top + 1) % pk.ratio, 0, 0, pages, page_shift};
+              pk.ratio * np + (top + 1) % pk.ratio, 0, 0ull, pages, page_shift};
 }
 
 constexpr int kLoad = 8;  // an item's values: a load within one Q8_0 block
@@ -504,42 +509,92 @@ template <int HD, int W> constexpr int kSpanItems = kTile * HD / kLoad / (W * 16
 template <int HD, int W>
 struct SpanRaw {
   uint64_t kq[kSpanItems<HD, W>], vq[kSpanItems<HD, W>];
-  _Float16 ksc[kSpanItems<HD, W>], vsc[kSpanItems<HD, W>];
+  uint16_t ksc[kSpanItems<HD, W>], vsc[kSpanItems<HD, W>];
 };
 
-// a thread's half of a step's 32 keys (the block's first W * 16 threads the first 16, the rest the next): its items
-// (Raw<HD>'s layout, its thread index within the half)
+// a thread's half of a step's 32 keys (the block's first W * 16 threads the first 16, the rest the next):
+// hoists kvh_off & branchless full-step fast path (rem >= kSpanKeys) with scalar page lookup
 template <int HD, int W>
-__device__ inline void span_fetch(SpanRaw<HD, W>& w, const uint8_t* kc, const uint8_t* vc, uint64_t row, uint32_t kvh,
-                                  const Keys& keys, uint32_t kb, uint32_t k1) {
+__device__ inline void span_fetch(SpanRaw<HD, W>& w, const uint8_t* kc_h, const uint8_t* vc_h, uint64_t row,
+                                  const int32_t* pages, uint32_t page_shift, uint32_t kb, uint32_t k1) {
   constexpr uint32_t kSpanFetch = W * 16;
-  const uint32_t tid = threadIdx.x % kSpanFetch, base = kb + threadIdx.x / kSpanFetch * kTile;
-  // a step's 32 keys within one page (kb a multiple of 32, a page at least 32): its row looked up once, the block's
-  // (a scalar load, not a lookup a thread a key) - the same rows
-  Keys ks = keys;
-  if (keys.pages && keys.page_shift >= 5) {
-    const uint32_t mask = (1u << keys.page_shift) - 1u;
-    const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> keys.page_shift));
-    const uint32_t phys = (uint32_t) osmos_readfirstlane(keys.pages[pg]);
-    ks.pages = nullptr, ks.lo = (phys << keys.page_shift) + (kb & mask) - kb;  // row_of(e) = lo + e
+  const uint32_t tid = threadIdx.x & (kSpanFetch - 1u), h = (threadIdx.x / kSpanFetch) * kTile;
+  uint64_t phys = kb;
+  if (pages && page_shift >= 5) {
+    const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> page_shift));
+    const uint32_t pp = (uint32_t) osmos_readfirstlane(pages[pg]);
+    phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
   }
-  for (int it = 0; it < kSpanItems<HD, W>; it++) {
-    const uint32_t i = tid + it * kSpanFetch;
-    raw_one<HD>(kc, row, kvh, ks, base + i / (HD / kLoad), k1, i % (HD / kLoad) * kLoad, &w.kq[it], &w.ksc[it]);
-    raw_one<HD>(vc, row, kvh, ks, base + i % kTile, k1, i / kTile * kLoad, &w.vq[it], &w.vsc[it]);
+  const uint64_t off = phys * row;
+  const uint8_t *bk = kc_h + off, *bv = vc_h + off;
+  const uint32_t rem = k1 - kb;
+  if (rem >= (uint32_t) kSpanKeys) {
+#pragma unroll
+    for (int it = 0; it < kSpanItems<HD, W>; it++) {
+      const uint32_t i = tid + (uint32_t) it * kSpanFetch;
+      const uint32_t kr_rel = h + i / (HD / kLoad), kd = (i % (HD / kLoad)) * kLoad;
+      const uint32_t vr_rel = h + (i & (kTile - 1u)), vd = (i / kTile) * kLoad;
+      const uint32_t k_boff = kr_rel * (uint32_t) row + (kd >> 5) * Q4X_KV_BLOCK_BYTES;
+      const uint32_t v_boff = vr_rel * (uint32_t) row + (vd >> 5) * Q4X_KV_BLOCK_BYTES;
+      w.ksc[it] = *(const uint16_t*) (bk + k_boff);
+      __builtin_memcpy(&w.kq[it], bk + k_boff + 2u + (kd & 31u), kLoad);
+      w.vsc[it] = *(const uint16_t*) (bv + v_boff);
+      __builtin_memcpy(&w.vq[it], bv + v_boff + 2u + (vd & 31u), kLoad);
+    }
+  } else {
+#pragma unroll
+    for (int it = 0; it < kSpanItems<HD, W>; it++) {
+      const uint32_t i = tid + (uint32_t) it * kSpanFetch;
+      const uint32_t kr_rel = h + i / (HD / kLoad), kd = (i % (HD / kLoad)) * kLoad;
+      const uint32_t vr_rel = h + (i & (kTile - 1u)), vd = (i / kTile) * kLoad;
+      if (kr_rel < rem) {
+        const uint32_t k_boff = kr_rel * (uint32_t) row + (kd >> 5) * Q4X_KV_BLOCK_BYTES;
+        w.ksc[it] = *(const uint16_t*) (bk + k_boff);
+        __builtin_memcpy(&w.kq[it], bk + k_boff + 2u + (kd & 31u), kLoad);
+      } else {
+        w.ksc[it] = 0, w.kq[it] = 0;
+      }
+      if (vr_rel < rem) {
+        const uint32_t v_boff = vr_rel * (uint32_t) row + (vd >> 5) * Q4X_KV_BLOCK_BYTES;
+        w.vsc[it] = *(const uint16_t*) (bv + v_boff);
+        __builtin_memcpy(&w.vq[it], bv + v_boff + 2u + (vd & 31u), kLoad);
+      } else {
+        w.vsc[it] = 0, w.vq[it] = 0;
+      }
+    }
   }
 }
 
+// Packed-f16 Q8_0 dequant + 16-byte uint4 ks stores + conflict-free 32-bit pair_v vt stores (0-ULP identical)
 template <int HD, int W>
 __device__ inline void span_store(const SpanRaw<HD, W>& w, _Float16* ks, _Float16* vt) {
   constexpr uint32_t kSpanFetch = W * 16;
-  const uint32_t tid = threadIdx.x % kSpanFetch, h = threadIdx.x / kSpanFetch * kTile;
+  const uint32_t tid = threadIdx.x & (kSpanFetch - 1u), h = (threadIdx.x / kSpanFetch) * kTile;
+  const uint32_t odd = tid & 1u;
+  const uint32_t sel = odd ? 0x07060302u : 0x05040100u;
+  auto pair_v = [&](uint32_t v) -> uint32_t {
+    const uint32_t oth = osmos_xor1_u32(v);
+    return odd ? osmos_perm(v, oth, sel) : osmos_perm(oth, v, sel);
+  };
+#pragma unroll
   for (int it = 0; it < kSpanItems<HD, W>; it++) {
-    const uint32_t i = tid + it * kSpanFetch;
-    const uint32_t kr = h + i / (HD / kLoad), kd = i % (HD / kLoad) * kLoad, vr = h + i % kTile, vd = i / kTile * kLoad;
-    const float sk = (float) w.ksc[it], sv = (float) w.vsc[it];
-    for (int j = 0; j < kLoad; j++) ks[kr * kRowLds<HD> + kd + j] = (_Float16) (sk * (float) (int8_t) (w.kq[it] >> (8 * j)));
-    for (int j = 0; j < kLoad; j++) vt[(vd + j) * kSpanKeyLds + vr] = (_Float16) (sv * (float) (int8_t) (w.vq[it] >> (8 * j)));
+    const uint32_t i = tid + (uint32_t) it * kSpanFetch;
+    const uint32_t kr = h + i / (HD / kLoad), kd = (i % (HD / kLoad)) * kLoad;
+    const uint32_t vr = h + (i & (kTile - 1u)), vd = (i / kTile) * kLoad;
+    const uint32_t dk = osmos_f16_splat(w.ksc[it]), dv = osmos_f16_splat(w.vsc[it]);
+    uint32_t k0w, k1w, k2w, k3w;
+    osmos_q8_dequant4_u32((uint32_t) w.kq[it], dk, k0w, k1w);
+    osmos_q8_dequant4_u32((uint32_t) (w.kq[it] >> 32), dk, k2w, k3w);
+    *(uint4*) (ks + kr * kRowLds<HD> + kd) = make_uint4(k0w, k1w, k2w, k3w);
+    uint32_t v0, v1, v2, v3;
+    osmos_q8_dequant4_u32((uint32_t) w.vq[it], dv, v0, v1);
+    osmos_q8_dequant4_u32((uint32_t) (w.vq[it] >> 32), dv, v2, v3);
+    const uint32_t p0 = pair_v(v0), p1 = pair_v(v1), p2 = pair_v(v2), p3 = pair_v(v3);
+    uint16_t* vp = (uint16_t*) vt + (vd + odd) * kSpanKeyLds + (vr & ~1u);
+    *(uint32_t*) (vp + 0 * kSpanKeyLds) = p0;
+    *(uint32_t*) (vp + 2 * kSpanKeyLds) = p1;
+    *(uint32_t*) (vp + 4 * kSpanKeyLds) = p2;
+    *(uint32_t*) (vp + 6 * kSpanKeyLds) = p3;
   }
 }
 
@@ -552,6 +607,7 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
                                  float* l, f8* o) {
   constexpr int kCols = HD / kTile;
   float sv[16], alpha[osmos_slots];
+  bool any_rescale = false;
 #pragma unroll
   for (int j = 0; j < 8; j++) {
     const int32_t lim = span_lim(osmos_slot(j), rt, G, nt, first), key = (int32_t) (kb + osmos_acc_col(j));
@@ -577,46 +633,62 @@ __device__ inline void span_tile(const f8& s0, const f8& s1, uint32_t rt, uint32
         pw[osmos_acc_row(j) * kSpanKeyLds + kTile + osmos_acc_col(j)] = (_Float16) p1;
       }
     alpha[r] = !upd[r] || mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+    any_rescale |= (alpha[r] != 1.0f);
     const float ln = l[r] * alpha[r] + osmos_row_sum(sum);
     if (upd[r]) m[r] = mn, l[r] = ln;
   }
   osmos_wave_barrier();
   const osmos_fa pa0 = osmos_load_a(pw, kSpanKeyLds), pa1 = osmos_load_a(pw + kTile, kSpanKeyLds);
+  if (osmos_readfirstlane((int) __any(any_rescale))) {
 #pragma unroll
-  for (int c = 0; c < kCols; c++) {
-    f8 x = o[c];
+    for (int c = 0; c < kCols; c++)
 #pragma unroll
-    for (int j = 0; j < 8; j++) x[j] *= alpha[osmos_slot(j)];
-    const _Float16* vb = vt + c * kTile * kSpanKeyLds;
-    x = osmos_mma(pa0, osmos_load_b_s(vb, kSpanKeyLds), x);
-    o[c] = osmos_mma(pa1, osmos_load_b_s(vb + kTile, kSpanKeyLds), x);
+      for (int j = 0; j < 8; j++) o[c][j] = o[c][j] * alpha[osmos_slot(j)];
   }
+  // Split PV into two independent passes (pa0 across all c, then pa1) to avoid back-to-back WMMA RAW stalls
+#pragma unroll
+  for (int c = 0; c < kCols; c++)
+    o[c] = osmos_mma(pa0, osmos_load_b_s(vt + c * kTile * kSpanKeyLds, kSpanKeyLds), o[c]);
+#pragma unroll
+  for (int c = 0; c < kCols; c++)
+    o[c] = osmos_mma(pa1, osmos_load_b_s(vt + c * kTile * kSpanKeyLds + kTile, kSpanKeyLds), o[c]);
   osmos_wave_barrier();
 }
 
-template <int HD, int W>
-__global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const uint8_t* kc,
-                                                                   const uint8_t* vc, uint32_t n_tok, uint32_t heads,
-                                                                   uint32_t kv_heads, uint32_t pos0, uint32_t tt,
-                                                                   const int32_t* pages, uint32_t page_shift,
-                                                                   float scale, float* ml, float* po) {
+template <int HD, int W, bool SINGLE_SPAN = false>
+__global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kc,
+                                                         const uint8_t* __restrict__ vc, uint32_t n_tok,
+                                                         uint32_t heads, uint32_t kv_heads, uint32_t pos0, uint32_t tt,
+                                                         const int32_t* __restrict__ pages, uint32_t page_shift,
+                                                         float scale, float* __restrict__ ml, float* __restrict__ po,
+                                                         const float* __restrict__ gate, uint32_t gate_span,
+                                                         float* __restrict__ out, Q4xX16 side) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;
-  // a wave a row tile, all of O's columns
   static_assert(kSpanItems<HD, W> * W * 16 * kLoad == kTile * HD, "a half's values the threads' whole items");
-  __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[W][kTile * kSpanKeyLds];
-  const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, sp = blockIdx.z;
-  const uint32_t wave = threadIdx.x / 32, rt = wave;
+  __shared__ __attribute__((aligned(32))) union {
+    struct {
+      _Float16 ks[2][kSpanKeys * kRowLds];
+      _Float16 vt[2][kHead * kSpanKeyLds];
+      _Float16 ps[W][kTile * kSpanKeyLds];
+    } work;
+    float epi[W][kTile][kTile];
+  } smem;
+  // Longest causal blocks first in SINGLE_SPAN (LPT scheduling reduces wave-tail imbalance; 0-ULP identical)
+  const uint32_t bx = SINGLE_SPAN ? (gridDim.x - 1u - blockIdx.x) : blockIdx.x;
+  const uint32_t G = heads / kv_heads, t0 = bx * tt, kvh = blockIdx.y, sp = SINGLE_SPAN ? 0u : blockIdx.z;
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5)), rt = wave;
+  const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, first = pos0 + t0, top = first + nt - 1;
   const uint32_t span = span_len(G), k0 = sp * span;
   if (k0 > top) return;  // a span past the group's every token
   const uint32_t k1 = k0 + span < top + 1 ? k0 + span : top + 1;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
-  const Keys keys{nullptr, 1, 0, 0, top + 1, 0, 0, pages, page_shift};
+  const uint64_t kvh_off = (uint64_t) kvh * (kHead / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint8_t *kc_h = kc + kvh_off, *vc_h = vc + kvh_off;
   // the wave's Q tile in registers, f16: an A operand a lane's row's 16 dims (port.h), a k-step's (rows past nt G zero)
   osmos_fa qa[kHead / kTile];
   {
-    const uint32_t r = rt * kTile + threadIdx.x % 32 % 16, tl = r / G;
+    const uint32_t r = rt * kTile + hrow, tl = r / G;
     const float* qr = q + ((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead;
 #pragma unroll
     for (int g = 0; g < kHead / kTile; g++)
@@ -626,15 +698,22 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
   float m[osmos_slots], l[osmos_slots];
 #pragma unroll
   for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
-  SpanRaw<HD, W> raw;
-  span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, k0, k1);
   f8 o[kCols] = {};
+  int cur = 0;
+  SpanRaw<HD, W> raw;
+  {
+    SpanRaw<HD, W> r0;
+    span_fetch<HD, W>(r0, kc_h, vc_h, row, pages, page_shift, k0, k1);
+    span_store<HD, W>(r0, smem.work.ks[0], smem.work.vt[0]);
+    __syncthreads();
+    if (k0 + kSpanKeys < k1) span_fetch<HD, W>(raw, kc_h, vc_h, row, pages, page_shift, k0 + kSpanKeys, k1);
+  }
   for (uint32_t kb = k0; kb < k1; kb += kSpanKeys) {
-    __syncthreads();
-    span_store<HD, W>(raw, ks, vt);
-    __syncthreads();
-    if (kb + kSpanKeys < k1) span_fetch<HD, W>(raw, kc, vc, row, kvh, keys, kb + kSpanKeys, k1);
+    const bool has_nxt = kb + kSpanKeys < k1;
+    const _Float16* ks = smem.work.ks[cur];
+    _Float16* vt = smem.work.vt[cur];
     f8 s0 = {}, s1 = {};
+#pragma unroll
     for (int g = 0; g < kHead / kTile; g++) {
       s0 = osmos_mma(qa[g], osmos_load_b_s(ks + g * kTile, kRowLds), s0);
       s1 = osmos_mma(qa[g], osmos_load_b_s(ks + kTile * kRowLds + g * kTile, kRowLds), s1);
@@ -661,20 +740,62 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
         upd[r] = pass0 ? at >= (int32_t) last : at == p;
         mine |= upd[r];
       }
-      if (__any(mine)) span_tile<HD>(s0, s1, rt, G, nt, first, upd, kb, scale, vt, ps[wave], m, l, o);
+      if (__any(mine)) span_tile<HD>(s0, s1, rt, G, nt, first, upd, kb, scale, vt, smem.work.ps[wave], m, l, o);
       if (!diag) break;
     }
+    if (has_nxt) {
+      span_store<HD, W>(raw, smem.work.ks[cur ^ 1], smem.work.vt[cur ^ 1]);
+      __syncthreads();
+      cur ^= 1;
+      if (kb + 2 * kSpanKeys < k1) span_fetch<HD, W>(raw, kc_h, vc_h, row, pages, page_shift, kb + 2 * kSpanKeys, k1);
+    }
   }
-  const uint64_t base = ((uint64_t) sp * kv_heads + kvh) * n_tok * G;
+  if constexpr (SINGLE_SPAN) {
+    __syncthreads();  // all waves done reading ks/vt before reusing smem.epi
+    const uint32_t out_r0 = lane >> 2, out_f4 = lane & 3u;
 #pragma unroll
-  for (int j = 0; j < 8; j++) {
-    const uint32_t r = rt * kTile + osmos_acc_row(j), R = t0 * G + r;
-    if (r >= nt * G) continue;
-    if (osmos_acc_col(j) == 0)
-      ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
+    for (int c = 0; c < kCols; c++) {
 #pragma unroll
-    for (int c = 0; c < kCols; c++)
-      po[(base + R) * kHead + c * kTile + osmos_acc_col(j)] = o[c][j];
+      for (int j = 0; j < 8; j++) smem.epi[wave][2 * j + hf][hrow] = o[c][j] / l[j];
+      osmos_wave_barrier();
+#pragma unroll
+      for (int hh = 0; hh < 2; hh++) {
+        const uint32_t r_loc = out_r0 + (uint32_t) hh * 8u;
+        const uint32_t r_blk = rt * kTile + r_loc;
+        if (r_blk < nt * G) {
+          const uint32_t tok = t0 + r_blk / G;
+          const uint32_t h = kvh * G + (r_blk % G);
+          const uint64_t th = (uint64_t) tok * heads + h;
+          const uint64_t i0 = th * kHead + (uint32_t) c * kTile + out_f4 * 4u;
+          const float4 ov0 = *(const float4*) &smem.epi[wave][r_loc][out_f4 * 4u];
+          float4 gv;
+          if (gate_span == 1u) {
+            gv = *(const float4*) (gate + i0);
+          } else {
+            const float gs = gate[th];
+            gv = {gs, gs, gs, gs};
+          }
+          const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z), ov0.w * sigmoid(gv.w)};
+          if (out) *(float4*) (out + i0) = ov;
+          if (side.x16)
+            mm::x16_put4((_Float16*) side.x16, side.row0 + tok, h * kHead + (uint32_t) c * kTile + out_f4 * 4u,
+                         side.cols, ov, side.overflow);
+        }
+      }
+      osmos_wave_barrier();
+    }
+  } else {
+    const uint64_t base = ((uint64_t) sp * kv_heads + kvh) * n_tok * G;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const uint32_t r = rt * kTile + osmos_acc_row(j), R = t0 * G + r;
+      if (r >= nt * G) continue;
+      if (osmos_acc_col(j) == 0)
+        ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
+#pragma unroll
+      for (int c = 0; c < kCols; c++)
+        po[(base + R) * kHead + c * kTile + osmos_acc_col(j)] = o[c][j];
+    }
   }
 }
 
@@ -1100,6 +1221,7 @@ __global__ __launch_bounds__(W * 32) void span_merge_wide_kernel(
 // V^T through LDS; a tile's next K and V fetched while its softmax and P V run. entries past the list loaded as
 // zeros: a token's bits its list's alone
 constexpr int kListGqa = 4;  // a KV head's query heads at most (LFM3's 4)
+#if defined(__CUDACC__)
 constexpr int kListVBlocks = Q4X_QK_HEAD_NARROW / Q4X_KV_BLOCK / 2;  // a lane's V blocks: its key's half of the dims
 
 struct ListRaw {
@@ -1145,7 +1267,7 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
                                                      uint32_t heads, uint32_t kv_heads, const uint32_t* lists,
                                                      const int32_t* counts, uint32_t stride, const int32_t* pages,
                                                      uint32_t page_shift, const float* gate, uint32_t gate_span,
-                                                     float scale, float* out) {
+                                                     float scale, float* out, Q4xX16 side) {
   constexpr int HD = Q4X_QK_HEAD_NARROW, kLds = kRowLds<HD>, kCols = HD / kTile;
   __shared__ __attribute__((aligned(32))) _Float16 qs[kTile * kLds], vt[HD * kKeyLds], ps[kTile * kKeyLds];
 #if defined(__CUDACC__)
@@ -1234,12 +1356,17 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
     if (r >= G) continue;
 #pragma unroll
     for (int c = 0; c < kCols; c++) {
-      const uint64_t at = ((uint64_t) t * heads + kvh * G + r) * HD + c * kTile + osmos_acc_col(j);
+      const uint32_t col = (uint32_t) c * kTile + (uint32_t) osmos_acc_col(j);
+      const uint64_t at = ((uint64_t) t * heads + kvh * G + r) * HD + col;
       const float lv = l[osmos_slot(j)];
-      out[at] = lv > 0.0f ? o[c][j] / lv * sigmoid(gate[at / gate_span]) : 0.0f;
+      const float val = lv > 0.0f ? o[c][j] / lv * sigmoid(gate[at / gate_span]) : 0.0f;
+      if (out) out[at] = val;
+      if (side.x16)
+        mm::x16_put((_Float16*) side.x16, side.row0 + t, (kvh * G + r) * HD + col, side.cols, val, side.overflow);
     }
   }
 }
+#endif  // defined(__CUDACC__)
 
 // the scratch's floats (q4x_attn_scratch's, q4x_attn_scratch_dim's): a piece of the chunk path's pairs at the
 // context's end - a head of 128's span path's too, the larger
@@ -1964,6 +2091,315 @@ __global__ __launch_bounds__(Q4X_HEAD_DIM) void fa256_merge_kernel(const float* 
   if (out) out[i] = val;
   x16_side(side, i + (uint64_t) t0 * heads * HD, val);
 }
+// 1-wave single-pass sliding-window attention for HD == 128, window <= 256 (LFM3): collapses 64+ chunk/merge launches
+// per layer into 1 launch with zero ml/po DRAM scratch, half-wave K load split, osmos_q8_dequant4_u32, conflict-free
+// 32-bit vt stores (4 KB LDS), incremental ring wrap, 2-4 KB chunk-0 stash, and direct out (nullable) + x16_put4.
+// Exact 0-ULP match with fa_kernel<128> + fa_merge_kernel<128> (exact 128-key chunk split, expf, osmos_row_max/sum).
+template <int G_MAX>
+__global__ __launch_bounds__(32) void fa128_win_single_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, uint32_t heads,
+    uint32_t kv_heads, uint32_t pos0, uint32_t window, uint32_t slots, float scale, const float* __restrict__ gate,
+    uint32_t gate_span, float* __restrict__ out, Q4xX16 side) {
+  constexpr int HD = Q4X_QK_HEAD_NARROW;
+  constexpr int kCols = HD / kTile;            // 8
+  constexpr int kActiveSlots = (G_MAX + 1) / 2;  // 2 for G_MAX=4, 4 for G_MAX=8
+  __shared__ __attribute__((aligned(32))) _Float16 vt[HD][kD4VtStride];   // 4096 B
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kTile * kKeyLds];   // 768 B
+  __shared__ __attribute__((aligned(32))) float s_o0[G_MAX][HD];          // 2048 B or 4096 B
+
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, G = heads / kv_heads;
+  const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
+  const uint32_t top = pos0 + t;
+  const uint32_t lo = top + 1u > window ? top + 1u - window : 0u;
+  const uint32_t len = top + 1u - lo;
+
+  for (uint32_t i = lane; i < (uint32_t) kTile * kKeyLds; i += 32u) ps[i] = (_Float16) 0.0f;
+
+  // Load query rows into registers (each lane holds row hrow = lane & 15; rows >= G stay 0)
+  osmos_h16 qa[kCols] = {};
+  if (hrow < G) {
+    const float4* qr = (const float4*) (q + ((uint64_t) t * heads + kvh * G + hrow) * HD);
+#pragma unroll
+    for (int g = 0; g < kCols; g++) {
+      const float4 x0 = qr[g * 4 + 0], x1 = qr[g * 4 + 1], x2 = qr[g * 4 + 2], x3 = qr[g * 4 + 3];
+      qa[g][0] = (_Float16) x0.x, qa[g][1] = (_Float16) x0.y, qa[g][2] = (_Float16) x0.z, qa[g][3] = (_Float16) x0.w;
+      qa[g][4] = (_Float16) x1.x, qa[g][5] = (_Float16) x1.y, qa[g][6] = (_Float16) x1.z, qa[g][7] = (_Float16) x1.w;
+      qa[g][8] = (_Float16) x2.x, qa[g][9] = (_Float16) x2.y, qa[g][10] = (_Float16) x2.z, qa[g][11] = (_Float16) x2.w;
+      qa[g][12] = (_Float16) x3.x, qa[g][13] = (_Float16) x3.y, qa[g][14] = (_Float16) x3.z, qa[g][15] = (_Float16) x3.w;
+    }
+  }
+
+  const uint64_t row = (uint64_t) kv_heads * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t kvh_off = (uint64_t) kvh * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  // hf=0 owns Q8_0 blocks {0, 2}; hf=1 owns Q8_0 blocks {1, 3} -> half global loads, conflict-free d4_store_vt16
+  const uint8_t* kc_b0 = kc + kvh_off + (uint64_t) hf * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* kc_b1 = kc_b0 + 2u * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* vc_b0 = vc + kvh_off + (uint64_t) hf * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* vc_b1 = vc_b0 + 2u * Q4X_KV_BLOCK_BYTES;
+
+  uint32_t ridx = slots ? (uint32_t) (((uint64_t) lo + hrow) % slots) : (lo + hrow);
+  uint64_t kq0[4], kq1[4], vq0[4], vq1[4];
+  uint16_t ksc0 = 0, ksc1 = 0, vsc0 = 0, vsc1 = 0;
+  auto fetch_tile = [&](uint32_t kb) {
+    const uint32_t pr = kb + hrow < len ? ridx : 0xffffffffu;
+    d4_load_blk(kc_b0, pr, row, kq0, ksc0);
+    d4_load_blk(kc_b1, pr, row, kq1, ksc1);
+    d4_load_blk(vc_b0, pr, row, vq0, vsc0);
+    d4_load_blk(vc_b1, pr, row, vq1, vsc1);
+    ridx += (uint32_t) kTile;
+    if (slots && ridx >= slots) ridx -= slots;
+  };
+  fetch_tile(0u);
+
+  float m[kActiveSlots], l[kActiveSlots], m0[kActiveSlots], l0[kActiveSlots];
+#pragma unroll
+  for (int r = 0; r < kActiveSlots; r++) m[r] = -INFINITY, l[r] = 0.0f, m0[r] = -INFINITY, l0[r] = 0.0f;
+  osmos_f8 o[kCols] = {};
+
+  for (uint32_t kb = 0u; kb < len; kb += (uint32_t) kTile) {
+    osmos_f8 sacc = {};
+    auto qk_pair = [&](const uint64_t kq[4], uint16_t ksc, int g_base) {
+      const uint32_t dk = osmos_f16_splat(ksc);
+      const d4_u32x8 lo_w = d4_dequant16(kq[0], kq[1], dk);
+      d4_u32x8 lo_oth;
+#pragma unroll
+      for (int i = 0; i < 8; i++) lo_oth[i] = osmos_other_half_u(lo_w[i]);
+      const d4_u32x8 hi_w = d4_dequant16(kq[2], kq[3], dk);
+      d4_u32x8 hi_oth;
+#pragma unroll
+      for (int i = 0; i < 8; i++) hi_oth[i] = osmos_other_half_u(hi_w[i]);
+      sacc = osmos_wmma_f16(qa[g_base + 0], __builtin_bit_cast(osmos_h16, hf ? lo_oth : lo_w), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 1], __builtin_bit_cast(osmos_h16, hf ? hi_oth : hi_w), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 2], __builtin_bit_cast(osmos_h16, hf ? lo_w : lo_oth), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 3], __builtin_bit_cast(osmos_h16, hf ? hi_w : hi_oth), sacc);
+    };
+    qk_pair(kq0, ksc0, 0);
+    qk_pair(kq1, ksc1, 4);
+    d4_store_vt16(vq0, vsc0, &vt[0][0], hf, hrow);
+    d4_store_vt16(vq1, vsc1, &vt[64][0], hf, hrow);
+    if (kb + (uint32_t) kTile < len) fetch_tile(kb + (uint32_t) kTile);
+
+    float al[kActiveSlots];
+    bool any_rescale = false;
+#pragma unroll
+    for (int r = 0; r < kActiveSlots; r++) {
+      const uint32_t row_id = 2u * (uint32_t) r + hf;
+      const float sv = (row_id < G && kb + hrow < len) ? sacc[r] * scale : -INFINITY;
+      const float mn = fmaxf(m[r], osmos_row_max(sv));
+      const float pv = mn == -INFINITY ? 0.0f : expf(sv - mn);
+      ps[row_id * kKeyLds + hrow] = (_Float16) pv;
+      al[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+      any_rescale |= (al[r] != 1.0f);
+      l[r] = l[r] * al[r] + osmos_row_sum(pv);
+      m[r] = mn;
+    }
+    osmos_wave_barrier();
+    const osmos_fa pa = osmos_load_a(ps, kKeyLds);
+    if (osmos_readfirstlane((int) __any(any_rescale))) {
+#pragma unroll
+      for (int c = 0; c < kCols; c++)
+#pragma unroll
+        for (int r = 0; r < kActiveSlots; r++) o[c][r] = o[c][r] * al[r];
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; c++) o[c] = osmos_wmma_f16(pa, d4_load_vt16(&vt[0][0], (uint32_t) c * 16u + hrow), o[c]);
+    osmos_wave_barrier();
+
+    if (kb == (uint32_t) (kChunk - kTile) && len > (uint32_t) kChunk) {
+#pragma unroll
+      for (int r = 0; r < kActiveSlots; r++) {
+        m0[r] = m[r], l0[r] = l[r];
+        const uint32_t row_id = 2u * (uint32_t) r + hf;
+        if (row_id < G) {
+#pragma unroll
+          for (int c = 0; c < kCols; c++) s_o0[row_id][(uint32_t) c * 16u + hrow] = o[c][r];
+        }
+        m[r] = -INFINITY, l[r] = 0.0f;
+      }
+#pragma unroll
+      for (int c = 0; c < kCols; c++) o[c] = {};
+    }
+  }
+
+  const bool two_chunks = len > (uint32_t) kChunk;
+#pragma unroll
+  for (int r = 0; r < kActiveSlots; r++) {
+    const uint32_t row_id = 2u * (uint32_t) r + hf;
+    if (row_id >= G) continue;
+    const float mx = two_chunks ? fmaxf(m0[r], m[r]) : m[r];
+    const float w0 = two_chunks ? expf(m0[r] - mx) : 0.0f;
+    const float w1 = expf(m[r] - mx);
+    float sum = 0.0f;
+    if (two_chunks) sum += l0[r] * w0;
+    sum += l[r] * w1;
+    const uint64_t h = (uint64_t) kvh * G + row_id;
+    const float gs = gate_span == (uint32_t) HD ? sigmoid(gate[(uint64_t) t * heads + h]) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+      const uint32_t col = (uint32_t) c * 16u + hrow;
+      float acc = 0.0f;
+      if (two_chunks) acc += s_o0[row_id][col] * w0;
+      acc += o[c][r] * w1;
+      const float g_mul = gate_span == (uint32_t) HD ? gs : sigmoid(gate[((uint64_t) t * heads + h) * HD + col]);
+      s_o0[row_id][col] = acc / sum * g_mul;
+    }
+  }
+  osmos_wave_barrier();
+  for (uint32_t r = 0; r < G; r++) {
+    const uint32_t h = kvh * G + r;
+    const uint64_t i0 = ((uint64_t) t * heads + h) * HD + lane * 4u;
+    const float4 ov = *(const float4*) &s_o0[r][lane * 4u];
+    if (out) *(float4*) (out + i0) = ov;
+    if (side.x16) mm::x16_put4((_Float16*) side.x16, side.row0 + t, h * HD + lane * 4u, side.cols, ov, side.overflow);
+  }
+}
+
+// Fast 1-wave HIP sparse list attention (LSA prefill): Q in registers (zero qs LDS), half-wave K/V + list/page split
+// (2x fewer KV/list/page loads & VGPRs), packed osmos_q8_dequant4_u32 + conflict-free 32-bit d4_store_vt16,
+// kActiveSlots = 2 (G <= kListGqa = 4 -> 4x less softmax/rescale) + wave-uniform rescale skip (~95% skipped on
+// descending LSA lists), unioned 4.75 KB LDS, and coalesced float4 + x16_put4 epilogue (0-ULP identical).
+__global__ __launch_bounds__(32) void fa_list_kernel(const float* __restrict__ q, const uint8_t* __restrict__ kc,
+                                                     const uint8_t* __restrict__ vc, uint32_t heads, uint32_t kv_heads,
+                                                     const uint32_t* __restrict__ lists,
+                                                     const int32_t* __restrict__ counts, uint32_t stride,
+                                                     const int32_t* __restrict__ pages, uint32_t page_shift,
+                                                     const float* __restrict__ gate, uint32_t gate_span, float scale,
+                                                     float* __restrict__ out, Q4xX16 side) {
+  constexpr int HD = Q4X_QK_HEAD_NARROW;
+  constexpr int kCols = HD / kTile;                   // 8
+  constexpr int kActiveSlots = (kListGqa + 1) / 2;    // 2 (covers rows 0..3)
+  __shared__ __attribute__((aligned(32))) union {
+    _Float16 vt[HD][kD4VtStride];  // 4096 B
+    float epi[kListGqa][HD];       // 2048 B
+  } smem;
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kTile * kKeyLds];  // 768 B
+
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, G = heads / kv_heads;
+  const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
+  const int32_t cnt_i = counts[t];
+  const uint32_t len = cnt_i > 0 ? ((uint32_t) cnt_i < stride ? (uint32_t) cnt_i : stride) : 0u;
+  const uint32_t* list = lists + (uint64_t) t * stride;
+
+  for (uint32_t i = lane; i < (uint32_t) kTile * kKeyLds; i += 32u) ps[i] = (_Float16) 0.0f;
+
+  osmos_h16 qa[kCols] = {};
+  if (hrow < G) {
+    const float4* qr = (const float4*) (q + ((uint64_t) t * heads + kvh * G + hrow) * HD);
+#pragma unroll
+    for (int g = 0; g < kCols; g++) {
+      const float4 x0 = qr[g * 4 + 0], x1 = qr[g * 4 + 1], x2 = qr[g * 4 + 2], x3 = qr[g * 4 + 3];
+      qa[g][0] = (_Float16) x0.x, qa[g][1] = (_Float16) x0.y, qa[g][2] = (_Float16) x0.z, qa[g][3] = (_Float16) x0.w;
+      qa[g][4] = (_Float16) x1.x, qa[g][5] = (_Float16) x1.y, qa[g][6] = (_Float16) x1.z, qa[g][7] = (_Float16) x1.w;
+      qa[g][8] = (_Float16) x2.x, qa[g][9] = (_Float16) x2.y, qa[g][10] = (_Float16) x2.z, qa[g][11] = (_Float16) x2.w;
+      qa[g][12] = (_Float16) x3.x, qa[g][13] = (_Float16) x3.y, qa[g][14] = (_Float16) x3.z, qa[g][15] = (_Float16) x3.w;
+    }
+  }
+
+  const uint64_t row = (uint64_t) kv_heads * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t kvh_off = (uint64_t) kvh * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* kc_b0 = kc + kvh_off + (uint64_t) hf * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* kc_b1 = kc_b0 + 2u * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* vc_b0 = vc + kvh_off + (uint64_t) hf * Q4X_KV_BLOCK_BYTES;
+  const uint8_t* vc_b1 = vc_b0 + 2u * Q4X_KV_BLOCK_BYTES;
+  const uint32_t page_mask = pages ? ((1u << page_shift) - 1u) : 0u;
+
+  uint64_t kq0[4], kq1[4], vq0[4], vq1[4];
+  uint16_t ksc0 = 0, ksc1 = 0, vsc0 = 0, vsc1 = 0;
+  auto fetch_tile = [&](uint32_t kb) {
+    const uint32_t e = kb + hrow;
+    uint32_t pr = 0xffffffffu;
+    if (!hf && e < len) {
+      const uint32_t lp = list[e];
+      pr = pages ? (uint32_t) (((uint64_t) (uint32_t) pages[lp >> page_shift] << page_shift) + (lp & page_mask)) : lp;
+    }
+    const uint32_t pr_oth = osmos_other_half_u(pr);
+    pr = hf ? pr_oth : pr;
+    d4_load_blk(kc_b0, pr, row, kq0, ksc0);
+    d4_load_blk(kc_b1, pr, row, kq1, ksc1);
+    d4_load_blk(vc_b0, pr, row, vq0, vsc0);
+    d4_load_blk(vc_b1, pr, row, vq1, vsc1);
+  };
+  if (len) fetch_tile(0u);
+
+  float m[kActiveSlots], l[kActiveSlots];
+#pragma unroll
+  for (int r = 0; r < kActiveSlots; r++) m[r] = -INFINITY, l[r] = 0.0f;
+  osmos_f8 o[kCols] = {};
+
+  for (uint32_t kb = 0u; kb < len; kb += (uint32_t) kTile) {
+    osmos_f8 sacc = {};
+    auto qk_pair = [&](const uint64_t kq[4], uint16_t ksc, int g_base) {
+      const uint32_t dk = osmos_f16_splat(ksc);
+      const d4_u32x8 lo_w = d4_dequant16(kq[0], kq[1], dk);
+      d4_u32x8 lo_oth;
+#pragma unroll
+      for (int i = 0; i < 8; i++) lo_oth[i] = osmos_other_half_u(lo_w[i]);
+      const d4_u32x8 hi_w = d4_dequant16(kq[2], kq[3], dk);
+      d4_u32x8 hi_oth;
+#pragma unroll
+      for (int i = 0; i < 8; i++) hi_oth[i] = osmos_other_half_u(hi_w[i]);
+      sacc = osmos_wmma_f16(qa[g_base + 0], __builtin_bit_cast(osmos_h16, hf ? lo_oth : lo_w), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 1], __builtin_bit_cast(osmos_h16, hf ? hi_oth : hi_w), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 2], __builtin_bit_cast(osmos_h16, hf ? lo_w : lo_oth), sacc);
+      sacc = osmos_wmma_f16(qa[g_base + 3], __builtin_bit_cast(osmos_h16, hf ? hi_w : hi_oth), sacc);
+    };
+    qk_pair(kq0, ksc0, 0);
+    qk_pair(kq1, ksc1, 4);
+    d4_store_vt16(vq0, vsc0, &smem.vt[0][0], hf, hrow);
+    d4_store_vt16(vq1, vsc1, &smem.vt[64][0], hf, hrow);
+    if (kb + (uint32_t) kTile < len) fetch_tile(kb + (uint32_t) kTile);
+
+    float al[kActiveSlots];
+    bool any_rescale = false;
+#pragma unroll
+    for (int r = 0; r < kActiveSlots; r++) {
+      const uint32_t row_id = 2u * (uint32_t) r + hf;
+      const float sv = (row_id < G && kb + hrow < len) ? sacc[r] * scale : -INFINITY;
+      const float mn = fmaxf(m[r], osmos_row_max(sv));
+      const float pv = mn == -INFINITY ? 0.0f : expf(sv - mn);
+      ps[row_id * kKeyLds + hrow] = (_Float16) pv;
+      al[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+      any_rescale |= (al[r] != 1.0f);
+      l[r] = l[r] * al[r] + osmos_row_sum(pv);
+      m[r] = mn;
+    }
+    osmos_wave_barrier();
+    const osmos_fa pa = osmos_load_a(ps, kKeyLds);
+    if (osmos_readfirstlane((int) __any(any_rescale))) {
+#pragma unroll
+      for (int c = 0; c < kCols; c++)
+#pragma unroll
+        for (int r = 0; r < kActiveSlots; r++) o[c][r] = o[c][r] * al[r];
+    }
+#pragma unroll
+    for (int c = 0; c < kCols; c++) o[c] = osmos_wmma_f16(pa, d4_load_vt16(&smem.vt[0][0], (uint32_t) c * 16u + hrow), o[c]);
+    osmos_wave_barrier();
+  }
+
+#pragma unroll
+  for (int r = 0; r < kActiveSlots; r++) {
+    const uint32_t row_id = 2u * (uint32_t) r + hf;
+    if (row_id >= G) continue;
+    const uint64_t h = (uint64_t) kvh * G + row_id;
+    const float lv = l[r];
+    const float gs = gate_span == (uint32_t) HD ? sigmoid(gate[(uint64_t) t * heads + h]) : 0.0f;
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+      const uint32_t col = (uint32_t) c * 16u + hrow;
+      const float g_mul =
+          gate_span == (uint32_t) HD ? gs : sigmoid(gate[(((uint64_t) t * heads + h) * HD + col) / gate_span]);
+      smem.epi[row_id][col] = lv > 0.0f ? o[c][r] / lv * g_mul : 0.0f;
+    }
+  }
+  osmos_wave_barrier();
+  for (uint32_t r = 0; r < G; r++) {
+    const uint32_t h = kvh * G + r;
+    const uint64_t i0 = ((uint64_t) t * heads + h) * HD + lane * 4u;
+    const float4 ov = *(const float4*) &smem.epi[r][lane * 4u];
+    if (out) *(float4*) (out + i0) = ov;
+    if (side.x16) mm::x16_put4((_Float16*) side.x16, side.row0 + t, h * HD + lane * 4u, side.cols, ov, side.overflow);
+  }
+}
 #endif  // !defined(__CUDACC__)
 
 template <int HD>
@@ -2029,7 +2465,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     }
     return true;
   } else {
-  if constexpr (HD == Q4X_QK_HEAD_NARROW)
+  if constexpr (HD == Q4X_QK_HEAD_NARROW) {
   if (!pick && !sh.window && !sh.slots) {  // LFM3's dense prompt: by spans
     const uint32_t G = heads / kv_heads, W = span_waves(G), tt = W * kTile / G;
     // the scratch's pairs (chunk_floats' for a context at least this step's end): a piece's tokens x its spans
@@ -2038,10 +2474,15 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
     const bool wide_ok = (!out || (uintptr_t) out % 16u == 0u) &&
                          (sh.gate_span == HD || (sh.gate_span == 1u && (uintptr_t) gate % 16u == 0u)) && x16_ok;
-    if (W == kSpanWavesWide && spans == 1 && wide_ok) {
-      fa_span_t_kernel<HD, kSpanWavesWide, true><<<dim3((n_tok + tt - 1) / tt, kv_heads, 1), W * 32, 0, st(stream)>>>(
-          q, (const uint8_t*) kc, (const uint8_t*) vc, n_tok, heads, kv_heads, pos0, tt, pages, page_shift, scale,
-          nullptr, nullptr, gate, sh.gate_span, out, side_of(side));
+    if (spans == 1 && wide_ok) {
+      if (W == kSpanWavesWide)
+        fa_span_t_kernel<HD, kSpanWavesWide, true><<<dim3((n_tok + tt - 1) / tt, kv_heads, 1), W * 32, 0, st(stream)>>>(
+            q, (const uint8_t*) kc, (const uint8_t*) vc, n_tok, heads, kv_heads, pos0, tt, pages, page_shift, scale,
+            nullptr, nullptr, gate, sh.gate_span, out, side_of(side));
+      else
+        fa_span_kernel<HD, kSpanWaves, true><<<dim3((n_tok + tt - 1) / tt, kv_heads, 1), W * 32, 0, st(stream)>>>(
+            q, (const uint8_t*) kc, (const uint8_t*) vc, n_tok, heads, kv_heads, pos0, tt, pages, page_shift, scale,
+            nullptr, nullptr, gate, sh.gate_span, out, side_of(side));
       return ok();
     }
     uint32_t piece = (uint32_t) (pairs / spans / tt * tt);
@@ -2055,9 +2496,9 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
             q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
             po, nullptr, 1, nullptr, Q4xX16{nullptr, nullptr, 1, 0});
       else
-        fa_span_kernel<HD, kSpanWaves><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
+        fa_span_kernel<HD, kSpanWaves, false><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
             q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
-            po);
+            po, nullptr, 1, nullptr, Q4xX16{nullptr, nullptr, 1, 0});
       if (!ok()) return false;
       if (wide_ok && (uintptr_t) po % 16u == 0u) {
         if (G >= 8)
@@ -2076,6 +2517,23 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       if (!ok()) return false;
     }
     return true;
+  }
+  const uint32_t G = heads / kv_heads;
+  const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
+  const bool win_ok = !pick && sh.window > 0 && sh.window <= 2u * kChunk && !pages &&
+                      (!sh.slots || sh.slots >= (uint32_t) kTile) && G <= 8u &&
+                      ((uintptr_t) q % 16u == 0u) && (!out || (uintptr_t) out % 16u == 0u) && x16_ok;
+  if (win_ok) {
+    if (G <= 4u)
+      fa128_win_single_kernel<4><<<dim3(n_tok, kv_heads), 32, 0, st(stream)>>>(
+          q, (const uint8_t*) kc, (const uint8_t*) vc, heads, kv_heads, pos0, sh.window, sh.slots, scale, gate,
+          sh.gate_span, out, side_of(side));
+    else
+      fa128_win_single_kernel<8><<<dim3(n_tok, kv_heads), 32, 0, st(stream)>>>(
+          q, (const uint8_t*) kc, (const uint8_t*) vc, heads, kv_heads, pos0, sh.window, sh.slots, scale, gate,
+          sh.gate_span, out, side_of(side));
+    return ok();
+  }
   }
 #endif  // !defined(__CUDACC__)
   const Q4xPick pk = pick ? *pick : Q4xPick{nullptr, nullptr, 1, 0};
