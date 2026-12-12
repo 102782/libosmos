@@ -19,6 +19,8 @@ typedef struct GenImage
   int32_t pad;     /* the prompt's token at its rows (the dialect's image placeholder) */
   OsmosImage im;   /* its rows and grid (data: rows, owned) */
   float *rows;
+  void *rows_ref;           /* optional refcount handle released via rows_free(rows_ref); else free(rows) */
+  void (*rows_free)(void *);
 } GenImage;
 
 typedef struct Gen

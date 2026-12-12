@@ -131,6 +131,7 @@ bench: $(BENCH)
 # libosmos.a, as above)
 SERVE := $(BIN_DIR)/osmos-serve
 SERVE_OBJS := $(patsubst tools/serve/%.c,$(OBJ_DIR)/tools/serve/%.o,$(wildcard tools/serve/*.c))
+SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/serve/build.o $(OBJ_DIR)/tools/serve/vision.o,$(SERVE_OBJS))
 $(OBJ_DIR)/tools/serve/%.o: tools/serve/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
@@ -138,6 +139,9 @@ $(SERVE): $(SERVE_OBJS) $(LIB) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	$(HIPCC) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 serve: $(SERVE)
+
+$(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIB) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
 # osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
 VISION := $(BIN_DIR)/osmos-vision

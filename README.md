@@ -454,16 +454,16 @@ make bench                          # per-engine microbenchmarks (dbench, q4x_be
 ```sh
 powerprofilesctl set performance
 
-# Pure 2K-prompt decode scaling & bit-exactness check (e.g. --ctx 524288 or 1048576)
-python3 tools/serve/decode_bench.py --model <first shard> [--dspark <drafter>] [--picks <file>] \
+# Pure 2K-prompt decode scaling & bit-exactness check (reports both steady & clean aggregate tok/s)
+python3 tools/serve/decode_bench.py --config ~/Models/osmos/<pack>/osmos.json \
   --prompts <token dir> --ctx 524288 --streams 1,2,4,8 --modes plain,drafted
 
 # Multi-conversation throughput with SSD slot swaps (1/2/4/8 streams, hash-verified)
-python3 tools/serve/throughput_bench.py --model <first shard> [--dspark <drafter>] [--picks <file>] \
+python3 tools/serve/throughput_bench.py --config ~/Models/osmos/<pack>/osmos.json \
   --prompts <token dir> --streams 1,2,4,8 --modes plain,drafted
 
 # 4 concurrent agents x 8 turns (add --fast --plain for a ~30s regression check)
-python3 tools/serve/agent_bench.py --only osmos --model <first shard> [--dspark <drafter>] [--picks <file>] \
+python3 tools/serve/agent_bench.py --only osmos --config ~/Models/osmos/<pack>/osmos.json \
   --budget auto --max-tokens 4096 --prompts <token dir>
 
 # Recorded coding session replay (add --fast for an 8-step check)
@@ -471,7 +471,7 @@ python3 tools/serve/session_bench.py --fixture <fixture.json> --config ~/Models/
   --pack <pack> --plain [--sampled] [--against <baseline.answers.json>]
 ```
 
-Generate token files for any pack with `bin/osmos-api --tokenize --model <first shard> < text`. Regenerate the README charts into `docs/charts/` with `python3 tools/docs/make_charts.py`.
+All four scripts also accept explicit flags (`--model <first shard> [--drafter <path|inline>] [--picks <file>] [--engram <gguf>] [--stream-ngram] [--osmos-flag <flag>]`) without an `osmos.json`. Generate token files for any pack with `bin/osmos-api --tokenize --model <first shard> < text`. Regenerate the README charts into `docs/charts/` with `python3 tools/docs/make_charts.py`.
 
 | Path | Role |
 | --- | --- |

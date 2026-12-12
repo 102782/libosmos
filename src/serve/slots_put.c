@@ -1,15 +1,8 @@
-/* a kept conversation put, found and streamed (osmos/serve/slots.h, slots_impl.h): a state into RAM or the
-   folder, the longest prefix found, a state streamed in and out in pieces, RAM's flushed, room made */
-#include <dirent.h>
-#include <errno.h>
+/* a kept conversation put, found, streamed and flushed (osmos/serve/slots.h, slots_impl.h) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
-#include "osmos/serve/slots.h"
-#include "osmos/err.h"
+
 #include "slots_impl.h"
 
 static bool same(const Entry *e, const int32_t *t, uint32_t n)
@@ -17,26 +10,14 @@ static bool same(const Entry *e, const int32_t *t, uint32_t n)
   return e->n == n && !memcmp(e->tokens, t, (uint64_t)n * sizeof *t);
 }
 
-/* 128-bit slot filename hash (two independent FNV-1a passes + length mix) */
-static void slot_name(const Slots *s, const int32_t *tokens, uint32_t n, char out[NAME])
-{
-  const uint64_t bytes = (uint64_t)n * sizeof *tokens;
-  uint64_t h1 = slots_fnv(&s->o.identity, sizeof s->o.identity, FNV_SEED);
-  h1 = slots_fnv(tokens, bytes, h1);
-  uint64_t h2 = slots_fnv(&n, sizeof n, FNV_SEED2);
-  h2 = slots_fnv(&s->o.identity, sizeof s->o.identity, h2);
-  for (uint32_t i = n; i-- > 0;)
-    h2 = slots_fnv(&tokens[i], sizeof *tokens, h2);
-  snprintf(out, NAME, "slot-%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-}
-
-/* drop any existing entry with identical tokens OR identical filename (prevents file aliasing) */
-static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const char *name)
+/* drop any existing entry with identical tokens OR identical filename; unlink_disk false when the new files already
+   atomically replaced the same filename on disk */
+static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const char *name, bool unlink_disk)
 {
   for (uint32_t i = 0; i < s->n;)
     if (same(&s->e[i], tokens, n) || !strcmp(s->e[i].name, name))
     {
-      if (!s->e[i].state)
+      if (!s->e[i].state && (unlink_disk || strcmp(s->e[i].name, name) != 0))
         slots_unlink_entry(s, s->e[i].name);
       slots_drop(s, i);
     }
@@ -44,40 +25,45 @@ static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const cha
       i++;
 }
 
-bool slots_keeps(const Slots *s, uint32_t n) { return s && n >= s->o.min_tokens; }
+bool slots_keeps(const Slots *s, uint32_t n) { return s && n > 0 && n >= s->o.min_tokens; }
 
 bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, bool *kept,
                char err[OSMOS_ERR])
 {
   if (kept)
     *kept = false;
-  if (!s || !tokens || !state || !bytes)
+  if (!s || !tokens || !n || !state || !bytes)
     return free(state), slots_fail(err, "no store, tokens or state");
   const bool past_ram = bytes > s->o.ram_bytes; /* RAM could not hold it alone: the folder's, or not kept */
   if (n < s->o.min_tokens || (past_ram && !s->dir))
     return free(state), true;
-  char name[NAME];
-  slot_name(s, tokens, n, name);
-  drop_existing(s, tokens, n, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, bytes, slots_stamp(), {0}};
+  char name[SLOTS_NAME_CAP];
+  slots_name_of(s, tokens, n, name);
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, bytes, slots_stamp(s), {0}};
   if (!e.tokens || !slots_grow(s))
-  {
-    free(e.tokens), free(state);
-    return slots_fail(err, "out of memory");
-  }
+    return free(e.tokens), free(state), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
   memcpy(e.name, name, sizeof e.name);
-  s->e[s->n++] = e;
-  if (past_ram) /* straight to the folder: the ones in RAM stay */
+  if (past_ram) /* straight to the folder atomically BEFORE dropping any prior entry */
   {
-    if (!slots_to_dir(s, s->n - 1))
-      return slots_drop(s, s->n - 1), slots_fail(err, "a conversation could not be written to the folder");
-    slots_trim_dir(s, s->n - 1);
+    const bool ok = slots_write_bin(s, e.name, state, bytes) && slots_write_meta(s, &e);
+    free(state);
+    if (!ok)
+      return free(e.tokens), slots_fail(err, "a conversation could not be written to the folder");
+    drop_existing(s, tokens, n, name, false);
+    e.state = NULL;
+    s->e[s->n++] = e;
+    s->dir_bytes += bytes;
+    slots_trim_dir(s, (int64_t)(s->n - 1));
+    if (kept)
+      *kept = true;
+    return true;
   }
+  drop_existing(s, tokens, n, name, true);
+  s->e[s->n++] = e;
+  s->n_ram++, s->ram_bytes += bytes;
   if (!slots_trim_ram(s))
   {
-    /* this one not kept if still in RAM: found by name, since a failed trim's drop moved it out of s->n - 1 (and
-       one trimmed to the folder before the failure stays there) */
     for (uint32_t i = 0; i < s->n; i++)
       if (s->e[i].state && !strcmp(s->e[i].name, e.name))
       {
@@ -86,8 +72,7 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
       }
     return slots_fail(err, "a conversation could not be written to the folder");
   }
-  for (uint32_t i = 0; kept && i < s->n; i++) /* kept: still held (RAM or folder) - the trim may have dropped it alone,
-                                                  every other RAM conversation pinned */
+  for (uint32_t i = 0; kept && i < s->n; i++)
     if (!strcmp(s->e[i].name, e.name))
       *kept = true;
   return true;
@@ -101,6 +86,9 @@ int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t b
     const Entry *e = &s->e[i];
     if (e->n > n || e->n <= beyond || (best >= 0 && e->n <= s->e[best].n))
       continue;
+    /* O(1) endpoint reject before scanning long prefixes */
+    if (e->tokens[e->n - 1] != prompt[e->n - 1] || e->tokens[0] != prompt[0])
+      continue;
     if (!memcmp(e->tokens, prompt, (uint64_t)e->n * sizeof *prompt))
       best = i;
   }
@@ -109,8 +97,7 @@ int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t b
   return best;
 }
 
-/* a file as a state's sink or source: its bytes in order, counted */
-typedef struct
+typedef struct FilePieces
 {
   FILE *f;
   uint64_t done;
@@ -134,8 +121,7 @@ static bool file_source(void *ctx, void *bytes, uint64_t n)
   return true;
 }
 
-/* RAM's state as a source */
-typedef struct
+typedef struct MemPieces
 {
   const uint8_t *p;
   uint64_t at, n;
@@ -155,40 +141,34 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
 {
   if (kept)
     *kept = false;
-  if (!s || !tokens || !save || !bytes)
+  if (!s || !tokens || !n || !save || !bytes)
     return slots_fail(err, "no store, tokens or save");
   if (n < s->o.min_tokens || !s->dir)
     return true;
-  char name[NAME];
-  slot_name(s, tokens, n, name);
-  drop_existing(s, tokens, n, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, bytes, slots_stamp(), {0}};
+  char name[SLOTS_NAME_CAP];
+  slots_name_of(s, tokens, n, name);
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, bytes, slots_stamp(s), {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
   memcpy(e.name, name, sizeof e.name);
-  char bin[4096], tmp[4200];
-  if (!slots_path(s, e.name, ".bin", bin, sizeof bin))
-    return free(e.tokens), slots_fail(err, "a slot path is too long");
-  const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", bin, (long)getpid());
-  if (tw <= 0 || (size_t)tw >= sizeof tmp)
-    return free(e.tokens), slots_fail(err, "a slot path is too long");
-  FilePieces fp = {fopen(tmp, "wb"), 0};
-  bool ok = fp.f && save(ctx, file_sink, &fp) && fp.done == bytes && fflush(fp.f) == 0 && fsync(fileno(fp.f)) == 0;
-  if (fp.f && fclose(fp.f) != 0)
-    ok = false;
-  if (!ok || rename(tmp, bin) != 0)
+  char bin_fn[SLOTS_NAME_CAP + 16], tmp_fn[SLOTS_NAME_CAP + 64];
+  snprintf(bin_fn, sizeof bin_fn, "%s.bin", e.name);
+  FilePieces fp = {slots_open_tmp(s, bin_fn, tmp_fn, sizeof tmp_fn), 0};
+  const bool wrote = fp.f && save(ctx, file_sink, &fp) && fp.done == bytes;
+  if (!slots_commit_tmp(s, fp.f, tmp_fn, bin_fn, wrote))
+    return free(e.tokens), slots_fail(err, "a conversation's state could not be written to the folder");
+  if (!slots_write_meta(s, &e))
   {
-    unlink(tmp), free(e.tokens);
-    return slots_fail(err, "a conversation's state could not be written to the folder");
+    /* .bin was already renamed over any prior entry of the same name: clean both */
+    slots_unlink_entry(s, e.name);
+    drop_existing(s, tokens, n, name, false);
+    return free(e.tokens), slots_fail(err, "a conversation's .meta could not be written");
   }
+  drop_existing(s, tokens, n, name, false);
   s->e[s->n++] = e;
-  if (!slots_write_meta(s, &s->e[s->n - 1]))
-  {
-    slots_unlink_entry(s, s->e[s->n - 1].name), slots_drop(s, s->n - 1);
-    return slots_fail(err, "a conversation's .meta could not be written");
-  }
-  slots_trim_dir(s, s->n - 1);
+  s->dir_bytes += bytes;
+  slots_trim_dir(s, (int64_t)(s->n - 1));
   if (kept)
     *kept = true;
   return true;
@@ -200,15 +180,14 @@ bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err
     return slots_fail(err, "no such conversation, or no load");
   Entry *e = &s->e[id];
   bool ok;
-  if (e->state) /* RAM's */
+  if (e->state)
   {
     MemPieces m = {e->state, 0, e->bytes};
     ok = load(ctx, e->bytes, mem_source, &m) && m.at == e->bytes;
   }
-  else /* the folder's: read in pieces, its files removed */
+  else
   {
-    char p[4096];
-    FilePieces fp = {slots_path(s, e->name, ".bin", p, sizeof p) ? fopen(p, "rb") : NULL, 0};
+    FilePieces fp = {slots_open_bin_read(s, e->name), 0};
     ok = fp.f && load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
     if (fp.f)
       fclose(fp.f);
@@ -222,43 +201,42 @@ bool slots_flush(Slots *s, char err[OSMOS_ERR])
 {
   if (!s || !s->dir)
     return slots_fail(err, "no folder");
-  int64_t last = -1;
-  uint64_t newest = 0;
-  for (uint32_t i = 0; i < s->n; i++)
+  bool ok = true;
+  for (uint32_t i = 0; i < s->n;)
   {
     if (!s->e[i].state)
+    {
+      i++;
       continue;
+    }
     if (!slots_to_dir(s, i))
     {
       slots_drop(s, i);
       s->evictions++;
-      return slots_fail(err, "a conversation could not be written to the folder");
+      ok = false;
+      continue; /* flush remaining RAM entries & still enforce folder cap below */
     }
-    if (s->e[i].used >= newest)
-      newest = s->e[i].used, last = i;
+    i++;
   }
-  slots_trim_dir(s, last); /* (the most recently used kept: the last a run set aside) */
-  return true;
+  int64_t last = -1;
+  uint64_t newest = 0;
+  for (uint32_t i = 0; i < s->n; i++)
+    if (!s->e[i].state && (last < 0 || s->e[i].used >= newest))
+      newest = s->e[i].used, last = (int64_t)i;
+  slots_trim_dir(s, last);
+  return ok || slots_fail(err, "a conversation could not be written to the folder");
 }
 
 bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
 {
   if (!s || bytes > s->o.ram_bytes)
     return slots_fail(err, "a state larger than RAM's room for kept conversations");
-  while (slots_ram_bytes(s) > s->o.ram_bytes - bytes)
+  while (s->n_ram >= s->o.cap || s->ram_bytes > s->o.ram_bytes - bytes)
   {
-    const int64_t i = slots_lru(s, false, -1);
-    if (i < 0)
+    if (slots_lru(s, false, -1) < 0)
       return slots_fail(err, "a pinned conversation holds RAM");
-    if (!s->dir)
-      slots_drop(s, (uint32_t)i), s->evictions++;
-    else if (!slots_to_dir(s, (uint32_t)i))
-    {
-      slots_drop(s, (uint32_t)i), s->evictions++;
+    if (!slots_evict_ram_one(s))
       return slots_fail(err, "a conversation could not be written to the folder");
-    }
-    else
-      slots_trim_dir(s, i);
   }
   return true;
 }

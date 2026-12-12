@@ -95,16 +95,17 @@ bool oseq_rollback(OsmosSeq *s, uint32_t n)
   return true;
 }
 
+static uint32_t g_reach = 0;
+
 uint32_t oseq_reach(const OsmosSeq *s)
 {
   (void)s;
-  return 0;
+  return g_reach;
 }
 
 int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
 uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
 uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
-bool oseq_mark_is_state(const OsmosSeq *s) { return (void)s, false; }
 
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
@@ -159,8 +160,8 @@ bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, cha
 
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {
-  (void)e, (void)tokens, (void)err;
-  /* reading on top of decoded_math when osmos_reads_apart is a determinism violation! */
+  (void)tokens, (void)err;
+  assert(!(e->apart && seqs[0]->decoded_math)); /* reading on top of decoded_math when reads_apart is a determinism bug */
   seqs[0]->pos += (int32_t)n;
   return true;
 }
@@ -194,7 +195,9 @@ bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
   return true;
 }
 
+#include "../tools/serve/proto.c"
 #include "../tools/serve/conv.c"
+#include "../tools/serve/conv_read.c"
 
 #define G(p) (&(Gen){.ids = (int32_t *)(p)}) /* a prompt of tokens alone */
 
@@ -460,6 +463,47 @@ int main(void)
     for (uint32_t r = 0; r < 6; r++)
       other[2 + r] = gen_key(0x123456ull, r);
     assert(conv_reach(&c, &sv, same, 12) == 11 && conv_reach(&c, &sv, other, 12) <= 2); /* (never into the image) */
+  }
+
+  /* 13) 0.29.0 (S10): conv_continue must pick max(prompt.n, user.n) matching conv_reach; conv_read(k==0) fails closed;
+         conv_cancel_read and LOC_ROLL rollback paths */
+  {
+    assert(conv_restart(&c, &sv));
+    int32_t p13[30];
+    for (int i = 0; i < 30; i++)
+      p13[i] = 9000 + i;
+    assert(conv_continue(&c, &sv, p13, 30));
+    assert(conv_read(&c, &sv, G(p13), 30, 30, 20, false, &row));
+    assert(c.user.n == 20 && c.prompt.n == 29);
+    /* Force a state where both marks are <= k and user.n > prompt.n: conv_continue must match conv_reach (user.n) */
+    c.prompt.n = 10;
+    int32_t p13b[30];
+    memcpy(p13b, p13, 25 * sizeof(int32_t));
+    for (int i = 25; i < 30; i++)
+      p13b[i] = 9500 + i; /* diverges at 25: prompt.n=10 <= 25, user.n=20 <= 25 */
+    assert(conv_reach(&c, &sv, p13b, 30) == 20);
+    assert(conv_continue(&c, &sv, p13b, 30));
+    assert(c.held.n == 20 && !strcmp(c.via, "user-point"));
+    /* conv_read with k == 0 must fail closed instead of setting *row = UINT32_MAX */
+    row = 12345;
+    assert(!conv_read(&c, &sv, G(p13b), 0, 30, 0, false, &row) && row == 12345);
+    /* conv_cancel_read: keeps furthest mark <= held.n and clears stale prompt.n when user.n >= prompt.n */
+    assert(conv_read(&c, &sv, G(p13b), 6, 30, 0, false, &row));
+    assert(c.held.n == 26 && c.user.n == 20);
+    c.prompt.n = 10;
+    assert(conv_cancel_read(&c, &sv));
+    assert(c.held.n == 20 && c.prompt.n == 0);
+    /* LOC_ROLL path (oseq_reach > 0, non-apart family) */
+    eng.apart = false;
+    g_reach = 8;
+    assert(conv_restart(&c, &sv));
+    assert(conv_continue(&c, &sv, p13, 30));
+    assert(conv_read(&c, &sv, G(p13), 30, 30, 0, false, &row));
+    assert(conv_reach(&c, &sv, p13b, 30) == 25);
+    assert(conv_continue(&c, &sv, p13b, 30));
+    assert(c.held.n == 25 && !strcmp(c.via, "rollback") && c.s->pos == 25);
+    g_reach = 0;
+    eng.apart = true;
   }
 
   conv_destroy(&c);

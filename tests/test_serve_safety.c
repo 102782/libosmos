@@ -1,0 +1,755 @@
+/* pure-host safety, concurrency, 0-ULP determinism, fit-hint, vision-rows, and CLI tests for tools/serve/ */
+#define _DEFAULT_SOURCE
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "cli.h"
+#include "fit_hint.h"
+#include "multi.h"
+#include "osmos/err.h"
+#include "osmos/mem/kv_pool.h"
+#include "osmos/run/engine.h"
+#include "osmos/run/gpu.h"
+
+/* ---- Mock GPU / Osmos / OsmosSeq engine for pure-host multi.c + round.c testing ---- */
+
+struct Osmos
+{
+  bool apart;
+  uint32_t block;
+  uint32_t kv_pages;
+  uint32_t kv_page_tokens;
+  uint32_t kv_used;
+  bool kv_full;
+  /* fault/scenario injection */
+  bool fail_draft_kv_full;
+  bool fail_batch_kv_full_if_drafted;
+  bool inject_rejected_draft_nan;
+  int32_t next_tok;
+  int32_t draft_toks[2];
+  int draft_cnt;
+  /* last batch bookkeeping */
+  uint32_t last_n;
+  int32_t last_row_tok[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  uint32_t seed_calls;
+  uint32_t draft_calls;
+};
+
+struct OsmosSeq
+{
+  Osmos *e;
+  int32_t pos;
+  uint32_t pages;
+  uint32_t reach;
+};
+
+bool gpu_alive(void) { return true; }
+bool gpu_sleep_on_waits(void) { return true; }
+bool gpu_identity(char *out, size_t cap) { return snprintf(out, cap, "mock-gpu|gfx1151|107374182400") > 0; }
+bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+bool osmos_whole(const Osmos *e) { return (void)e, true; }
+uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
+uint32_t osmos_round_tokens(const Osmos *e) { return (void)e, 64; }
+bool osmos_kv_full(const Osmos *e) { return e && e->kv_full; }
+bool osmos_sampled(const OsmosSampling *s) { return s && s->temperature > 0.0f; }
+
+void osmos_stats(const Osmos *e, OsmosStats *s)
+{
+  memset(s, 0, sizeof *s);
+  if (e)
+    s->kv_pages = e->kv_pages, s->kv_used = e->kv_used, s->kv_page_tokens = e->kv_page_tokens;
+}
+
+OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
+{
+  (void)err;
+  OsmosSeq *s = calloc(1, sizeof *s);
+  if (s)
+    s->e = e, s->reach = OSMOS_MAX_BLOCK;
+  return s;
+}
+
+void oseq_destroy(OsmosSeq *s)
+{
+  if (!s)
+    return;
+  if (s->e && s->e->kv_used >= s->pages)
+    s->e->kv_used -= s->pages;
+  free(s);
+}
+
+static bool mock_reserve(OsmosSeq *s, uint64_t target_toks, char err[OSMOS_ERR])
+{
+  Osmos *e = s->e;
+  if (!e->kv_pages)
+    return true;
+  const uint32_t want = kv_pages_for(target_toks, e->kv_page_tokens);
+  if (want <= s->pages)
+    return true;
+  const uint32_t add = want - s->pages;
+  if (e->kv_used + add > e->kv_pages)
+  {
+    e->kv_full = true;
+    return osmos_fail(err, "KV cache pool full");
+  }
+  e->kv_used += add, s->pages = want;
+  return true;
+}
+
+static void mock_trim(OsmosSeq *s)
+{
+  Osmos *e = s->e;
+  if (!e->kv_pages)
+    return;
+  const uint32_t keep = kv_pages_for((uint64_t)s->pos, e->kv_page_tokens);
+  if (keep < s->pages)
+  {
+    e->kv_used -= s->pages - keep;
+    s->pages = keep;
+  }
+}
+
+bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR])
+{
+  (void)err;
+  if (s->e)
+    s->e->kv_used -= s->pages;
+  s->pos = 0, s->pages = 0;
+  return true;
+}
+
+bool oseq_prompt(OsmosSeq *s, uint32_t end) { return s && (int32_t)end > s->pos; }
+
+bool oseq_rollback(OsmosSeq *s, uint32_t n)
+{
+  if (!s || n > (uint32_t)s->pos)
+    return false;
+  s->pos -= (int32_t)n;
+  mock_trim(s);
+  return true;
+}
+
+uint32_t oseq_reach(const OsmosSeq *s) { return s ? s->reach : 0; }
+int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
+uint32_t oseq_pages(const OsmosSeq *s) { return s ? s->pages : 0; }
+uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t); }
+uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t); }
+
+bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  (void)err;
+  if (bytes < sizeof(int32_t))
+    return false;
+  memcpy(out, &s->pos, sizeof(int32_t));
+  return true;
+}
+
+bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (bytes < sizeof(int32_t))
+    return false;
+  int32_t p = 0;
+  memcpy(&p, in, sizeof p);
+  if (!mock_reserve(s, (uint64_t)p, err))
+    return false;
+  s->pos = p;
+  mock_trim(s);
+  return true;
+}
+
+bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]) { return oseq_mark_save(s, out, bytes, err); }
+bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]) { (void)err; return sink(ctx, &s->pos, sizeof(int32_t)); }
+bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
+{
+  int32_t p = 0;
+  if (bytes != sizeof p || !src(ctx, &p, sizeof p))
+    return false;
+  return oseq_mark_load(s, &p, sizeof p, err);
+}
+
+bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
+{
+  (void)tokens;
+  e->kv_full = false;
+  if (!mock_reserve(seqs[0], (uint64_t)seqs[0]->pos + n, err))
+    return false;
+  seqs[0]->pos += (int32_t)n;
+  e->last_n = n;
+  return true;
+}
+
+bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                      uint32_t n_spans, char err[OSMOS_ERR])
+{
+  (void)spans, (void)n_spans;
+  return osmos_read(e, seqs, tokens, n, err);
+}
+
+bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
+{
+  e->kv_full = false;
+  if (e->fail_batch_kv_full_if_drafted)
+  {
+    /* detect if any sequence has >1 token (drafts attached) */
+    for (uint32_t i = 1; i < n; i++)
+      if (seqs[i] == seqs[i - 1])
+      {
+        e->kv_full = true;
+        return osmos_fail(err, "KV cache pool full (drafted batch)");
+      }
+  }
+  /* count per-sequence additions */
+  for (uint32_t i = 0; i < n;)
+  {
+    uint32_t j = i + 1;
+    while (j < n && seqs[j] == seqs[i])
+      j++;
+    if (!mock_reserve(seqs[i], (uint64_t)seqs[i]->pos + (j - i), err))
+      return false;
+    i = j;
+  }
+  for (uint32_t i = 0; i < n; i++)
+    seqs[i]->pos++, e->last_row_tok[i] = tokens[i];
+  e->last_n = n;
+  return true;
+}
+
+bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
+{
+  for (uint32_t i = 0; i < rows; i++)
+  {
+    const uint32_t r = row0 + i;
+    if (e->inject_rejected_draft_nan && r == 1)
+      return osmos_fail(err, "injected NaN on rejected draft row 1");
+    ids[i] = e->next_tok;
+  }
+  return true;
+}
+
+bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
+                        char err[OSMOS_ERR])
+{
+  (void)s, (void)pos0;
+  return osmos_greedy(e, row0, rows, ids, err);
+}
+
+bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
+                         uint32_t n, int32_t *id, char err[OSMOS_ERR])
+{
+  (void)e, (void)row, (void)s, (void)position, (void)except, (void)n, (void)err;
+  *id = 2;
+  return true;
+}
+
+bool oseq_draft_ready(const OsmosSeq *s) { return s && s->e && s->e->block > 0; }
+
+bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+{
+  (void)from, (void)to, (void)err;
+  if (s && s->e)
+    s->e->seed_calls++;
+  return true;
+}
+
+bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n, char err[OSMOS_ERR])
+{
+  (void)from, (void)to, (void)err;
+  if (n && s[0] && s[0]->e)
+    s[0]->e->seed_calls += n;
+  return true;
+}
+
+int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[OSMOS_MAX_BLOCK],
+               float conf[OSMOS_MAX_BLOCK], char err[OSMOS_ERR])
+{
+  (void)y, (void)conf_min, (void)cum_min;
+  Osmos *e = s->e;
+  e->kv_full = false;
+  e->draft_calls++;
+  if (e->fail_draft_kv_full)
+  {
+    e->kv_full = true;
+    osmos_fail(err, "KV cache pool full (draft)");
+    return -1;
+  }
+  for (int i = 0; i < e->draft_cnt; i++)
+    drafts[i] = e->draft_toks[i], conf[i] = 0.99f;
+  return e->draft_cnt;
+}
+
+bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf_min, float cum_min,
+                    int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
+                    char err[OSMOS_ERR])
+{
+  for (uint32_t i = 0; i < n; i++)
+  {
+    counts[i] = oseq_draft(s[i], y[i], conf_min, cum_min, drafts[i], conf[i], err);
+    if (counts[i] < 0)
+      return false;
+  }
+  return true;
+}
+
+/* ---- Temp directory helper with recursive cleanup ---- */
+
+static void rm_rf(const char *path)
+{
+  DIR *d = opendir(path);
+  if (!d)
+  {
+    (void)unlink(path);
+    return;
+  }
+  char sub[PATH_MAX];
+  for (struct dirent *de; (de = readdir(d));)
+  {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+      continue;
+    snprintf(sub, sizeof sub, "%s/%s", path, de->d_name);
+    struct stat st;
+    if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode))
+      rm_rf(sub);
+    else
+      (void)unlink(sub);
+  }
+  closedir(d);
+  (void)rmdir(path);
+}
+
+/* ---- 1) CLI parser tests (S14, D6) ---- */
+
+static void test_cli(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *ok1[] = {"osmos-serve", "--model=/tmp/m.gguf", "--drafter=inline", "--max-context=64k", "--max-tokens=4k",
+                 "--parallel=4", "--eos=1,2", "--fit-cache=/tmp/fc", "--answer-after=#42", "--fill=0"};
+  assert(serve_cli_parse((int)(sizeof ok1 / sizeof *ok1), ok1, &a, err));
+  assert(!strcmp(a.model, "/tmp/m.gguf") && !strcmp(a.dspark, "inline"));
+  assert(a.max_ctx == 65536 && a.max_tokens == 4096 && a.lanes == 4 && a.framed);
+  assert(a.n_eos == 2 && a.eos[0] == 1 && a.eos[1] == 2 && !strcmp(a.fit_cache, "/tmp/fc") && a.ram_kept == 0);
+
+  /* empty string, float narrowing, hex/whitespace, cross-flag violations */
+  char *bad_cases[][8] = {
+      {"osmos-serve", "--model=", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--draft-cum", "1e-50", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "2", "--recur-cd=1e-50"},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "0.99999999", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--npu", "/n", "--npu-share", "1e-50", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--recur", "/r", "--recur-passes", "9", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--keep", "16", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--answer-after", "#bad", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--parallel", "8", "--max-tokens", "4", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--fill", "0x8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--fill", " 8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--fill", "1e9", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--budget", "1e-12", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--kv-gb", "1e-12", NULL},
+  };
+  for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
+  {
+    int argc = 0;
+    while (argc < 8 && bad_cases[i][argc])
+      argc++;
+    err[0] = '\0';
+    assert(!serve_cli_parse(argc, bad_cases[i], &a, err) && err[0]);
+  }
+  printf("  cli: --flag=value, k/m suffixes, narrowing, empty values, cross-flag rules ok\n");
+}
+
+/* ---- 2) Fit-hint cache hygiene tests (S11, D2 Option A) ---- */
+
+static void test_fit_hint(void)
+{
+  char root[] = "/tmp/osmos-serve-test-fit-XXXXXX";
+  assert(mkdtemp(root));
+  char cache[PATH_MAX], model[PATH_MAX], model_dot[PATH_MAX], r5a[PATH_MAX], r5a_core[PATH_MAX], r5a_w[PATH_MAX];
+  snprintf(cache, sizeof cache, "%s/cache", root);
+  snprintf(model, sizeof model, "%s/model.gguf", root);
+  snprintf(model_dot, sizeof model_dot, "%s/./model.gguf", root);
+  snprintf(r5a, sizeof r5a, "%s/r5a", root);
+  snprintf(r5a_core, sizeof r5a_core, "%s/r5a/core", root);
+  snprintf(r5a_w, sizeof r5a_w, "%s/r5a/core/adapter.safetensors", root);
+  FILE *f = fopen(model, "wb");
+  assert(f && fwrite("GGUF", 1, 4, f) == 4 && fclose(f) == 0);
+  assert(mkdir(r5a, 0700) == 0 && mkdir(r5a_core, 0700) == 0);
+  f = fopen(r5a_w, "wb");
+  assert(f && fwrite("abcd", 1, 4, f) == 4 && fclose(f) == 0);
+
+  OsmosFiles f1 = {model, NULL, NULL, NULL}, f1_dot = {model_dot, NULL, NULL, NULL};
+  OsmosOptions o = {.max_ctx = 4096, .max_tokens = 2048, .recur = r5a, .recur_passes = 2};
+  char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX], p4[PATH_MAX];
+
+  /* realpath canonicalization produces identical key */
+  assert(serve_fit_hint_path(p1, sizeof p1, cache, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+  assert(serve_fit_hint_path(p2, sizeof p2, cache, "GPU-A|gfx1151|128G", &f1_dot, &o, 2, NULL, 0));
+  assert(!strcmp(p1, p2));
+  assert(strncmp(p1, cache, strlen(cache)) == 0);
+
+  /* GPU identity change produces distinct key */
+  assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-B|gfx1100|24G", &f1, &o, 2, NULL, 0));
+  assert(strcmp(p1, p3) != 0);
+
+  /* R5-A core/ subdir content change produces distinct key */
+  f = fopen(r5a_w, "wb");
+  assert(f && fwrite("abcdefgh", 1, 8, f) == 8 && fclose(f) == 0);
+  assert(serve_fit_hint_path(p4, sizeof p4, cache, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+  assert(strcmp(p1, p4) != 0);
+
+  /* durable v2 write + read round-trip */
+  const FitHint w = {80ull << 30, 60ull << 30, 90ull << 30, 2ull << 30, false};
+  FitHint r = {0};
+  assert(serve_fit_hint_write(p1, &w));
+  assert(serve_fit_hint_read(p1, &r));
+  assert(r.dense_room == w.dense_room && r.budget == w.budget && r.start_room == w.start_room && r.room == w.room &&
+         !r.capped);
+
+  /* corrupted hint (bad checksum or dense_room==0) is rejected and unlinked */
+  f = fopen(p1, "wb");
+  assert(f && fputs("v2 0 1000 1000 100 0 0000000000000000\n", f) >= 0 && fclose(f) == 0);
+  assert(!serve_fit_hint_read(p1, &r));
+  assert(access(p1, F_OK) != 0);
+
+  /* symlink rejected (O_NOFOLLOW) */
+  char sym_target[PATH_MAX];
+  snprintf(sym_target, sizeof sym_target, "%s/target", root);
+  f = fopen(sym_target, "wb");
+  assert(f && fputs("v2 1 1 1 1 0 0000000000000000\n", f) >= 0 && fclose(f) == 0);
+  assert(symlink(sym_target, p1) == 0);
+  assert(!serve_fit_hint_read(p1, &r));
+  assert(access(sym_target, F_OK) == 0);
+  (void)unlink(p1);
+
+  /* stale .tmp (>1h) swept on serve_fit_hint_path, fresh .tmp preserved */
+  char stale_tmp[PATH_MAX], fresh_tmp[PATH_MAX];
+  snprintf(stale_tmp, sizeof stale_tmp, "%s/cache/osmos-fit-deadbeef.tmp", root);
+  snprintf(fresh_tmp, sizeof fresh_tmp, "%s/cache/osmos-fit-cafebabe.tmp", root);
+  f = fopen(stale_tmp, "wb");
+  assert(f && fclose(f) == 0);
+  f = fopen(fresh_tmp, "wb");
+  assert(f && fclose(f) == 0);
+  const struct timeval old[2] = {{time(NULL) - 7200, 0}, {time(NULL) - 7200, 0}};
+  assert(utimes(stale_tmp, old) == 0);
+  assert(serve_fit_hint_path(p1, sizeof p1, cache, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+  assert(access(stale_tmp, F_OK) != 0 && access(fresh_tmp, F_OK) == 0);
+
+  rm_rf(root);
+  printf("  fit_hint: XDG cache, realpath, GPU/R5-A key, v2 checksum, corrupt/symlink/stale-tmp ok\n");
+}
+
+/* ---- 3) Images .rows overflow/fstat DoS & refcounted zero-copy duplicate test (S12) ---- */
+
+static void test_images_rows(void)
+{
+  char root[] = "/tmp/osmos-serve-test-img-XXXXXX";
+  assert(mkdtemp(root));
+  char err[OSMOS_ERR] = "";
+  ImageSource bad_src = {0};
+  assert(!images_rows_dir(&bad_src, "/tmp/does-not-exist-osmos-rows-dir", err) && err[0]);
+
+  Images imgs = {0};
+  imgs.cap_max = 16;
+  assert(images_rows_dir(&imgs.src, root, err));
+
+  /* crafted 28-byte .rows claiming huge rows (fstat mismatch rejects before malloc) */
+  char bad_rows[PATH_MAX];
+  snprintf(bad_rows, sizeof bad_rows, "%s/0000000000000001.rows", root);
+  uint32_t bad_h[7] = {0x5752534fu, 1u, 1u, 100000u, 10000u, 1000000000u, 4u};
+  FILE *f = fopen(bad_rows, "wb");
+  assert(f && fwrite(bad_h, sizeof bad_h, 1, f) == 1 && fclose(f) == 0);
+  OsmosImage im = {0};
+  assert(!images_give(&imgs, 1, 1ull, "/unused", 4, &im, err) && err[0]);
+
+  /* valid .rows + duplicate image in one GEN shares refcounted ServeRows without copy */
+  char ok_rows[PATH_MAX];
+  snprintf(ok_rows, sizeof ok_rows, "%s/0000000000000002.rows", root);
+  uint32_t ok_h[7] = {0x5752534fu, 1u, 1u, 2u, 1u, 2u, 4u};
+  float data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+  f = fopen(ok_rows, "wb");
+  assert(f && fwrite(ok_h, sizeof ok_h, 1, f) == 1 && fwrite(data, sizeof data, 1, f) == 1 && fclose(f) == 0);
+  assert(images_give(&imgs, 7, 2ull, "/unused", 4, &im, err));
+  assert(im.rows == 2 && im.embd == 4);
+
+  char line[] = "GEN 4 rid=7 img=1:0000000000000002,4:0000000000000002 5,9,9,6,9,9,8";
+  Gen g = {0};
+  char why[256] = "";
+  assert(gen_parse(line, &g, why, sizeof why));
+  assert(images_take(&imgs, 7, &g, err));
+  assert(g.n_img == 2 && g.img[0].rows == g.img[1].rows && g.img[0].rows_ref == g.img[1].rows_ref);
+  assert(imgs.n == 0);
+  gen_free(&g);
+  images_destroy(&imgs);
+  rm_rf(root);
+  printf("  images: upfront dir check, .rows fstat/overflow guard, zero-copy refcounted duplicate ok\n");
+}
+
+/* ---- 4) Full multithreaded serve_multi_fd() + round.c tests under ASan/TSan (S2, S4, S5, S6, S9, S10) ---- */
+
+typedef struct PipeDriver
+{
+  int in_wfd;
+  int out_rfd;
+  const char *in_bytes;
+  size_t in_len;
+  int want_dones;
+  int want_errs;
+  char *out_buf;
+  size_t out_len;
+} PipeDriver;
+
+static int count_line_prefix(const char *s, size_t n, const char *pfx)
+{
+  const size_t pl = strlen(pfx);
+  int cnt = 0;
+  size_t i = 0;
+  while (i < n)
+  {
+    const char *nl = memchr(s + i, '\n', n - i);
+    if (!nl)
+      break;
+    const size_t ll = (size_t)(nl - (s + i));
+    if (ll >= pl && memcmp(s + i, pfx, pl) == 0)
+      cnt++;
+    i = (size_t)(nl - s) + 1;
+  }
+  return cnt;
+}
+
+static void *pipe_driver_thread(void *arg)
+{
+  PipeDriver *d = arg;
+  /* write initial batch of commands (may block on pipe if backpressure kicks in, so keep reads interleaved via poll) */
+  size_t woff = 0, cap = 4096;
+  d->out_buf = malloc(cap);
+  assert(d->out_buf);
+  d->out_len = 0;
+  bool quit_sent = false;
+  const int fl = fcntl(d->in_wfd, F_GETFL, 0);
+  assert(fl >= 0 && fcntl(d->in_wfd, F_SETFL, fl | O_NONBLOCK) == 0);
+  for (;;)
+  {
+    if (woff < d->in_len)
+    {
+      const ssize_t w = write(d->in_wfd, d->in_bytes + woff, d->in_len - woff);
+      if (w > 0)
+        woff += (size_t)w;
+    }
+    else if (!quit_sent && count_line_prefix(d->out_buf, d->out_len, "DONE ") >= d->want_dones &&
+             count_line_prefix(d->out_buf, d->out_len, "ERR ") >= d->want_errs)
+    {
+      const char q[] = "QUIT\n";
+      size_t qo = 0;
+      while (qo < sizeof q - 1)
+      {
+        const ssize_t w = write(d->in_wfd, q + qo, sizeof q - 1 - qo);
+        if (w > 0)
+          qo += (size_t)w;
+      }
+      quit_sent = true;
+      close(d->in_wfd), d->in_wfd = -1;
+    }
+    if (d->out_len + 4096 > cap)
+    {
+      cap *= 2;
+      d->out_buf = realloc(d->out_buf, cap);
+      assert(d->out_buf);
+    }
+    const ssize_t r = read(d->out_rfd, d->out_buf + d->out_len, cap - d->out_len - 1);
+    if (r < 0 && errno == EINTR)
+      continue;
+    if (r <= 0)
+      break;
+    d->out_len += (size_t)r;
+    d->out_buf[d->out_len] = '\0';
+  }
+  if (d->in_wfd >= 0)
+    close(d->in_wfd), d->in_wfd = -1;
+  close(d->out_rfd), d->out_rfd = -1;
+  return NULL;
+}
+
+static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_bytes, size_t in_len, int want_dones,
+                         int want_errs, int *rc_out)
+{
+  Server sv = {0};
+  sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
+  sv.whole = true, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
+  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4;
+
+  Conv *conv = calloc((size_t)lanes, sizeof *conv);
+  assert(conv);
+  for (int i = 0; i < lanes; i++)
+    assert(conv_create(&conv[i], &sv));
+
+  int in_pipe[2], out_pipe[2];
+  assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+
+  fflush(stdout);
+  const int saved_out = dup(STDOUT_FILENO);
+  assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
+  close(out_pipe[1]);
+
+  PipeDriver drv = {in_pipe[1], out_pipe[0], in_bytes, in_len, want_dones, want_errs, NULL, 0};
+  pthread_t dth;
+  assert(pthread_create(&dth, NULL, pipe_driver_thread, &drv) == 0);
+
+  const int rc = serve_multi_fd(&sv, conv, lanes, framed, in_pipe[0], false);
+  fflush(stdout);
+  assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+  close(saved_out), close(in_pipe[0]);
+  pthread_join(dth, NULL);
+  if (rc_out)
+    *rc_out = rc;
+
+  for (int i = 0; i < lanes; i++)
+    conv_destroy(&conv[i]);
+  free(conv);
+  images_destroy(&sv.img);
+  return drv.out_buf;
+}
+
+static void test_multi_and_round(void)
+{
+  /* A) S2 spoofed \x01ERR + S9 unframed IMG rid=5 + framed NUL IMG rid=77 + backpressure burst */
+  {
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 8, .kv_page_tokens = 512, .next_tok = 1};
+    char buf[8192];
+    size_t n = 0;
+    /* S2: attempt to spoof ERR 99 via \x01ERR */
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "\x01" "ERR 99 spoofed\n");
+    /* S9: NUL byte inside framed IMG rid=77 must emit framed ERR 77 */
+    memcpy(buf + n, "IMG rid=77 0123456789abcdef /tmp/x\0y\n", 37), n += 37;
+    /* S4: burst 80 GEN requests (> SERVE_LINE_Q_MAX=64) to exercise condvar backpressure */
+    for (int i = 1; i <= 80; i++)
+      n += (size_t)snprintf(buf + n, sizeof buf - n, "GEN 1 rid=%d 5,6,7\n", i);
+
+    int rc = -1;
+    char *out_s = run_session(&eng, 2, true, buf, n, 80, 2, &rc);
+    assert(rc == 0);
+    assert(strstr(out_s, "READY 4096 stop multi=2\n") != NULL);
+    assert(strstr(out_s, "\nERR 99 spoofed") == NULL); /* S2: spoofing blocked */
+    assert(strstr(out_s, "ERR unsupported command '?ERR 99 spoofed'") != NULL);
+    assert(strstr(out_s, "ERR 77 NUL byte in command line") != NULL); /* S9: framed IMG error carries rid */
+    assert(strstr(out_s, "DONE 80 1 3 ") != NULL);
+    assert(strstr(out_s, " inf ") == NULL && strstr(out_s, " nan ") == NULL);
+    free(out_s);
+
+    /* unframed IMG rid=5 must emit unframed ERR (not ERR 5) */
+    const char *u_in = "IMG rid=5 0123456789abcdef /tmp/x\n";
+    out_s = run_session(&eng, 1, false, u_in, strlen(u_in), 0, 1, &rc);
+    assert(rc == 0);
+    assert(strstr(out_s, "ERR 5 ") == NULL && strstr(out_s, "ERR IMG's rid=") != NULL);
+    free(out_s);
+  }
+
+  /* B) S10: two 512-token boundary prompts on 2-page KV pool must queue lane 2, never Tier-4 kill */
+  {
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 2, .kv_page_tokens = 512, .next_tok = 1};
+    char p512[4096] = "";
+    size_t pn = 0;
+    for (int i = 0; i < 512; i++)
+      pn += (size_t)snprintf(p512 + pn, sizeof p512 - pn, "%s%d", i ? "," : "", (i % 9) + 2);
+    char *in_s = malloc(12000);
+    assert(in_s);
+    const int w = snprintf(in_s, 12000, "GEN 2 rid=1 %s\nGEN 2 rid=2 %s\n", p512, p512);
+    int rc = -1;
+    char *out_s = run_session(&eng, 2, true, in_s, (size_t)w, 2, 0, &rc);
+    assert(rc == 0);
+    assert(strstr(out_s, "KV cache pool full") == NULL);
+    assert(strstr(out_s, "DONE 1 ") != NULL && strstr(out_s, "DONE 2 ") != NULL);
+    free(in_s), free(out_s);
+  }
+
+  /* C) S5: rejected draft row NaN must NOT kill lane (spec=1 == spec=0 0-ULP);
+        and perf win #1: finishing reads_apart lane skips oseq_seed_all! */
+  {
+    Osmos eng = {.apart = true,
+                 .block = 2,
+                 .kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .inject_rejected_draft_nan = true,
+                 .next_tok = 99, /* mismatches draft 10 on row 0; row 1 injects NaN */
+                 .draft_toks = {10, 20},
+                 .draft_cnt = 2};
+    const char *in_s = "GEN 2 rid=1 spec=1 5,6,7\n";
+    int rc = -1;
+    char *out_s = run_session(&eng, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0);
+    assert(strstr(out_s, "ERR ") == NULL);
+    assert(strstr(out_s, "T 1 99\n") != NULL);
+    assert(strstr(out_s, "DONE 1 2 3 ") != NULL);
+    free(out_s);
+
+    /* verify reads_apart finishing lane skips drafter seeding */
+    Osmos eng_apart = {.apart = true,
+                       .block = 2,
+                       .kv_pages = 8,
+                       .kv_page_tokens = 512,
+                       .next_tok = 7,
+                       .draft_toks = {7, 8},
+                       .draft_cnt = 1};
+    out_s = run_session(&eng_apart, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "DONE 1 2 3 ") != NULL && eng_apart.draft_calls == 1);
+    const uint32_t seeds_apart = eng_apart.seed_calls;
+    free(out_s);
+
+    Osmos eng_same = eng_apart;
+    eng_same.apart = false, eng_same.seed_calls = 0, eng_same.draft_calls = 0;
+    out_s = run_session(&eng_same, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "DONE 1 2 3 ") != NULL && eng_same.draft_calls == 1);
+    assert(seeds_apart + 1 == eng_same.seed_calls); /* ending reads_apart lane skipped 1 GPU drafter seed pass */
+    free(out_s);
+  }
+
+  /* D) S6 (draft kv_full degrades to k=0) & S10 (batch kv_full strips drafts before Tier 4 eviction) */
+  {
+    Osmos eng_df = {.apart = true,
+                    .block = 2,
+                    .kv_pages = 8,
+                    .kv_page_tokens = 512,
+                    .fail_draft_kv_full = true,
+                    .next_tok = 7,
+                    .draft_toks = {7, 8},
+                    .draft_cnt = 2};
+    const char *in_s = "GEN 3 rid=1 spec=1 5,6,7\n";
+    int rc = -1;
+    char *out_s = run_session(&eng_df, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL && strstr(out_s, "DONE 1 3 3 ") != NULL);
+    free(out_s);
+
+    Osmos eng_bf = {.apart = true,
+                    .block = 2,
+                    .kv_pages = 8,
+                    .kv_page_tokens = 512,
+                    .fail_batch_kv_full_if_drafted = true,
+                    .next_tok = 7,
+                    .draft_toks = {7, 8},
+                    .draft_cnt = 2};
+    out_s = run_session(&eng_bf, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL && strstr(out_s, "DONE 1 3 3 ") != NULL);
+    free(out_s);
+  }
+  printf("  multi/round: S2/S4/S5/S6/S9/S10 & 0-ULP ending-lane seed skip ok\n");
+}
+
+int main(void)
+{
+  printf("[test_serve_safety] start\n");
+  test_cli();
+  test_fit_hint();
+  test_images_rows();
+  test_multi_and_round();
+  printf("[test_serve_safety] ok\n");
+  return 0;
+}

@@ -7,10 +7,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define GEN_LINE_RID_SCAN 4096u /* covers GEN_IMAGES_MAX (64) img= entries before rid= */
+#define GEN_BAD_TOK_PREVIEW 24
+#define GEN_TEMP_MAX 1e30f
+
+enum
+{
+  KEY_SPEC = 1u << 0,
+  KEY_RID = 1u << 1,
+  KEY_MARK = 1u << 2,
+  KEY_TEMP = 1u << 3,
+  KEY_TOPP = 1u << 4,
+  KEY_SEED = 1u << 5,
+  KEY_TOPK = 1u << 6,
+  KEY_IMG = 1u << 7,
+};
+
 /* s a whole unsigned number at most max: digits alone to its end (no sign, no space, no trailing byte) */
 static bool whole(const char *s, unsigned long long max, unsigned long long *v)
 {
-  if (*s < '0' || *s > '9')
+  if (!s || *s < '0' || *s > '9')
     return false;
   char *end;
   errno = 0;
@@ -21,9 +37,13 @@ static bool whole(const char *s, unsigned long long max, unsigned long long *v)
   return true;
 }
 
-/* s a whole finite float */
+/* s a non-negative finite decimal float (no leading whitespace, sign, or hex float) */
 static bool real(const char *s, float *v)
 {
+  if (!s || !((*s >= '0' && *s <= '9') || (*s == '.' && s[1] >= '0' && s[1] <= '9')))
+    return false;
+  if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    return false;
   char *end;
   errno = 0;
   const float x = strtof(s, &end);
@@ -44,14 +64,14 @@ bool gen_rid(const char *s, long long *rid)
 
 bool gen_line_rid(const char *buf, size_t len, long long *rid)
 {
-  if (!buf || len < 8 || memcmp(buf, "GEN ", 4) != 0)
+  if (!buf || len < 8 || (memcmp(buf, "GEN ", 4) != 0 && memcmp(buf, "IMG ", 4) != 0))
     return false;
-  const size_t scan = len < 512 ? len : 512;
+  const size_t scan = len < GEN_LINE_RID_SCAN ? len : GEN_LINE_RID_SCAN;
   for (size_t i = 4; i < scan;)
   {
     while (i < scan && buf[i] == ' ')
       i++;
-    size_t s = i;
+    const size_t s = i;
     while (i < scan && buf[i] != ' ' && buf[i] != '\0' && buf[i] != '\r')
       i++;
     if (i - s > 4 && !memcmp(buf + s, "rid=", 4) && i - s < 28)
@@ -72,7 +92,12 @@ void gen_free(Gen *g)
 {
   free(g->ids);
   for (uint32_t i = 0; i < g->n_img; i++)
-    free(g->img[i].rows);
+  {
+    if (g->img[i].rows_free)
+      g->img[i].rows_free(g->img[i].rows_ref);
+    else
+      free(g->img[i].rows);
+  }
   free(g->img);
   g->ids = NULL, g->n = 0, g->img = NULL, g->n_img = 0;
 }
@@ -110,8 +135,9 @@ static bool images(char *x, Gen *g)
 {
   uint32_t n = 1;
   for (const char *c = x; *c; c++)
-    n += *c == ',';
-  if (n > GEN_IMAGES_MAX || !(g->img = calloc(n, sizeof *g->img)))
+    if (*c == ',' && ++n > GEN_IMAGES_MAX)
+      return false;
+  if (!(g->img = calloc(n, sizeof *g->img)))
     return false;
   for (char *c = x;;)
   {
@@ -146,11 +172,22 @@ static void scan_rid_rest(char *save, Gen *g)
     }
 }
 
+static bool bad_id_err(const char *s, Gen *g, char *why, size_t wn)
+{
+  const char *comma = strchr(s, ',');
+  const int bad_len = comma && comma - s < GEN_BAD_TOK_PREVIEW ? (int)(comma - s) : GEN_BAD_TOK_PREVIEW;
+  gen_free(g);
+  snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s);
+  return false;
+}
+
 bool gen_parse(char *line, Gen *g, char *why, size_t wn)
 {
   memset(g, 0, sizeof *g);
   g->spec = -1;
   g->samp.top_p = 1;
+  if (!line || strncmp(line, "GEN ", 4) != 0)
+    return snprintf(why, wn, "expected: GEN <max_new> [keys] <id,id,...>"), false;
   char *save = NULL, *tok = strtok_r(line + 4, " ", &save);
   unsigned long long v;
   if (!tok)
@@ -158,6 +195,7 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
   if (!whole(tok, (unsigned long long)INT64_MAX, &v))
     return scan_rid_rest(save, g), snprintf(why, wn, "GEN's max_new not a whole number (%.24s)", tok), false;
   g->max_new = (long long)v;
+  uint32_t seen = 0;
   for (tok = strtok_r(NULL, " ", &save); tok; tok = strtok_r(NULL, " ", &save))
   {
     char *eq = strchr(tok, '=');
@@ -165,69 +203,83 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       break; /* the ids */
     *eq = 0;
     const char *x = eq + 1;
-    bool ok;
+    uint32_t bit = 0;
+    bool ok = false;
     if (!strcmp(tok, "spec"))
-      ok = whole(x, 1, &v), g->spec = (int)v;
+      bit = KEY_SPEC, ok = !(seen & bit) && whole(x, 1, &v), g->spec = ok ? (int)v : g->spec;
     else if (!strcmp(tok, "rid"))
-      ok = gen_rid(x, &g->rid), g->has_rid = ok;
+    {
+      bit = KEY_RID;
+      long long r = 0;
+      ok = !(seen & bit) && gen_rid(x, &r);
+      if (ok)
+        g->rid = r, g->has_rid = true;
+    }
     else if (!strcmp(tok, "mark"))
-      ok = whole(x, UINT32_MAX, &v), g->mark = (uint32_t)v;
+      bit = KEY_MARK, ok = !(seen & bit) && whole(x, UINT32_MAX, &v), g->mark = ok ? (uint32_t)v : g->mark;
     else if (!strcmp(tok, "temp"))
-      ok = real(x, &g->samp.temperature);
+      bit = KEY_TEMP, ok = !(seen & bit) && real(x, &g->samp.temperature);
     else if (!strcmp(tok, "top_p"))
-      ok = real(x, &g->samp.top_p);
+      bit = KEY_TOPP, ok = !(seen & bit) && real(x, &g->samp.top_p);
     else if (!strcmp(tok, "seed"))
-      ok = whole(x, UINT64_MAX, &v), g->samp.seed = (uint64_t)v;
+      bit = KEY_SEED, ok = !(seen & bit) && whole(x, UINT64_MAX, &v), g->samp.seed = ok ? (uint64_t)v : g->samp.seed;
     else if (!strcmp(tok, "top_k")) /* 0: every token */
-      ok = whole(x, UINT32_MAX, &v), g->samp.top_k = (uint32_t)v;
-    else if (!strcmp(tok, "img") && !g->img)
-      ok = images(eq + 1, g);
+      bit = KEY_TOPK, ok = !(seen & bit) && whole(x, UINT32_MAX, &v), g->samp.top_k = ok ? (uint32_t)v : g->samp.top_k;
+    else if (!strcmp(tok, "img"))
+      bit = KEY_IMG, ok = !(seen & bit) && images(eq + 1, g);
     else
       return scan_rid_rest(save, g), gen_free(g),
              snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed, img)", tok),
              false;
     if (!ok)
-      return scan_rid_rest(save, g), gen_free(g), snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x),
-             false;
+    {
+      scan_rid_rest(save, g);
+      gen_free(g);
+      if (seen & bit)
+        snprintf(why, wn, "duplicate key '%s=' in GEN", tok);
+      else
+        snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x);
+      return false;
+    }
+    seen |= bit;
   }
-  if (!(g->samp.temperature >= 0 && g->samp.temperature < 1e30f) || !(g->samp.top_p > 0 && g->samp.top_p <= 1))
-    return gen_free(g), snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;
+  if (!(g->samp.temperature >= 0 && g->samp.temperature < GEN_TEMP_MAX) || !(g->samp.top_p > 0 && g->samp.top_p <= 1))
+    return scan_rid_rest(save, g), gen_free(g), snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;
   if (!tok)
     return gen_free(g), snprintf(why, wn, "a GEN with no ids"), false;
-  if (strtok_r(NULL, " ", &save))
+  char *extra = strtok_r(NULL, " ", &save);
+  if (extra)
+  {
+    if (!g->has_rid && !strncmp(extra, "rid=", 4) && gen_rid(extra + 4, &g->rid))
+      g->has_rid = true;
+    scan_rid_rest(save, g);
     return gen_free(g), snprintf(why, wn, "a GEN's ids one list (id,id,...), nothing after it"), false;
+  }
   uint32_t cap = 1;
   for (const char *c = tok; *c; c++)
-    cap += *c == ',';
+    if (*c == ',')
+    {
+      if (cap == UINT32_MAX)
+        return gen_free(g), snprintf(why, wn, "too many token ids"), false;
+      cap++;
+    }
   if (!(g->ids = malloc((size_t)cap * sizeof *g->ids)))
     return gen_free(g), snprintf(why, wn, "out of memory"), false;
   for (const char *c = tok;;) /* each id whole, one comma between two: none empty, none after the last */
   {
     const char *s = c;
     if (*c < '0' || *c > '9')
-    {
-      const char *comma = strchr(s, ',');
-      const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
-      return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
-    }
+      return bad_id_err(s, g, why, wn);
     unsigned long long x = 0;
     while (*c >= '0' && *c <= '9')
     {
       x = x * 10 + (unsigned long long)(*c - '0');
       if (x > INT32_MAX)
-      {
-        const char *comma = strchr(s, ',');
-        const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
-        return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
-      }
+        return bad_id_err(s, g, why, wn);
       c++;
     }
     if (*c && *c != ',')
-    {
-      const char *comma = strchr(s, ',');
-      const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
-      return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
-    }
+      return bad_id_err(s, g, why, wn);
     g->ids[g->n++] = (int32_t)x;
     if (!*c)
       break;

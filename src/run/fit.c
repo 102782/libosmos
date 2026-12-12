@@ -1,6 +1,9 @@
 #include "osmos/run/fit.h"
 
+#include <math.h>
 #include <stdio.h>
+
+#define FIT_BUDGET_CAP (FIT_BUDGET_NOW - 1ull) /* strictly below FIT_BUDGET_NOW sentinel */
 
 uint64_t fit_room(uint64_t gpu_free, uint64_t ram_available, uint64_t ram_kept)
 {
@@ -13,7 +16,7 @@ uint64_t fit_room(uint64_t gpu_free, uint64_t ram_available, uint64_t ram_kept)
 
 uint64_t fit_ram_available(void)
 {
-  FILE *f = fopen("/proc/meminfo", "r");
+  FILE *f = fopen("/proc/meminfo", "re");
   unsigned long long kb = 0;
   char line[256];
   while (f && fgets(line, sizeof line, f))
@@ -21,14 +24,27 @@ uint64_t fit_ram_available(void)
       break;
   if (f)
     fclose(f);
-  return (uint64_t)kb << 10;
+  return kb > (UINT64_MAX >> 10) ? UINT64_MAX : (uint64_t)kb << 10;
 }
 
 uint64_t fit_budget(uint64_t built, uint64_t free_after, uint64_t headroom)
 {
   if (free_after >= headroom)
-    return built + (free_after - headroom);
+  {
+    const uint64_t add = free_after - headroom;
+    return built > FIT_BUDGET_CAP - add ? FIT_BUDGET_CAP : built + add;
+  }
   return headroom - free_after < built ? built - (headroom - free_after) : 0;
+}
+
+static uint64_t add_clamped(uint64_t base, double step)
+{
+  if (!isfinite(step) || step <= 0.0)
+    return base;
+  const uint64_t room = base < FIT_BUDGET_CAP ? FIT_BUDGET_CAP - base : 0;
+  if (step >= (double)room)
+    return FIT_BUDGET_CAP;
+  return base + (uint64_t)step;
 }
 
 /* the next budget: the room past (or short of) the target, over what a byte of budget has cost so far - two builds'
@@ -36,7 +52,9 @@ uint64_t fit_budget(uint64_t built, uint64_t free_after, uint64_t headroom)
 static uint64_t next(uint64_t built, uint64_t room, uint64_t target, double cost)
 {
   const double step = ((double)room - (double)target) / cost;
-  return step >= 0 ? built + (uint64_t)step : (-step < (double)built ? built - (uint64_t)-step : 0);
+  if (step >= 0.0)
+    return add_clamped(built, step);
+  return -step < (double)built ? built - (uint64_t)-step : 0;
 }
 
 bool fit_sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, uint64_t *budget, char err[OSMOS_ERR])
@@ -49,10 +67,13 @@ bool fit_sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom,
    room's wobble) */
 static uint64_t hinted(uint64_t budget, uint64_t then, uint64_t now, uint64_t floor)
 {
+  if (budget < floor)
+    budget = floor;
   const double d = (double)now - (double)then;
-  const double moved = d < 0 ? d : d / FIT_FIRST_COST;
-  return moved >= 0 ? budget + (uint64_t)moved
-                    : (-moved < (double)(budget - floor) ? budget - (uint64_t)-moved : floor);
+  const double moved = d < 0.0 ? d : d / FIT_FIRST_COST;
+  if (moved >= 0.0)
+    return add_clamped(budget, moved);
+  return -moved < (double)(budget - floor) ? budget - (uint64_t)-moved : floor;
 }
 
 static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, FitHint *hint, uint64_t *budget,
@@ -61,6 +82,7 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
 bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, uint64_t start_room,
                     FitHint *hint, uint64_t *budget, char err[OSMOS_ERR])
 {
+  bool fast_failed = false;
   if (hint && hint->budget && hint->start_room && start_room) /* the hint's build alone first: no dense build */
   {
     /* aimed at the middle of what it keeps (the window: the headroom to a slack past it), from the room the hint's build
@@ -69,38 +91,50 @@ bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t head
     uint64_t want = hinted(hint->budget, hint->start_room, start_room, 0);
     if (hint->room && !hint->capped)
       want = hinted(want, aim, hint->room, 0);
-    uint64_t built = 0, room = 0;
-    char herr[OSMOS_ERR] = "";
-    for (int t = 0; t < 2; t++) /* the aimed build, and one step from it when it lands outside */
+    if (want > 0) /* if room shrank so far want clamped to 0, skip straight to cold dense sizing */
     {
-      if (!build(ctx, want, &built, &room, herr))
-        break; /* refused: sized as from cold, the dense build first */
-      const bool capped = room >= headroom && built + FIT_SLACK < want;
-      if (capped || (room >= headroom && room <= headroom + FIT_SLACK))
+      uint64_t built = 0, room = 0;
+      char herr[OSMOS_ERR] = "";
+      for (int t = 0; t < 2; t++) /* the aimed build, and one step from it when it lands outside */
       {
-        *budget = built;
-        /* this start's own: its build (a capped one's: what it was given) at its room, the dense room moved alike
-           (what the dense build takes is the build's, not the machine's) */
-        if (start_room >= hint->start_room)
+        if (!want || !build(ctx, want, &built, &room, herr))
+          break; /* refused: sized as from cold, the dense build first */
+        const bool capped = room >= headroom && built + FIT_SLACK < want;
+        if (capped || (room >= headroom && room <= headroom + FIT_SLACK))
         {
-          const uint64_t up = start_room - hint->start_room;
-          hint->dense_room = hint->dense_room > UINT64_MAX - up ? UINT64_MAX : hint->dense_room + up;
+          *budget = built;
+          /* this start's own: its build (a capped one's: what it was given) at its room, the dense room moved alike
+             (what the dense build takes is the build's, not the machine's) */
+          if (start_room >= hint->start_room)
+          {
+            const uint64_t up = start_room - hint->start_room;
+            hint->dense_room = hint->dense_room > UINT64_MAX - up ? UINT64_MAX : hint->dense_room + up;
+          }
+          else
+          {
+            const uint64_t dn = hint->start_room - start_room;
+            hint->dense_room = hint->dense_room > dn ? hint->dense_room - dn : 0;
+          }
+          *hint = (FitHint){hint->dense_room, capped ? want : built, start_room, room, capped};
+          return true;
         }
-        else
-        {
-          const uint64_t dn = hint->start_room - start_room;
-          hint->dense_room = hint->dense_room > dn ? hint->dense_room - dn : 0;
-        }
-        *hint = (FitHint){hint->dense_room, capped ? want : built, start_room, room, capped};
-        return true;
+        unbuild(ctx);
+        want = hinted(built, aim, room, 0); /* down by all of a shortfall, up by a surplus over the first cost */
       }
-      unbuild(ctx);
-      want = hinted(built, aim, room, 0); /* down by all of a shortfall, up by a surplus over the first cost */
+      fast_failed = true;
     }
+    else
+      fast_failed = true;
   }
-  const bool ok = sized(build, unbuild, ctx, headroom, hint, budget, err);
+  FitHint cold = {0, 0, 0, 0, false};
+  FitHint *use_hint = fast_failed ? &cold : hint;
+  const bool ok = sized(build, unbuild, ctx, headroom, use_hint, budget, err);
   if (ok && hint)
+  {
+    if (fast_failed)
+      *hint = cold;
     hint->start_room = start_room;
+  }
   return ok;
 }
 
@@ -111,16 +145,16 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
   uint64_t built = 0, room = 0;
   if (!build(ctx, 0, &built, &room, err))
     return false; /* the dense build itself: nothing smaller to try */
-  const uint64_t dense = built;          /* the floor: the dense weights alone */
+  const uint64_t dense = built;           /* the floor: the dense weights alone */
   uint64_t ok = dense, over = UINT64_MAX; /* the largest budget that left the headroom (or the floor), the smallest
-                                            that did not or was refused */
+                                             that did not or was refused */
   uint64_t last = built, last_room = room;
   uint64_t prev = built, prev_room = room; /* the build before last: two budgets, one room - a flat */
   /* GPU memory a byte of budget takes: measured from two builds, at least 1 - until then FIT_FIRST_COST, the most the
      units' padding has been, so the first step, the longest, lands short of the target, not past it into the RAM
      kept free */
   double cost = FIT_FIRST_COST;
-  const bool hinted_first = hint && hint->budget > dense;
+  const bool hinted_first = hint && hint->dense_room > 0 && hint->budget > dense;
   const uint64_t dense_room = room;
   uint64_t asked = 0; /* a capped build's budget (every expert resident in less): the hint's, so the next start's
                          first step is capped again, not taken as all it may hold */

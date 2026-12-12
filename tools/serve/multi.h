@@ -1,11 +1,65 @@
-/* --parallel's lanes and loop (multi.c), shared with its rounds (round.c) */
+/* --parallel's lanes, event loop, stdin reader, KV scheduler and rounds (multi.c, stdin_reader.c, kv_sched.c,
+   round_plan.c, round.c) */
 #pragma once
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
 #include "libevt/scheduler/engine.h"
 #include "serve.h"
 
-enum { PRIO_TURN = 1, PRIO_LINE = 2 };
-typedef enum { IDLE, READING, ANSWERING } LaneState;
+enum
+{
+  PRIO_TURN = 1,
+  PRIO_LINE = 2
+};
+
+typedef enum
+{
+  IDLE,
+  READING,
+  ANSWERING
+} LaneState;
+
+typedef enum
+{
+  LINE_CMD = 0,
+  LINE_ERR = 1,
+  LINE_QUIT = 2
+} LineKind;
+
+typedef struct Multi Multi;
+
+typedef struct LineEv
+{
+  Multi *m;
+  LineKind kind;
+  long long rid;
+  bool has_rid;
+  char *line;
+  size_t bytes;
+  struct LineEv *prev, *next;
+} LineEv;
+
+typedef struct StdinReader
+{
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  LineEv *head;
+  size_t queued_n;
+  size_t queued_bytes;
+  int in_fd;
+  int wake_rfd;
+  int wake_wfd;
+  bool install_signals;
+  bool stopping;
+  bool io_error;
+  bool oom_error;
+  pthread_t th;
+  bool started;
+} StdinReader;
 
 typedef struct Lane
 {
@@ -19,35 +73,67 @@ typedef struct Lane
   uint64_t used; /* when it last took a request (the loop's count): the least recently used is set aside first */
 } Lane;
 
-typedef struct Multi
+struct Multi
 {
   Server *sv;
   Lane *lane;
   int n;
   bool framed; /* --parallel N: every GEN needs rid=, every T/PP/DONE/ERR carries it; false: single unframed */
   Engine *evt;
-  Gen *wait; /* requests no idle lane could take, in arrival order */
-  int nwait, capwait;
-  bool turn_queued, last_piece;
+  Gen *wait; /* circular deque of waiting requests in arrival order */
+  int wait_head, nwait, capwait;
+  bool turn_queued, last_piece, fatal;
   int rr;
+  int short_streak; /* consecutive short-prompt pieces run ahead of long READING lanes */
   uint64_t clock;
-} Multi;
+  uint32_t kv_pages, kv_page_tokens;
+  StdinReader reader;
+};
 
-void lane_tok(const Multi *m, const Lane *ln, int32_t tok);
-void lane_tok_q(const Multi *m, const Lane *ln, int32_t tok);
+/* proto.c framed/unframed emitters */
+void emit_tok(const Multi *m, const Lane *ln, int32_t tok);
+void emit_tok_q(const Multi *m, const Lane *ln, int32_t tok);
+void emit_err(const Multi *m, bool has_rid, long long rid, const char *why);
+void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t prompt, double pms, double dms,
+                 const char *why, long long acc, long long drafted, uint32_t reused);
+void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms);
+void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im);
+
+/* multi.c lane transitions & wait deque */
 void lane_finish(Multi *m, Lane *ln, const char *why);
 void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
+bool multi_wait_push_back(Multi *m, const Gen *g);
+bool multi_wait_push_front(Multi *m, const Gen *g);
+Gen multi_wait_pop_front(Multi *m);
+void multi_wait_remove_at(Multi *m, int pos);
+Gen *multi_wait_at(Multi *m, int pos);
+void multi_on_line(void *scope);
+
+/* stdin_reader.c */
+bool stdin_reader_init(StdinReader *r, int in_fd, bool install_signals);
+bool stdin_reader_start(Multi *m);
+void stdin_reader_signal_stop(StdinReader *r);
+void stdin_reader_release_ev(StdinReader *r, LineEv *ev);
+void stdin_reader_join_and_destroy(StdinReader *r);
+
+/* kv_sched.c */
 uint32_t multi_kv_page_tokens(const Multi *m);
 uint32_t multi_kv_free(const Multi *m, uint32_t *total_out);
+uint32_t multi_count_state(const Multi *m, LaneState st);
+uint32_t multi_pages_reachable(const Multi *m);
 uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane);
 bool multi_preempt_reading(Multi *m, uint64_t after);
-void round_all(Multi *m);
+bool multi_can_admit(Multi *m, const Gen *g, int lane_idx);
+uint32_t multi_piece_need(const Multi *m, const Lane *ln, uint32_t pt);
+bool multi_piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve);
+bool multi_can_read_piece(const Multi *m);
 
-/*
-round_all
-  a round: every answering lane's next token - a greedy lane's printed, then fed (not once it ends); a drafting lane's
-  drafts made (oseq_draft) and verified with its token, the accepted printed, the state rolled back to all but the
-  last printed and the drafter seeded from the verify - all of them in one osmos_batch: a decode step, at most
-  Server.round_tokens tokens (more would be a prompt's step: other bits), the drafts cut to fit, each lane its token.
-*/
+/* round_plan.c & round.c */
+bool round_lane_will_step(const Multi *m, const Lane *ln);
+int round_lane_cap(const Multi *m, const Lane *ln, int k);
+void round_ensure_decode_pages(Multi *m);
+int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k,
+                     uint32_t *need1_out);
+void round_trim_draft_pages(const Multi *m, Lane *const *go, int n, uint32_t need1, int *take);
+void round_all(Multi *m);

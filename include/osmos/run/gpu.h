@@ -2,9 +2,11 @@
 #define GPU_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 bool gpu_sleep_on_waits(void);
 bool gpu_alive(void);
+bool gpu_identity(char *out, size_t cap);
 void *gpu_event_create(void);
 void gpu_event_destroy(void *ev);
 bool gpu_event_wait(void *ev, bool spin);
