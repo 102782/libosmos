@@ -1,4 +1,5 @@
-/* a chat request's images (image.h): data: URLs decoded and checked, each named by its bytes' hash */
+/* chat request images (image.h): RFC 2397 data: URL parsing (case-insensitive with params), whitespace-tolerant
+   RFC 4648 base64, PNG/JPEG header validation, user+tool role support, and explicit OOM vs refusal errors */
 #define _GNU_SOURCE
 #include "image.h"
 
@@ -8,73 +9,145 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include "osmos/model/fnv.h"
 
 static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
 
-/* a part an image by the templates' own tests: its type, or an image / image_url key */
+/* image part test: ignore JSON_NULL values on image / image_url keys (breaks SDKs that serialize null optionals) */
 static bool image_part(const Json *p)
 {
+  if (!p || p->type != JSON_OBJECT)
+    return false;
   const char *type = json_str(p, "type");
-  return p->type == JSON_OBJECT &&
-         (is(type, "image") || is(type, "image_url") || json_get(p, "image") || json_get(p, "image_url"));
+  const Json *im = json_get(p, "image"), *iu = json_get(p, "image_url");
+  return is(type, "image") || is(type, "image_url") || (im && im->type != JSON_NULL) || (iu && iu->type != JSON_NULL);
 }
 
-/* the part's URL: image_url.url, image_url or image as a string */
 static const Json *url_of(const Json *p)
 {
   const Json *u = json_get(p, "image_url");
   if (u && u->type == JSON_OBJECT)
     u = json_get(u, "url");
-  if (!u)
+  if (!u || u->type == JSON_NULL)
     u = json_get(p, "image");
   return u && u->type == JSON_STRING ? u : NULL;
 }
 
+static bool is_b64_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
 static int b64(unsigned char c)
 {
-  return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
-         : c == '+'                                                                                     ? 62
-         : c == '/'                                                                                     ? 63
-                                                                                                        : -1;
+  return c >= 'A' && c <= 'Z'   ? c - 'A'
+         : c >= 'a' && c <= 'z' ? c - 'a' + 26
+         : c >= '0' && c <= '9' ? c - '0' + 52
+         : c == '+'             ? 62
+         : c == '/'             ? 63
+                                : -1;
 }
 
-/* RFC 4648 base64, whole quanta, '=' padding at the end alone; false for anything else (or past cap bytes) */
-static bool decode(const char *s, size_t n, size_t cap, uint8_t **out, size_t *len)
+/* RFC 4648 base64 ignoring ASCII whitespace/newlines; sets *oom true on allocation failure */
+static bool decode(const char *s, size_t n, size_t cap, uint8_t **out, size_t *len, bool *oom)
 {
-  if (!n || n % 4)
-    return false;
-  const size_t pad = s[n - 1] == '=' ? (s[n - 2] == '=' ? 2 : 1) : 0, bytes = n / 4 * 3 - pad;
-  if (bytes > cap || !(*out = malloc(bytes ? bytes : 1)))
-    return false;
-  size_t w = 0;
-  for (size_t i = 0; i < n; i += 4)
+  size_t nb = 0;
+  char last[2] = {0, 0};
+  for (size_t i = 0; i < n; i++)
   {
-    int v[4];
-    for (int k = 0; k < 4; k++)
-    {
-      const bool padded = i + 4 == n && k >= 4 - (int)pad;
-      v[k] = padded ? (s[i + k] == '=' ? 0 : -1) : b64((unsigned char)s[i + k]);
-      if (v[k] < 0)
-        return free(*out), *out = NULL, false;
-    }
-    const uint32_t q = (uint32_t)v[0] << 18 | (uint32_t)v[1] << 12 | (uint32_t)v[2] << 6 | (uint32_t)v[3];
-    const uint8_t b[3] = {(uint8_t)(q >> 16), (uint8_t)(q >> 8), (uint8_t)q};
-    for (int k = 0; k < 3 && w < bytes; k++)
-      (*out)[w++] = b[k];
-    if (i + 4 == n && pad && (q & ((1u << (8 * pad)) - 1))) /* the padding's bits zero (a canonical encoding) */
+    const unsigned char c = (unsigned char)s[i];
+    if (is_b64_ws(c))
+      continue;
+    last[0] = last[1], last[1] = (char)c;
+    nb++;
+  }
+  if (!nb || (nb % 4) != 0)
+    return false;
+  const size_t pad = last[1] == '=' ? (last[0] == '=' ? 2 : 1) : 0;
+  const size_t bytes = (nb / 4) * 3 - pad;
+  if (bytes > cap)
+    return false;
+  *out = malloc(bytes ? bytes : 1);
+  if (!*out)
+    return *oom = true, false;
+  size_t w = 0, seen = 0;
+  int qbuf[4];
+  int qi = 0;
+  for (size_t i = 0; i < n; i++)
+  {
+    const unsigned char c = (unsigned char)s[i];
+    if (is_b64_ws(c))
+      continue;
+    const bool padded = seen >= nb - pad;
+    const int v = padded ? (c == '=' ? 0 : -1) : b64(c);
+    if (v < 0)
       return free(*out), *out = NULL, false;
+    qbuf[qi++] = v, seen++;
+    if (qi == 4)
+    {
+      const uint32_t q = (uint32_t)qbuf[0] << 18 | (uint32_t)qbuf[1] << 12 | (uint32_t)qbuf[2] << 6 | (uint32_t)qbuf[3];
+      const uint8_t b[3] = {(uint8_t)(q >> 16), (uint8_t)(q >> 8), (uint8_t)q};
+      for (int k = 0; k < 3 && w < bytes; k++)
+        (*out)[w++] = b[k];
+      if (seen == nb && pad && (q & ((1u << (8 * pad)) - 1)))
+        return free(*out), *out = NULL, false;
+      qi = 0;
+    }
   }
   *len = bytes;
   return true;
 }
 
-static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
-static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+/* parse RFC 2397 data: header before comma: case-insensitive image/png or image/jpeg (jpg), optional ;k=v params,
+   ending with ;base64 */
+static const char *parse_data_mime(const char *s, size_t head)
+{
+  if (head < 12 || strncasecmp(s, "data:", 5) != 0)
+    return NULL;
+  const char *p = s + 5, *end = s + head;
+  const char *semi = memchr(p, ';', (size_t)(end - p));
+  if (!semi)
+    return NULL;
+  const size_t mlen = (size_t)(semi - p);
+  const char *mime = mlen == 9 && !strncasecmp(p, "image/png", 9)    ? "png"
+                     : mlen == 10 && !strncasecmp(p, "image/jpeg", 10) ? "jpeg"
+                     : mlen == 9 && !strncasecmp(p, "image/jpg", 9)    ? "jpeg"
+                                                                       : NULL;
+  if (!mime)
+    return NULL;
+  bool saw_base64 = false;
+  p = semi + 1;
+  while (p < end)
+  {
+    const char *next = memchr(p, ';', (size_t)(end - p));
+    const char *seg_end = next ? next : end;
+    const size_t slen = (size_t)(seg_end - p);
+    if (!slen)
+      return NULL;
+    if (!next)
+    {
+      if (slen != 6 || strncasecmp(p, "base64", 6) != 0)
+        return NULL;
+      saw_base64 = true;
+    }
+    else
+    {
+      /* RFC 2397 parameter: key=value (non-empty key before '=') */
+      const char *eq = memchr(p, '=', slen);
+      if (!eq || eq == p || eq + 1 >= seg_end)
+        return NULL;
+    }
+    p = next ? next + 1 : end;
+  }
+  return saw_base64 ? mime : NULL;
+}
 
-/* the bytes' format and size: PNG (its signature, then IHDR first) or JPEG (SOI, then its first frame header) */
+static uint32_t be16(const uint8_t *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t be32(const uint8_t *p)
+{
+  return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
 static const char *format_of(const uint8_t *b, size_t n, uint32_t *w, uint32_t *h)
 {
   static const uint8_t png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
@@ -82,7 +155,7 @@ static const char *format_of(const uint8_t *b, size_t n, uint32_t *w, uint32_t *
     return *w = be32(b + 16), *h = be32(b + 20), "png";
   if (n < 4 || b[0] != 0xff || b[1] != 0xd8)
     return NULL;
-  for (size_t i = 2; i + 4 <= n;) /* the markers to the first SOFn (C0 .. CF but C4, C8, CC: tables, not frames) */
+  for (size_t i = 2; i + 4 <= n;)
   {
     if (b[i] != 0xff)
       return NULL;
@@ -102,33 +175,33 @@ static const char *format_of(const uint8_t *b, size_t n, uint32_t *w, uint32_t *
       return NULL;
     if (m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc)
       return len >= 7 ? (*h = be16(b + i + 5), *w = be16(b + i + 7), "jpeg") : NULL;
-    if (m == 0xda || m == 0xd9) /* the scan or the end before any frame */
+    if (m == 0xda || m == 0xd9)
       return NULL;
     i += 2 + len;
   }
   return NULL;
 }
 
-static bool one(const ApiVision *cfg, const Json *url, ApiImage *im, char err[OSMOS_ERR])
+static bool one(const ApiVision *cfg, const Json *url, ApiImage *im, bool *oom, char err[OSMOS_ERR])
 {
   const char *s = url->s;
   const size_t n = url->len;
-  if (!strncmp(s, "http://", 7) || !strncmp(s, "https://", 8))
+  if (memchr(s, '\0', n))
+    return osmos_fail(err, "an image URL holds a NUL byte");
+  if ((n >= 7 && !strncasecmp(s, "http://", 7)) || (n >= 8 && !strncasecmp(s, "https://", 8)))
     return osmos_fail(err, "an image URL is not fetched here: send the image as a data: URL (base64)");
-  if (strncmp(s, "data:", 5))
+  if (n < 5 || strncasecmp(s, "data:", 5))
     return osmos_fail(err, "an image URL: a data: URL is taken (data:image/png;base64,...)");
   const char *comma = memchr(s, ',', n);
   if (!comma)
     return osmos_fail(err, "an image's data: URL has no data");
   const size_t head = (size_t)(comma - s);
-  const char *mime = !strncmp(s, "data:image/png;base64", head) && head == 21    ? "png"
-                     : !strncmp(s, "data:image/jpeg;base64", head) && head == 22 ? "jpeg"
-                     : !strncmp(s, "data:image/jpg;base64", head) && head == 21  ? "jpeg"
-                                                                                 : NULL;
+  const char *mime = parse_data_mime(s, head);
   if (!mime)
     return osmos_fail(err, "an image's data: URL: image/png or image/jpeg, base64 (data:image/png;base64,...)");
-  if (!decode(comma + 1, n - head - 1, cfg->max_bytes, &im->bytes, &im->n))
-    return osmos_fail(err, "an image's data: not base64, or past %zu bytes", cfg->max_bytes);
+  if (!decode(comma + 1, n - head - 1, cfg->max_bytes, &im->bytes, &im->n, oom))
+    return *oom ? osmos_fail(err, "out of memory")
+                : osmos_fail(err, "an image's data: not base64, or past %zu bytes", cfg->max_bytes);
   im->format = format_of(im->bytes, im->n, &im->width, &im->height);
   if (!im->format || strcmp(im->format, mime))
     return osmos_fail(err, "an image's bytes not the %s its URL says (PNG and JPEG are taken)", mime);
@@ -139,9 +212,11 @@ static bool one(const ApiVision *cfg, const Json *url, ApiImage *im, char err[OS
   return true;
 }
 
-bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR])
+bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR])
 {
   memset(out, 0, sizeof *out);
+  if (oom)
+    *oom = false;
   for (size_t i = 0; messages && messages->type == JSON_ARRAY && i < messages->n; i++)
   {
     const Json *m = messages->item[i], *c = json_get(m, "content");
@@ -152,9 +227,11 @@ bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out,
         continue;
       if (!cfg->on)
         return api_images_free(out), osmos_fail(err, "an image: this server reads text alone (no vision configured)");
-      if (!is(json_str(m, "role"), "user"))
-        return api_images_free(out), osmos_fail(err, "an image in a %s message: images are taken in user messages",
-                                                json_str(m, "role") ? json_str(m, "role") : "role-less");
+      const char *role = json_str(m, "role");
+      if (!is(role, "user") && !is(role, "tool"))
+        return api_images_free(out),
+               osmos_fail(err, "an image in a %s message: images are taken in user or tool messages",
+                          role ? role : "role-less");
       if (out->n >= cfg->max_images)
         return api_images_free(out), osmos_fail(err, "more than %u images in a request", cfg->max_images);
       const Json *url = url_of(p);
@@ -162,14 +239,28 @@ bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out,
         return api_images_free(out), osmos_fail(err, "an image part without a URL (image_url.url)");
       ApiImage *v = realloc(out->v, (out->n + 1) * sizeof *v);
       if (!v)
+      {
+        if (oom)
+          *oom = true;
         return api_images_free(out), osmos_fail(err, "out of memory");
+      }
       out->v = v;
       memset(&out->v[out->n], 0, sizeof *out->v);
-      if (!one(cfg, url, &out->v[out->n++], err))
+      bool dec_oom = false;
+      if (!one(cfg, url, &out->v[out->n++], &dec_oom, err))
+      {
+        if (oom)
+          *oom = dec_oom;
         return api_images_free(out), false;
+      }
     }
   }
   return true;
+}
+
+bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR])
+{
+  return api_images_read_ex(cfg, messages, out, NULL, err);
 }
 
 void api_images_free(ApiImages *im)
@@ -186,7 +277,7 @@ bool api_image_file(const ApiVision *cfg, const ApiImage *im, char path[PATH_MAX
     return osmos_fail(err, "the images' directory's path too long");
   const int fd = mkostemp(path, O_CLOEXEC);
   if (fd < 0)
-    return osmos_fail(err, "an image's file not made (the images' directory)");
+    return osmos_fail(err, "an image's file not made (%s)", strerror(errno));
   size_t at = 0;
   while (at < im->n)
   {
@@ -194,13 +285,15 @@ bool api_image_file(const ApiVision *cfg, const ApiImage *im, char path[PATH_MAX
     if (k < 0 && errno == EINTR)
       continue;
     if (k <= 0)
-      return close(fd), unlink(path), osmos_fail(err, "an image's file not written");
+    {
+      const int se = errno;
+      return close(fd), unlink(path), osmos_fail(err, "an image's file not written (%s)", strerror(se));
+    }
     at += (size_t)k;
   }
-  return close(fd) == 0 || (unlink(path), osmos_fail(err, "an image's file not written"));
+  return close(fd) == 0 || (unlink(path), osmos_fail(err, "an image's file not written (%s)", strerror(errno)));
 }
 
-/* remove the private image staging directory (and any leftover files) on shutdown / startup failure (SCOPE.md) */
 void api_vision_cleanup(ApiVision *cfg)
 {
   if (!cfg || !cfg->dir[0])

@@ -89,12 +89,12 @@ Useful installer flags:
 
 ### Step 3 — Plug into your favorite harness
 
-`osmos-api` exposes a standard OpenAI-compatible API on **`http://127.0.0.1:8091/v1`** (`/v1/chat/completions`, `/v1/models`, `/health`, `/metrics`).
+`osmos-api` exposes a standard OpenAI-compatible API on **`http://127.0.0.1:8091/v1`** (`POST /v1/chat/completions`, `GET`/`HEAD /v1/models`, `GET`/`HEAD /v1/models/<id>`, `GET`/`HEAD /health`, `GET`/`HEAD /metrics`).
 
 - **Base URL:** `http://127.0.0.1:8091/v1`
-- **API Key:** `local` *(any non-empty string — no auth needed on localhost)*
+- **API Key:** `local` *(no auth needed on localhost; set `--api-key <key>` or `OSMOS_API_KEY` when binding non-loopback)*
 - **Model ID:** `osmos-<pack>` *(e.g. `osmos-inkling-2-mini`, `osmos-qwen38-ud-iq3_xxs`, `osmos-osmos-evo-inkling` — or query `GET /v1/models`)*
-- **What's served:** `GET /v1/models` reports the weights' `quantization` as stored (every tensor type by weight count, e.g. `IQ2_XXS+IQ1_S+Q2_K+…`) and `osmos.{pack, bpw, file_type, engram}` (bits a weight, the GGUF's own `general.file_type`, and the Engram / n-gram table's own types where a pack has one) — known before the model loads
+- **What's served:** `GET /v1/models` (and `GET /v1/models/<id>`) reports `quantization` as stored (every tensor type by weight count, e.g. `IQ2_XXS+IQ1_S+Q2_K+…`), `osmos.{ready, pack, bpw, file_type, engram, kv_tokens, parallel, temperature, top_p, top_k}`, vision capabilities (`architecture.input_modalities` + `osmos.vision`), and active `recur` adapter info — known before weights finish loading.
 
 Works straight out of the box with **OpenCode**, **Cline**, **Roo Code**, **Aider**, **Continue**, **Open WebUI**, **[rig](https://github.com/mrsirg97-rgb/rig)**, or any OpenAI SDK:
 
@@ -109,12 +109,42 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 **Everyday tuning tips:**
 - **Browser UIs (Open WebUI, etc.):** localhost is locked down against arbitrary web pages by default; pass `--allow-origin http://localhost:3000` when starting `osmos-api`.
-- **Multiple agents at once:** set `"parallel": 4` (or `8`) in your pack's `osmos.json`. In `v0.22.0`, all lanes share one dynamic GPU KV pool (sized to `max_context` by default). To expand or cap the shared pool explicitly, pass `--kv-tokens 1m` or set `"kv_tokens"` / `"kv_gb"` in `osmos.json` (and `--ctx 512k` / `1m` to change context length).
-- **Replacing another server behind existing clients:** `"served_name": "Qwen4-35B-A3B"` in `osmos.json` makes `GET /v1/models` list (and replies name) the id clients already use instead of `osmos-<pack>`. osmos-api refuses a request field it does not know (a misspelt `max_token` would otherwise run unbounded); a gateway or client that always sends its own (LiteLLM's `max_thinking_tokens`, OpenAI SDKs' `prompt_cache_key`) can be named in `"ignore_fields": ["max_thinking_tokens", "prompt_cache_key"]` to be dropped unread, or `["*"]` for every unknown field. Fields osmos-api knows keep their meaning and refusals (`stop`, `n`, penalties, a forced tool call).
-- **Restarting a previously installed pack later:**
+- **LAN / remote access:** pass `--host 0.0.0.0 --api-key <secret>` (or export `OSMOS_API_KEY`). Clients send `Authorization: Bearer <secret>` (`/health` stays open for readiness probes). `--host localhost` and IPv6 literals (`::1`, `::`) are also supported.
+- **Multiple agents at once:** set `"parallel": 4` (or `8`) in your pack's `osmos.json`. All lanes share one dynamic GPU KV pool (sized to `max_context` by default). To expand or cap the shared pool explicitly, pass `--kv-tokens 1m` or set `"kv_tokens"` / `"kv_gb"` in `osmos.json` (and `--ctx 512k` / `1m` to change context length).
+- **Large contexts & vision payloads:** default HTTP body cap is `32 MiB` (configurable up to `128 MiB` via `--max-body-mb` or `"max_body_mb"` in `osmos.json`). Vision-enabled packs accept base64 `data:image/png` / `data:image/jpeg` URLs in both `"user"` and `"tool"` messages.
+- **Replacing another server behind existing clients:** `"served_name": "Qwen4-35B-A3B"` in `osmos.json` makes `GET /v1/models` list (and replies name) the id clients already use instead of `osmos-<pack>`. `osmos-api` refuses unknown request fields by default (so a misspelt `max_token` cannot run unbounded); add gateway/SDK fields (e.g. LiteLLM's `max_thinking_tokens`, `prompt_cache_key`) to `"ignore_fields"` in `osmos.json` to drop them unread, or `["*"]` for all unknown fields. Known fields keep their meaning and refusals (`stop`, `n`, penalties, forced `tool_choice`).
+- **Validating or restarting a pack:** pass either the pack directory or `osmos.json` (`--flag=value` and `--port 0` are supported; add `--check` to dry-run config/GGUF/tokenizer validation without loading weights):
   ```sh
-  ./bin/osmos-api --config ~/Models/osmos/inkling-2-mini/osmos.json --port 8091
+  ./bin/osmos-api --config ~/Models/osmos/inkling-2-mini --check
+  ./bin/osmos-api --config ~/Models/osmos/inkling-2-mini --port 8091
   ```
+
+<details>
+<summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
+
+| CLI Flag | Description |
+| --- | --- |
+| `--config <dir\|osmos.json>` | Pack directory (auto-resolves `osmos.json`) or JSON config path |
+| `--host <addr\|localhost>` | Bind address: `127.0.0.1` (default), `localhost`, IPv4, or IPv6 (`::1`, `::`) |
+| `--port <0..65535>` | TCP port (default `8091`; `0` binds an OS-assigned free port) |
+| `--port-file <path>` | Atomically write the bound port number to `<path>` (pairs with `--port 0`) |
+| `--engine <path>` | Override path to `osmos-serve` binary (default: beside `osmos-api`) |
+| `--ctx <N\|Nk\|Nm>` | Override `max_context` (`4096`..`1048576`, e.g. `64k`, `512k`, `1m`) |
+| `--kv-tokens <N\|Nk\|Nm\|auto>` / `--kv-gb <GiB>` | Override shared GPU KV cache pool size |
+| `--max-body-mb <1..128>` | Override HTTP request body cap in MiB (default `32`) |
+| `--api-key <key>` | Require `Authorization: Bearer <key>` on API/metrics endpoints (also reads `OSMOS_API_KEY`) |
+| `--allow-origin <origin>` | Allow CORS origin (`http(s)://host[:port]`, repeatable up to 16) |
+| `--keepalive-ms <100..600000>` | SSE `: keep-alive` comment interval in ms (default `15000`) |
+| `--check` | Validate `osmos.json`, GGUF header, dialect, tokenizer, vision, and engine binary, then exit |
+| `--tokenize --model <gguf>` | Tokenize stdin to comma-separated token IDs on stdout |
+
+Key `osmos.json` fields (relative paths resolve beside `osmos.json`; duplicate keys are refused):
+- **Required:** `pack` (string), `model` (first GGUF shard path), `max_context` (integer or `"Nk"`/`"Nm"` string).
+- **Serving & API:** `served_name`, `parallel` (`1..64`), `max_tokens` (prefill step), `max_body_mb` (`1..128`), `ignore_fields` (`[names...]` or `["*"]`), `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`.
+- **Memory & KV:** `budget_gib`, `drafted_budget_gib` (falls back to `budget_gib`), `fill_gib`, `kv_tokens` (int or `"Nk"`/`"Nm"`), `kv_gb`, `kv_q8`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`).
+- **Model add-ons:** `drafter` (path or `"inline"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes` `1..8`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls: false`).
+
+</details>
 
 ---
 

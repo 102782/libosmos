@@ -1,3 +1,5 @@
+/* conversation loop & orphan detection (loop.h): dynamic call matching (no 256 cap), deduplicated orphan matcher,
+   tool-context gated turns_without_call, and mixed/empty tool_call_id handling */
 #define _GNU_SOURCE
 #include "loop.h"
 #include "api.h"
@@ -18,16 +20,14 @@ static const Json *calls_of(const Json *m)
   return c && c->type == JSON_ARRAY && c->n ? c : NULL;
 }
 
-/* a call's function (OpenAI's {"function": {...}} or bare {name, arguments}) */
 static const Json *fn_of(const Json *call)
 {
   const Json *f = json_get(call, "function");
   return f ? f : call;
 }
 
-/* a call's identity: its name and its arguments as their JSON - a string of JSON parsed and written again, compact,
-   its keys sorted at every depth (a client writing them back in another order makes one call, not two) - into b */
 static const JsonStyle kCanon = {true, true};
+
 static void identity(const Json *call, JsonBuf *b)
 {
   const Json *f = fn_of(call), *a = json_get(f, "arguments");
@@ -46,23 +46,78 @@ static void identity(const Json *call, JsonBuf *b)
     json_dump_with(b, a, kCanon);
 }
 
-/* a call's result: the tool message after its assistant answering it (by id; with none, the results in order), its
-   content as JSON - NULL when it has none */
+/* match tool result messages [i+1 .. end) against assistant calls c[0 .. c->n-1]; allocates answered[] dynamically
+   when c->n > 256 (returns false only on OOM); optionally records orphan results into l */
+static bool match_calls(const Json *ms, size_t i, size_t end, const Json *c, bool stk[256], bool **ans_out, Loop *l)
+{
+  bool *ans = c->n <= 256 ? stk : calloc(c->n, sizeof *ans);
+  if (!ans)
+    return false;
+  if (c->n <= 256)
+    memset(ans, 0, c->n * sizeof *ans);
+  for (size_t t = i + 1; t < end; t++)
+  {
+    const char *rid = json_str(ms->item[t], "tool_call_id");
+    const bool has_rid = rid && rid[0];
+    bool found = false;
+    if (has_rid)
+    {
+      for (size_t q = 0; q < c->n; q++)
+      {
+        const char *cid = json_str(c->item[q], "id");
+        if (!ans[q] && cid && cid[0] && !strcmp(rid, cid))
+        {
+          ans[q] = found = true;
+          break;
+        }
+      }
+    }
+    if (!found)
+    {
+      for (size_t q = 0; q < c->n; q++)
+      {
+        const char *cid = json_str(c->item[q], "id");
+        const bool has_cid = cid && cid[0];
+        if (!ans[q] && (!has_rid || !has_cid))
+        {
+          ans[q] = found = true;
+          break;
+        }
+      }
+    }
+    if (!found && l)
+    {
+      if (l->n_orphan_results < LOOP_IDS)
+        snprintf(l->orphan_results[l->n_orphan_results], LOOP_ID_MAX, "%s", rid ? rid : "");
+      l->n_orphan_results++;
+    }
+  }
+  *ans_out = ans;
+  return true;
+}
+
+/* a call's result: exact non-empty id match first, else positional fallback only when either id is absent/empty */
 static const Json *result_of(const Json *ms, size_t at, size_t q)
 {
   const Json *c = calls_of(ms->item[at]);
   const char *cid = json_str(c->item[q], "id");
+  const bool has_cid = cid && cid[0];
   size_t k = 0;
   for (size_t t = at + 1; t < ms->n && is_role(ms->item[t], "tool"); t++, k++)
   {
     const char *rid = json_str(ms->item[t], "tool_call_id");
-    if (cid && rid ? !strcmp(cid, rid) : k == q)
+    const bool has_rid = rid && rid[0];
+    if (has_cid && has_rid)
+    {
+      if (!strcmp(cid, rid))
+        return json_get(ms->item[t], "content");
+    }
+    else if (k == q)
       return json_get(ms->item[t], "content");
   }
   return NULL;
 }
 
-/* append ASCII whitespace-normalized text (collapsed to single spaces, trimmed) */
 static void norm_put(JsonBuf *b, const char *s, size_t n, bool *pending_sp)
 {
   for (size_t i = 0; i < n; i++)
@@ -80,7 +135,6 @@ static void norm_put(JsonBuf *b, const char *s, size_t n, bool *pending_sp)
   }
 }
 
-/* normalized non-empty text of an assistant message's content (string or text-part array) */
 static void assistant_text(const Json *m, JsonBuf *b)
 {
   const Json *c = json_get(m, "content");
@@ -120,9 +174,6 @@ static bool buf_same(const JsonBuf *a, const JsonBuf *b)
   return !a->oom && !b->oom && a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n));
 }
 
-/* consecutive trailing assistant turns with identical normalized non-empty content and, for turns with calls, the
-   same calls or the same results: the same words before the same failure with new arguments (#47: a write timing out
-   each time) is a loop; the same preamble before calls that each return something new ("Let me check.") is progress */
 static unsigned assistant_text_run(const Json *ms)
 {
   JsonBuf want_text = {0}, want_calls = {0}, want_results = {0};
@@ -180,7 +231,6 @@ static bool dump_turn_results(const Json *ms, size_t i, const Json *c, JsonBuf *
   return all_res;
 }
 
-/* whole-turn multi-call batch repeat run: each tool-calling assistant turn's (calls[], results[]) compared as a unit */
 static unsigned unchanged_turn_run(const Json *ms)
 {
   JsonBuf want_calls = {0}, want_res = {0};
@@ -224,15 +274,12 @@ static unsigned unchanged_turn_run(const Json *ms)
   return run;
 }
 
-/* the last call's run (Loop's unchanged_repeats): back from the history's last call, each call before it its same
-   identity and its result the same as the one after it had */
 static unsigned unchanged_run(const Json *ms)
 {
-  JsonBuf want = {0}, wres = {0}; /* the last call's identity and lazily dumped result */
+  JsonBuf want = {0}, wres = {0};
   const Json *want_r = NULL;
-  bool wres_ready = false;
+  bool wres_ready = false, done = false;
   unsigned run = 0;
-  bool done = false;
   for (size_t i = ms->n; !done && i-- > 0;)
   {
     const Json *c = calls_of(ms->item[i]);
@@ -285,27 +332,24 @@ static void keep(char (*list)[LOOP_ID_MAX], unsigned *n, const char *id)
   (*n)++;
 }
 
-void loop_read(const Json *ms, Loop *l)
+void loop_read_for(const Json *ms, bool has_tools, Loop *l)
 {
   memset(l, 0, sizeof *l);
   if (!ms || ms->type != JSON_ARRAY)
     return;
-  /* turns since the last call, and whether any assistant turn exists */
   for (size_t i = ms->n; i-- > 0;)
   {
     if (!is_role(ms->item[i], "assistant"))
       continue;
     l->has_assistant = true;
     if (calls_of(ms->item[i]))
+    {
+      l->had_call = true;
       break;
+    }
     l->turns_without_call++;
   }
-  if (!l->has_assistant)
-    for (size_t i = 0; i < ms->n && !l->has_assistant; i++)
-      if (is_role(ms->item[i], "assistant"))
-        l->has_assistant = true;
   l->assistant_repeats = assistant_text_run(ms);
-  /* the recent calls' identities, their most repeated (the latest among equals) */
   JsonBuf id[LOOP_WINDOW] = {{0}};
   const char *names[LOOP_WINDOW] = {0};
   unsigned k = 0;
@@ -327,12 +371,11 @@ void loop_read(const Json *ms, Loop *l)
   }
   for (unsigned a = 0; a < k; a++)
     free(id[a].p);
-  /* orphans: each assistant's calls against the tool messages after it, to the next assistant */
   for (size_t i = 0; i < ms->n; i++)
   {
     const Json *c = calls_of(ms->item[i]);
     if (is_role(ms->item[i], "tool") && (i == 0 || !is_role(ms->item[i - 1], "tool")))
-    { /* a run of results with no assistant's calls before it (the message before the run not a call) */
+    {
       if (i == 0 || !calls_of(ms->item[i - 1]))
         for (size_t t = i; t < ms->n && is_role(ms->item[t], "tool"); t++)
           keep(l->orphan_results, &l->n_orphan_results, json_str(ms->item[t], "tool_call_id"));
@@ -342,32 +385,24 @@ void loop_read(const Json *ms, Loop *l)
     size_t end = i + 1;
     while (end < ms->n && is_role(ms->item[end], "tool"))
       end++;
-    bool answered[256] = {false}; /* (a turn's calls: past 256 counted as answered - never a false orphan) */
-    for (size_t t = i + 1; t < end; t++)
+    bool stk[256], *ans = NULL;
+    if (match_calls(ms, i, end, c, stk, &ans, l))
     {
-      const char *rid = json_str(ms->item[t], "tool_call_id");
-      bool found = false;
-      for (size_t q = 0; q < c->n && q < 256; q++)
-      {
-        const char *cid = json_str(c->item[q], "id");
-        if (!answered[q] && (!rid || !cid ? true : !strcmp(rid, cid))) /* no ids: results take calls in order */
-        {
-          answered[q] = found = true;
-          break;
-        }
-      }
-      if (!found)
-        keep(l->orphan_results, &l->n_orphan_results, rid);
+      for (size_t q = 0; q < c->n; q++)
+        if (!ans[q])
+          keep(l->orphan_calls, &l->n_orphan_calls, json_str(c->item[q], "id"));
+      if (ans != stk)
+        free(ans);
     }
-    for (size_t q = 0; q < c->n && q < 256; q++)
-      if (!answered[q])
-        keep(l->orphan_calls, &l->n_orphan_calls, json_str(c->item[q], "id"));
   }
   const unsigned ur_call = unchanged_run(ms), ur_turn = unchanged_turn_run(ms);
   l->unchanged_repeats = ur_turn > ur_call ? ur_turn : ur_call;
-  l->stuck = l->turns_without_call >= LOOP_TURNS || l->assistant_repeats >= LOOP_TEXT_REPEATS ||
+  const bool tool_ctx = has_tools || l->had_call;
+  l->stuck = (tool_ctx && l->turns_without_call >= LOOP_TURNS) || l->assistant_repeats >= LOOP_TEXT_REPEATS ||
              l->unchanged_repeats >= LOOP_UNCHANGED || l->repeat_count >= LOOP_REPEAT_ANY;
 }
+
+void loop_read(const Json *ms, Loop *l) { loop_read_for(ms, false, l); }
 
 bool loop_fill(const Json *body, JsonBuf *out)
 {
@@ -390,26 +425,15 @@ bool loop_fill(const Json *body, JsonBuf *out)
       const Json *c = calls_of(ms->item[i]);
       if (!c)
         continue;
-      size_t end = i + 1; /* the call's results as they are, then a placeholder for each id none of them answers */
+      size_t end = i + 1;
       while (end < ms->n && is_role(ms->item[end], "tool"))
         end++;
       for (size_t t = i + 1; t < end; t++)
         json_puts(out, ", "), json_dump(out, ms->item[t]);
-      bool used[256] = {false};
-      for (size_t t = i + 1; t < end; t++)
-      {
-        const char *rid = json_str(ms->item[t], "tool_call_id");
-        for (size_t q = 0; q < c->n && q < 256; q++)
-        {
-          const char *cid = json_str(c->item[q], "id");
-          if (!used[q] && (!rid || !cid ? true : !strcmp(rid, cid)))
-          {
-            used[q] = true;
-            break;
-          }
-        }
-      }
-      for (size_t q = 0; q < c->n && q < 256; q++)
+      bool stk[256], *used = NULL;
+      if (!match_calls(ms, i, end, c, stk, &used, NULL))
+        return out->oom = true, false;
+      for (size_t q = 0; q < c->n; q++)
         if (!used[q])
         {
           const char *cid = json_str(c->item[q], "id");
@@ -418,6 +442,8 @@ bool loop_fill(const Json *body, JsonBuf *out)
           json_puts(out, ", \"content\": "), json_dump_string(out, LOOP_ORPHAN_TEXT, strlen(LOOP_ORPHAN_TEXT));
           json_puts(out, "}");
         }
+      if (used != stk)
+        free(used);
       i = end - 1;
     }
     json_puts(out, "]");
@@ -454,7 +480,7 @@ void loop_json_obj(JsonBuf *b, const Loop *l)
 void loop_header(char *out, size_t cap, const Loop *l)
 {
   char name[LOOP_NAME_MAX];
-  size_t k = 0; /* the name's bytes a header can hold: printable ASCII, no separators */
+  size_t k = 0;
   for (const char *p = l->repeat_name; *p && k + 1 < sizeof name; p++)
     if (*p > ' ' && *p < 127 && *p != ';' && *p != ',')
       name[k++] = *p;

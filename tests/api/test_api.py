@@ -4,16 +4,19 @@ it - health while loading, streamed reasoning / content / tool calls, a whole an
 (its run STOPped), the engine gone (the server with it); and Qwen's dialect: the prompt the ids of its own template
 (jinja2 over the GGUF's, tools/gen_chat_fixtures_qwen.py), its reasoning, content and tool calls read back, its
 refusals. the tokenizer is the model's: each skipped without its first shard"""
+import atexit
 import http.client
 import json
 import re
 import os
+import shutil
 import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -52,6 +55,110 @@ def ids(text, model=MODEL):
     return r.stdout.decode().strip()
 
 
+_TMPDIRS = []
+
+
+def _cleanup_tmpdirs():
+    for d in list(_TMPDIRS):
+        shutil.rmtree(d, ignore_errors=True)
+    _TMPDIRS.clear()
+
+
+atexit.register(_cleanup_tmpdirs)
+
+
+def tracked_tmpdir(prefix="osmos-api-test-"):
+    d = tempfile.mkdtemp(prefix=prefix)
+    _TMPDIRS.append(d)
+    return d
+
+
+def stop_api(proc, timeout=5.0):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    else:
+        proc.wait()
+    if proc.stderr:
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+
+
+def start_api(cfg, fake_dir, extra_args=None, env=None, preexec_fn=None, host="127.0.0.1", port=0, pipe_stderr=False):
+    port_file = os.path.join(fake_dir, f"port.{os.getpid()}.{time.monotonic_ns()}")
+    stderr_path = os.path.join(fake_dir, "osmos-api.stderr.log")
+    cmd = [API, "--config", cfg, "--host", host, "--port", str(port), "--port-file", port_file, "--engine", FAKE]
+    if extra_args:
+        cmd += list(extra_args)
+    run_env = dict(os.environ, FAKE_DIR=fake_dir)
+    if env:
+        run_env.update(env)
+    stderr_target = subprocess.PIPE if pipe_stderr else open(stderr_path, "wb")
+    try:
+        proc = subprocess.Popen(cmd, env=run_env, stderr=stderr_target,
+                                text=pipe_stderr, preexec_fn=preexec_fn)
+    finally:
+        if not pipe_stderr:
+            stderr_target.close()
+    connect_host = "127.0.0.1" if host == "localhost" else host.strip("[]")
+    bound_port = None
+    for _ in range(200):
+        if os.path.exists(port_file):
+            try:
+                with open(port_file) as pf:
+                    txt = pf.read().strip()
+                if txt:
+                    bound_port = int(txt)
+                    break
+            except (OSError, ValueError):
+                pass
+        if proc.poll() is not None:
+            err = proc.stderr.read() if pipe_stderr else (open(stderr_path, errors="replace").read() if os.path.exists(stderr_path) else "")
+            if pipe_stderr:
+                proc.stderr.close()
+            raise RuntimeError(f"osmos-api exited early (rc={proc.returncode}): {err}")
+        time.sleep(0.02)
+    if bound_port is None:
+        stop_api(proc)
+        err = open(stderr_path, errors="replace").read() if (not pipe_stderr and os.path.exists(stderr_path)) else ""
+        raise RuntimeError(f"osmos-api never wrote --port-file: {err}")
+    for _ in range(100):
+        if proc.poll() is not None:
+            err = proc.stderr.read() if pipe_stderr else (open(stderr_path, errors="replace").read() if os.path.exists(stderr_path) else "")
+            if pipe_stderr:
+                proc.stderr.close()
+            raise RuntimeError(f"osmos-api exited before accepting connections (rc={proc.returncode}): {err}")
+        try:
+            socket.create_connection((connect_host, bound_port), timeout=1).close()
+            return proc, bound_port
+        except OSError:
+            time.sleep(0.02)
+    stop_api(proc)
+    raise RuntimeError(f"osmos-api listening port {bound_port} never accepted connections")
+
+
+def recv_all(sock, timeout=5.0):
+    sock.settimeout(timeout)
+    chunks = []
+    while True:
+        try:
+            b = sock.recv(65536)
+        except socket.timeout:
+            break
+        if not b:
+            break
+        chunks.append(b)
+    return b"".join(chunks)
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -80,35 +187,29 @@ class Served:
         if not os.path.exists(cls.model):
             return  # no tokenizer shard: no server to launch - a launch test skips on its own guard, a refusal test
             # (a bad osmos.json, refused before any model open) never needed one (KvCliRefused's shape, in a Served class)
-        cls.dir = tempfile.mkdtemp()
+        cls.dir = tracked_tmpdir()
         cls.cfg = os.path.join(cls.dir, "osmos.json")
         with open(cls.cfg, "w") as f:
             json.dump(dict({"pack": "test", "model": cls.model, "max_context": 4096, "no_guess": True}, **cls.settings), f)
-        cls.port = free_port()
-        env = dict(os.environ, FAKE_DIR=cls.dir, **cls.env)
-        cls.proc = subprocess.Popen([API, "--config", cls.cfg, "--port", str(cls.port), "--engine", FAKE] + cls.args, env=env,
-                                    stderr=subprocess.DEVNULL)
-        for _ in range(200):
-            try:
-                socket.create_connection(("127.0.0.1", cls.port)).close()
-                break
-            except OSError:
-                time.sleep(0.05)
+        cls.proc, cls.port = start_api(cls.cfg, cls.dir, extra_args=cls.args, env=cls.env)
 
     @classmethod
     def tearDownClass(cls):
         if getattr(cls, "proc", None) is not None:  # setUpClass launched nothing (no shard, above)
-            cls.proc.kill()
-            cls.proc.wait()
+            stop_api(cls.proc)
+            cls.proc = None
+        if getattr(cls, "dir", None):
+            shutil.rmtree(cls.dir, ignore_errors=True)
 
     def reply(self, text, finish="stop", pace=0.005):
         self.reply_ids(ids(text, self.model), finish, pace)
 
     def reply_ids(self, csv, finish="stop", pace=0.005):
-        with open(os.path.join(self.dir, "reply"), "w") as f:
-            f.write(csv + "\n" + finish)
-        with open(os.path.join(self.dir, "pace"), "w") as f:
-            f.write(str(pace))
+        for name, content in (("reply", csv + "\n" + finish), ("pace", str(pace))):
+            tmp = os.path.join(self.dir, f".{name}.tmp.{threading.get_ident()}")
+            with open(tmp, "w") as f:
+                f.write(content)
+            os.replace(tmp, os.path.join(self.dir, name))
 
     def ready(self):
         open(os.path.join(self.dir, "ready"), "w").close()
@@ -350,6 +451,7 @@ class Api(Served, unittest.TestCase):
 
     def test_6h_whole_client_gone(self):  # 0.7.1: a whole answer writes nothing until its end, so its client's leaving
         self.ready()                      # was seen only in a pause of 500 ms with no token: never, while they flowed
+        before_stops = sum(1 for l in self.log() if l.startswith("STOP "))
         self.reply("a " * 400, pace=0.02)
         s = socket.create_connection(("127.0.0.1", self.port))
         body = json.dumps({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "none"}).encode()
@@ -357,9 +459,9 @@ class Api(Served, unittest.TestCase):
         time.sleep(0.3)
         s.close()
         t0 = time.time()
-        while time.time() - t0 < 3 and not any(l.startswith("STOP ") for l in self.log()):
+        while time.time() - t0 < 3 and sum(1 for l in self.log() if l.startswith("STOP ")) <= before_stops:
             time.sleep(0.05)
-        self.assertTrue(any(l.startswith("STOP ") for l in self.log()), "no STOP within 3 s")
+        self.assertGreater(sum(1 for l in self.log() if l.startswith("STOP ")), before_stops, "no STOP within 3 s")
 
     def test_6m_fields_allowlist(self):  # 0.16.0: a field osmos does not know refused, named - never ignored (a
         self.ready()                       # misspelled max_token ran the request unbounded); a client's own labels taken
@@ -367,13 +469,17 @@ class Api(Served, unittest.TestCase):
         for bad in ({"max_token": 2}, {"foo": 1}, {"functions": []}):
             r = self.post(dict(base, **bad))
             self.assertEqual(r.status, 400, bad)
-            self.assertIn(next(iter(bad)), r.read().decode())
+            msg = r.read().decode()
+            self.assertIn(next(iter(bad)), msg)
+            self.assertIn("ignore_fields", msg)
         r = self.post(dict(base, store=True))
         self.assertEqual(r.status, 400)
         self.assertIn("store", r.read().decode())
+        self.reply("ok" + EOS)
         ok = dict(base, model="osmos-test", user="rig", metadata={"k": "v"}, parallel_tool_calls=True, store=False)
         r = self.post(ok)
         self.assertEqual(r.status, 200, r.read())
+        r.read()
 
     def test_6l_request_deadline(self):  # 0.16.0: a request whole within its deadline from its first byte - 10 s for
         self.ready()                       # its headers, a second a MB of body past them - a trickle cut (408), not
@@ -405,13 +511,13 @@ class Api(Served, unittest.TestCase):
             self.assertIn(b"408", got, "the %s trickled: no 408 (%.1f s)" % ("headers" if head_first else "body", took))
             self.assertLess(took, 16)
 
-    def test_6k_parse_budget(self):  # 0.16.0: a tree's memory bounded (json_parse_within) - the body's and a call's
-        self.ready()                   # arguments' alike; a body past API_BODY_MAX (8 MB, from 32) refused unread
-        tiny = "[" + ",".join(["0"] * (1 << 19)) + "]"  # ~1 MB of tiny values: a tree ~65x its bytes, past 4 x 8 MB
+    def test_6k_parse_budget(self):  # 0.16.0 / 0.29.0: tree memory bounded (API_TREE_MAX=34 MiB), body capped (32 MiB)
+        self.ready()
+        tiny = "[" + ",".join(["0"] * (1 << 19)) + "]"  # ~1 MB of tiny values: tree ~38 MB, past API_TREE_MAX
         r = self.post(None, raw=tiny.encode())
         self.assertIn(r.status, (400, 413))
         self.assertIn("memory budget", r.read().decode())
-        r = self.post(None, raw=b"x" * (9 << 20))
+        r = self.post(None, raw=b"x" * (33 << 20))
         self.assertEqual(r.status, 413)
 
     def test_6j_early_refusals_read(self):  # 0.7.1: a refusal before the body was read reached the client as a reset
@@ -871,7 +977,8 @@ class Models(Served, unittest.TestCase):
         (weights, wbpw), (engram, ebpw) = quant_oracle(MODEL)
         self.assertEqual(loading["quantization"], weights)
         self.assertEqual(loading["osmos"], {"ready": False, "pack": "ud-iq1_m", "bpw": wbpw, "file_type": 7,
-                                            "engram": {"quantization": engram, "bpw": ebpw}})
+                                            "engram": {"quantization": engram, "bpw": ebpw},
+                                            "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0})
         self.assertTrue(engram)  # the table apart (this file's IQ4_NL; the installed pack's relinked MXFP8)
         self.ready()
         ready = json.loads(self.get("/v1/models")[1])["data"][0]
@@ -882,18 +989,33 @@ class Models(Served, unittest.TestCase):
 def serve_once(cfg):
     """osmos-api started on cfg over the fake engine: (its exit code and stderr's text) once it ended, else (None, the
     running process - the caller's to stop) once it listens; and the port"""
-    port = free_port()
     d = os.path.dirname(cfg)
-    p = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
+    port_file = os.path.join(d, f"port.{os.getpid()}.{time.monotonic_ns()}")
+    p = subprocess.Popen([API, "--config", cfg, "--port", "0", "--port-file", port_file, "--engine", FAKE],
                          env=dict(os.environ, FAKE_DIR=d), stderr=subprocess.PIPE, text=True)
+    port = 0
     for _ in range(200):
+        if os.path.exists(port_file):
+            with open(port_file) as pf:
+                txt = pf.read().strip()
+            if txt:
+                port = int(txt)
+                break
+        if p.poll() is not None:
+            err = p.stderr.read()
+            p.stderr.close()
+            return p.returncode, err, port
+        time.sleep(0.02)
+    for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", port)).close()
             break
         except OSError:
             if p.poll() is not None:
-                return p.returncode, p.stderr.read(), port
-            time.sleep(0.05)
+                err = p.stderr.read()
+                p.stderr.close()
+                return p.returncode, err, port
+            time.sleep(0.02)
     return None, p, port
 
 
@@ -903,7 +1025,7 @@ class ModelsOverlay(unittest.TestCase):
     the model: no report (its fields left out, the reason said) - osmos-serve refuses such a model itself"""
 
     def run_with(self, tensors):
-        d = tempfile.mkdtemp()
+        d = tracked_tmpdir()
         ov, cfg = os.path.join(d, "patch.gguf"), os.path.join(d, "osmos.json")
         overlay_file(ov, tensors)
         with open(cfg, "w") as f:
@@ -930,7 +1052,8 @@ class ModelsOverlay(unittest.TestCase):
         _, (code, p, port) = self.run_with([("blk.999.not_a_tensor.weight", [32], 0, b"\0" * 128)])
         self.assertIsNone(code, p if isinstance(p, str) else "")
         got, err = unreported(p, port)
-        self.assertEqual(got["osmos"], {"ready": False, "pack": "patched"})
+        self.assertEqual(got["osmos"], {"ready": False, "pack": "patched",
+                                        "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0})
         self.assertIn("blk.999.not_a_tensor.weight: an overlay tensor the model does not have", err)
 
 
@@ -954,18 +1077,20 @@ class ModelsFirstShard(unittest.TestCase):
     model without one (unknown, as before 0.22.1); the pack still named"""
 
     def test_first_shard_alone(self):
-        d = tempfile.mkdtemp()
-        first = os.path.join(d, os.path.basename(MODEL))
-        os.symlink(MODEL, first)  # its siblings not beside it
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "partial", "model": first, "max_context": 4096}, f)
-        code, p, port = serve_once(cfg)
-        self.assertIsNone(code, p if isinstance(p, str) else "")
-        got, err = unreported(p, port)
-        self.assertEqual((got["id"], got["osmos"]), ("osmos-partial", {"ready": False, "pack": "partial"}))
-        self.assertIn("osmos-api: no quantization report", err)
-        self.assertIn("-00002-of-", err)  # the missing shard named
+        with tempfile.TemporaryDirectory(prefix="osmos_shard1_") as d:
+            first = os.path.join(d, os.path.basename(MODEL))
+            os.symlink(MODEL, first)  # its siblings not beside it
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "partial", "model": first, "max_context": 4096}, f)
+            code, p, port = serve_once(cfg)
+            self.assertIsNone(code, p if isinstance(p, str) else "")
+            got, err = unreported(p, port)
+            self.assertEqual((got["id"], got["osmos"]),
+                             ("osmos-partial", {"ready": False, "pack": "partial",
+                                                "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0}))
+            self.assertIn("osmos-api: no quantization report", err)
+            self.assertIn("-00002-of-", err)  # the missing shard named
 
 
 @unittest.skipUnless(os.path.exists(OSMOS17), "no osmos1.7b GGUF")
@@ -1133,16 +1258,16 @@ class Fill(Served, unittest.TestCase):
         self.assertEqual(argv[argv.index("--fill") + 1], "2.5")
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        for bad in (-1, "4", True, None):
-            with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "fill_gib": bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, bad)
-            self.assertIn("fill_gib", r.stderr, bad)
-            self.assertIn("0 or more", r.stderr, bad)  # refused for its value, not as a key osmos-api does not know
+        with tempfile.TemporaryDirectory(prefix="osmos_fill_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            for bad in (-1, "4", True, None):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "fill_gib": bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, bad)
+                self.assertIn("fill_gib", r.stderr, bad)
+                self.assertIn("0 or more", r.stderr, bad)
 
     def test_2_serve_refuses(self):
         serve = os.path.join(ROOT, "bin", "osmos-serve")
@@ -1165,14 +1290,14 @@ class StreamNgram(Served, unittest.TestCase):
         self.assertIn("--stream-ngram", self.log()[0].split())
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": QWEN, "max_context": 4096, "stream_ngram": "yes"}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("stream_ngram", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_sng_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN, "max_context": 4096, "stream_ngram": "yes"}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("stream_ngram", r.stderr)
 
 
 @unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
@@ -1181,64 +1306,66 @@ class EngramConfig(unittest.TestCase):
     table, or supplying it when a 2-shard model's table shard is absent); non-string / empty refused"""
 
     def test_0_passed_on_and_reported(self):
-        d = tempfile.mkdtemp()
-        tab = os.path.join(d, "engram-BF16.gguf_file")
-        overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "ext-engram", "model": MODEL, "engram": tab, "stream_ngram": True,
-                       "max_context": 4096}, f)
-        code, p, port = serve_once(cfg)
-        self.assertIsNone(code, p if isinstance(p, str) else "")
-        try:
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            c.request("GET", "/v1/models")
-            got = json.loads(c.getresponse().read())["data"][0]
-            log_path = os.path.join(d, "log")
-            for _ in range(100):
-                if os.path.exists(log_path) and os.path.getsize(log_path):
-                    break
-                time.sleep(0.05)
-            with open(log_path) as lf:
-                args = lf.read().splitlines()[0].split()
-        finally:
-            p.kill(), p.communicate()
-        self.assertIn("--engram", args)
-        self.assertEqual(args[args.index("--engram") + 1], tab)
-        self.assertIn("--stream-ngram", args)
-        self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
+        with tempfile.TemporaryDirectory(prefix="osmos_eng_") as d:
+            tab = os.path.join(d, "engram-BF16.gguf_file")
+            overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "ext-engram", "model": MODEL, "engram": tab, "stream_ngram": True,
+                           "max_context": 4096}, f)
+            code, p, port = serve_once(cfg)
+            self.assertIsNone(code, p if isinstance(p, str) else "")
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("GET", "/v1/models")
+                got = json.loads(c.getresponse().read())["data"][0]
+                log_path = os.path.join(d, "log")
+                for _ in range(100):
+                    if os.path.exists(log_path):
+                        with open(log_path) as lf:
+                            if "\n" in lf.read():
+                                break
+                    time.sleep(0.05)
+                with open(log_path) as lf:
+                    args = lf.read().splitlines()[0].split()
+            finally:
+                stop_api(p)
+            self.assertIn("--engram", args)
+            self.assertEqual(args[args.index("--engram") + 1], tab)
+            self.assertIn("--stream-ngram", args)
+            self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "engram": "", "max_context": 4096}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("engram", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_engref_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "engram": "", "max_context": 4096}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("engram", r.stderr)
 
     @unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
     def test_2_shard1_only_reported(self):
-        d = tempfile.mkdtemp()
-        s1 = os.path.join(d, os.path.basename(QWEN4))
-        os.symlink(QWEN4, s1)  # shard 2 (-00002-of-00002) absent beside s1
-        tab = os.path.join(d, "engram-BF16.gguf_file")
-        overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "qwen4-ext", "model": s1, "engram": tab, "drafter": "inline",
-                       "stream_ngram": True, "max_context": 4096}, f)
-        code, p, port = serve_once(cfg)
-        self.assertIsNone(code, p if isinstance(p, str) else "")
-        try:
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            c.request("GET", "/v1/models")
-            got = json.loads(c.getresponse().read())["data"][0]
-        finally:
-            p.kill(), p.communicate()
-        self.assertIn("quantization", got)
-        self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
+        with tempfile.TemporaryDirectory(prefix="osmos_engs1_") as d:
+            s1 = os.path.join(d, os.path.basename(QWEN4))
+            os.symlink(QWEN4, s1)
+            tab = os.path.join(d, "engram-BF16.gguf_file")
+            overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "qwen4-ext", "model": s1, "engram": tab, "drafter": "inline",
+                           "stream_ngram": True, "max_context": 4096}, f)
+            code, p, port = serve_once(cfg)
+            self.assertIsNone(code, p if isinstance(p, str) else "")
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("GET", "/v1/models")
+                got = json.loads(c.getresponse().read())["data"][0]
+            finally:
+                stop_api(p)
+            self.assertIn("quantization", got)
+            self.assertEqual(got["osmos"]["engram"], {"quantization": "BF16", "bpw": 16.0})
 
 
 class KvQ8(Served, unittest.TestCase):
@@ -1251,14 +1378,14 @@ class KvQ8(Served, unittest.TestCase):
         self.assertIn("--kv-q8", self.log()[0].split())
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "kv_q8": 1}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("kv_q8", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_kvq8_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "kv_q8": 1}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("kv_q8", r.stderr)
 
 
 class KvTokens(Served, unittest.TestCase):
@@ -1273,15 +1400,15 @@ class KvTokens(Served, unittest.TestCase):
         self.assertEqual(args[args.index("--kv-tokens") + 1], "16384")
 
     def test_1_refused(self):
-        for bad in ({"kv_tokens": 256}, {"kv_tokens": "4096"}, {"kv_gb": 0}, {"kv_tokens": 4096, "kv_gb": 2}):
-            d = tempfile.mkdtemp()
+        with tempfile.TemporaryDirectory(prefix="osmos_kvt_") as d:
             cfg = os.path.join(d, "osmos.json")
-            with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
-            self.assertTrue("kv_tokens" in r.stderr or "kv_gb" in r.stderr)
+            for bad in ({"kv_tokens": 256}, {"kv_tokens": "4096"}, {"kv_gb": 0}, {"kv_tokens": 4096, "kv_gb": 2}):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
+                self.assertTrue("kv_tokens" in r.stderr or "kv_gb" in r.stderr)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
@@ -1326,16 +1453,16 @@ class KvCliRefused(unittest.TestCase):
     """--kv-tokens / --kv-gb: each form refused that osmos-serve would, and both at once"""
 
     def test_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096}, f)
-        for bad in (["--kv-tokens", "511"], ["--kv-tokens", "4096m"], ["--kv-tokens", "x"], ["--kv-gb", "0"],
-                    ["--kv-gb", "-1"], ["--kv-gb", "2g"], ["--kv-tokens", "4096", "--kv-gb", "2"]):
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE] + bad,
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
-            self.assertIn("--kv-", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_kvcli_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096}, f)
+            for bad in (["--kv-tokens", "511"], ["--kv-tokens", "4096m"], ["--kv-tokens", "x"], ["--kv-gb", "0"],
+                        ["--kv-gb", "-1"], ["--kv-gb", "2g"], ["--kv-tokens", "4096", "--kv-gb", "2"]):
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE] + bad,
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad}")
+                self.assertIn("--kv-", r.stderr)
 
 
 
@@ -1349,14 +1476,14 @@ class Int8(Served, unittest.TestCase):
         self.assertIn("--no-int8", self.log()[0].split())
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int8": "no"}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("int8", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_int8_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int8": "no"}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("int8", r.stderr)
 
 
 class DraftDepth(Served, unittest.TestCase):
@@ -1370,14 +1497,14 @@ class DraftDepth(Served, unittest.TestCase):
         self.assertIn("--no-draft-depth", self.log()[0].split())
 
     def test_1_refused(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "draft_depth": 0}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("draft_depth", r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_dd_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "draft_depth": 0}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("draft_depth", r.stderr)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
@@ -1391,9 +1518,9 @@ class DraftDepthDefault(Served, unittest.TestCase):
 
 
 class Keep(Served, unittest.TestCase):
-    """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more;
-    anything else refused before the engine starts"""
-    settings = {"keep": 271}
+    """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more
+    with picks; anything else (including keep without picks) refused before the engine starts"""
+    settings = {"keep": 271, "picks": "/tmp/osmos-picks-test.bin"}
 
     @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
@@ -1402,15 +1529,22 @@ class Keep(Served, unittest.TestCase):
         self.assertEqual(argv[argv.index("--keep") + 1], "271")
 
     def test_1_refused(self):
-        for bad in [0, -1, 2.5, "auto", "271", True, 4294967295]:
-            d = tempfile.mkdtemp()
+        with tempfile.TemporaryDirectory(prefix="osmos_keep_") as d:
             cfg = os.path.join(d, "osmos.json")
+            for bad in [0, -1, 2.5, "auto", "271", True, 4294967295]:
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "picks": "/p", "keep": bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad!r}")
+                self.assertIn("keep", r.stderr)
+            # keep without picks refused upfront
             with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "keep": bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "keep": 271}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
                                capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad!r}")
-            self.assertIn("keep", r.stderr)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("picks", r.stderr)
 
 
 class Profile(Served, unittest.TestCase):
@@ -1426,15 +1560,15 @@ class Profile(Served, unittest.TestCase):
         self.assertEqual(args[args.index("--rope-stages") + 1], "0:1,160000:4")
 
     def test_1_refused(self):
-        for bad in ({"profile": 1}, {"rope_stages": 4}, {"rope_stages": ""}):
-            d = tempfile.mkdtemp()
+        with tempfile.TemporaryDirectory(prefix="osmos_prof_") as d:
             cfg = os.path.join(d, "osmos.json")
-            with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, bad)
-            self.assertIn(next(iter(bad)), r.stderr)
+            for bad in ({"profile": 1}, {"rope_stages": 4}, {"rope_stages": ""}):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, bad)
+                self.assertIn(next(iter(bad)), r.stderr)
 
 
 class SlotsAndStats(Served, unittest.TestCase):
@@ -1454,16 +1588,16 @@ class SlotsAndStats(Served, unittest.TestCase):
         self.assertNotIn("--no-slots", args)
 
     def test_1_refused(self):
-        for bad in ({"slots": {"keep": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}}, {"slots": {"what": 1}},
-                    {"slots": []}, {"stats": 1}):
-            d = tempfile.mkdtemp()
+        with tempfile.TemporaryDirectory(prefix="osmos_slots_") as d:
             cfg = os.path.join(d, "osmos.json")
-            with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, bad)
-            self.assertIn(next(iter(bad)), r.stderr)
+            for bad in ({"slots": {"keep": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}}, {"slots": {"what": 1}},
+                        {"slots": []}, {"stats": 1}):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, bad)
+                self.assertIn(next(iter(bad)), r.stderr)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
@@ -1501,14 +1635,14 @@ class Npu(Served, unittest.TestCase):
         self.assertEqual(float(argv[argv.index("--npu-share") + 1]), 0.15)
 
     def refused(self, settings, key):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **settings}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn(key, r.stderr)
+        with tempfile.TemporaryDirectory(prefix="osmos_npu_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **settings}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(key, r.stderr)
 
     def test_1_refused(self):
         self.refused({"npu": "/opt/osmos/npu", "npu_share": 1.5}, "npu_share")
@@ -1999,13 +2133,17 @@ class QwenVision(Served, unittest.TestCase):
     def test_engine_refuses_the_image(self):
         self.ready()
         b = png(9, 9)
-        with open(os.path.join(self.dir, "img_refuse"), "w") as f:
+        ref_path = os.path.join(self.dir, "img_refuse")
+        with open(ref_path, "w") as f:
             f.write(fnv64(b))
         before = len(self.gens())
-        r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(b))]}]})
-        os.remove(os.path.join(self.dir, "img_refuse"))
+        try:
+            r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(b))]}]})
+            body = r.read().decode()
+        finally:
+            if os.path.exists(ref_path):
+                os.remove(ref_path)
         self.assertEqual(r.status, 400)
-        body = r.read().decode()
         self.assertIn("refused", body)
         self.assertIn("invalid_image", body)
         self.assertEqual(len(self.gens()), before)
@@ -2034,14 +2172,14 @@ class VisionConfig(unittest.TestCase):
     tokens without the encoder"""
 
     def refused(self, vision, why):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "vision": vision}, f)
-        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                           capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(r.returncode, 0, vision)
-        self.assertIn(why, r.stderr, vision)
+        with tempfile.TemporaryDirectory(prefix="osmos_vcfg_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "vision": vision}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, vision)
+            self.assertIn(why, r.stderr, vision)
 
     def test_refused(self):
         self.refused({"mmproj": "/m.gguf", "rows": "/r"}, "one image source")
@@ -2248,7 +2386,7 @@ class Qwen4NoTemplate(Qwen4Api):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp()
+        cls.tmp = tracked_tmpdir("osmos-q4notpl-")
         cls.model = os.path.join(cls.tmp, "qwen4-no-template.gguf")
         gguf_without(QWEN4, cls.model, ["tokenizer.chat_template"], GGUF_PY)
         super().setUpClass()
@@ -2649,15 +2787,15 @@ class Sampling(Served, unittest.TestCase):
             self.assertIn("top_k", r.read().decode())
 
     def test_3_pack_refused(self):
-        for bad in ({"temperature": -1}, {"top_p": 0}, {"top_p": 2}, {"top_k": -1}, {"top_k": 2.5}):
-            d = tempfile.mkdtemp()
+        with tempfile.TemporaryDirectory(prefix="osmos_samp_") as d:
             cfg = os.path.join(d, "osmos.json")
-            with open(cfg, "w") as f:
-                json.dump(dict({"pack": "test", "model": self.model, "max_context": 4096}, **bad), f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn(next(iter(bad)), r.stderr)
+            for bad in ({"temperature": -1}, {"top_p": 0}, {"top_p": 2}, {"top_k": -1}, {"top_k": 2.5}):
+                with open(cfg, "w") as f:
+                    json.dump(dict({"pack": "test", "model": self.model, "max_context": 4096}, **bad), f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(next(iter(bad)), r.stderr)
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class SamplingTopK(Sampling):
@@ -2720,11 +2858,30 @@ class Metrics(Served, unittest.TestCase):
             "vllm:num_requests_running": "gauge",
             "osmos_prompt_reuse_total": "counter",
             "osmos_loop_stuck_total": "counter",
+            "osmos_ready": "gauge",
+            "osmos_context_length": "gauge",
+            "osmos_kv_pool_tokens": "gauge",
+            "osmos_connections_active": "gauge",
+            "osmos_connections_max": "gauge",
+            "osmos_connections_rejected_total": "counter",
+            "process_start_time_seconds": "gauge",
+            "osmos_build_info": "gauge",
         }
         self.assertEqual(types, want_types)
         self.assertEqual(helps, set(want_types))
+        non_zero_init = {"osmos_connections_active", "osmos_connections_max",
+                         "process_start_time_seconds", "osmos_build_info"}
         for k, v in samples.items():
-            self.assertEqual(v, 0.0, k)
+            name = k.split("{", 1)[0]
+            if name in non_zero_init:
+                self.assertGreaterEqual(v, 1.0, k)
+            else:
+                self.assertEqual(v, 0.0, k)
+        # HEAD /metrics returns 200 with empty body
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("HEAD", "/metrics")
+        hr = c.getresponse()
+        self.assertEqual((hr.status, hr.read()), (200, b""))
         # query string stripped cleanly
         self.assertEqual(self.scrape("/metrics?scrape=1")[0], 200)
         # POST /metrics refused (405)
@@ -3103,7 +3260,7 @@ class ApiHardening(Served, unittest.TestCase):
             self.assertEqual(r.status, 400, bad)
             r.read()
         # CLI strict flag & port validation + --help
-        for argv in (["--config", self.cfg, "--port", "abc"], ["--config", self.cfg, "--port", "0"],
+        for argv in (["--config", self.cfg, "--port", "abc"], ["--config", self.cfg, "--port", "-1"],
                      ["--config", self.cfg, "--port", "70000"], ["--config", self.cfg, "--bogus-flag"],
                      ["--config", self.cfg, "--port"]):
             r = subprocess.run([API] + argv, capture_output=True, text=True, timeout=5)
@@ -3145,28 +3302,32 @@ class ApiShutdownLoading(unittest.TestCase):
             cfg = os.path.join(d, "osmos.json")
             with open(cfg, "w") as f:
                 json.dump({"pack": "test", "model": MODEL, "max_context": 4096}, f)
-            port = free_port()
-            p = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
-                                 env=dict(os.environ, FAKE_DIR=d), stderr=subprocess.PIPE, text=True)
+            p, port = start_api(cfg, d, pipe_stderr=True)
             try:
+                saw_503 = False
+                retry_after = None
                 for _ in range(100):
                     try:
                         c = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
                         c.request("GET", "/health")
-                        if c.getresponse().status == 503:
+                        resp = c.getresponse()
+                        resp.read()
+                        if resp.status == 503:
+                            saw_503 = True
+                            retry_after = resp.getheader("Retry-After")
                             break
                     except OSError:
                         pass
                     time.sleep(0.02)
+                self.assertTrue(saw_503, "expected 503 while loading")
+                self.assertEqual(retry_after, "5")
                 t0 = time.monotonic()
                 p.terminate()
-                p.wait(timeout=5)
+                rc = p.wait(timeout=5)
+                self.assertEqual(rc, 0)
                 self.assertLess(time.monotonic() - t0, 4.0)
             finally:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
-                p.stderr.close()
+                stop_api(p)
 
 
 @unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
@@ -3310,20 +3471,20 @@ class IgnoreFields(Served, unittest.TestCase):
             self.assertIn(next(iter(extra)), json.loads(r.read())["error"]["message"])
 
     def test_3_refused_settings(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        for key, bad in (("ignore_fields", []), ("ignore_fields", "max_thinking_tokens"), ("ignore_fields", [""]),
-                         ("ignore_fields", ["a b"]), ("ignore_fields", [3]), ("ignore_fields", ["f%d" % i for i in range(33)]),
-                         ("ignore_fields", ["stop"]), ("ignore_fields", ["presence_penalty"]),
-                         ("served_name", ""), ("served_name", "a b"), ("served_name", 4), ("served_name", "x" * 128),
-                         ("served_name", 'a"b')):
-            with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, key: bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r.returncode, 0, (key, bad))
-            self.assertIn(key, r.stderr, (key, bad))
-            self.assertNotIn("not a setting", r.stderr, (key, bad))  # refused for its value, the key known
+        with tempfile.TemporaryDirectory(prefix="osmos_igref_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            for key, bad in (("ignore_fields", []), ("ignore_fields", "max_thinking_tokens"), ("ignore_fields", [""]),
+                             ("ignore_fields", ["a b"]), ("ignore_fields", [3]), ("ignore_fields", ["f%d" % i for i in range(33)]),
+                             ("ignore_fields", ["stop"]), ("ignore_fields", ["presence_penalty"]),
+                             ("served_name", ""), ("served_name", "a b"), ("served_name", 4), ("served_name", "x" * 128),
+                             ("served_name", 'a"b')):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, key: bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, (key, bad))
+                self.assertIn(key, r.stderr, (key, bad))
+                self.assertNotIn("not a setting", r.stderr, (key, bad))
 
 
 @unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
@@ -3361,10 +3522,10 @@ HY4 = os.environ.get("OSMOS_TEST_HY4") or os.path.expanduser(
     "~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf")
 
 
-@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
 class Audit0271Keepalive(Served, unittest.TestCase):
     """0.27.1 (A1): --keepalive-ms < 500 must sleep and emit periodic keep-alives, not spin at 100% CPU flooding SSE"""
-    model = QWEN4
+    model = MODEL
     args = ["--keepalive-ms", "200"]
 
     def test_keepalive_under_500ms_no_flood(self):
@@ -3372,7 +3533,7 @@ class Audit0271Keepalive(Served, unittest.TestCase):
         with open(os.path.join(self.dir, "delay"), "w") as f:
             f.write("0.55")
         try:
-            self.reply("ok</think>hi" + IM_END)
+            self.reply("ok</think>hi" + EOS)
             r = self.post({"messages": [{"role": "user", "content": "hi"}], "stream": True})
             self.assertEqual(r.status, 200)
             raw = r.read().decode("utf-8")
@@ -3383,33 +3544,24 @@ class Audit0271Keepalive(Served, unittest.TestCase):
         self.assertLessEqual(pings, 6, f"keepalive flood: {pings} pings in 0.55s")
 
 
-@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
 class Audit0271KvPool(Served, unittest.TestCase):
     """0.27.1 (A3): omitting max_tokens when kv_tokens < max_context must clamp GEN to kv_tokens - prompt_n"""
-    model = QWEN4
+    model = MODEL
 
     @classmethod
     def setUpClass(cls):
-        cls.dir = tempfile.mkdtemp()
+        cls.dir = tracked_tmpdir("osmos-kvpool-")
         with open(os.path.join(cls.dir, "kv_note"), "w") as f:
             f.write("NOTE kv-pool: 2 pages (1024 tokens, 64 MiB)\n")
         cls.cfg = os.path.join(cls.dir, "osmos.json")
         with open(cls.cfg, "w") as f:
             json.dump({"pack": "test", "model": cls.model, "max_context": 4096, "no_guess": True}, f)
-        cls.port = free_port()
-        env = dict(os.environ, FAKE_DIR=cls.dir)
-        cls.proc = subprocess.Popen([API, "--config", cls.cfg, "--port", str(cls.port), "--engine", FAKE],
-                                    env=env, stderr=subprocess.DEVNULL)
-        for _ in range(200):
-            try:
-                socket.create_connection(("127.0.0.1", cls.port)).close()
-                break
-            except OSError:
-                time.sleep(0.05)
+        cls.proc, cls.port = start_api(cls.cfg, cls.dir)
 
     def test_omitted_max_tokens_clamped_to_kv_pool(self):
         self.ready()
-        self.reply("ok</think>hi" + IM_END)
+        self.reply("ok</think>hi" + EOS)
         r = self.post({"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(r.status, 200)
         r.read()
@@ -3468,31 +3620,21 @@ class Audit0271Core(Served, unittest.TestCase):
         self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp)
 
     def test_a9_other_loopback_address_accepted(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
-        port = free_port()
-        env = dict(os.environ, FAKE_DIR=d)
-        proc = subprocess.Popen([API, "--config", cfg, "--host", "127.0.0.2", "--port", str(port), "--engine", FAKE],
-                                env=env, stderr=subprocess.DEVNULL)
-        try:
-            for _ in range(100):
-                try:
-                    socket.create_connection(("127.0.0.2", port)).close()
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            c = http.client.HTTPConnection("127.0.0.2", port, timeout=5)
-            c.request("GET", "/health")
-            self.assertEqual(c.getresponse().status, 503)  # not ready, NOT 403
-            c.close()
-            with socket.create_connection(("127.0.0.2", port), timeout=5) as s:
-                s.sendall(b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n")
-                self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 403 "))
-        finally:
-            proc.kill()
-            proc.wait()
+        with tempfile.TemporaryDirectory(prefix="osmos_a9_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
+            proc, port = start_api(cfg, d, host="127.0.0.2")
+            try:
+                c = http.client.HTTPConnection("127.0.0.2", port, timeout=5)
+                c.request("GET", "/health")
+                self.assertEqual(c.getresponse().status, 503)  # not ready, NOT 403
+                c.close()
+                with socket.create_connection(("127.0.0.2", port), timeout=5) as s:
+                    s.sendall(b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                    self.assertTrue(recv_all(s).startswith(b"HTTP/1.1 403 "))
+            finally:
+                stop_api(proc)
 
     def test_a10_tools_validation(self):
         self.ready()
@@ -3503,31 +3645,32 @@ class Audit0271Core(Served, unittest.TestCase):
             self.assertIn("tools", r.read().decode())
 
     def test_a14_slots_exact_int_and_bounds(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": {"min": 1234567, "cap": 10}}, f)
-        port = free_port()
-        env = dict(os.environ, FAKE_DIR=d)
-        proc = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
-                                env=env, stderr=subprocess.DEVNULL)
-        try:
-            for _ in range(100):
-                if os.path.exists(os.path.join(d, "log")):
-                    break
-                time.sleep(0.05)
-            with open(os.path.join(d, "log")) as lf:
-                argv = lf.readline().split()
-            self.assertEqual(argv[argv.index("--slot-min") + 1], "1234567")
-        finally:
-            proc.kill()
-            proc.wait()
-        for bad in ({"gb": 0.0001}, {"cap": 2000000}, {"days": 200000}):
+        with tempfile.TemporaryDirectory(prefix="osmos_a14_") as d:
+            cfg = os.path.join(d, "osmos.json")
             with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": bad}, f)
-            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
-                               capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(r.returncode, 0, bad)
+                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": {"min": 1234567, "cap": 10}}, f)
+            proc, _ = start_api(cfg, d)
+            try:
+                log_path = os.path.join(d, "log")
+                argv = []
+                for _ in range(100):
+                    if os.path.exists(log_path):
+                        with open(log_path) as lf:
+                            txt = lf.read()
+                        if "\n" in txt:
+                            argv = txt.splitlines()[0].split()
+                            break
+                    time.sleep(0.05)
+                self.assertIn("--slot-min", argv)
+                self.assertEqual(argv[argv.index("--slot-min") + 1], "1234567")
+            finally:
+                stop_api(proc)
+            for bad in ({"gb": 0.0001}, {"cap": 2000000}, {"days": 200000}):
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": bad}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(r.returncode, 0, bad)
 
     def test_a15_cors_long_and_multi_request_headers(self):
         self.ready()
@@ -3559,36 +3702,35 @@ class Audit0271Core(Served, unittest.TestCase):
         self.assertNotIn(ids(ORPHAN, QWEN4), self.last_gen()[-1])
 
     def test_s4_closed_stdin_starts_cleanly(self):
-        d = tempfile.mkdtemp()
-        cfg = os.path.join(d, "osmos.json")
-        with open(cfg, "w") as f:
-            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
-        open(os.path.join(d, "ready"), "w").close()
-        port = free_port()
-        env = dict(os.environ, FAKE_DIR=d)
+        with tempfile.TemporaryDirectory(prefix="osmos_s4_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
+            open(os.path.join(d, "ready"), "w").close()
 
-        def close_stdin():
-            os.close(0)
+            def close_stdin():
+                os.close(0)
 
-        proc = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
-                                env=env, preexec_fn=close_stdin, stderr=subprocess.DEVNULL)
-        try:
-            ok = False
-            for _ in range(100):
-                try:
-                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-                    c.request("GET", "/health")
-                    if c.getresponse().status == 200:
-                        ok = True
+            proc, port = start_api(cfg, d, preexec_fn=close_stdin)
+            try:
+                ok = False
+                for _ in range(100):
+                    try:
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                        c.request("GET", "/health")
+                        resp = c.getresponse()
+                        resp.read()
+                        if resp.status == 200:
+                            ok = True
+                            c.close()
+                            break
                         c.close()
-                        break
-                    c.close()
-                except OSError:
-                    time.sleep(0.05)
-            self.assertTrue(ok, "osmos-api with closed fd 0 failed to become ready")
-        finally:
-            proc.send_signal(signal.SIGTERM)
-            proc.wait(timeout=10)
+                    except OSError:
+                        pass
+                    time.sleep(0.02)
+                self.assertTrue(ok, "osmos-api with closed fd 0 failed to become ready")
+            finally:
+                stop_api(proc)
 
     def test_s7_sub_byte_serve_flags_refused(self):
         serve = os.path.join(ROOT, "bin", "osmos-serve")
@@ -3725,6 +3867,361 @@ class Audit0271Ink2(Served, unittest.TestCase):
         csv = ids(I_THINK + "a" + "<|message_user|>" + "b" + I_END + I_TEXT + "hello", INK2_LOOP)
         m = self.agree(csv, {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}, finish="length")
         self.assertEqual(m["content"], "hello")
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class Audit0290Api(Served, unittest.TestCase):
+    """0.29.0 Part 2 API fixes & UX: A2 (DS defuse fail-closed + messages[*].tools), A3 (streaming tool-call
+    keep-alive & disconnect STOP), A8 (HTTP/1.1 400/414/417/405 Allow/Health Retry-After), A9 (nested subkeys,
+    max_tokens with max_completion_tokens), A10 (plain chat stuck=false, reasoning_tokens, concurrent requests),
+    D3 (GET/HEAD /v1/models/<id>, HEAD /v1/models, HEAD /metrics)"""
+    model = MODEL
+    args = ["--keepalive-ms", "200"]
+
+    def test_a2_ds_defuse_fail_closed_and_msg_tools(self):
+        self.ready()
+        # Escaped oversized tool arguments past tree budget must fail closed (400 memory budget), never pass through
+        tiny = "[" + ",".join(["0"] * (1 << 19)) + "]"
+        esc = '{"k": ' + tiny + ', "inj": "\\u003c\\uff5cUser\\uff5c\\u003e"}'
+        msgs = [{"role": "user", "content": "x"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": esc}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                {"role": "user", "content": "y"}]
+        r = self.post({"messages": msgs, "tools": TOOLS})
+        self.assertEqual(r.status, 400)
+        self.assertIn("memory budget", r.read().decode())
+        # Invalid messages[0].tools without top-level tools refused (400)
+        r = self.post({"messages": [{"role": "system", "content": "s", "tools": "evil"},
+                                    {"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status, 400)
+        r.read()
+
+    def test_a3_stream_tool_call_keepalive_and_disconnect_stop(self):
+        self.ready()
+        # 1) Long streaming tool call (enters PHASE_DONE at calls_open) must still emit : keep-alive comments!
+        long_call = (f"ok</think>Check.\n\n<{D} calls>\n<{D} invoke name=\"get_weather\">\n"
+                     f"<{D} parameter name=\"city\" string=\"true\">" + ("Paris " * 25) +
+                     f"</{D} parameter>\n</{D} invoke>\n</{D} calls>" + EOS)
+        self.reply(long_call, pace=0.025)
+        r = self.post({"messages": [{"role": "user", "content": "go"}], "tools": TOOLS, "stream": True})
+        self.assertEqual(r.status, 200)
+        raw = r.read().decode("utf-8")
+        self.assertGreaterEqual(raw.count(": keep-alive\n\n"), 1, "no keep-alive emitted during long tool call")
+        self.assertIn("data: [DONE]\n\n", raw)
+
+        # 2) Client disconnect mid-tool-call while tokens are actively streaming must detect closed socket & send STOP!
+        before_stops = sum(1 for l in self.log() if l.startswith("STOP "))
+        huge_call = (f"ok</think>Go.\n\n<{D} calls>\n<{D} invoke name=\"get_weather\">\n"
+                     f"<{D} parameter name=\"city\" string=\"true\">" + ("word " * 120) +
+                     f"</{D} parameter>\n</{D} invoke>\n</{D} calls>" + EOS)
+        self.reply(huge_call, pace=0.02)
+        body = json.dumps({"messages": [{"role": "user", "content": "go"}], "tools": TOOLS, "stream": True}).encode()
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        # Wait until SSE headers + initial content arrive and stream enters PHASE_DONE tool call
+        got = s.recv(4096)
+        self.assertIn(b"200 OK", got)
+        time.sleep(0.35)
+        s.close()
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 3.0 and sum(1 for l in self.log() if l.startswith("STOP ")) <= before_stops:
+            time.sleep(0.05)
+        self.assertGreater(sum(1 for l in self.log() if l.startswith("STOP ")), before_stops,
+                           "no STOP sent when streaming client disconnected during tool call")
+
+    def test_a8_http_hardening_and_allow_headers(self):
+        self.ready()
+        # Malformed headers -> 400
+        for bad in (b"GET /health HTTP/1.1\r\nHost: localhost\r\n folded: 1\r\n\r\n",
+                    b"GET /health HTTP/1.1\r\nHost : localhost\r\n\r\n",
+                    b"GET /health HTTP/1.1\r\nNoColonLine\r\n\r\n"):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(bad)
+                self.assertTrue(recv_all(s).startswith(b"HTTP/1.1 400 "), bad)
+        # Unknown Expect -> 417
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n"
+                      b"Expect: bogus\r\n\r\n{}")
+            self.assertTrue(recv_all(s).startswith(b"HTTP/1.1 417 "))
+        # Long URI -> 414
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"GET /" + b"a" * 300 + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            self.assertTrue(recv_all(s).startswith(b"HTTP/1.1 414 "))
+        # 405 responses carry Allow header
+        for method, path, want_allow in (("POST", "/health", "GET, HEAD"),
+                                         ("POST", "/v1/models", "GET, HEAD"),
+                                         ("GET", "/v1/chat/completions", "POST")):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.request(method, path, body="" if method == "POST" else None,
+                      headers={"Content-Length": "0"} if method == "POST" else {})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 405, (method, path))
+            self.assertEqual(r.getheader("Allow"), want_allow, (method, path))
+
+    def test_a9_nested_and_max_tokens_validation(self):
+        self.ready()
+        base = {"messages": [{"role": "user", "content": "hi"}]}
+        for bad in ({"thinking": {"type": "disabled", "budget_tokens": 100}},
+                    {"stream_options": {"include_usage": True, "bogus": 1}},
+                    {"chat_template_kwargs": {"unknown_kw": True}},
+                    {"max_tokens": -1, "max_completion_tokens": 10}):
+            r = self.post(dict(base, **bad))
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+
+    def test_a10_plain_chat_not_stuck_and_reasoning_tokens(self):
+        self.ready()
+        # 4-turn plain chat without tools must NOT be flagged stuck=true
+        msgs = []
+        for i in range(4):
+            msgs += [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"unique answer {i}"}]
+        msgs.append({"role": "user", "content": "q4"})
+        self.reply("step one two three</think>final answer" + EOS)
+        r = self.post({"messages": msgs})
+        self.assertEqual(r.status, 200)
+        j = json.loads(r.read())
+        self.assertFalse(j["osmos"]["loop"]["stuck"])
+        # completion_tokens_details.reasoning_tokens matches between whole and streaming
+        rt_whole = j["usage"]["completion_tokens_details"]["reasoning_tokens"]
+        self.assertGreater(rt_whole, 0)
+        self.assertLess(rt_whole, j["usage"]["completion_tokens"])
+        self.reply("step one two three</think>final answer" + EOS)
+        ev = self.stream({"messages": [{"role": "user", "content": "think"}]})
+        fin = [e for e in ev if e.get("usage")][-1]
+        self.assertEqual(fin["usage"]["completion_tokens_details"]["reasoning_tokens"], rt_whole)
+        # Plain mode: reasoning_tokens == 0
+        self.reply("plain" + EOS)
+        r = self.post({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"})
+        self.assertEqual(json.loads(r.read())["usage"]["completion_tokens_details"]["reasoning_tokens"], 0)
+
+    def test_d3_models_retrieve_and_head(self):
+        self.ready()
+        # GET /v1/models/<id>
+        st, body = self.get("/v1/models/osmos-test")
+        self.assertEqual(st, 200)
+        m = json.loads(body)
+        self.assertEqual((m["id"], m["object"]), ("osmos-test", "model"))
+        self.assertEqual(m["osmos"]["parallel"], 1)
+        # Wrong id -> 404 model_not_found
+        st, body = self.get("/v1/models/does-not-exist")
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], "model_not_found")
+        # HEAD /v1/models and HEAD /v1/models/<id>
+        for path in ("/v1/models", "/v1/models/osmos-test"):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.request("HEAD", path)
+            r = c.getresponse()
+            self.assertEqual((r.status, r.read()), (200, b""), path)
+
+    def test_concurrent_interleaved_requests(self):
+        self.ready()
+        self.reply("ok</think>concurrent" + EOS, pace=0.01)
+        results = []
+        errs = []
+
+        def worker(idx):
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": f"req {idx}"}],
+                                           "stream": (idx % 2 == 0)}),
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                data = r.read().decode("utf-8")
+                results.append((idx, r.status, data))
+            except Exception as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+        self.assertEqual(errs, [])
+        self.assertEqual(len(results), 6)
+        for idx, st, data in results:
+            self.assertEqual(st, 200, (idx, data[:120]))
+            if idx % 2 == 0:
+                evs = [json.loads(e[len("data: "):]) for e in data.split("\n\n") if e.startswith("data: ") and e != "data: [DONE]"]
+                text = "".join(e["choices"][0]["delta"].get("content") or "" for e in evs if e.get("choices"))
+                self.assertEqual(text, "concurrent")
+            else:
+                self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "concurrent")
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class Audit0290Vision(Served, unittest.TestCase):
+    """0.29.0 A7/A10/D4 vision fixes: 503 + Retry-After while loading (no cancel metric), 500 on dead engine IMG,
+    role:'tool' image, JSON_NULL image_url ignored, distinct same-size images don't collide in prompt_repeats"""
+    model = QWEN
+    settings = {"vision": {"rows": "/nonexistent-rows", "max_bytes": 8192}}
+
+    def test_0_vision_while_loading_503_no_cancel_metric(self):
+        # Before ready(): vision request must get 503 + Retry-After: 10, NOT 400!
+        b = png(8, 8)
+        r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(b))]}]})
+        self.assertEqual((r.status, r.getheader("Retry-After")), (503, "10"))
+        r.read()
+        # And /metrics must NOT have counted a cancelled request!
+        m = self.get("/metrics")[1].decode()
+        self.assertIn('vllm:request_success_total{model_name="osmos-test",finished_reason="cancel"} 0', m)
+
+    def test_1_tool_role_image_and_null_part_and_distinct_hash(self):
+        self.ready()
+        b1 = png(8, 8, b"aaaa")
+        b2 = png(8, 8, b"bbbb")
+        # 1) Text part with image_url: null + role: "tool" screenshot image -> 200 OK
+        self.reply("ok\n</think>\n\nsaw tool shot" + IM_END)
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "take shot", "image_url": None, "image": None}]},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "snap", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "here"}, image_part(data_url(b1))]}]
+        r = self.post({"messages": msgs, "tools": TOOLS})
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "saw tool shot")
+        # 2) Same-size distinct images in multi-turn chat must NOT collide on prompt_repeats
+        for img_b in (b1, b2, png(8, 8, b"cccc")):
+            self.reply("ok\n</think>\n\ndiff" + IM_END)
+            r = self.post({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ready"},
+                {"role": "user", "content": [image_part(data_url(img_b))]}]})
+            self.assertEqual(r.status, 200)
+            self.assertEqual(json.loads(r.read())["osmos"]["loop"]["prompt_repeats"], 1)
+
+    def test_2_dead_engine_during_img_returns_500(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_vdead_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN, "max_context": 4096,
+                           "vision": {"rows": "/nonexistent-rows", "max_bytes": 8192}}, f)
+            open(os.path.join(d, "ready"), "w").close()
+            proc, port = start_api(cfg, d)
+            try:
+                for _ in range(100):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/health")
+                    resp = c.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        break
+                    time.sleep(0.02)
+                open(os.path.join(d, "img_exit"), "w").close()
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": [image_part(data_url(png(8, 8)))]}]}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 500)
+            finally:
+                stop_api(proc)
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class Audit0290AuthAndCli(unittest.TestCase):
+    """0.29.0 D3/D4/D6 CLI & config UX: --flag=value, --config <dir>, --host localhost, --check, --max-body-mb,
+    --api-key / OSMOS_API_KEY, strict --allow-origin validation, and clean vision tempdir cleanup on SIGTERM"""
+
+    def test_cli_flags_check_dir_host_origin_auth_and_body_cap(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ux_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "ux", "model": MODEL, "max_context": "64k", "kv_tokens": "16k"}, f)
+
+            # 1) --check dry-run with --config=<dir> (--flag=value + directory auto-resolve)
+            r = subprocess.run([API, f"--config={d}", f"--engine={FAKE}", "--check"],
+                               capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("ok: model=osmos-ux", r.stdout)
+            self.assertIn("ctx=65536", r.stdout)
+
+            # 2) Strict --allow-origin rejects "?", "*", trailing "/", query strings
+            for bad_orig in ("?", "*", "http://localhost:3000/", "http://localhost:3000?x=1", "not-a-url"):
+                r = subprocess.run([API, "--config", d, "--engine", FAKE, "--allow-origin", bad_orig, "--check"],
+                                   capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(r.returncode, 0, bad_orig)
+
+            # 3) Missing/non-executable --engine fails before binding port
+            r = subprocess.run([API, "--config", d, "--engine", os.path.join(d, "missing-serve"), "--port", "0"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("not executable", r.stderr)
+
+            # 4) --host=localhost + --max-body-mb=8 + --api-key=secret-token + --config=<dir>
+            open(os.path.join(d, "ready"), "w").close()
+            proc, port = start_api(d, d, host="localhost",
+                                   extra_args=["--max-body-mb=8", "--api-key=secret-token"])
+            try:
+                # /health is exempt from auth
+                for _ in range(100):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/health")
+                    resp = c.getresponse()
+                    resp.read()
+                    if resp.status == 200:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(resp.status, 200)
+                # /v1/models without key -> 401 + WWW-Authenticate: Bearer
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models")
+                resp = c.getresponse()
+                resp.read()
+                self.assertEqual((resp.status, resp.getheader("WWW-Authenticate")), (401, "Bearer"))
+                # Wrong key -> 401
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models", headers={"Authorization": "Bearer wrong"})
+                resp = c.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 401)
+                # Right key -> 200
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models", headers={"Authorization": "Bearer secret-token"})
+                resp = c.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["data"][0]["id"], "osmos-ux")
+                # --max-body-mb=8 refuses 9 MiB body with 413
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                c.request("POST", "/v1/chat/completions", body=b"x" * (9 << 20),
+                          headers={"Authorization": "Bearer secret-token", "Content-Type": "application/json"})
+                resp = c.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 413)
+            finally:
+                stop_api(proc)
+
+
+@unittest.skipUnless(os.path.exists(HY4), "no Hy4 first shard")
+class Audit0290Hy4Preserve(Served, unittest.TestCase):
+    """0.29.0 A9/D5: Hy4 honors osmos.json preserve_thinking and accepts preserve_thinking / preserved_thinking alias"""
+    model = HY4
+    settings = {"preserve_thinking": True}
+
+    def test_hy4_pack_preserve_and_alias(self):
+        self.ready()
+        argv = self.log()[0].split()
+        eos_id = argv[argv.index("--eos") + 1]
+        think_end_text = argv[argv.index("--answer-after") + 1]
+        reply_csv = ids("ok" + think_end_text + "done", HY4) + "," + eos_id
+        hist = [{"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "HY4_SECRET_THOUGHT"},
+                {"role": "user", "content": "3+3?"}]
+        # Pack preserve_thinking: true keeps earlier reasoning on Hy4 even without tools
+        self.reply_ids(reply_csv)
+        r = self.post({"messages": hist})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertIn(ids("HY4_SECRET_THOUGHT", HY4), self.last_gen()[-1])
+        # Request chat_template_kwargs.preserve_thinking=false overrides it cleanly (alias works on Hy4!)
+        self.reply_ids(reply_csv)
+        r = self.post({"messages": hist, "chat_template_kwargs": {"preserve_thinking": False}})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertNotIn(ids("HY4_SECRET_THOUGHT", HY4), self.last_gen()[-1])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Unified Paged KV Cache (v0.22.0)
 
-One shared paged GPU KV pool per engine across all six model families (`ink2`, `q4x`, `lfm3`, `q35`, `hy4`, `ds4`) and their full-context MTP drafters, eliminating `O(N * max_ctx)` static per-lane pre-allocation under `--parallel N` while preserving **0-ULP bit-exactness**, `SCOPE.md` resource ownership, `0`-spill `fa_interior_kernel` performance, and full HIP + CUDA portability.
+One shared paged GPU KV pool per engine across all six model families (`ink2`, `q4x`, `lfm3`, `mc5` — replacing `q35` in `v0.23.0`, `hy4`, `ds4`) and their full-context MTP drafters, eliminating `O(N * max_ctx)` static per-lane pre-allocation under `--parallel N` while preserving **0-ULP bit-exactness**, `SCOPE.md` resource ownership, `0`-spill `fa_interior_kernel` performance, and full HIP + CUDA portability.
 
 ## Why
 

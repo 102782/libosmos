@@ -1,3 +1,5 @@
+/* streamed answer state machine (answer.h): O(T) incremental marker scanning (scanned cursor), wrote_any flush
+   tracking for accurate keep-alive timers, and UTF-8 / marker holdback */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,15 +8,6 @@
 #include "answer.h"
 #include "osmos/text/chat_qwen.h"
 
-/* the streamed answer (DESIGN.md, "osmos-api: the answer"): reasoning_content deltas until </think>, content after,
-   nothing from a calls block, the EOS or a special token's text the parse refuses on (the parse at DONE says the
-   rest: an error, never that text). what could still turn out to be one of those markers - a marker's start,
-   whitespace before it a trimming dialect's parse trims (Qwen's: Python's str.strip; DeepSeek's parse keeps it), a
-   UTF-8 character's first bytes - is held until it cannot */
-
-/* a token's piece onto text and shape: a special token's as it is, a plain one's run defused again from where a
-   special token's text could still end in the new bytes (TOKENIZER_PIECE_MAX: no token's text is longer). false
-   out of memory (text and shape no longer the same length: the answer given up) */
 bool answer_take(Answer *s, const Tokenizer *t, int32_t id)
 {
   char piece[TOKENIZER_PIECE_MAX];
@@ -56,7 +49,6 @@ void answer_free(Answer *s)
   s->text.p = s->shape.p = s->chunk_head.p = s->scratch.p = NULL;
 }
 
-/* a chunk: its delta (a JSON object's text), its finish_reason (NULL: null), more top-level fields (", ..." or "") */
 bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
 {
   if (s->gone || !s->stream)
@@ -75,8 +67,10 @@ bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *
   json_puts(&s->scratch, "}]"), json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
   if (s->scratch.oom)
     s->gone = s->oom = true;
+  else if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
+    s->wrote_any = true;
   else
-    s->gone = !http_stream_raw(s->fd, s->scratch.p, s->scratch.n);
+    s->gone = true;
   return !s->gone;
 }
 
@@ -100,13 +94,13 @@ static void delta(Answer *s, const char *p, size_t n)
   json_puts(&s->scratch, "}, \"finish_reason\": null}]}\n\n");
   if (s->scratch.oom)
     s->gone = s->oom = true;
+  else if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
+    s->wrote_any = true;
   else
-    s->gone = !http_stream_raw(s->fd, s->scratch.p, s->scratch.n);
+    s->gone = true;
 }
 
-/* the bytes at p's end that could still begin a marker, or end inside a character, and the whitespace before them
-   (trims) */
-static size_t held(const char *p, size_t n, const char *const *marks, const size_t *mlen, int nm, bool trims)
+static size_t held_suffix(const char *p, size_t n, const char *const *marks, const size_t *mlen, int nm)
 {
   size_t keep = 0;
   for (int m = 0; m < nm; m++)
@@ -126,7 +120,18 @@ static size_t held(const char *p, size_t n, const char *const *marks, const size
     if (n - (j - 1) < need && n - (j - 1) > keep)
       keep = n - (j - 1);
   }
-  return trims ? keep + qchat_space_trail(p, n - keep) : keep;
+  return keep;
+}
+
+static bool all_ascii_ws(const char *p, size_t n)
+{
+  for (size_t i = 0; i < n; i++)
+  {
+    const char c = p[i];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+      return false;
+  }
+  return true;
 }
 
 void answer_advance(Answer *s)
@@ -137,7 +142,7 @@ void answer_advance(Answer *s)
   {
     if (s->sent >= s->text.n)
       return;
-    if (s->d->header && s->boundary) /* a block's header: its field, or the stream's end (a call, the EOS) */
+    if (s->d->header && s->boundary)
     {
       DialectField field;
       const long h = s->d->header(s->shape.p + s->sent, s->text.n - s->sent, &field);
@@ -149,53 +154,79 @@ void answer_advance(Answer *s)
         return;
       }
       const Phase next = field == DIALECT_REASONING ? PHASE_REASONING : PHASE_CONTENT;
-      s->begun = s->begun && next == s->phase, s->phase = next, s->sent += (size_t)h, s->boundary = false;
+      s->begun = s->begun && next == s->phase, s->phase = next, s->sent += (size_t)h, s->scanned = s->sent,
+      s->boundary = false;
       continue;
     }
     if (s->d->trims && !s->begun)
+    {
       s->sent += qchat_space_lead(s->shape.p + s->sent, s->text.n - s->sent);
-    const char *p = s->shape.p + s->sent, *said = s->text.p + s->sent; /* markers read in p, said what goes out */
+      if (s->scanned < s->sent)
+        s->scanned = s->sent;
+    }
+    const char *p = s->shape.p + s->sent, *said = s->text.p + s->sent;
     const size_t n = s->text.n - s->sent;
+    if (!n)
+      return;
     const char *own = s->phase == PHASE_REASONING ? s->d->think_end : s->d->block_end ? s->d->block_end : s->d->calls_open;
-    const char *marks[2 + DIALECT_REFUSED_MAX] = {own, s->d->eos}; /* the phase's own end first: it wins a tie */
+    const char *marks[2 + DIALECT_REFUSED_MAX] = {own, s->d->eos};
     size_t mlen[2 + DIALECT_REFUSED_MAX] = {strlen(own), strlen(s->d->eos)};
     int nm = 2;
+    size_t max_mlen = mlen[0] > mlen[1] ? mlen[0] : mlen[1];
     for (int k = 0; s->d->refused[k]; k++)
       if (strcmp(s->d->refused[k], marks[0]) && strcmp(s->d->refused[k], marks[1]))
-        marks[nm] = s->d->refused[k], mlen[nm] = strlen(marks[nm]), nm++;
+      {
+        marks[nm] = s->d->refused[k], mlen[nm] = strlen(marks[nm]);
+        if (mlen[nm] > max_mlen)
+          max_mlen = mlen[nm];
+        nm++;
+      }
+    /* only search the newly arrived tail plus (max_mlen - 1) overlap so held runs stay O(T), not O(T^2) */
+    const size_t prev_scanned = s->scanned > s->sent ? s->scanned : s->sent;
+    const size_t scan_off =
+        prev_scanned > s->sent + max_mlen - 1 ? prev_scanned - (max_mlen - 1) - s->sent : 0;
     const char *at = NULL;
     int which = 0;
     for (int m = 0; m < nm; m++)
     {
-      const char *q = memmem(p, n, marks[m], mlen[m]);
+      const char *q = memmem(p + scan_off, n - scan_off, marks[m], mlen[m]);
       if (q && (!at || q < at))
         at = q, which = m;
     }
     if (!at)
     {
-      const size_t out = n - held(p, n, marks, mlen, nm, s->d->trims);
+      const size_t keep = held_suffix(p, n, marks, mlen, nm);
+      size_t out = n - keep;
+      if (s->d->trims && out > 0)
+      {
+        /* fast O(delta) check when previous held buffer was already all trailing whitespace and new bytes are too */
+        const size_t prev_rel = prev_scanned - s->sent;
+        if (prev_rel > 0 && prev_rel <= out && all_ascii_ws(p + prev_rel, out - prev_rel))
+          out = 0;
+        else
+          out -= qchat_space_trail(p, out);
+      }
       delta(s, said, out);
       s->sent += out;
+      s->scanned = s->text.n;
       return;
     }
     size_t e = (size_t)(at - p);
-    if (which >= 2) /* a refused text: what before it could still begin a marker never streams either */
-      e -= held(p, e, marks, mlen, nm, false);
+    if (which >= 2)
+      e -= held_suffix(p, e, marks, mlen, nm);
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
     delta(s, said, e);
-    if (which == 0 && s->d->header) /* a block's end: the next is a header */
-      s->sent += (size_t)(at - p) + strlen(own), s->boundary = true;
+    if (which == 0 && s->d->header)
+      s->sent += (size_t)(at - p) + strlen(own), s->scanned = s->sent, s->boundary = true;
     else if (which == 0 && s->phase == PHASE_REASONING)
-      s->phase = PHASE_CONTENT, s->begun = false, s->sent += (size_t)(at - p) + strlen(s->d->think_end);
+      s->phase = PHASE_CONTENT, s->begun = false, s->sent += (size_t)(at - p) + strlen(s->d->think_end),
+      s->scanned = s->sent;
     else
-      s->cut = s->phase, s->phase = PHASE_DONE, s->sent += e; /* what was held stays unsent: a flush (length) sends
-                                                                 it */
+      s->cut = s->phase, s->phase = PHASE_DONE, s->sent += e, s->scanned = s->sent;
   }
 }
 
-/* a completion out of the format: what was held back goes out as it is (but the EOS) - in the field the whole
-   answer's text has it (reply.c's message: the reasoning to the first </think>, the content after) */
 void answer_flush(Answer *s)
 {
   if (!s->shape.p || !s->text.p || s->sent >= s->text.n)
@@ -206,7 +237,7 @@ void answer_flush(Answer *s)
     n -= eos;
   if (s->phase == PHASE_DONE)
     s->phase = s->cut;
-  if (s->d->header) /* a block-shaped turn: every remaining thinking/text block, in its field (ichat_loose's) */
+  if (s->d->header)
   {
     const size_t end_n = strlen(s->d->block_end), limit = s->sent + n;
     while (s->sent < limit)
@@ -233,13 +264,12 @@ void answer_flush(Answer *s)
   {
     const char *end = memmem(s->shape.p + s->sent, n, s->d->think_end, strlen(s->d->think_end));
     const size_t r = end ? (size_t)(end - (s->shape.p + s->sent)) : n;
-    /* a trimming dialect's closed reasoning: its trailing whitespace dropped, as reply.c's message drops it */
     const size_t trail = end && s->d->trims ? qchat_space_trail(s->shape.p + s->sent, r) : 0;
     delta(s, s->text.p + s->sent, r - trail);
     s->phase = PHASE_CONTENT, s->sent += r, n -= r;
     const size_t skip = end ? strlen(s->d->think_end) : 0;
     s->sent += skip, n -= skip;
-    if (end && s->d->trims) /* and the content's leading whitespace */
+    if (end && s->d->trims)
     {
       const size_t lead = qchat_space_lead(s->shape.p + s->sent, n);
       s->sent += lead, n -= lead;

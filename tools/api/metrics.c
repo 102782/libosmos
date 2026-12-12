@@ -1,15 +1,15 @@
-/* Prometheus text exposition (0.0.4) for GET /metrics: lifetime engine counters and running-request gauge
-   using vLLM-compatible metric names so existing monitors scrape osmos-api directly (Issue #85) */
+/* Prometheus text exposition (0.0.4) for GET/HEAD /metrics: vLLM-compatible engine counters + osmos operational
+   gauges (readiness, context length, KV pool, connections, build info) */
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "api.h"
+#include "osmos/version.h"
 
 #define PROM_TYPE "text/plain; version=0.0.4; charset=utf-8"
 
-/* escape a Prometheus label value (backslash, double quote, newline) into JsonBuf */
 static void prom_label(JsonBuf *b, const char *s)
 {
   json_puts(b, "\"");
@@ -45,10 +45,26 @@ static void prom_f64(JsonBuf *b, const char *name, const char *help, const char 
   json_puts(b, name), json_puts(b, "{model_name="), prom_label(b, model), json_puts(b, "}"), json_puts(b, num);
 }
 
-void api_metrics(Api *a, Http *h)
+static void prom_plain_u64(JsonBuf *b, const char *name, const char *help, const char *type, uint64_t val)
+{
+  char num[64];
+  snprintf(num, sizeof num, " %" PRIu64 "\n", val);
+  json_puts(b, "# HELP "), json_puts(b, name), json_puts(b, " "), json_puts(b, help), json_puts(b, "\n");
+  json_puts(b, "# TYPE "), json_puts(b, name), json_puts(b, " "), json_puts(b, type), json_puts(b, "\n");
+  json_puts(b, name), json_puts(b, num);
+}
+
+void api_metrics(Api *a, Http *h, bool head_only)
 {
   EngineMetrics m;
   engine_metrics(&a->engine, &m);
+  unsigned ctx = 0;
+  const bool ready = engine_ready(&a->engine, &ctx);
+  const uint64_t kvt = engine_kv_tokens(&a->engine);
+  pthread_mutex_lock(&a->conn_mu);
+  const uint64_t conn_active = (uint64_t)(a->conns > 0 ? a->conns : 0);
+  const uint64_t conn_rejected = a->conns_rejected;
+  pthread_mutex_unlock(&a->conn_mu);
   JsonBuf b = {0};
   prom_u64(&b, "vllm:request_prefill_kv_computed_tokens_sum",
            "Total computed prompt tokens (excluding cached prefix hits).", "counter", a->model,
@@ -83,7 +99,23 @@ void api_metrics(Api *a, Http *h)
   }
   prom_u64(&b, "osmos_loop_stuck_total", "Total requests flagged stuck by osmos-api loop detection.", "counter",
            a->model, m.loop_stuck);
-  if (a->recur[0]) /* the looped adapter it runs (the recur module), its passes: 1 a server */
+  prom_u64(&b, "osmos_ready", "Whether the engine has finished loading and is ready to serve requests (1 or 0).",
+           "gauge", a->model, ready ? 1u : 0u);
+  prom_u64(&b, "osmos_context_length", "Maximum context length reported by the engine (0 while loading).", "gauge",
+           a->model, ctx);
+  prom_u64(&b, "osmos_kv_pool_tokens", "Shared GPU KV cache pool capacity in tokens (0 if unreported).", "gauge",
+           a->model, kvt);
+  prom_plain_u64(&b, "osmos_connections_active", "Current active HTTP client connections.", "gauge", conn_active);
+  prom_plain_u64(&b, "osmos_connections_max", "Maximum concurrent HTTP client connections allowed.", "gauge",
+                 (uint64_t)(a->max_conns > 0 ? a->max_conns : 0));
+  prom_plain_u64(&b, "osmos_connections_rejected_total", "Total HTTP connections rejected due to connection limits.",
+                 "counter", conn_rejected);
+  prom_plain_u64(&b, "process_start_time_seconds", "Start time of osmos-api since unix epoch in seconds.", "gauge",
+                 (uint64_t)(a->started > 0 ? a->started : 0));
+  json_puts(&b, "# HELP osmos_build_info Build and version metadata for osmos-api.\n"
+                "# TYPE osmos_build_info gauge\nosmos_build_info{version=");
+  prom_label(&b, OSMOS_VERSION), json_puts(&b, "} 1\n");
+  if (a->recur[0])
   {
     char tail[64];
     json_puts(&b, "# HELP osmos_recur_info The recurrent-depth adapter this server runs, its passes and mode.\n"
@@ -95,6 +127,8 @@ void api_metrics(Api *a, Http *h)
   }
   if (b.oom)
     http_error(h, 500, "out of memory");
+  else if (head_only)
+    http_send_head(h, 200, PROM_TYPE, b.n, NULL);
   else
     http_send(h, 200, PROM_TYPE, b.p, b.n);
   free(b.p);

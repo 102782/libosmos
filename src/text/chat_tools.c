@@ -118,7 +118,9 @@ bool chat_tools(JsonBuf *b, const Json *tools, char *err)
 }
 
 /* a call's arguments as encode_arguments_to_dsml takes them: an object, or a JSON string of one (read twice, for a
-   double-encoded one), else {"arguments": as given} */
+   double-encoded one), else {"arguments": as given}; bounded to match osmos-api's API_TREE_MAX so defuse() and
+   chat_tools.c never disagree on oversized argument trees */
+#define CHAT_ARGS_BUDGET (34u << 20)
 static void arguments(JsonBuf *b, const Json *args)
 {
   Json *own = NULL;
@@ -126,7 +128,7 @@ static void arguments(JsonBuf *b, const Json *args)
   char err[OSMOS_ERR] = "";
   for (int i = 0; i < 2 && a && a->type == JSON_STRING; i++)
   {
-    Json *next = json_parse(a->s, a->len, err);
+    Json *next = json_parse_within(a->s, a->len, CHAT_ARGS_BUDGET, NULL, err);
     if (!next)
       break;
     json_free(own);

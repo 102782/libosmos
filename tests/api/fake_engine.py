@@ -3,8 +3,8 @@
 the ids in FAKE_DIR/reply (its first line; a second line, if any, the finish: stop by default, "exit" to die
 mid-answer), a token every FAKE_DIR/pace seconds (0.01), FAKE_DIR/delay seconds (none) before the first (a long
 prompt's read); a STOP ends its run (cancel); an IMG answered with the grid in FAKE_DIR/img_grid ("1 2 2" by
-default), or refused (ERR) when its hash is in FAKE_DIR/img_refuse - its file's bytes' FNV-1a logged beside it (the
-bytes osmos-api wrote). every line in, and the argv, logged to FAKE_DIR/log"""
+default), refused (ERR) when its hash is in FAKE_DIR/img_refuse, or exits if FAKE_DIR/img_exit exists - its file's
+bytes' FNV-1a logged beside it. every line in, and the argv, logged to FAKE_DIR/log"""
 import os
 import sys
 import threading
@@ -15,9 +15,15 @@ lock = threading.Lock()
 stopped = set()
 
 
+def is_stopped(rid):
+    with lock:
+        return rid in stopped
+
+
 def log(s):
-    with open(os.path.join(D, "log"), "a") as f:
-        f.write(s + "\n")
+    with lock:
+        with open(os.path.join(D, "log"), "a") as f:
+            f.write(s + "\n")
 
 
 def out(s):
@@ -42,9 +48,9 @@ def answer(rid, prompt_n):
     cp = os.path.join(D, "chunks")
     chunks = int(open(cp).read()) if os.path.exists(cp) else 1
     t0 = time.time()
-    while time.time() - t0 < delay and rid not in stopped:  # (a prompt's read: no token yet)
+    while time.time() - t0 < delay and not is_stopped(rid):
         time.sleep(0.01)
-    if delay > 0 and rid in stopped:
+    if delay > 0 and is_stopped(rid):
         out(f"DONE {rid} 0 {prompt_n} 0.0 0.0 cancel 0 0 0 0 0")
         return
     if chunks > 1 and prompt_n > reused + 1:
@@ -60,7 +66,7 @@ def answer(rid, prompt_n):
         return
     n = 0
     for t in ids:
-        if rid in stopped:
+        if is_stopped(rid):
             out(f"DONE {rid} {n} {prompt_n} 12.5 {n * 10.0} cancel 0 0 0 0 0")
             return
         if finish == "exit" and n == len(ids) // 2:
@@ -68,7 +74,7 @@ def answer(rid, prompt_n):
         out(f"T {rid} {t}")
         n += 1
         time.sleep(pace)
-    while finish == "hold" and rid not in stopped:
+    while finish == "hold" and not is_stopped(rid):
         time.sleep(0.01)
     out(f"DONE {rid} {n} {prompt_n} 12.5 {n * 10.0} {'cancel' if finish == 'hold' else finish} 0 0 0 0 0")
 
@@ -83,6 +89,8 @@ def fnv(b):
 def image(line):
     _, rid, hsh, path = line.split(" ", 3)
     rid = rid.split("=")[1]
+    if os.path.exists(os.path.join(D, "img_exit")):
+        os._exit(4)
     try:
         with open(path, "rb") as f:
             got = "%016x" % fnv(f.read())
@@ -115,6 +123,7 @@ for line in sys.stdin:
     elif line.startswith("IMG "):
         image(line)
     elif line.startswith("STOP "):
-        stopped.add(line.split()[1])
+        with lock:
+            stopped.add(line.split()[1])
     elif line == "QUIT":
         break

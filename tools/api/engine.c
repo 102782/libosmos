@@ -1,8 +1,10 @@
+/* osmos-serve child process lifecycle, request dispatch (IMG/GEN/STOP), and bounded non-blocking shutdown (api.h) */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -10,13 +12,13 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
-#include "api.h"
+#include "engine_impl.h"
 #include "osmos/err.h"
 
-/* osmos-serve as the child: started with --parallel (every line carries its rid), its lines read by one thread and
-   handed to the run they name; a run's GEN written under the lock. the child gone: every run ends with why */
+#define ENGINE_QUIT_WRITE_MS 1000 /* bounded write timeout for QUIT\n so a wedged child never deadlocks shutdown */
 
 static MetricFinish finish_bucket(const char *finish)
 {
@@ -45,7 +47,7 @@ static MetricVia via_bucket(const char *via)
 }
 
 /* lock order: e->mu -> r->mu; accumulates lifetime metrics once when r->done transitions false -> true */
-static void end_locked(Engine *e, Run *r, const char *finish, const char *why)
+void engine_end_locked(Engine *e, Run *r, const char *finish, const char *why)
 {
   pthread_mutex_lock(&r->mu);
   if (!r->done)
@@ -54,16 +56,20 @@ static void end_locked(Engine *e, Run *r, const char *finish, const char *why)
     if (why)
       snprintf(r->err, sizeof r->err, "%s", why);
     r->done = true;
-    e->metrics.prompt_tokens_computed += r->prompt_done;
-    e->metrics.prompt_tokens_cached += r->reused;
-    e->metrics.generation_tokens += (uint64_t)r->n;
-    if (r->prompt_ms > 0.0 && isfinite(r->prompt_ms))
-      e->metrics.prompt_seconds += r->prompt_ms / 1e3;
-    if (r->decode_ms > 0.0 && isfinite(r->decode_ms))
-      e->metrics.decode_seconds += r->decode_ms / 1e3;
-    e->metrics.requests[finish_bucket(finish)]++;
-    if (r->pp_seq > 0)
-      e->metrics.prompt_reuse[via_bucket(r->via)]++;
+    /* only count runs whose GEN was actually dispatched (not pre-GEN cancelled vision staging runs) */
+    if (r->gen_sent)
+    {
+      e->metrics.prompt_tokens_computed += r->prompt_done;
+      e->metrics.prompt_tokens_cached += r->reused;
+      e->metrics.generation_tokens += (uint64_t)r->n;
+      if (r->prompt_ms > 0.0 && isfinite(r->prompt_ms))
+        e->metrics.prompt_seconds += r->prompt_ms / 1e3;
+      if (r->decode_ms > 0.0 && isfinite(r->decode_ms))
+        e->metrics.decode_seconds += r->decode_ms / 1e3;
+      e->metrics.requests[finish_bucket(finish)]++;
+      if (r->pp_seq > 0)
+        e->metrics.prompt_reuse[via_bucket(r->via)]++;
+    }
     if (e->metrics.running > 0)
       e->metrics.running--;
     pthread_cond_broadcast(&r->cv);
@@ -74,11 +80,11 @@ static void end_locked(Engine *e, Run *r, const char *finish, const char *why)
 static void end(Engine *e, Run *r, const char *finish, const char *why)
 {
   pthread_mutex_lock(&e->mu);
-  end_locked(e, r, finish, why);
+  engine_end_locked(e, r, finish, why);
   pthread_mutex_unlock(&e->mu);
 }
 
-static Run *find(Engine *e, long long rid) /* (under e->mu) */
+Run *engine_find_locked(Engine *e, long long rid)
 {
   for (Run *r = e->runs; r; r = r->next)
     if (r->rid == rid)
@@ -86,310 +92,64 @@ static Run *find(Engine *e, long long rid) /* (under e->mu) */
   return NULL;
 }
 
-static void token(Engine *e, Run *r, int tok)
+static int64_t now_ms(void)
 {
-  (void)e;
-  pthread_mutex_lock(&r->mu);
-  if (r->done || r->local_oom)
-  {
-    pthread_mutex_unlock(&r->mu);
-    return;
-  }
-  if (r->n == r->cap)
-  {
-    int32_t *t = realloc(r->tok, (r->cap ? 2 * r->cap : 256) * sizeof *t);
-    if (!t)
-    {
-      r->local_oom = true;
-      pthread_cond_signal(&r->cv);
-      pthread_mutex_unlock(&r->mu);
-      return;
-    }
-    r->tok = t, r->cap = r->cap ? 2 * r->cap : 256;
-  }
-  r->tok[r->n++] = tok;
-  pthread_cond_signal(&r->cv);
-  pthread_mutex_unlock(&r->mu);
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
-static void flush_tokens(Engine *e, long long rid, const int32_t *toks, size_t count)
+/* write bytes to child stdin (under wmu); timeout_ms < 0 blocks until done, >= 0 bounds total wait */
+static bool send_msg(Engine *e, const char *msg, size_t w, int timeout_ms)
 {
-  if (!count)
-    return;
-  pthread_mutex_lock(&e->mu);
-  Run *r = find(e, rid);
-  if (r)
+  bool ok = true;
+  pthread_mutex_lock(&e->wmu);
+  ok = e->in_fd >= 0;
+  const int64_t deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : 0;
+  for (size_t at = 0; ok && at < w;)
   {
-    pthread_mutex_lock(&r->mu);
-    if (!r->done && !r->local_oom)
+    if (timeout_ms >= 0)
     {
-      if (r->n + count > r->cap)
+      const int64_t rem = deadline - now_ms();
+      if (rem <= 0)
       {
-        size_t ncap = r->cap ? r->cap : 256;
-        while (ncap < r->n + count)
-          ncap *= 2;
-        int32_t *t = realloc(r->tok, ncap * sizeof *t);
-        if (!t)
-          r->local_oom = true;
-        else
-          r->tok = t, r->cap = ncap;
-      }
-      if (!r->local_oom)
-        memcpy(r->tok + r->n, toks, count * sizeof *toks), r->n += count;
-      pthread_cond_signal(&r->cv);
-    }
-    pthread_mutex_unlock(&r->mu);
-  }
-  pthread_mutex_unlock(&e->mu);
-}
-
-/* fast inline parse of "T <rid> <tok>" (no sscanf); non-canonical spacing falls back to line() */
-static bool parse_tok_line(const char *s, long long *rid_out, int32_t *tok_out)
-{
-  if (s[0] != 'T' || s[1] != ' ')
-    return false;
-  const char *p = s + 2;
-  if (*p < '0' || *p > '9')
-    return false;
-  unsigned long long rid = 0;
-  while (*p >= '0' && *p <= '9')
-  {
-    if (rid > ((unsigned long long)INT64_MAX - (unsigned long long)(*p - '0')) / 10)
-      return false;
-    rid = rid * 10 + (unsigned long long)(*p - '0');
-    p++;
-  }
-  if (*p != ' ')
-    return false;
-  p++;
-  bool neg = false;
-  if (*p == '-')
-    neg = true, p++;
-  if (*p < '0' || *p > '9')
-    return false;
-  unsigned long long tok = 0;
-  const unsigned long long lim = (unsigned long long)INT32_MAX + (neg ? 1ull : 0ull);
-  while (*p >= '0' && *p <= '9')
-  {
-    if (tok > (lim - (unsigned long long)(*p - '0')) / 10)
-      return false;
-    tok = tok * 10 + (unsigned long long)(*p - '0');
-    p++;
-  }
-  if (*p != '\0')
-    return false;
-  *rid_out = (long long)rid;
-  *tok_out = neg ? (tok == (unsigned long long)INT32_MAX + 1ull ? INT32_MIN : -(int32_t)tok) : (int32_t)tok;
-  return true;
-}
-
-/* a run's line (under e->mu: its run held) */
-static void run_line(Engine *e, Run *r, const char *what, const char *l)
-{
-  if (r->done)
-    return;
-  long long rid, produced;
-  int tok;
-  unsigned held, total, reused, prompt;
-  double ms, rate, pms, dms;
-  char via[16] = "none";
-  char finish[16] = "stop";
-  unsigned gt, gh, gw;
-  if (!strcmp(what, "T") && sscanf(l, "T %lld %d", &rid, &tok) == 2)
-    token(e, r, tok);
-  else if (!strcmp(what, "IMG") && sscanf(l, "IMG %lld %*16s %u %u %u", &rid, &gt, &gh, &gw) == 4)
-  {
-    pthread_mutex_lock(&r->mu);
-    r->img_grid[0] = gt, r->img_grid[1] = gh, r->img_grid[2] = gw, r->imgs++;
-    pthread_cond_broadcast(&r->cv);
-    pthread_mutex_unlock(&r->mu);
-  }
-  else if (!strcmp(what, "PP") &&
-           sscanf(l, "PP %lld %u %u %lf %lf %u %15s", &rid, &held, &total, &ms, &rate, &reused, via) >= 6)
-  {
-    const unsigned to_read = total > reused ? total - reused : 0, done = held > reused ? held - reused : 0;
-    const unsigned computed = done < to_read ? done : to_read;
-    pthread_mutex_lock(&r->mu);
-    r->prompt_n = total, r->prompt_done = computed, r->prompt_ms = ms, r->reused = reused;
-    r->pp_held = held, r->pp_seq++;
-    snprintf(r->via, sizeof r->via, "%s", via);
-    pthread_cond_broadcast(&r->cv);
-    pthread_mutex_unlock(&r->mu);
-    /* a request's prompt: what it reused and from where, what it read (a long wait's cause in the log -
-       held: the conversation as kept; rollback, prompt-point, user-point: back to there; slot: a kept one taken
-       back; none: read whole) - a line a step, how far it is (held: the tokens in the state so far) */
-    fprintf(stderr, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
-            total, reused, via, computed, to_read, ms / 1e3);
-  }
-  else if (!strcmp(what, "DONE"))
-  {
-    if (sscanf(l, "DONE %lld %lld %u %lf %lf %15s", &rid, &produced, &prompt, &pms, &dms, finish) == 6)
-    {
-      pthread_mutex_lock(&r->mu);
-      r->decode_ms = dms;
-      if (!r->prompt_n)
-        r->prompt_n = prompt;
-      pthread_mutex_unlock(&r->mu);
-    }
-    end_locked(e, r, finish, NULL);
-  }
-  else if (!strcmp(what, "ERR"))
-  {
-    const char *why = strchr(l + 4, ' ');
-    end_locked(e, r, "error", why ? why + 1 : "the engine refused it");
-  }
-}
-
-static void line(Engine *e, char *l)
-{
-  unsigned ctx;
-  if (sscanf(l, "READY %u", &ctx) == 1)
-  {
-    pthread_mutex_lock(&e->mu);
-    e->ready = true, e->max_ctx = ctx;
-    pthread_cond_broadcast(&e->ready_cv);
-    pthread_mutex_unlock(&e->mu);
-    fprintf(stderr, "osmos-api: the engine is ready (%u tokens of context)\n", ctx);
-    return;
-  }
-  if (!strncmp(l, "NOTE ", 5))
-  {
-    unsigned kvt = 0;
-    if (sscanf(l + 5, "kv-pool: %*u pages (%u tokens,", &kvt) == 1 && kvt > 0)
-    {
-      pthread_mutex_lock(&e->mu);
-      e->kv_tokens = kvt;
-      pthread_mutex_unlock(&e->mu);
-    }
-    fprintf(stderr, "osmos-api: engine: %s\n", l + 5);
-    return;
-  }
-  long long rid;
-  char what[8] = "";
-  pthread_mutex_lock(&e->mu);
-  Run *r = sscanf(l, "%7s %lld", what, &rid) == 2 ? find(e, rid) : NULL;
-  if (r)
-    run_line(e, r, what, l);
-  else if (!strncmp(l, "ERR ", 4) || !strncmp(l, "FATAL ", 6)) /* FATAL: the engine exits next (its runs then ended) */
-    fprintf(stderr, "osmos-api: engine: %s\n", l);
-  pthread_mutex_unlock(&e->mu);
-}
-
-static void *reader(void *arg)
-{
-  Engine *e = arg;
-  const int fd = e->out_fd;
-  e->out_fd = -1;
-  char rbuf[16384];
-  char *acc = NULL;
-  size_t acc_n = 0, acc_cap = 0;
-  long long batch_rid = -1;
-  int32_t batch_tok[256];
-  size_t batch_n = 0;
-  for (;;)
-  {
-    if (fd < 0)
-      break;
-    ssize_t k;
-    do
-      k = read(fd, rbuf, sizeof rbuf - 1);
-    while (k < 0 && errno == EINTR);
-    if (k <= 0)
-      break;
-    size_t pos = 0, end = (size_t)k;
-    while (pos < end)
-    {
-      char *nl = memchr(rbuf + pos, '\n', end - pos);
-      if (!nl)
-      {
-        const size_t seg = end - pos;
-        if (acc_n + seg + 1 > acc_cap)
-        {
-          size_t nc = acc_cap ? acc_cap : 4096;
-          while (nc < acc_n + seg + 1)
-            nc *= 2;
-          char *na = realloc(acc, nc);
-          if (!na) /* a line cut: its tail never read as a line of its own (a DONE lost, its run held) */
-            goto lost;
-          acc = na, acc_cap = nc;
-        }
-        memcpy(acc + acc_n, rbuf + pos, seg), acc_n += seg;
+        ok = false;
         break;
       }
-      const size_t seg = (size_t)(nl - (rbuf + pos));
-      char *s;
-      if (acc_n)
+      struct pollfd p = {e->in_fd, POLLOUT, 0};
+      const int pr = poll(&p, 1, (int)rem);
+      if (pr <= 0)
       {
-        if (acc_n + seg + 1 > acc_cap)
-        {
-          size_t nc = acc_cap ? acc_cap : 4096;
-          while (nc < acc_n + seg + 1)
-            nc *= 2;
-          char *na = realloc(acc, nc);
-          if (!na) /* a line cut: its tail never read as a line of its own (a DONE lost, its run held) */
-            goto lost;
-          acc = na, acc_cap = nc;
-        }
-        memcpy(acc + acc_n, rbuf + pos, seg), acc[acc_n + seg] = 0;
-        s = acc, acc_n = 0;
-      }
-      else
-      {
-        *nl = 0;
-        s = rbuf + pos;
-      }
-      pos = (size_t)(nl - rbuf) + 1;
-      long long rid;
-      int32_t tok;
-      if (parse_tok_line(s, &rid, &tok))
-      {
-        if (batch_n && (rid != batch_rid || batch_n == sizeof batch_tok / sizeof *batch_tok))
-          flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
-        batch_rid = rid, batch_tok[batch_n++] = tok;
-      }
-      else
-      {
-        if (batch_n)
-          flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
-        line(e, s);
+        if (pr < 0 && errno == EINTR)
+          continue;
+        ok = false;
+        break;
       }
     }
-    if (batch_n)
-      flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
+    ssize_t k;
+    do
+      k = write(e->in_fd, msg + at, w - at);
+    while (k < 0 && errno == EINTR);
+    if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+      if (timeout_ms >= 0)
+        continue;
+      struct pollfd p = {e->in_fd, POLLOUT, 0};
+      (void)poll(&p, 1, 100);
+      continue;
+    }
+    ok = k > 0;
+    if (k > 0)
+      at += (size_t)k;
   }
-  if (false)
-  {
-  lost: /* out of memory for a line: the engine's every run ended (fail closed) - the same as the engine gone */
-    if (batch_n)
-      flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
-    acc_n = 0;
-    fprintf(stderr, "osmos-api: out of memory reading the engine's lines\n");
-  }
-  if (acc_n && acc)
-  {
-    acc[acc_n] = 0;
-    long long rid;
-    int32_t tok;
-    if (parse_tok_line(acc, &rid, &tok))
-      flush_tokens(e, rid, &tok, 1);
-    else
-      line(e, acc);
-  }
-  free(acc);
-  if (fd >= 0)
-    close(fd);
-  pthread_mutex_lock(&e->mu); /* the child is gone: every run ends, no new one starts */
-  e->dead = true;
-  pthread_cond_broadcast(&e->ready_cv);
-  for (Run *r = e->runs; r; r = r->next)
-    end_locked(e, r, "error", "the engine exited");
-  pthread_mutex_unlock(&e->mu);
-  fprintf(stderr, "osmos-api: the engine exited\n");
-  return NULL;
+  pthread_mutex_unlock(&e->wmu);
+  return ok;
 }
 
-bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
+bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char err[OSMOS_ERR])
 {
+  memset(e, 0, sizeof *e);
+  e->in_fd = e->out_fd = -1, e->wake_fd = wake_fd;
   int in[2] = {-1, -1}, out[2] = {-1, -1};
   if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC))
   {
@@ -398,28 +158,30 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
       close(in[0]), close(in[1]);
     if (out[0] >= 0)
       close(out[0]), close(out[1]);
-    return osmos_fail(err, "pipes: %s", strerror(se)), false;
+    return osmos_fail(err, "pipes: %s", strerror(se));
   }
 #ifdef F_SETPIPE_SZ
-  (void)fcntl(in[1], F_SETPIPE_SZ, 1024 * 1024); /* best-effort larger pipe so long GEN lines write in fewer trips */
+  (void)fcntl(in[1], F_SETPIPE_SZ, 1024 * 1024);
   (void)fcntl(out[1], F_SETPIPE_SZ, 256 * 1024);
 #endif
   pthread_mutex_init(&e->mu, NULL);
   pthread_mutex_init(&e->wmu, NULL);
   pthread_cond_init(&e->ready_cv, NULL);
-  memset(&e->metrics, 0, sizeof e->metrics);
-  e->spec = spec, e->next_rid = 1, e->in_fd = -1, e->out_fd = -1;
+  e->spec = spec, e->next_rid = 1;
+  const pid_t ppid = getpid();
   e->pid = fork();
   if (e->pid < 0)
   {
     const int se = errno;
     close(in[0]), close(in[1]), close(out[0]), close(out[1]);
     pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
-    return osmos_fail(err, "fork: %s", strerror(se)), false;
+    return osmos_fail(err, "fork: %s", strerror(se));
   }
   if (e->pid == 0)
   {
-    prctl(PR_SET_PDEATHSIG, SIGTERM); /* this server gone (rig's stop): the engine with it */
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() != ppid) /* parent died before prctl ran */
+      _exit(127);
     if (out[1] == STDIN_FILENO)
     {
       const int moved = fcntl(out[1], F_DUPFD_CLOEXEC, 3);
@@ -436,9 +198,13 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
     _exit(127);
   }
   close(in[0]), close(out[1]);
+  /* non-blocking write-end so bounded poll() writes in engine_quit never deadlock on a full pipe */
+  const int fl = fcntl(in[1], F_GETFL, 0);
+  if (fl >= 0)
+    (void)fcntl(in[1], F_SETFL, fl | O_NONBLOCK);
   e->in_fd = in[1], e->out_fd = out[0], e->reader_started = false;
-  signal(SIGPIPE, SIG_IGN); /* a write to a closed connection or a dead child: an error, not the end */
-  if (pthread_create(&e->reader, NULL, reader, e))
+  signal(SIGPIPE, SIG_IGN);
+  if (pthread_create(&e->reader, NULL, engine_reader_main, e))
   {
     close(e->in_fd), close(e->out_fd), e->in_fd = e->out_fd = -1;
     kill(e->pid, SIGTERM);
@@ -446,7 +212,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
       ;
     e->pid = 0;
     pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
-    return osmos_fail(err, "the engine's reader did not start"), false;
+    return osmos_fail(err, "the engine's reader did not start");
   }
   e->reader_started = true;
   return true;
@@ -462,10 +228,10 @@ bool engine_ready(Engine *e, unsigned *max_ctx)
   return ok;
 }
 
-unsigned engine_kv_tokens(Engine *e)
+uint64_t engine_kv_tokens(Engine *e)
 {
   pthread_mutex_lock(&e->mu);
-  const unsigned kvt = e->kv_tokens;
+  const uint64_t kvt = e->kv_tokens;
   pthread_mutex_unlock(&e->mu);
   return kvt;
 }
@@ -520,24 +286,6 @@ static bool append_i32(char *buf, size_t cap, size_t *w, bool comma, int32_t v)
   return true;
 }
 
-/* bytes to the child's stdin whole (under wmu); false: its input closed */
-static bool send(Engine *e, const char *msg, size_t w)
-{
-  bool ok = true;
-  pthread_mutex_lock(&e->wmu);
-  ok = e->in_fd >= 0;
-  for (size_t at = 0; ok && at < w;)
-  {
-    ssize_t k;
-    do
-      k = write(e->in_fd, msg + at, w - at);
-    while (k < 0 && errno == EINTR);
-    ok = k > 0, at += k > 0 ? (size_t)k : 0;
-  }
-  pthread_mutex_unlock(&e->wmu);
-  return ok;
-}
-
 Run *engine_open(Engine *e, char err[OSMOS_ERR])
 {
   Run *r = calloc(1, sizeof *r);
@@ -552,34 +300,47 @@ Run *engine_open(Engine *e, char err[OSMOS_ERR])
   pthread_mutex_lock(&e->mu);
   if (!e->ready || e->dead)
   {
+    const bool dead = e->dead;
     pthread_mutex_unlock(&e->mu);
     pthread_mutex_destroy(&r->mu), pthread_cond_destroy(&r->cv);
-    return free(r), osmos_fail(err, "the engine is not ready"), NULL;
+    return free(r), osmos_fail(err, "%s", dead ? "the engine exited" : "the engine is not ready (loading)"), NULL;
   }
   r->rid = e->next_rid++;
-  r->next = e->runs, e->runs = r; /* registered before its first line: no line of it comes unclaimed */
+  r->next = e->runs, e->runs = r;
   e->metrics.running++;
   pthread_mutex_unlock(&e->mu);
   return r;
 }
 
-bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], char err[OSMOS_ERR])
+bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], bool *server_err,
+                  char err[OSMOS_ERR])
 {
+  if (server_err)
+    *server_err = false;
   char msg[PATH_MAX + 96];
   const int w = snprintf(msg, sizeof msg, "IMG rid=%lld %016llx %s\n", r->rid, (unsigned long long)hash, path);
   pthread_mutex_lock(&r->mu);
   const unsigned before = r->imgs;
   pthread_mutex_unlock(&r->mu);
-  if (w <= 0 || (size_t)w >= sizeof msg || strchr(path, '\n') || !send(e, msg, (size_t)w))
-    return end(e, r, "error", "the engine's input closed (an image)"), osmos_fail(err, "the engine's input closed");
-  pthread_mutex_lock(&r->mu); /* its answer, or the run's end (an ERR: why) */
+  if (w <= 0 || (size_t)w >= sizeof msg || strpbrk(path, "\r\n") || !send_msg(e, msg, (size_t)w, -1))
+  {
+    if (server_err)
+      *server_err = true;
+    end(e, r, "error", "the engine's input closed (an image)");
+    return osmos_fail(err, "the engine's input closed");
+  }
+  pthread_mutex_lock(&r->mu);
   while (r->imgs == before && !r->done)
     pthread_cond_wait(&r->cv, &r->mu);
   const bool ok = r->imgs > before;
   if (ok)
     memcpy(grid, r->img_grid, sizeof r->img_grid);
   else
+  {
     osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the image");
+    if (server_err && (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory")))
+      *server_err = true;
+  }
   pthread_mutex_unlock(&r->mu);
   return ok;
 }
@@ -587,21 +348,24 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
                 const GenImg *img, size_t k)
 {
+  pthread_mutex_lock(&r->mu);
+  r->gen_sent = true;
+  pthread_mutex_unlock(&r->mu);
   const size_t cap = 256 + 12 * n + 32 * k;
   char *msg = malloc(cap);
   if (!msg)
     return end(e, r, "error", "out of memory");
   size_t w = 0;
   bool fmt_ok = appendf(msg, cap, &w, "GEN %u rid=%lld spec=%d ", max_new, r->rid, e->spec ? 1 : 0);
-  if (fmt_ok && mark) /* a point osmos-serve keeps besides the prompt's (its last user turn's) */
+  if (fmt_ok && mark)
     fmt_ok = appendf(msg, cap, &w, "mark=%u ", mark);
-  if (fmt_ok && s && s->temperature > 0) /* sampled: the tokens of (seed, position) - the same seed, the same answer */
+  if (fmt_ok && s && s->temperature > 0)
   {
     fmt_ok = appendf(msg, cap, &w, "temp=%.9g top_p=%.9g seed=%llu ", s->temperature, s->top_p, s->seed);
     if (fmt_ok && s->top_k)
       fmt_ok = appendf(msg, cap, &w, "top_k=%u ", s->top_k);
   }
-  for (size_t i = 0; fmt_ok && i < k; i++) /* its images' places (each rows its grid's, IMG's answer) */
+  for (size_t i = 0; fmt_ok && i < k; i++)
     fmt_ok = appendf(msg, cap, &w, "%s%u:%016llx%s", i ? "" : "img=", img[i].at, (unsigned long long)img[i].hash,
                      i + 1 < k ? "," : " ");
   for (size_t i = 0; fmt_ok && i < n; i++)
@@ -609,7 +373,7 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
   fmt_ok = fmt_ok && w + 1 < cap;
   if (fmt_ok)
     msg[w++] = '\n';
-  const bool ok = fmt_ok && send(e, msg, w);
+  const bool ok = fmt_ok && send_msg(e, msg, w, -1);
   free(msg);
   if (!ok)
     end(e, r, "error", fmt_ok ? "the engine's input closed" : "GEN message buffer overflow");
@@ -631,31 +395,14 @@ void engine_stop(Engine *e, Run *r)
   pthread_mutex_lock(&e->mu);
   const bool dead = e->dead;
   pthread_mutex_unlock(&e->mu);
-  pthread_mutex_lock(&e->wmu);
-  if (!dead && e->in_fd >= 0)
-  {
-    size_t at = 0;
-    while (at < (size_t)n)
-    {
-      ssize_t k;
-      do
-        k = write(e->in_fd, msg + at, (size_t)n - at);
-      while (k < 0 && errno == EINTR);
-      if (k <= 0)
-      {
-        fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
-        break;
-      }
-      at += (size_t)k;
-    }
-  }
-  pthread_mutex_unlock(&e->wmu);
+  if (!dead && n > 0 && !send_msg(e, msg, (size_t)n, ENGINE_QUIT_WRITE_MS))
+    fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
 }
 
 void engine_release(Engine *e, Run *r)
 {
   pthread_mutex_lock(&e->mu);
-  end_locked(e, r, "cancel", NULL);
+  engine_end_locked(e, r, "cancel", NULL);
   for (Run **p = &e->runs; *p; p = &(*p)->next)
     if (*p == r)
     {
@@ -668,43 +415,53 @@ void engine_release(Engine *e, Run *r)
   free(r);
 }
 
-/* the end: QUIT sent when ready (osmos-serve sets every conversation aside and writes its RAM's to their folder) or
-   SIGTERM immediately while loading, then awaited before SIGKILL. true when it exited without SIGKILL */
+static void log_child_status(int st)
+{
+  if (WIFEXITED(st))
+  {
+    const int code = WEXITSTATUS(st);
+    if (code != 0)
+      fprintf(stderr, "osmos-api: engine exited with status %d\n", code);
+  }
+  else if (WIFSIGNALED(st))
+  {
+    const int sig = WTERMSIG(st);
+    fprintf(stderr, "osmos-api: engine killed by signal %d (%s)%s\n", sig, strsignal(sig),
+            sig == SIGKILL ? " — check dmesg/OOM" : "");
+  }
+}
+
+/* graceful shutdown: bounded non-blocking QUIT\n (never deadlocks if child wedged), close stdin, SIGTERM if loading,
+   then waitpid up to wait_s before SIGKILL; returns true if child exited without SIGKILL */
 bool engine_quit(Engine *e, int wait_s)
 {
   pthread_mutex_lock(&e->mu);
   const bool ready = e->ready, dead = e->dead;
   pthread_mutex_unlock(&e->mu);
+  if (ready && !dead)
+    (void)send_msg(e, "QUIT\n", 5, ENGINE_QUIT_WRITE_MS);
   pthread_mutex_lock(&e->wmu);
-  if (ready && !dead && e->in_fd >= 0)
-  {
-    const char q[] = "QUIT\n";
-    for (size_t at = 0; at < 5;)
-    {
-      ssize_t k;
-      do
-        k = write(e->in_fd, q + at, 5 - at);
-      while (k < 0 && errno == EINTR);
-      if (k <= 0)
-        break;
-      at += (size_t)k;
-    }
-  }
   if (e->in_fd >= 0)
-    close(e->in_fd), e->in_fd = -1; /* its stdin's end: a QUIT too, should the line not have gone */
+    close(e->in_fd), e->in_fd = -1;
   pthread_mutex_unlock(&e->wmu);
   if (!ready && !dead && e->pid > 0)
     kill(e->pid, SIGTERM);
   bool clean = true;
   if (e->pid > 0)
   {
-    const int limit = dead ? 30 : ready ? wait_s * 10 : 30;
+    const int limit = wait_s <= 0 ? 1 : (dead ? 30 : ready ? wait_s * 10 : 30);
     bool reaped = false;
+    int st = 0;
     for (int i = 0; i < limit; i++)
     {
-      int st;
       const pid_t w = waitpid(e->pid, &st, WNOHANG);
-      if (w == e->pid || (w < 0 && errno == ECHILD))
+      if (w == e->pid)
+      {
+        reaped = true;
+        log_child_status(st);
+        break;
+      }
+      if (w < 0 && errno == ECHILD)
       {
         reaped = true;
         break;
@@ -714,7 +471,7 @@ bool engine_quit(Engine *e, int wait_s)
     if (!reaped)
     {
       kill(e->pid, SIGKILL);
-      while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
+      while (waitpid(e->pid, &st, 0) < 0 && errno == EINTR)
         ;
       clean = false;
     }
@@ -728,7 +485,6 @@ bool engine_quit(Engine *e, int wait_s)
   return clean;
 }
 
-/* lifecycle teardown after engine_quit and all connections have drained (SCOPE.md) */
 void engine_destroy(Engine *e)
 {
   if (!e)
