@@ -20,6 +20,8 @@ extern "C" {
 #include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
 #include "osmos/run/engine.h"
+#include "../../src/q4x/q4x_impl.h"
+void* oseq_impl(const OsmosSeq* s);
 }
 
 #define CHECK(x)                                                                 \
@@ -294,6 +296,102 @@ static void check_model_backed() {
   std::printf("  H5/H6/H10 model-backed option validation: ok\n");
 }
 
+static void check_dflash_mark_ring() {
+  const char* home = std::getenv("HOME");
+  if (!home) return;
+  const char* mv = std::getenv("OSMOS_TEST_QWEN4");
+  const char* ev = std::getenv("OSMOS_TEST_QWEN4_ENGRAM");
+  const char* dv = std::getenv("OSMOS_TEST_QWEN4_DFLASH2");
+  std::string model_path = mv ? mv : std::string(home) + "/Models/qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+  std::string engram_path = ev ? ev : std::string(home) + "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file";
+  std::string df_path = dv ? dv : std::string(home) + "/Models/qwen4-35b-a3b/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf";
+  const char* engram_use = engram_path.c_str();
+  if (access(model_path.c_str(), R_OK) || access(engram_path.c_str(), R_OK)) {
+    model_path = std::string(home) + "/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+    engram_use = nullptr;
+  }
+  if (access(model_path.c_str(), R_OK) || access(df_path.c_str(), R_OK)) {
+    std::printf("  DFlash2 mark_load ring preservation skipped (no Qwen4 + DFlash2)\n");
+    return;
+  }
+  char err[OSMOS_ERR] = "";
+  OsmosFiles files = {model_path.c_str(), engram_use, nullptr, nullptr};
+  OsmosModel* m = osmos_open(&files, err);
+  CHECK(m);
+  OsmosOptions o{};
+  o.max_ctx = 4096, o.max_tokens = 256, o.kv_tokens = 4096, o.stream_ngram = true;
+  o.budget = 24ull << 30;
+  o.drafter = df_path.c_str();
+  o.drafter_feature = "hc_mixed";
+  Osmos* e = osmos_create(m, &o, err);
+  if (!e) std::fprintf(stderr, "  dflash mark ring create: %s\n", err);
+  CHECK(e && osmos_block(e) > 0);
+  OsmosSeq* s_ref = oseq_create(e, err);
+  OsmosSeq* s_mk = oseq_create(e, err);
+  CHECK(s_ref && s_mk);
+
+  // Feed identical 128-token prompt into both sequences and seed [0, 128)
+  const uint32_t P = 128;
+  std::vector<int32_t> prompt(P);
+  for (uint32_t i = 0; i < P; i++) prompt[i] = (int32_t)(1000 + (i * 73) % 50000);
+  std::vector<OsmosSeq*> svec_ref(P, s_ref), svec_mk(P, s_mk);
+  CHECK(osmos_read(e, svec_ref.data(), prompt.data(), P, err) && oseq_seed(s_ref, 0, (int32_t)P, err));
+  int32_t y0 = -1;
+  CHECK(osmos_greedy(e, P - 1, 1, &y0, err));
+  CHECK(osmos_read(e, svec_mk.data(), prompt.data(), P, err) && oseq_seed(s_mk, 0, (int32_t)P, err));
+
+  // Take mark at P=128 on s_mk, then advance & seed 16 tokens past the mark
+  std::vector<uint8_t> mk(oseq_mark_bytes(s_mk));
+  CHECK(!mk.empty() && oseq_mark_save(s_mk, mk.data(), mk.size(), err));
+  int32_t cur = y0;
+  for (int i = 0; i < 16; i++) {
+    const int32_t at = oseq_position(s_mk);
+    CHECK(osmos_batch(e, &s_mk, &cur, 1, err) && oseq_seed(s_mk, at, at + 1, err));
+    CHECK(osmos_greedy(e, 0, 1, &cur, err));
+  }
+  CHECK(oseq_position(s_mk) == (int32_t)(P + 16));
+
+  // Restore mark: DFlash2 ring slots [0, 128) must remain intact and yield 0-ULP identical drafts to s_ref
+  CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
+  const Q4xSeq* q_mk = (const Q4xSeq*)oseq_impl(s_mk);
+  CHECK(q_mk->df.lo == 0 && q_mk->df.pos == (int32_t)P && oseq_draft_ready(s_mk));
+
+  int32_t d_ref[OSMOS_MAX_BLOCK] = {}, d_mk[OSMOS_MAX_BLOCK] = {}, d_wiped[OSMOS_MAX_BLOCK] = {};
+  float c_ref[OSMOS_MAX_BLOCK] = {}, c_mk[OSMOS_MAX_BLOCK] = {}, c_wiped[OSMOS_MAX_BLOCK] = {};
+  int n_ref = 0, n_mk = 0, n_wiped = 0;
+  // Use 0.0 confidence floor so all 7 drafts & confidences are emitted and compared bit-for-bit
+  CHECK(oseq_draft_all(&s_ref, &y0, 1, 0.0f, 0.0f, &d_ref, &c_ref, &n_ref, err));
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
+  CHECK(n_ref == (int)osmos_block(e) && n_mk == n_ref);
+  CHECK(std::memcmp(d_ref, d_mk, (size_t)n_ref * sizeof(int32_t)) == 0);
+  CHECK(std::memcmp(c_ref, c_mk, (size_t)n_ref * sizeof(float)) == 0);
+
+  // Loading the same mark a second time (stale df_gen after prior rewind) must fail closed (reset ring)
+  CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
+  CHECK(q_mk->df.lo == (int32_t)P && q_mk->df.pos == (int32_t)P);
+  // Mutation check: with the ring wiped (no context), drafter confidences differ from the preserved-ring run
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_wiped, &c_wiped, &n_wiped, err));
+  CHECK(n_wiped == n_ref && std::memcmp(c_ref, c_wiped, (size_t)n_ref * sizeof(float)) != 0);
+
+  // Explicit rollback past seeded tokens invalidates earlier marks taken before the rollback
+  CHECK(oseq_reset(s_mk, err));
+  std::vector<OsmosSeq*> svec64(64, s_mk);
+  CHECK(osmos_read(e, svec64.data(), prompt.data(), 64, err) && oseq_seed(s_mk, 0, 64, err));
+  CHECK(oseq_mark_save(s_mk, mk.data(), mk.size(), err));
+  CHECK(oseq_rollback(s_mk, 4));
+  std::vector<int32_t> alt(8, 2048);
+  std::vector<OsmosSeq*> svec8(8, s_mk);
+  CHECK(osmos_batch(e, svec8.data(), alt.data(), 8, err) && oseq_seed(s_mk, 60, 68, err));
+  CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
+  CHECK(q_mk->df.lo == 64 && q_mk->df.pos == 64);
+
+  oseq_destroy(s_mk);
+  oseq_destroy(s_ref);
+  osmos_destroy(e);
+  osmos_close(m);
+  std::printf("  DFlash2 mark_load ring preservation & stale-lineage fail-closed: ok (%d drafts 0-ULP identical)\n", n_ref);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_q4x_safety_gpu] start\n");
@@ -307,6 +405,7 @@ int main() {
   check_moe_tiles_fail_closed();
   check_kernel_bounds_and_edge_cases();
   check_model_backed();
+  check_dflash_mark_ring();
   std::printf("[test_q4x_safety_gpu] ok\n");
   return 0;
 }

@@ -146,7 +146,7 @@ bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char er
     overflow_reset(&f->df_ovf, rerr);
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
-  df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
+  df_cursor_seed(&s->df, f->df_ring, from, to);
   return true;
 }
 
@@ -226,7 +226,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
   for (uint32_t i = 0; i < lanes; i++)
-    df_cursor_advance(&s[i]->df_lo, &s[i]->df_pos, from[i], to[i]);
+    df_cursor_seed(&s[i]->df, f->df_ring, from[i], to[i]);
   return true;
 }
 
@@ -239,9 +239,9 @@ static int draft_plan(Q4xForward *f, Q4xSeq *s, int32_t y, uint32_t max, int32_t
   const Q4xDflashGeometry *g = &f->df->geo;
   if (y < 0 || y >= g->valid_vocab)
     return osmos_fail(err, "a token not of the vocabulary"), -1;
-  if (s->df_pos != s->pos)
+  if (s->df.pos != s->pos)
     return osmos_fail(err, "the drafter's context not seeded to the sequence's position"), -1;
-  *ctx_from = df_ctx_from(s->pos, (uint32_t)g->window, s->df_lo);
+  *ctx_from = df_ctx_from(s->pos, (uint32_t)g->window, s->df.lo);
   return (int)df_draft_count((uint32_t)g->block, f->max_ctx, s->pos, max, UINT32_MAX);
 }
 

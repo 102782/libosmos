@@ -75,6 +75,76 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR]);
 void q4x_dflash_destroy(Q4xDflash *d);
 
+/* DFlash2 KV-ring cursor state (ring rows, position p at p % ring): [lo, pos) are contiguous valid seeded positions;
+   hi is the highest position (exclusive) written into the ring under lineage gen, so any position < hi - ring was
+   overwritten by wrap-around. */
+typedef struct DfCursor
+{
+  int32_t lo, pos, hi;
+  uint64_t gen;
+} DfCursor;
+
+static inline void df_cursor_reset(DfCursor *c, int32_t pos, uint64_t next_gen)
+{
+  c->lo = c->pos = c->hi = pos;
+  c->gen = next_gen;
+}
+
+static inline void df_cursor_seed(DfCursor *c, uint32_t ring, int32_t from, int32_t to)
+{
+  c->lo = from > c->pos ? from : (from < c->lo ? from : c->lo);
+  c->pos = to;
+  if (to > c->hi)
+    c->hi = to;
+  if (ring > 0)
+  {
+    const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+    if (wrap > (int64_t)c->lo)
+      c->lo = wrap < (int64_t)c->pos ? (int32_t)wrap : c->pos;
+  }
+}
+
+/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded (gen bumped). */
+static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uint64_t next_gen)
+{
+  if (c->pos <= pos)
+    return false;
+  c->pos = pos;
+  if (c->lo > pos)
+    c->lo = pos;
+  if (ring > 0)
+  {
+    const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+    if (wrap > (int64_t)c->lo)
+      c->lo = wrap < (int64_t)c->pos ? (int32_t)wrap : c->pos;
+  }
+  c->gen = next_gen;
+  return true;
+}
+
+/* Restore cursor on mark load at pos with lineage mark_gen. Preserves all unoverwritten ring positions
+   [max(lo, hi - ring), pos) when the mark matches the current lineage, then advances gen so stale marks from the
+   abandoned tail cannot match a diverged branch. Returns true if any ring context was preserved. */
+static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t pos, uint64_t mark_gen, uint64_t next_gen)
+{
+  if (!ring || mark_gen != c->gen || pos < c->lo || pos > c->pos)
+  {
+    df_cursor_reset(c, pos, next_gen);
+    return false;
+  }
+  int64_t lo = (int64_t)c->lo;
+  const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+  if (wrap > lo)
+    lo = wrap;
+  if (lo > (int64_t)pos)
+    lo = (int64_t)pos;
+  c->lo = (int32_t)lo;
+  c->pos = pos;
+  c->hi = pos;
+  c->gen = next_gen;
+  return c->lo < c->pos;
+}
+
 #endif
 
 /*

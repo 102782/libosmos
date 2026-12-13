@@ -230,6 +230,76 @@ static void qwen4_dflash(const char *home)
   printf("  Qwen4 DFlash2: 5 layers, 16 / 2 heads, taps 19 .. 35 hc_mixed, causal; the keys refused by name: ok\n");
 }
 
+static void df_cursor_tests(void)
+{
+  /* 1. Multi-turn reads_apart mark_load preserves unoverwritten ring slots across turns */
+  DfCursor c;
+  uint64_t g = 0;
+  const uint32_t ring = 2056;
+  df_cursor_reset(&c, 0, ++g);
+  assert(c.lo == 0 && c.pos == 0 && c.hi == 0 && c.gen == 1);
+  /* Turn 1: gap seed of prompt tail [4085, 4096) then [4096, 6133) -> 2048 live slots */
+  df_cursor_seed(&c, ring, 4085, 4096);
+  assert(c.lo == 4085 && c.pos == 4096 && c.hi == 4096);
+  df_cursor_seed(&c, ring, 4096, 6133);
+  assert(c.lo == 4085 && c.pos == 6133 && c.hi == 6133);
+  const uint64_t m1_gen = c.gen;
+  /* Turn 1 decodes 67 tokens [6133, 6200) -> wraps slots [4077, 4144) */
+  df_cursor_seed(&c, ring, 6133, 6200);
+  assert(c.lo == 4144 && c.pos == 6200 && c.hi == 6200);
+  /* Turn 2 restores prompt mark at 6133: preserves [4144, 6133) = 1989 intact tokens and advances gen */
+  assert(df_cursor_mark_restore(&c, ring, 6133, m1_gen, ++g));
+  assert(c.lo == 4144 && c.pos == 6133 && c.hi == 6133 && c.gen == 2);
+  /* Turn 2 appends only 10 new prompt tokens [6133, 6143), saves mark m2, decodes 5 [6143, 6148) */
+  df_cursor_seed(&c, ring, 6133, 6143);
+  assert(c.lo == 4144 && c.pos == 6143 && c.hi == 6143);
+  const uint64_t m2_gen = c.gen;
+  df_cursor_seed(&c, ring, 6143, 6148);
+  assert(c.lo == 4144 && c.pos == 6148 && c.hi == 6148);
+  /* Turn 3 restores m2: lo stays 4144 (never drops back into Turn 1's clobbered [4077, 4144)) */
+  assert(df_cursor_mark_restore(&c, ring, 6143, m2_gen, ++g));
+  assert(c.lo == 4144 && c.pos == 6143 && c.hi == 6143 && c.gen == 3);
+  /* Re-loading stale m1 (gen 1 != 3) or stale m2 (gen 2 != 3) fails closed to empty ring */
+  assert(!df_cursor_mark_restore(&c, ring, 6133, m1_gen, ++g));
+  assert(c.lo == 6133 && c.pos == 6133 && c.hi == 6133);
+
+  /* 2. Full wrap past ring (>= 2056 generated tokens past mark): mark_restore resets cleanly */
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, ring, 0, 500);
+  const uint64_t m_wrap = c.gen;
+  df_cursor_seed(&c, ring, 500, 500 + (int32_t)ring);
+  assert(c.lo == 500 && c.pos == 500 + (int32_t)ring);
+  assert(!df_cursor_mark_restore(&c, ring, 500, m_wrap, ++g));
+  assert(c.lo == 500 && c.pos == 500 && c.hi == 500);
+
+  /* 3. Single seed larger than ring clamps lo to to - ring */
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, ring, 0, 4096);
+  assert(c.lo == 4096 - (int32_t)ring && c.pos == 4096 && c.hi == 4096);
+
+  /* 4. Rollback above df.pos (normal rejected drafts) does NOT bump gen; rollback below df.pos DOES bump gen */
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, ring, 0, 100);
+  const uint64_t g_pre = c.gen;
+  assert(!df_cursor_rewind(&c, ring, 105, g + 1)); /* rejected unseeded drafts: pos 105 > df.pos 100 */
+  assert(c.gen == g_pre && c.lo == 0 && c.pos == 100);
+  assert(df_cursor_rewind(&c, ring, 94, ++g)); /* explicit rollback discarding [94, 100) */
+  assert(c.gen != g_pre && c.lo == 0 && c.pos == 94 && c.hi == 100);
+  /* Old mark taken at 100 before explicit rollback cannot match even after seeding new tokens past 100 */
+  df_cursor_seed(&c, ring, 94, 110);
+  assert(!df_cursor_mark_restore(&c, ring, 100, g_pre, ++g));
+  assert(c.lo == 100 && c.pos == 100 && c.hi == 100);
+
+  /* 5. ring == 0 (no drafter) and INT32_MAX boundary (no signed overflow) */
+  df_cursor_reset(&c, 10, ++g);
+  assert(!df_cursor_mark_restore(&c, 0, 10, c.gen, ++g));
+  assert(c.lo == 10 && c.pos == 10 && c.hi == 10);
+  df_cursor_reset(&c, INT32_MAX - 100, ++g);
+  df_cursor_seed(&c, ring, INT32_MAX - 100, INT32_MAX);
+  assert(c.lo == INT32_MAX - 100 && c.pos == INT32_MAX && c.hi == INT32_MAX);
+  printf("  DfCursor ring preservation, wrap, rollback, and lineage isolation: ok\n");
+}
+
 int main(void)
 {
   printf("[test_q4x_dflash] start\n");
@@ -238,6 +308,7 @@ int main(void)
   osmos_clear(err);
   assert(!q4x_dflash_create(NULL, NULL, err) && err[0]);
   q4x_dflash_destroy(NULL);
+  df_cursor_tests();
   ink2_mini_dflash(home);
   qwen4_dflash(home);
   snprintf(path, sizeof path, QWEN, home);
