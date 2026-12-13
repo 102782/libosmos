@@ -11,7 +11,7 @@
 #include "osmos/mem/kv_pool.h"
 
 #define SERVE_WAIT_MAX 4096
-#define SERVE_SHORT_STREAK_MAX 4 /* max consecutive short prefills ahead of waiting long READING lanes */
+#define SERVE_SHORT_STREAK_MAX 4 /* max consecutive pieces given to shorter READING lanes ahead of the oldest one */
 #define SERVE_IMG_EXTRA_LANES 16u /* extra queued api connections staging images before GEN */
 
 static void turn(void *scope);
@@ -334,37 +334,47 @@ void multi_on_line(void *scope)
   queue_turn(m);
 }
 
+/* pick the READING lane to advance: shortest remaining prompt first (tie-break oldest admission) so simultaneous
+   multi-chunk cold prompts finish sequentially instead of multiplying every lane's TTFT via round-robin chunking,
+   while capping deferral of the oldest READING lane at SERVE_SHORT_STREAK_MAX pieces (zero starvation) */
+static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_ans)
+{
+  int oldest = -1, shortest = -1;
+  uint32_t shortest_rem = UINT32_MAX;
+  for (int i = 0; i < m->n; i++)
+  {
+    const Lane *ln = &m->lane[i];
+    if (ln->st != READING || !multi_piece_fits(m, ln, pt, reach, n_ans))
+      continue;
+    const uint32_t rem = ln->g.n - ln->c.held.n;
+    if (oldest < 0 || ln->used < m->lane[oldest].used)
+      oldest = i;
+    if (shortest < 0 || rem < shortest_rem || (rem == shortest_rem && ln->used < m->lane[shortest].used))
+      shortest = i, shortest_rem = rem;
+  }
+  if (oldest < 0)
+  {
+    if (!n_ans)
+      for (int i = 0; i < m->n; i++)
+        if (m->lane[i].st == READING && (oldest < 0 || m->lane[i].used < m->lane[oldest].used))
+          oldest = i;
+    if (oldest >= 0)
+      m->short_streak = 0;
+    return oldest;
+  }
+  if (shortest == oldest)
+    return m->short_streak = 0, oldest;
+  if (m->short_streak < SERVE_SHORT_STREAK_MAX)
+    return m->short_streak++, shortest;
+  return m->short_streak = 0, oldest;
+}
+
 static void piece(Multi *m)
 {
   Server *sv = m->sv;
   const uint32_t pt = multi_kv_page_tokens(m);
   const uint32_t n_ans = multi_count_state(m, ANSWERING), reach = multi_pages_reachable(m);
-  int pick = -1;
-  bool has_long = false;
-  for (int i = 0; i < m->n; i++)
-    if (m->lane[i].st == READING && m->lane[i].g.n - m->lane[i].c.held.n > sv->max_tokens &&
-        multi_piece_fits(m, &m->lane[i], pt, reach, n_ans))
-      has_long = true;
-  if (!has_long || m->short_streak < SERVE_SHORT_STREAK_MAX)
-  {
-    for (int s = 1; s <= m->n && pick < 0; s++)
-    {
-      const int i = (m->rr + s) % m->n;
-      if (m->lane[i].st == READING && m->lane[i].g.n - m->lane[i].c.held.n <= sv->max_tokens &&
-          multi_piece_fits(m, &m->lane[i], pt, reach, n_ans))
-        pick = m->rr = i, m->short_streak++;
-    }
-  }
-  for (int s = 1; s <= m->n && pick < 0; s++)
-  {
-    const int i = (m->rr + s) % m->n;
-    if (m->lane[i].st == READING && multi_piece_fits(m, &m->lane[i], pt, reach, n_ans))
-      pick = m->rr = i, m->short_streak = 0;
-  }
-  if (pick < 0 && !n_ans)
-    for (int i = 0; i < m->n; i++)
-      if (m->lane[i].st == READING && (pick < 0 || m->lane[i].used < m->lane[pick].used))
-        pick = i, m->short_streak = 0;
+  const int pick = pick_reading_lane(m, pt, reach, n_ans);
   if (pick < 0)
     return;
   Lane *ln = &m->lane[pick];

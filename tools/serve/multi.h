@@ -83,8 +83,7 @@ struct Multi
   Gen *wait; /* circular deque of waiting requests in arrival order */
   int wait_head, nwait, capwait;
   bool turn_queued, last_piece, fatal;
-  int rr;
-  int short_streak; /* consecutive short-prompt pieces run ahead of long READING lanes */
+  int short_streak; /* consecutive pieces given to a shorter READING lane ahead of the oldest READING lane */
   uint64_t clock;
   uint32_t kv_pages, kv_page_tokens;
   StdinReader reader;

@@ -442,7 +442,7 @@ See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverte
 
 ## Build, test, and reproduce
 
-- **Requirements:** AMD Ryzen AI MAX+ 395 (`gfx1151`), Linux with ROCm 7.x (tested on HIP 7.15, Linux 7.2, gcc 14), NVMe SSD supporting `O_DIRECT` (`ext4`, `btrfs`, `xfs`). Optional `--npu` requires `amdxdna` + `libxrt-dev`; CPU lane uses AVX-512 VNNI/VBMI.
+- **Requirements:** AMD Ryzen AI MAX+ 395 (`gfx1151`), Linux with **ROCm / HIP 7.15+** (tested on HIP 7.15, Linux 7.2, gcc 14, and `rocm/dev-ubuntu-24.04:10.1.0-full` / HIP 7.16; avoid ROCm 7.2 / HIP 7.2, which produces false `f16` range overflows in `mm`), NVMe SSD supporting `O_DIRECT` (`ext4`, `btrfs`, `xfs`). Optional `--npu` requires `amdxdna` + `libxrt-dev`; CPU lane uses AVX-512 VNNI/VBMI.
 
 ```sh
 make -j16 && make -j16 serve api    # libosmos.a, libosmos_hip.a, bin/osmos-serve, bin/osmos-api

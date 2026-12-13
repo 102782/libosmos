@@ -740,7 +740,90 @@ static void test_multi_and_round(void)
     assert(rc == 0 && strstr(out_s, "ERR ") == NULL && strstr(out_s, "DONE 1 3 3 ") != NULL);
     free(out_s);
   }
-  printf("  multi/round: S2/S4/S5/S6/S9/S10 & 0-ULP ending-lane seed skip ok\n");
+
+  /* E) SRPT prefill scheduler: equal multi-chunk cold prompts finish sequentially (no round-robin TTFT penalty),
+        shorter prompts still jump ahead of long prompts, and oldest READING lane is never starved */
+  {
+    /* build 4 distinct 2500-token prompts (3 pieces each at max_tokens=1024) */
+    char *p2500[4];
+    size_t cap = 4 * 12000;
+    char *in_s = malloc(cap);
+    assert(in_s);
+    size_t off = 0;
+    for (int r = 0; r < 4; r++)
+    {
+      p2500[r] = malloc(12000);
+      assert(p2500[r]);
+      size_t pn = (size_t)snprintf(p2500[r], 12000, "%d", 100 + r);
+      for (int i = 1; i < 2500; i++)
+        pn += (size_t)snprintf(p2500[r] + pn, 12000 - pn, ",%d", (i % 9) + 2);
+      off += (size_t)snprintf(in_s + off, cap - off, "GEN 1 rid=%d %s\n", r + 1, p2500[r]);
+    }
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .next_tok = 1};
+    int rc = -1;
+    char *out_s = run_session(&eng, 4, true, in_s, off, 4, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+    /* verify each lane completes its full 2500-token prompt before the next lane begins its 1st piece */
+    const char *p1_end = strstr(out_s, "PP 1 2500 2500 ");
+    const char *p2_beg = strstr(out_s, "PP 2 1024 2500 ");
+    const char *p2_end = strstr(out_s, "PP 2 2500 2500 ");
+    const char *p3_beg = strstr(out_s, "PP 3 1024 2500 ");
+    const char *p3_end = strstr(out_s, "PP 3 2500 2500 ");
+    const char *p4_beg = strstr(out_s, "PP 4 1024 2500 ");
+    assert(p1_end && p2_beg && p2_end && p3_beg && p3_end && p4_beg);
+    assert(p1_end < p2_beg && p2_end < p3_beg && p3_end < p4_beg);
+    free(out_s), free(in_s);
+    for (int r = 0; r < 4; r++)
+      free(p2500[r]);
+
+    /* short-ahead-of-long + bounded deferral: 1 long (3500 tok) + 6 short (500 tok) on 7 lanes */
+    char *p3500 = malloc(18000), *p500 = malloc(3000), *mix = malloc(48000);
+    assert(p3500 && p500 && mix);
+    size_t l35 = (size_t)snprintf(p3500, 18000, "200");
+    for (int i = 1; i < 3500; i++)
+      l35 += (size_t)snprintf(p3500 + l35, 18000 - l35, ",%d", (i % 9) + 2);
+    size_t mo = (size_t)snprintf(mix, 48000, "GEN 1 rid=1 %s\n", p3500);
+    for (int r = 2; r <= 7; r++)
+    {
+      size_t l5 = (size_t)snprintf(p500, 3000, "%d", 300 + r);
+      for (int i = 1; i < 500; i++)
+        l5 += (size_t)snprintf(p500 + l5, 3000 - l5, ",%d", (i % 9) + 2);
+      mo += (size_t)snprintf(mix + mo, 48000 - mo, "GEN 1 rid=%d %s\n", r, p500);
+    }
+    Osmos eng2 = {.apart = true, .block = 0, .kv_pages = 32, .kv_page_tokens = 512, .next_tok = 1};
+    out_s = run_session(&eng2, 7, true, mix, mo, 7, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+    /* verify short lanes finish before rid=1's final piece AND rid=1 is never starved past 4 consecutive deferrals */
+    const char *long_done = strstr(out_s, "PP 1 3500 3500 ");
+    const char *s2_done = strstr(out_s, "PP 2 500 500 ");
+    assert(long_done && s2_done && s2_done < long_done);
+    int consec_other = 0, max_consec_other = 0;
+    bool long_finished = false;
+    for (const char *p = out_s; *p;)
+    {
+      if (!strncmp(p, "PP ", 3))
+      {
+        long long rid = 0;
+        unsigned got = 0, tot = 0;
+        if (sscanf(p, "PP %lld %u %u", &rid, &got, &tot) == 3 && !long_finished)
+        {
+          if (rid == 1)
+          {
+            consec_other = 0;
+            if (got == tot)
+              long_finished = true;
+          }
+          else if (++consec_other > max_consec_other)
+            max_consec_other = consec_other;
+        }
+      }
+      const char *nl = strchr(p, '\n');
+      p = nl ? nl + 1 : p + strlen(p);
+    }
+    assert(long_finished && max_consec_other <= 4);
+    free(out_s), free(mix), free(p500), free(p3500);
+  }
+  printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP seed skip & SRPT prefill scheduler ok\n");
 }
 
 int main(void)
