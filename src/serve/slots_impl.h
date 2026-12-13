@@ -63,6 +63,7 @@ bool slots_trim_ram(Slots *s);
 /* slots_fs.c */
 bool slots_dir_open(Slots *s, char *err);
 void slots_dir_close(Slots *s);
+void slots_dir_sync(const Slots *s);
 void slots_unlink_entry(const Slots *s, const char *name);
 FILE *slots_open_tmp(Slots *s, const char *target, char *tmp, size_t cap);
 bool slots_commit_tmp(const Slots *s, FILE *f, const char *tmp, const char *target, bool ok);

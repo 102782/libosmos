@@ -37,10 +37,10 @@ static bool valid_stem(const char *stem, size_t len)
   return true;
 }
 
-static void fsync_dir(int dirfd)
+void slots_dir_sync(const Slots *s)
 {
-  if (dirfd >= 0)
-    (void)fsync(dirfd);
+  if (s && s->dirfd >= 0)
+    (void)fsync(s->dirfd);
 }
 
 bool slots_dir_open(Slots *s, char *err)
@@ -131,7 +131,6 @@ bool slots_commit_tmp(const Slots *s, FILE *f, const char *tmp, const char *targ
     (void)unlinkat(s->dirfd, tmp, 0);
     return false;
   }
-  fsync_dir(s->dirfd);
   return true;
 }
 

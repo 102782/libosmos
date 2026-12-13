@@ -224,6 +224,7 @@ bool slots_flush(Slots *s, char err[OSMOS_ERR])
     if (!s->e[i].state && (last < 0 || s->e[i].used >= newest))
       newest = s->e[i].used, last = (int64_t)i;
   slots_trim_dir(s, last);
+  slots_dir_sync(s);
   return ok || slots_fail(err, "a conversation could not be written to the folder");
 }
 
