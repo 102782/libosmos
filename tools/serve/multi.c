@@ -451,6 +451,8 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
            2;
   Multi m;
   memset(&m, 0, sizeof m);
+  m.reader.wake_rfd = m.reader.wake_wfd = -1; /* (zeroed fds are stdin's: a failure before the reader's init is not
+                                                  to tear down fd 0) */
   m.sv = sv, m.n = n, m.framed = framed;
   m.kv_pages = sv->kv_pages, m.kv_page_tokens = sv->kv_page_tokens;
   if (!m.kv_pages && !m.kv_page_tokens)

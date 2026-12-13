@@ -141,8 +141,10 @@ static bool mkdir_p_0700(const char *dir)
     }
   if (mkdir(buf, 0700) != 0 && errno != EEXIST)
     return false;
+  /* the hints' own folder: a directory of ours no one else may write (a /tmp fallback another user made first, or
+     one group- / world-writable, could hold a planted budget - its checksum is no secret) */
   struct stat st;
-  return lstat(buf, &st) == 0 && S_ISDIR(st.st_mode);
+  return lstat(buf, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & (S_IWGRP | S_IWOTH));
 }
 
 static void sweep_stale_tmp(const char *dir)

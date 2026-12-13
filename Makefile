@@ -141,7 +141,7 @@ $(SERVE): $(SERVE_OBJS) $(LIB) $(HIP_LIB)
 serve: $(SERVE)
 
 $(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIB) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -Wl,--wrap=engine_create -o $@
 
 # osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
 VISION := $(BIN_DIR)/osmos-vision

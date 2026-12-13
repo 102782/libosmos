@@ -130,7 +130,9 @@ static ssize_t read_bounded_line(StdinBuf *in, char **buf, size_t *cap, size_t l
   }
   if (in->io_err)
     return -3;
-  if (!len && !*too_long && !*has_nul)
+  /* woken (a signal, a stop) mid-line: the bytes so far are not a command - dropped, never run cut short (EOF's
+     unterminated last line alone is taken whole) */
+  if (in->woken || (!len && !*too_long && !*has_nul))
     return -1;
   if (!*buf)
   {
@@ -276,6 +278,9 @@ bool stdin_reader_init(StdinReader *r, int in_fd, bool install_signals)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_term_signal;
+    /* SA_RESTART: the signal may land on the thread writing stdout (a T / DONE line to a slow client): its write
+       restarted, not failed with EINTR - stdio would drop the unwritten bytes of a protocol line */
+    sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);

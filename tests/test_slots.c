@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "osmos/serve/slots.h"
+#include "../src/serve/slots_impl.h" /* slots_name_of, SLOTS_NAME_CAP: a slot's file name, to block its .meta */
 
 enum { STATE = 4096, N = 2000 };
 
@@ -589,6 +590,22 @@ int main(void)
     assert(chmod(dir, 0700) == 0);
     assert(slots_in_dir(s) == 1 && slots_find(s, tr1, N, 0, &len) >= 0);
     free(tr1);
+    slots_destroy(s);
+
+    /* 6b) a put straight to the folder whose .meta cannot be written (a directory in its place): the new .bin
+       removed too - no orphan uncounted in dir_bytes - and the store says so */
+    clear();
+    assert((s = slots_create(&ro_rep, err)));
+    int32_t *tm = conv(2, N);
+    char nm[SLOTS_NAME_CAP], blocker[700];
+    slots_name_of(s, tm, N, nm);
+    snprintf(blocker, sizeof blocker, "%s/%s.meta", dir, nm);
+    assert(mkdir(blocker, 0700) == 0);
+    bool kept_m = true;
+    assert(!slots_put(s, tm, N, state(2, STATE), STATE, &kept_m, err) && !kept_m && err[0]);
+    assert(files(".bin") == 0 && slots_in_dir(s) == 0 && slots_find(s, tm, N, 0, &len) < 0);
+    assert(rmdir(blocker) == 0);
+    free(tm);
     slots_destroy(s);
 
     /* 7) slots_room respects s->o.cap when the only RAM slot is pinned */

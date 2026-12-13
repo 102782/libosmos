@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -45,6 +46,14 @@ struct Osmos
   uint32_t seed_calls;
   uint32_t draft_calls;
 };
+
+/* engine_create wrapped (the Makefile's --wrap): a setup failure injected on demand */
+Engine *__real_engine_create(void (*idle_fn)(void *arg), void *idle_arg, int idle_ms);
+static bool g_fail_engine_create;
+Engine *__wrap_engine_create(void (*idle_fn)(void *arg), void *idle_arg, int idle_ms)
+{
+  return g_fail_engine_create ? NULL : __real_engine_create(idle_fn, idle_arg, idle_ms);
+}
 
 struct OsmosSeq
 {
@@ -444,8 +453,21 @@ static void test_fit_hint(void)
   assert(serve_fit_hint_path(p1, sizeof p1, cache, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
   assert(access(stale_tmp, F_OK) != 0 && access(fresh_tmp, F_OK) == 0);
 
+  /* a cache folder others may write is refused (a planted hint's budget never tried); ours, 0700, taken */
+  char open_dir[PATH_MAX];
+  snprintf(open_dir, sizeof open_dir, "%s/open", root);
+  assert(mkdir(open_dir, 0700) == 0);
+  const mode_t shared[] = {0777, 0770, 0702};
+  for (size_t i = 0; i < sizeof shared / sizeof *shared; i++)
+  {
+    assert(chmod(open_dir, shared[i]) == 0);
+    assert(!serve_fit_hint_path(p2, sizeof p2, open_dir, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+  }
+  assert(chmod(open_dir, 0700) == 0);
+  assert(serve_fit_hint_path(p2, sizeof p2, open_dir, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+
   rm_rf(root);
-  printf("  fit_hint: XDG cache, realpath, GPU/R5-A key, v2 checksum, corrupt/symlink/stale-tmp ok\n");
+  printf("  fit_hint: XDG cache, realpath, GPU/R5-A key, v2 checksum, corrupt/symlink/stale-tmp, folder modes ok\n");
 }
 
 /* ---- 3) Images .rows overflow/fstat DoS & refcounted zero-copy duplicate test (S12) ---- */
@@ -826,6 +848,106 @@ static void test_multi_and_round(void)
   printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP seed skip & SRPT prefill scheduler ok\n");
 }
 
+/* ---- 5) signals and setup failure: SIGTERM never cuts a protocol line in or out, a failed setup leaves fd 0 ---- */
+
+typedef struct SigDriver
+{
+  int in_wfd, out_rfd;
+  char out[65536];
+  size_t n;
+} SigDriver;
+
+static void *sig_driver_thread(void *arg)
+{
+  SigDriver *d = arg;
+  bool sent = false;
+  for (;;)
+  {
+    const ssize_t r = read(d->out_rfd, d->out + d->n, sizeof d->out - 1 - d->n);
+    if (r < 0 && errno == EINTR)
+      continue;
+    if (r <= 0)
+      break;
+    d->n += (size_t)r, d->out[d->n] = '\0';
+    if (!sent && strstr(d->out, "READY "))
+    {
+      /* a GEN's first bytes, no newline yet: the reader holds them when SIGTERM arrives */
+      const char part[] = "GEN 4 rid=1 5,6";
+      assert(write(d->in_wfd, part, sizeof part - 1) == (ssize_t)(sizeof part - 1));
+      usleep(300 * 1000);
+      assert(kill(getpid(), SIGTERM) == 0);
+      sent = true;
+    }
+  }
+  close(d->in_wfd), close(d->out_rfd);
+  return NULL;
+}
+
+static void test_signals_and_setup(void)
+{
+  /* the handler restarts an interrupted write (SA_RESTART): a T / DONE to a slow client never cut by EINTR */
+  {
+    int pf[2];
+    assert(pipe(pf) == 0);
+    StdinReader r;
+    assert(stdin_reader_init(&r, pf[0], true));
+    struct sigaction cur;
+    assert(sigaction(SIGTERM, NULL, &cur) == 0 && (cur.sa_flags & SA_RESTART));
+    assert(sigaction(SIGINT, NULL, &cur) == 0 && (cur.sa_flags & SA_RESTART));
+    stdin_reader_join_and_destroy(&r);
+    close(pf[0]), close(pf[1]);
+  }
+  /* SIGTERM mid-line: the partial GEN dropped, not run with the ids so far */
+  {
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 8, .kv_page_tokens = 512, .next_tok = 1};
+    Server sv = {0};
+    sv.e = &eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
+    sv.whole = true, sv.kv_pages = eng.kv_pages, sv.kv_page_tokens = eng.kv_page_tokens;
+    sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4;
+    Conv conv;
+    assert(conv_create(&conv, &sv));
+    int in_pipe[2], out_pipe[2];
+    assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+    fflush(stdout);
+    const int saved_out = dup(STDOUT_FILENO);
+    assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
+    close(out_pipe[1]);
+    SigDriver *d = calloc(1, sizeof *d);
+    assert(d);
+    d->in_wfd = in_pipe[1], d->out_rfd = out_pipe[0];
+    pthread_t th;
+    assert(pthread_create(&th, NULL, sig_driver_thread, d) == 0);
+    const int rc = serve_multi_fd(&sv, &conv, 1, true, in_pipe[0], true);
+    fflush(stdout);
+    assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+    close(saved_out), close(in_pipe[0]);
+    pthread_join(th, NULL);
+    if (strstr(d->out, " 1 ") || strstr(d->out, "ERR"))
+      fprintf(stderr, "  a cut GEN ran: %s\n", d->out);
+    assert(rc == 0 && strstr(d->out, "READY ") && !strstr(d->out, " 1 ") && !strstr(d->out, "ERR"));
+    struct sigaction cur;
+    assert(sigaction(SIGTERM, NULL, &cur) == 0 && cur.sa_handler == SIG_DFL); /* the handler gone with the reader */
+    free(d), conv_destroy(&conv), images_destroy(&sv.img);
+  }
+  /* a setup failure before the reader exists: fd 0 left open (its zeroed wake fds were stdin's) */
+  {
+    if (fcntl(STDIN_FILENO, F_GETFD) < 0)
+      assert(open("/dev/null", O_RDONLY) == STDIN_FILENO);
+    Osmos eng = {.apart = true, .kv_pages = 8, .kv_page_tokens = 512};
+    Server sv = {0};
+    sv.e = &eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64, sv.kv_pages = 8, sv.kv_page_tokens = 512;
+    Conv conv = {0};
+    int pf[2];
+    assert(pipe(pf) == 0);
+    g_fail_engine_create = true;
+    const int rc = serve_multi_fd(&sv, &conv, 1, true, pf[0], false);
+    g_fail_engine_create = false;
+    assert(rc == 2 && fcntl(STDIN_FILENO, F_GETFD) >= 0);
+    close(pf[0]), close(pf[1]);
+  }
+  printf("  signals: SA_RESTART, a mid-line SIGTERM drops the cut line; a failed setup leaves fd 0 ok\n");
+}
+
 int main(void)
 {
   printf("[test_serve_safety] start\n");
@@ -833,6 +955,7 @@ int main(void)
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();
+  test_signals_and_setup();
   printf("[test_serve_safety] ok\n");
   return 0;
 }

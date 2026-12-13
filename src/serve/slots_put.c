@@ -46,10 +46,18 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
   memcpy(e.name, name, sizeof e.name);
   if (past_ram) /* straight to the folder atomically BEFORE dropping any prior entry */
   {
-    const bool ok = slots_write_bin(s, e.name, state, bytes) && slots_write_meta(s, &e);
+    const bool bin = slots_write_bin(s, e.name, state, bytes);
     free(state);
-    if (!ok)
+    if (!bin) /* (the tmp file's: any prior .bin of this name untouched) */
       return free(e.tokens), slots_fail(err, "a conversation could not be written to the folder");
+    if (!slots_write_meta(s, &e))
+    {
+      /* .bin already renamed over any prior entry of the same name: neither left (put_stream's rule), no orphan .bin
+         uncounted in dir_bytes until the next start's sweep */
+      slots_unlink_entry(s, e.name);
+      drop_existing(s, tokens, n, name, false);
+      return free(e.tokens), slots_fail(err, "a conversation's .meta could not be written");
+    }
     drop_existing(s, tokens, n, name, false);
     e.state = NULL;
     s->e[s->n++] = e;
