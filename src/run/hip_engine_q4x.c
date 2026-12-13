@@ -32,6 +32,7 @@ typedef struct Eng
 {
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   uint32_t round_tokens; /* a decode round's most tokens: full round when whole, else (E - 1) / K */
+  uint32_t seed_window;  /* built drafter's seed window: DFlash2's sliding window, or MTP's native_ctx */
   Q4xForward *f;
   Gguf *mg;      /* the drafter's file, or NULL */
   Q4xMtp *mtp;   /* the MTP head, or NULL */
@@ -169,6 +170,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (!stream_r)
     stream_r = 1;
   e->round_tokens = q4x_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
+  e->seed_window = e->df ? (uint32_t)e->df->geo.window : e->mtp ? (uint32_t)m->w->geo.native_ctx : 0;
   return e;
 }
 
@@ -227,6 +229,7 @@ static bool e_apart(const void *p)
 }
 static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
+static uint32_t e_seed_window(const void *p) { return ((const Eng *)p)->seed_window; }
 
 static uint32_t e_block(const void *p)
 {
@@ -294,4 +297,5 @@ const OsmosFamily osmos_q4x = {
     s_seed_all,
     s_draft_ready,
     e_step_spans, /* image rows (q4x_step_spans: interleaved M-RoPE on the attention and the QSA indexer) */
+    e_seed_window, /* built drafter's window: DFlash2's sliding window (2048), or MTP's native_ctx */
 };

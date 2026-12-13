@@ -95,6 +95,8 @@ typedef struct OsmosFamily
      step's token indices, the engine built with vision); NULL for a family without OSMOS_TAKES_VISION */
   bool (*step_spans)(void *eng, void *const *runs, const uint32_t *len, uint32_t n_runs, const int32_t *tokens,
                      bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR]);
+  /* or NULL: facts.seed_window (built drafter's seed window when a family supports multiple drafter kinds) */
+  uint32_t (*seed_window)(const void *eng);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -217,6 +219,7 @@ struct Osmos
   bool kv_refused;   /* the last step refused for the KV pool's free pages (osmos_kv_full): no earlier failure's */
   bool streams;      /* facts.streams: fallback for osmos_whole when fam->whole is NULL */
   uint32_t round_tokens; /* facts.round_tokens: fallback for osmos_round_tokens when fam->round_tokens is NULL */
+  uint32_t seed_window;  /* facts.seed_window: fallback for osmos_seed_window when fam->seed_window is NULL */
   uint32_t step_cap;     /* min(o->max_tokens, o->max_ctx): upper bound on osmos_round_tokens across every family */
   bool vision;           /* built with OsmosOptions' vision: its steps take spans of embd-wide rows */
   uint32_t embd;

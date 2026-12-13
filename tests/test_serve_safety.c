@@ -70,6 +70,7 @@ bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 bool osmos_whole(const Osmos *e) { return (void)e, true; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
 uint32_t osmos_round_tokens(const Osmos *e) { return (void)e, 64; }
+uint32_t osmos_seed_window(const Osmos *e) { return (void)e, 0; }
 bool osmos_kv_full(const Osmos *e) { return e && e->kv_full; }
 bool osmos_sampled(const OsmosSampling *s) { return s && s->temperature > 0.0f; }
 

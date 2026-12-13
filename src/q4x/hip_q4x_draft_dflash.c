@@ -130,14 +130,16 @@ bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char er
     return false;
   if (!df_seed_bounds_ok(s->step_id, f->steps, s->step_n, s->step_pos0, s->pos, from, to, err))
     return false;
+  /* clamp ranges wider than the KV ring: positions older than to - df_ring would wrap and be overwritten immediately */
+  const int32_t seed_from = (int64_t)to - (int64_t)from > (int64_t)f->df_ring ? to - (int32_t)f->df_ring : from;
   const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd;
-  const float *taps = f->b.taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
+  const float *taps = f->b.taps + (uint64_t)(s->step_t0 + (uint32_t)(seed_from - s->step_pos0)) * T;
   Q4xDfCtx ctx = {f, false};
   const DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   int32_t *const saved_ovf = f->b.overflow;
   f->b.overflow = f->df_overflow;
-  const bool ok = df_seed(&h, f->df, &f->d, &r, taps, from, (uint32_t)(to - from));
+  const bool ok = df_seed(&h, f->df, &f->d, &r, taps, seed_from, (uint32_t)(to - seed_from));
   f->b.overflow = saved_ovf;
   if (!ok)
   {
@@ -146,7 +148,7 @@ bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char er
     overflow_reset(&f->df_ovf, rerr);
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
-  df_cursor_seed(&s->df, f->df_ring, from, to);
+  df_cursor_seed(&s->df, f->df_ring, seed_from, to);
   return true;
 }
 
@@ -155,6 +157,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
 {
   if (!f || !f->df || !s || !from || !to || !lanes || lanes > Q4X_MAX_RUNS)
     return osmos_fail(err, "no forward with a drafter, no sequences or bounds, or past Q4X_MAX_RUNS");
+  int32_t ef[Q4X_MAX_RUNS];
   uint64_t total = 0;
   for (uint32_t i = 0; i < lanes; i++)
   {
@@ -167,26 +170,27 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
         return osmos_fail(err, "a sequence twice");
     if (!df_seed_bounds_ok(s[i]->step_id, f->steps, s[i]->step_n, s[i]->step_pos0, s[i]->pos, from[i], to[i], err))
       return false;
-    total += (uint32_t)(to[i] - from[i]);
+    ef[i] = (int64_t)to[i] - (int64_t)from[i] > (int64_t)f->df_ring ? to[i] - (int32_t)f->df_ring : from[i];
+    total += (uint32_t)(to[i] - ef[i]);
   }
   const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd;
   const uint64_t ga_floats = (uint64_t)f->max_tokens * (uint64_t)f->w->geo.n_used * (uint64_t)f->w->geo.ff_exp;
   if (lanes == 1 || total > f->d.seed_cap)
   {
     for (uint32_t i = 0; i < lanes; i++)
-      if (!q4x_dflash_seed(f, s[i], from[i], to[i], err))
+      if (!q4x_dflash_seed(f, s[i], ef[i], to[i], err))
         return false;
     return true;
   }
   DfRings r[Q4X_MAX_RUNS];
   uint32_t ns[Q4X_MAX_RUNS];
-  const float *src0 = f->b.taps + (uint64_t)(s[0]->step_t0 + (uint32_t)(from[0] - s[0]->step_pos0)) * T;
+  const float *src0 = f->b.taps + (uint64_t)(s[0]->step_t0 + (uint32_t)(ef[0] - s[0]->step_pos0)) * T;
   bool contig = true;
   for (uint32_t i = 0, off = 0; i < lanes; i++)
   {
     r[i] = rings(f, s[i]);
-    ns[i] = (uint32_t)(to[i] - from[i]);
-    const float *srci = f->b.taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(from[i] - s[i]->step_pos0)) * T;
+    ns[i] = (uint32_t)(to[i] - ef[i]);
+    const float *srci = f->b.taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(ef[i] - s[i]->step_pos0)) * T;
     if (srci != src0 + (uint64_t)off * T)
       contig = false;
     off += ns[i];
@@ -194,7 +198,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
   if (!contig && total * (uint64_t)T > ga_floats)
   {
     for (uint32_t i = 0; i < lanes; i++)
-      if (!q4x_dflash_seed(f, s[i], from[i], to[i], err))
+      if (!q4x_dflash_seed(f, s[i], ef[i], to[i], err))
         return false;
     return true;
   }
@@ -205,7 +209,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
   {
     for (uint32_t i = 0, off = 0; i < lanes; off += ns[i], i++)
     {
-      const float *srci = f->b.taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(from[i] - s[i]->step_pos0)) * T;
+      const float *srci = f->b.taps + (uint64_t)(s[i]->step_t0 + (uint32_t)(ef[i] - s[i]->step_pos0)) * T;
       if (hipMemcpyAsync(f->b.ga + (uint64_t)off * T, srci, (uint64_t)ns[i] * T * sizeof(float),
                          hipMemcpyDeviceToDevice, NULL) != hipSuccess)
         return osmos_fail(err, "a GPU call failed (the drafter's taps)");
@@ -216,7 +220,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
   const DfHost h = host(&ctx);
   int32_t *const saved_ovf = f->b.overflow;
   f->b.overflow = f->df_overflow;
-  const bool ok = df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns);
+  const bool ok = df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, ef, ns);
   f->b.overflow = saved_ovf;
   if (!ok)
   {
@@ -226,7 +230,7 @@ bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, c
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
   for (uint32_t i = 0; i < lanes; i++)
-    df_cursor_seed(&s[i]->df, f->df_ring, from[i], to[i]);
+    df_cursor_seed(&s[i]->df, f->df_ring, ef[i], to[i]);
   return true;
 }
 

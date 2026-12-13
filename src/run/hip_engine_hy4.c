@@ -224,4 +224,5 @@ const OsmosFamily osmos_hy4 = {
     NULL,
     s_draft_ready,
     NULL,
+    NULL,
 };

@@ -180,4 +180,5 @@ const OsmosFamily osmos_mc5 = {
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,
     s_seed_all,   s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
+    NULL, /* seed_window: facts.seed_window */
 };

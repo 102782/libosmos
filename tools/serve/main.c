@@ -207,6 +207,7 @@ int main(int argc, char **argv)
   }
   sv.whole = osmos_whole(sv.e);
   sv.round_tokens = osmos_round_tokens(sv.e);
+  sv.window = osmos_seed_window(sv.e);
   if ((uint32_t)a.lanes > sv.round_tokens)
   {
     snprintf(err, sizeof err, "--parallel %d exceeds round token capacity (%u)", a.lanes, sv.round_tokens);

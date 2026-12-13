@@ -326,6 +326,8 @@ static void check_dflash_mark_ring() {
   Osmos* e = osmos_create(m, &o, err);
   if (!e) std::fprintf(stderr, "  dflash mark ring create: %s\n", err);
   CHECK(e && osmos_block(e) > 0);
+  CHECK(osmos_seed_window(nullptr) == 0);
+  CHECK(osmos_seed_window(e) == 2048);  // DFlash2's sliding window, not MTP's native_ctx (1M)
   OsmosSeq* s_ref = oseq_create(e, err);
   OsmosSeq* s_mk = oseq_create(e, err);
   CHECK(s_ref && s_mk);
@@ -388,8 +390,17 @@ static void check_dflash_mark_ring() {
   oseq_destroy(s_mk);
   oseq_destroy(s_ref);
   osmos_destroy(e);
+  // Inline MTP keeps full native_ctx seed window; no drafter returns 0
+  {
+    OsmosOptions om{};
+    om.max_ctx = 512, om.max_tokens = 32, om.kv_tokens = 512, om.stream_ngram = true, om.budget = 24ull << 30;
+    om.drafter = "inline";
+    Osmos* em = osmos_create(m, &om, err);
+    CHECK(em && osmos_seed_window(em) == osmos_facts(m).native_ctx);
+    osmos_destroy(em);
+  }
   osmos_close(m);
-  std::printf("  DFlash2 mark_load ring preservation & stale-lineage fail-closed: ok (%d drafts 0-ULP identical)\n", n_ref);
+  std::printf("  DFlash2 mark_load ring preservation, seed_window (2048 vs MTP 1M), & stale-lineage: ok (%d drafts 0-ULP identical)\n", n_ref);
 }
 
 int main() {

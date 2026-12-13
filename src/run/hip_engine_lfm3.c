@@ -207,4 +207,5 @@ const OsmosFamily osmos_lfm3 = {
     s_seed_all,
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
+    NULL, /* seed_window: facts.seed_window */
 };
