@@ -321,6 +321,7 @@ static int64_t raw(const Tokenizer *t, const unsigned char *s, size_t len, int32
   size_t m = 0, n = 0;
   if (!cp || !cuts || !boff)
     return free(cp), free(cuts), free(boff), -1;
+  cp[0] = 0;
   bool all_valid = true;
   for (size_t i = 0, used; i < len; i += used)
   {

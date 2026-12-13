@@ -30,7 +30,8 @@ static void on_stop(int sig)
   if (fd >= 0)
   {
     const char b = 's';
-    (void)write(fd, &b, 1);
+    const ssize_t wr = write(fd, &b, 1);
+    (void)wr;
   }
 }
 

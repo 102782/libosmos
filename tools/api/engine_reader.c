@@ -286,7 +286,8 @@ void *engine_reader_main(void *arg)
   if (e->wake_fd >= 0)
   {
     const char b = 'd';
-    (void)write(e->wake_fd, &b, 1);
+    const ssize_t wr = write(e->wake_fd, &b, 1);
+    (void)wr;
   }
   fprintf(stderr, "osmos-api: the engine exited\n");
   return NULL;
