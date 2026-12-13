@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)
+## [0.29.1]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)
 
 ### A causal DFlash2 drafter and the hc-mixed taps
 

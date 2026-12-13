@@ -1,7 +1,7 @@
 #ifndef OSMOS_VERSION_H
 #define OSMOS_VERSION_H
 
-#define OSMOS_VERSION "0.29.0"
+#define OSMOS_VERSION "0.29.1"
 
 #endif
 
