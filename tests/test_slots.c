@@ -577,20 +577,23 @@ int main(void)
     slots_destroy(s);
 
     /* 6) non-destructive replacement: failed write replacing existing disk slot keeps old slot intact */
-    clear();
     SlotsOptions ro_rep = opts(dir, 1, 0, 0, 7);
     ro_rep.ram_bytes = 0; /* straight to folder */
-    assert((s = slots_create(&ro_rep, err)));
-    put(s, 1, N, STATE, true);
-    assert(slots_in_dir(s) == 1);
-    assert(chmod(dir, 0500) == 0);
-    int32_t *tr1 = conv(1, N);
-    bool kept_r = true;
-    assert(!slots_put(s, tr1, N, state(9, STATE), STATE, &kept_r, err) && !kept_r);
-    assert(chmod(dir, 0700) == 0);
-    assert(slots_in_dir(s) == 1 && slots_find(s, tr1, N, 0, &len) >= 0);
-    free(tr1);
-    slots_destroy(s);
+    if (geteuid() != 0) /* (root writes a read-only folder) */
+    {
+      clear();
+      assert((s = slots_create(&ro_rep, err)));
+      put(s, 1, N, STATE, true);
+      assert(slots_in_dir(s) == 1);
+      assert(chmod(dir, 0500) == 0);
+      int32_t *tr1 = conv(1, N);
+      bool kept_r = true;
+      assert(!slots_put(s, tr1, N, state(9, STATE), STATE, &kept_r, err) && !kept_r);
+      assert(chmod(dir, 0700) == 0);
+      assert(slots_in_dir(s) == 1 && slots_find(s, tr1, N, 0, &len) >= 0);
+      free(tr1);
+      slots_destroy(s);
+    }
 
     /* 6b) a put straight to the folder whose .meta cannot be written (a directory in its place): the new .bin
        removed too - no orphan uncounted in dir_bytes - and the store says so */
