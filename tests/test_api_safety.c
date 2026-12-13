@@ -424,6 +424,30 @@ static void test_a10_answer_whitespace_linear(void)
   printf("  A10 answer_advance held whitespace linear (%.2f ms for 32 KB) ok\n", ms);
 }
 
+/* a marker's held prefix ('<', minicpm5's "<function") followed by whitespace: released with the text after it, as
+   before the whitespace fast path - never taken for held whitespace (lost from a stream at a length finish) */
+static void test_a10_answer_held_prefix(void)
+{
+  const Dialect *dm = dialect_of("minicpm5_moe", NULL, NULL);
+  CHECK(dm != NULL && dm->trims && dm->calls_open[0] == '<');
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  Answer s = {0}; /* (not streamed: what advance releases is read from sent, no SSE framing needed) */
+  s.fd = sv[0], s.stream = false, s.d = dm, s.phase = PHASE_CONTENT, s.begun = true;
+  const char *pieces[] = {"x", " <", " "};
+  for (size_t i = 0; i < sizeof pieces / sizeof *pieces; i++)
+  {
+    json_puts(&s.text, pieces[i]);
+    json_puts(&s.shape, pieces[i]);
+    answer_advance(&s);
+  }
+  CHECK(s.sent == strlen("x <")); /* "x" then " <" streamed; the trailing space alone held */
+  answer_free(&s);
+  close(sv[0]);
+  close(sv[1]);
+  printf("  A10 answer_advance releases a held marker prefix before whitespace ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -435,6 +459,7 @@ int main(void)
   test_a10_image_ergonomics();
   test_a10_loop_hardening();
   test_a10_answer_whitespace_linear();
+  test_a10_answer_held_prefix();
   printf("[test_api_safety] ok\n");
   return 0;
 }

@@ -29,6 +29,7 @@ typedef struct Answer
   size_t run;         /* where shape's run of plain pieces starts (past the last special token) */
   size_t sent;        /* bytes of text streamed or passed over */
   size_t scanned;     /* marker-scan cursor in shape (>= sent; avoids O(T^2) rescanning of held whitespace) */
+  bool held_ws;       /* the bytes held at the last scan (sent .. scanned) all whitespace - none a marker's prefix */
   size_t reasoning_tokens; /* generated tokens emitted in PHASE_REASONING (for completion_tokens_details) */
   Phase phase;
   Phase cut;       /* phase DONE was reached in (a flush sends held bytes in this field) */

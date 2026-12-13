@@ -199,9 +199,10 @@ void answer_advance(Answer *s)
       size_t out = n - keep;
       if (s->d->trims && out > 0)
       {
-        /* fast O(delta) check when previous held buffer was already all trailing whitespace and new bytes are too */
+        /* fast O(delta) check when previous held buffer was already all trailing whitespace and new bytes are too
+           (held_ws: a marker's held prefix - a trailing '<' - is not whitespace, and goes out with what follows) */
         const size_t prev_rel = prev_scanned - s->sent;
-        if (prev_rel > 0 && prev_rel <= out && all_ascii_ws(p + prev_rel, out - prev_rel))
+        if (prev_rel > 0 && s->held_ws && prev_rel <= out && all_ascii_ws(p + prev_rel, out - prev_rel))
           out = 0;
         else
           out -= qchat_space_trail(p, out);
@@ -209,6 +210,7 @@ void answer_advance(Answer *s)
       delta(s, said, out);
       s->sent += out;
       s->scanned = s->text.n;
+      s->held_ws = all_ascii_ws(p + n - keep, keep); /* (the rest held is trailing whitespace) */
       return;
     }
     size_t e = (size_t)(at - p);

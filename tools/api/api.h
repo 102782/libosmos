@@ -2,6 +2,7 @@
    connection's HTTP, and the per-server Api state (zero mutable globals). design: DESIGN.md, "osmos-api" */
 #pragma once
 
+#include <signal.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -153,7 +154,7 @@ bool engine_ready(Engine *e, unsigned *max_ctx);
 uint64_t engine_kv_tokens(Engine *e);
 void engine_metrics(Engine *e, EngineMetrics *out);
 void engine_note_stuck(Engine *e);
-bool engine_quit(Engine *e, int wait_s);
+bool engine_quit(Engine *e, int wait_s, const volatile sig_atomic_t *stops);
 void engine_destroy(Engine *e);
 
 /* a connection's request: method, path, headers, body */

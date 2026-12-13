@@ -432,8 +432,9 @@ static void log_child_status(int st)
 }
 
 /* graceful shutdown: bounded non-blocking QUIT\n (never deadlocks if child wedged), close stdin, SIGTERM if loading,
-   then waitpid up to wait_s before SIGKILL; returns true if child exited without SIGKILL */
-bool engine_quit(Engine *e, int wait_s)
+   then waitpid up to wait_s before SIGKILL - sooner once *stops reaches 2 (a second SIGTERM / SIGINT while waiting:
+   the operator's forced stop); returns true if child exited without SIGKILL */
+bool engine_quit(Engine *e, int wait_s, const volatile sig_atomic_t *stops)
 {
   pthread_mutex_lock(&e->mu);
   const bool ready = e->ready, dead = e->dead;
@@ -452,7 +453,7 @@ bool engine_quit(Engine *e, int wait_s)
     const int limit = wait_s <= 0 ? 1 : (dead ? 30 : ready ? wait_s * 10 : 30);
     bool reaped = false;
     int st = 0;
-    for (int i = 0; i < limit; i++)
+    for (int i = 0; i < limit && !(i && stops && *stops >= 2); i++)
     {
       const pid_t w = waitpid(e->pid, &st, WNOHANG);
       if (w == e->pid)

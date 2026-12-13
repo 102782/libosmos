@@ -110,12 +110,48 @@ void api_models(Api *a, Http *h, bool head_only)
   finish_json(h, &b, head_only);
 }
 
-void api_model_one(Api *a, Http *h, const char *id, bool head_only)
+static int hex_val(int x)
 {
-  if (strcmp(id, a->model) != 0)
+  return x >= '0' && x <= '9' ? x - '0' : x >= 'a' && x <= 'f' ? x - 'a' + 10 : x >= 'A' && x <= 'F' ? x - 'A' + 10 : -1;
+}
+
+/* a path segment percent-decoded (%2F a '/', as a client encodes org/model); false: a malformed escape or a NUL */
+static bool url_decode(const char *in, char *out, size_t cap)
+{
+  size_t n = 0;
+  for (; *in; in++)
+  {
+    int c = (unsigned char)*in;
+    if (c == '%')
+    {
+      int v = 0;
+      for (int k = 1; k <= 2; k++)
+      {
+        const int d = hex_val((unsigned char)in[k]);
+        if (d < 0)
+          return false;
+        v = v * 16 + d;
+      }
+      if (!v)
+        return false;
+      c = v, in += 2;
+    }
+    if (n + 1 >= cap)
+      return false;
+    out[n++] = (char)c;
+  }
+  out[n] = 0;
+  return true;
+}
+
+void api_model_one(Api *a, Http *h, const char *raw_id, bool head_only)
+{
+  char id[512];
+  const bool decoded = url_decode(raw_id, id, sizeof id);
+  if (!decoded || strcmp(id, a->model) != 0)
   {
     char msg[320];
-    snprintf(msg, sizeof msg, "model '%.96s' not found (this server serves '%s')", id, a->model);
+    snprintf(msg, sizeof msg, "model '%.96s' not found (this server serves '%s')", decoded ? id : raw_id, a->model);
     http_error_code(h, 404, msg, "model", "model_not_found");
     return;
   }

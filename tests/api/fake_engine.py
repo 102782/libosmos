@@ -4,7 +4,8 @@ the ids in FAKE_DIR/reply (its first line; a second line, if any, the finish: st
 mid-answer), a token every FAKE_DIR/pace seconds (0.01), FAKE_DIR/delay seconds (none) before the first (a long
 prompt's read); a STOP ends its run (cancel); an IMG answered with the grid in FAKE_DIR/img_grid ("1 2 2" by
 default), refused (ERR) when its hash is in FAKE_DIR/img_refuse, or exits if FAKE_DIR/img_exit exists - its file's
-bytes' FNV-1a logged beside it. every line in, and the argv, logged to FAKE_DIR/log"""
+bytes' FNV-1a logged beside it; FAKE_DIR/quit_hold: never ends (a wedged engine). every line in, the argv, and whether
+OSMOS_API_KEY reached it, logged to FAKE_DIR/log"""
 import os
 import sys
 import threading
@@ -107,6 +108,7 @@ def image(line):
 
 
 log("ARGV " + " ".join(sys.argv[1:]))
+log("ENV OSMOS_API_KEY " + ("set" if "OSMOS_API_KEY" in os.environ else "unset"))
 while not os.path.exists(os.path.join(D, "ready")):
     time.sleep(0.02)
 kn = os.path.join(D, "kv_note")
@@ -127,3 +129,5 @@ for line in sys.stdin:
             stopped.add(line.split()[1])
     elif line == "QUIT":
         break
+while os.path.exists(os.path.join(D, "quit_hold")):  # a wedged engine: never ends on QUIT or EOF (killed)
+    time.sleep(0.05)

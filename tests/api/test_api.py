@@ -4195,6 +4195,93 @@ class Audit0290AuthAndCli(unittest.TestCase):
                 stop_api(proc)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class Audit0290Review(unittest.TestCase):
+    """0.29.0 review: /health reads no body (no key needed, so none buffered), GET /v1/models/<id> for an id with '/'
+    (raw or %2F), --port-file removed at exit, OSMOS_API_KEY kept from osmos-serve, an edge-whitespace key refused,
+    and a second SIGTERM ends a wedged engine's wait at once"""
+
+    def start(self, d, served="osmos-ux", extra=None, env=None):
+        with open(os.path.join(d, "osmos.json"), "w") as f:
+            json.dump({"pack": "ux", "model": MODEL, "max_context": "64k", "kv_tokens": "16k", "served_name": served}, f)
+        open(os.path.join(d, "ready"), "w").close()
+        proc, port = start_api(d, d, extra_args=extra, env=env)
+        for _ in range(250):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+            c.request("GET", "/health")
+            r = c.getresponse()
+            r.read()
+            if r.status == 200:
+                break
+            time.sleep(0.02)
+        self.assertEqual(r.status, 200)
+        return proc, port
+
+    def test_health_body_refused_unread(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_rev_") as d:
+            proc, port = self.start(d, extra=["--api-key=secret-token"])
+            try:
+                for head in (b"Content-Length: 1000000\r\n", b"Transfer-Encoding: chunked\r\n"):
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                        s.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + head + b"\r\n")
+                        got = s.recv(4096)  # answered now: the body never awaited (timeout: it was)
+                    self.assertTrue(got.startswith(b"HTTP/1.1 400"), got)
+                    self.assertIn(b"no request body", got)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)  # a plain probe still answered
+                c.request("GET", "/health")
+                self.assertEqual(c.getresponse().status, 200)
+            finally:
+                stop_api(proc)
+
+    def test_model_id_with_slash_and_port_file(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_rev_") as d:
+            proc, port = self.start(d, served="org/model")
+            try:
+                for path in ("/v1/models/org/model", "/v1/models/org%2Fmodel", "/v1/models/org%2fmodel"):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    c.request("GET", path)
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200, path)
+                    self.assertEqual(json.loads(r.read())["id"], "org/model")
+                for path in ("/v1/models/org", "/v1/models/org%2", "/v1/models/org%00model", "/v1/models/org%zzmodel"):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                    c.request("GET", path)
+                    r = c.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 404, path)
+                self.assertTrue([f for f in os.listdir(d) if f.startswith("port.")])
+            finally:
+                stop_api(proc)
+            self.assertEqual([f for f in os.listdir(d) if f.startswith("port.")], [])  # gone with the server
+
+    def test_key_env_and_edges(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_rev_") as d:
+            proc, _ = self.start(d, env={"OSMOS_API_KEY": "env-secret"})
+            stop_api(proc)
+            log = open(os.path.join(d, "log")).read()
+            self.assertIn("ENV OSMOS_API_KEY unset", log)
+            for bad in (" lead", "trail ", "\ttab"):
+                r = subprocess.run([API, "--config", d, "--engine", FAKE, f"--api-key={bad}", "--check"],
+                                   capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(r.returncode, 0, repr(bad))
+                self.assertIn("edge whitespace", r.stderr)
+
+    def test_second_signal_forces_stop(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_rev_") as d:
+            proc, _ = self.start(d)
+            try:
+                open(os.path.join(d, "quit_hold"), "w").close()  # the engine ignores QUIT and EOF
+                proc.send_signal(signal.SIGTERM)
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll())  # a graceful wait (up to 120 s) under way
+                t0 = time.monotonic()
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=5)  # the second: the engine killed now, not after 120 s
+                self.assertLess(time.monotonic() - t0, 5)
+            finally:
+                stop_api(proc)
+
+
 @unittest.skipUnless(os.path.exists(HY4), "no Hy4 first shard")
 class Audit0290Hy4Preserve(Served, unittest.TestCase):
     """0.29.0 A9/D5: Hy4 honors osmos.json preserve_thinking and accepts preserve_thinking / preserved_thinking alias"""

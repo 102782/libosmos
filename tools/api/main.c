@@ -1,5 +1,6 @@
 /* osmos-api: OpenAI-compatible HTTP server over osmos-serve (DESIGN.md, "osmos-api") */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -190,6 +191,7 @@ int main(int argc, char **argv)
 
   bool want_tokenize = false, want_version = false, want_help = false, want_check = false;
   const char *cfg_path = NULL, *model_path = NULL, *engine_arg = NULL, *port_file = NULL;
+  bool port_written = false;
   const char *host = "127.0.0.1", *port_arg = NULL, *ctx_arg = NULL;
   const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *ka_arg = NULL, *body_mb_arg = NULL, *key_arg = NULL;
   for (int i = 1; i < argc; i++)
@@ -286,13 +288,16 @@ int main(int argc, char **argv)
   if (eff_key)
   {
     const size_t kl = strlen(eff_key);
-    if (!kl || kl >= sizeof api.api_key || strpbrk(eff_key, "\r\n"))
+    /* (no edge whitespace: a header's value is read trimmed, so such a key could never match) */
+    if (!kl || kl >= sizeof api.api_key || strpbrk(eff_key, "\r\n") || isspace((unsigned char)eff_key[0]) ||
+        isspace((unsigned char)eff_key[kl - 1]))
     {
-      rc = die("--api-key / OSMOS_API_KEY: non-empty string under 256 bytes without newlines");
+      rc = die("--api-key / OSMOS_API_KEY: non-empty string under 256 bytes, no newlines or edge whitespace");
       goto cleanup;
     }
     memcpy(api.api_key, eff_key, kl + 1);
   }
+  unsetenv("OSMOS_API_KEY"); /* the key ours alone: not in osmos-serve's environment (nor its children's) */
   char err[OSMOS_ERR] = "", self[PATH_MAX], engine[PATH_MAX];
   const ssize_t sn = readlink("/proc/self/exe", self, sizeof self - 1);
   self[sn > 0 ? sn : 0] = 0;
@@ -470,6 +475,7 @@ int main(int argc, char **argv)
     rc = die(err);
     goto cleanup;
   }
+  port_written = port_file != NULL;
   osmos_clear(err);
   if (!engine_start(&api.engine, args, c.drafter[0] != 0, api.wake_wfd, err))
   {
@@ -489,6 +495,8 @@ int main(int argc, char **argv)
   lfd = -1; /* closed by server_run */
 
 cleanup:
+  if (port_written) /* (gone with the server: never a port no one listens on) */
+    (void)unlink(port_file);
   if (lfd >= 0)
     close(lfd);
   if (engine_up)

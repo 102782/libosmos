@@ -273,6 +273,14 @@ static void answer(Api *a, Http *h)
     http_linger(h->fd, true), http_head_free(&rd);
     return;
   }
+  /* /health answers anyone (no key): it reads no body - one declared is refused, never buffered (an unauthenticated
+     client could otherwise hold max_conns x --max-body-mb of this server's memory) */
+  if (!strcmp(path, "/health") && (rd.chunked || rd.content_len))
+  {
+    http_error_head(h, 400, "/health takes no request body", NULL, NULL, NULL);
+    http_linger(h->fd, true), http_head_free(&rd);
+    return;
+  }
   status = http_read_body(h, &rd, err);
   if (status)
   {
@@ -303,7 +311,7 @@ static void answer(Api *a, Http *h)
     else
       http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
   }
-  else if (!strncmp(path, "/v1/models/", 11) && path[11] && !strchr(path + 11, '/'))
+  else if (!strncmp(path, "/v1/models/", 11) && path[11]) /* (an id may hold '/': org/model) */
   {
     if (get || head)
       api_model_one(a, h, path + 11, head);
@@ -424,7 +432,7 @@ int server_run(Api *a, int lfd)
               force       ? "forced stop (second signal): terminating engine immediately"
               : was_ready ? "stopping: the engine's conversations set aside"
                           : "stopping while engine is loading");
-      const bool clean = engine_quit(&a->engine, force ? 0 : API_QUIT_S);
+      const bool clean = engine_quit(&a->engine, force ? 0 : API_QUIT_S, &g_stop_count);
       finish_active_conns(a);
       fprintf(stderr, "osmos-api: %s\n", clean ? "the engine ended" : "the engine killed (it did not end in time)");
       exit_code = clean ? 0 : 1;
@@ -436,7 +444,7 @@ int server_run(Api *a, int lfd)
     if (dead)
     {
       close(lfd);
-      (void)engine_quit(&a->engine, 2);
+      (void)engine_quit(&a->engine, 2, &g_stop_count);
       finish_active_conns(a);
       fprintf(stderr, "osmos-api: the engine exited: this server with it\n");
       exit_code = 1;
