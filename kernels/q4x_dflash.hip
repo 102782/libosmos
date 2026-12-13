@@ -523,79 +523,102 @@ __global__ __launch_bounds__(32) void conf_dots_kernel(const uint8_t* __restrict
 
 __device__ inline bool better(float a, int32_t ia, float b, int32_t ib) { return a > b || (a == b && ia < ib); }
 
-__device__ inline void topk_insert(float* v, int32_t* id, uint32_t k, float x, int32_t idx) {
-  if (!better(x, idx, v[k - 1], id[k - 1])) return; /* a NaN never better: its compares false */
-  uint32_t j = k - 1;
-  for (; j > 0 && better(x, idx, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-  v[j] = x, id[j] = idx;
+// Wave-register exact top-k (1 <= k <= Q4X_DF_TOPK = 16): lanes 0 .. k-1 of each 32-lane wave hold the wave's sorted
+// descending (v_top, i_top) in registers (zero local arrays -> zero scratch spills, 1 KB LDS instead of 32 KB).
+// (tv, ti) tracks lane (k-1)'s value/index across all 32 lanes (wave-uniform).
+__device__ inline void wave_topk_insert_one(float& v_top, int32_t& i_top, float& tv, int32_t& ti, uint32_t lane,
+                                            uint32_t k, uint32_t k_mask, float cx, int32_t ci) {
+  if (!better(cx, ci, tv, ti)) return;
+  const float prev_v = __shfl_up(v_top, 1, 32);
+  const int32_t prev_i = __shfl_up(i_top, 1, 32);
+  const uint32_t m = ((uint32_t) __ballot(better(cx, ci, v_top, i_top))) & k_mask;
+  const uint32_t pos = (uint32_t) (__ffs((int) m) - 1);
+  if (lane == pos) {
+    v_top = cx;
+    i_top = ci;
+  } else if (lane > pos && lane < k) {
+    v_top = prev_v;
+    i_top = prev_i;
+  }
+  tv = __shfl(v_top, (int) (k - 1u), 32);
+  ti = __shfl(i_top, (int) (k - 1u), 32);
 }
 
-__device__ inline void topk_scan_range(const float* row, uint32_t lo, uint32_t hi, uint32_t k, float* v, int32_t* id) {
-  for (uint32_t j = 0; j < k; j++) v[j] = -INFINITY, id[j] = INT32_MAX;
-  if ((((uintptr_t) row) & 15u) == 0 && (lo & 3u) == 0) {
-    const uint32_t hi4 = lo + ((hi - lo) & ~3u);
-    for (uint32_t i = lo + threadIdx.x * 4u; i < hi4; i += kThreads * 4u) {
-      const float4 f = *reinterpret_cast<const float4*>(row + i);
-      topk_insert(v, id, k, f.x, (int32_t) i);
-      topk_insert(v, id, k, f.y, (int32_t) (i + 1u));
-      topk_insert(v, id, k, f.z, (int32_t) (i + 2u));
-      topk_insert(v, id, k, f.w, (int32_t) (i + 3u));
-    }
-    if (hi4 + threadIdx.x < hi) {
-      const uint32_t i = hi4 + threadIdx.x;
-      topk_insert(v, id, k, row[i], (int32_t) i);
-    }
-  } else {
-    for (uint32_t i = lo + threadIdx.x; i < hi; i += kThreads) topk_insert(v, id, k, row[i], (int32_t) i);
+__device__ inline void wave_topk_offer(float& v_top, int32_t& i_top, float& tv, int32_t& ti, uint32_t lane, uint32_t k,
+                                       uint32_t k_mask, float x, int32_t idx) {
+  uint32_t mask = (uint32_t) __ballot(better(x, idx, tv, ti));
+  while (mask) {
+    const int src = __ffs((int) mask) - 1;
+    mask &= mask - 1u;
+    const float cx = __shfl(x, src, 32);
+    const int32_t ci = __shfl(idx, src, 32);
+    wave_topk_insert_one(v_top, i_top, tv, ti, lane, k, k_mask, cx, ci);
   }
 }
 
-__device__ inline void topk_block_reduce(float* sv, int32_t* si, uint32_t k, float* v, int32_t* id, float* out_v,
-                                         int32_t* out_i) {
-  for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  auto merge_lists = [&](uint32_t first_list, uint32_t n_lists) {
-    for (uint32_t j = 0; j < k; j++) v[j] = sv[first_list * k + j], id[j] = si[first_list * k + j];
-    for (uint32_t l = 1; l < n_lists; l++) {
-      const uint32_t base = (first_list + l) * k;
-      for (uint32_t m = 0; m < k; m++) {
-        const float x = sv[base + m];
-        const int32_t ii = si[base + m];
-        if (!better(x, ii, v[k - 1], id[k - 1])) break; /* sorted descending: rest cannot beat v[k - 1] */
-        uint32_t j = k - 1;
-        for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-        v[j] = x, id[j] = ii;
+__device__ inline void wave_topk_scan_range(const float* row, uint32_t lo, uint32_t hi, uint32_t k, uint32_t k_mask,
+                                            float& v_top, int32_t& i_top, float& tv, int32_t& ti) {
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  v_top = -INFINITY, i_top = INT32_MAX, tv = -INFINITY, ti = INT32_MAX;
+  if ((((uintptr_t) row) & 15u) == 0 && (lo & 3u) == 0) {
+    const uint32_t hi4 = lo + ((hi - lo) & ~3u);
+    for (uint32_t base = lo + wave * 128u; base < hi4; base += kThreads * 4u) {
+      const uint32_t i = base + lane * 4u;
+      const bool active = i < hi4;
+      const float4 f = active ? *reinterpret_cast<const float4*>(row + i)
+                              : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+      const float mx = fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w));
+      if (__any(active && mx >= tv)) {
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.x, active ? (int32_t) i : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.y, active ? (int32_t) (i + 1u) : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.z, active ? (int32_t) (i + 2u) : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.w, active ? (int32_t) (i + 3u) : INT32_MAX);
       }
     }
-  };
-  // Stage 1: 32 threads merge 8 sorted lists each (256 -> 32)
-  if (threadIdx.x < 32) merge_lists(threadIdx.x * 8u, 8u);
-  __syncthreads();
-  if (threadIdx.x < 32)
-    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  // Stage 2: 4 threads merge 8 sorted lists each (32 -> 4)
-  if (threadIdx.x < 4) merge_lists(threadIdx.x * 8u, 8u);
-  __syncthreads();
-  if (threadIdx.x < 4)
-    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  // Stage 3: thread 0 merges 4 sorted lists (4 -> 1)
-  if (threadIdx.x) return;
-  merge_lists(0u, 4u);
-  for (uint32_t j = 0; j < k; j++) out_v[j] = v[j], out_i[j] = id[j];
+    if (hi4 < hi && wave == 0u) {
+      const uint32_t i = hi4 + lane;
+      const bool active = i < hi;
+      wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, active ? row[i] : -INFINITY,
+                      active ? (int32_t) i : INT32_MAX);
+    }
+  } else {
+    for (uint32_t base = lo + wave * 32u; base < hi; base += kThreads) {
+      const uint32_t i = base + lane;
+      const bool active = i < hi;
+      const float x = active ? row[i] : -INFINITY;
+      if (__any(active && x >= tv))
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, x, active ? (int32_t) i : INT32_MAX);
+    }
+  }
 }
 
-// a block a row: float4 coalesced scan + 3-stage parallel tree merge (256 -> 32 -> 4 -> 1)
+__device__ inline void wave_topk_block_reduce(float* sv, int32_t* si, uint32_t k, uint32_t k_mask, float v_top,
+                                              int32_t i_top, float tv, int32_t ti, float* out_v, int32_t* out_i) {
+  constexpr uint32_t kWaves = kThreads / 32u;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  if (lane < k) sv[wave * k + lane] = v_top, si[wave * k + lane] = i_top;
+  __syncthreads();
+  if (wave != 0u) return;
+  for (uint32_t w = 1u; w < kWaves; w++) {
+    const float xv = lane < k ? sv[w * k + lane] : -INFINITY;
+    const int32_t xi = lane < k ? si[w * k + lane] : INT32_MAX;
+    wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, xv, xi);
+  }
+  if (lane < k) out_v[lane] = v_top, out_i[lane] = i_top;
+}
+
+// a block a row: float4 coalesced wave-register scan + 1 KB LDS 8-wave merge
 __global__ __launch_bounds__(kThreads) void topk_kernel(const float* __restrict__ logits, uint32_t vocab, uint32_t k,
                                                         float* __restrict__ val, int32_t* __restrict__ idx) {
-  __shared__ float sv[kThreads * Q4X_DF_TOPK];
-  __shared__ int32_t si[kThreads * Q4X_DF_TOPK];
+  __shared__ float sv[(kThreads / 32u) * Q4X_DF_TOPK];
+  __shared__ int32_t si[(kThreads / 32u) * Q4X_DF_TOPK];
   const float* row = logits + (uint64_t) blockIdx.x * vocab;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  topk_scan_range(row, 0, vocab, k, v, id);
-  topk_block_reduce(sv, si, k, v, id, val + (uint64_t) blockIdx.x * k, idx + (uint64_t) blockIdx.x * k);
+  const uint32_t k_mask = (1u << k) - 1u;
+  float v_top, tv;
+  int32_t i_top, ti;
+  wave_topk_scan_range(row, 0, vocab, k, k_mask, v_top, i_top, tv, ti);
+  wave_topk_block_reduce(sv, si, k, k_mask, v_top, i_top, tv, ti, val + (uint64_t) blockIdx.x * k,
+                         idx + (uint64_t) blockIdx.x * k);
 }
 
 // multi-block split topk for small row counts (e.g. 7 draft rows x 16 splits = 112 blocks saturating all 40 CUs)
@@ -607,58 +630,34 @@ struct alignas(16) TopkRowScratch {
 
 __global__ __launch_bounds__(kThreads) void topk_part_kernel(const float* __restrict__ logits, uint32_t vocab,
                                                              uint32_t k, TopkRowScratch* sc) {
-  __shared__ float sv[kThreads * Q4X_DF_TOPK];
-  __shared__ int32_t si[kThreads * Q4X_DF_TOPK];
+  __shared__ float sv[(kThreads / 32u) * Q4X_DF_TOPK];
+  __shared__ int32_t si[(kThreads / 32u) * Q4X_DF_TOPK];
   const uint32_t r = blockIdx.x, b = blockIdx.y;
   const float* row = logits + (uint64_t) r * vocab;
   const uint32_t per = ((vocab + kTopkSplit - 1) / kTopkSplit + 3u) & ~3u;
   const uint32_t lo = (uint64_t) b * per < vocab ? b * per : vocab;
   const uint32_t hi = (uint64_t) lo + per < vocab ? lo + per : vocab;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  topk_scan_range(row, lo, hi, k, v, id);
-  topk_block_reduce(sv, si, k, v, id, sc[r].pv + (uint64_t) b * k, sc[r].pi + (uint64_t) b * k);
+  const uint32_t k_mask = (1u << k) - 1u;
+  float v_top, tv;
+  int32_t i_top, ti;
+  wave_topk_scan_range(row, lo, hi, k, k_mask, v_top, i_top, tv, ti);
+  wave_topk_block_reduce(sv, si, k, k_mask, v_top, i_top, tv, ti, sc[r].pv + (uint64_t) b * k,
+                         sc[r].pi + (uint64_t) b * k);
 }
 
 __global__ __launch_bounds__(32) void topk_merge_kernel(const TopkRowScratch* sc, uint32_t k, float* __restrict__ val,
                                                         int32_t* __restrict__ idx) {
-  __shared__ float sv[4 * Q4X_DF_TOPK];
-  __shared__ int32_t si[4 * Q4X_DF_TOPK];
-  const uint32_t r = blockIdx.x, tid = threadIdx.x;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  // 4 threads merge 4 split lists each (16 -> 4)
-  if (tid < 4) {
-    const uint32_t first = tid * 4u;
-    for (uint32_t j = 0; j < k; j++) v[j] = sc[r].pv[first * k + j], id[j] = sc[r].pi[first * k + j];
-    for (uint32_t l = 1; l < 4; l++) {
-      const uint32_t base = (first + l) * k;
-      for (uint32_t m = 0; m < k; m++) {
-        const float x = sc[r].pv[base + m];
-        const int32_t ii = sc[r].pi[base + m];
-        if (!better(x, ii, v[k - 1], id[k - 1])) break;
-        uint32_t j = k - 1;
-        for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-        v[j] = x, id[j] = ii;
-      }
-    }
-    for (uint32_t j = 0; j < k; j++) sv[tid * k + j] = v[j], si[tid * k + j] = id[j];
+  const uint32_t r = blockIdx.x, lane = threadIdx.x, k_mask = (1u << k) - 1u;
+  float v_top = lane < k ? sc[r].pv[lane] : -INFINITY;
+  int32_t i_top = lane < k ? sc[r].pi[lane] : INT32_MAX;
+  float tv = __shfl(v_top, (int) (k - 1u), 32);
+  int32_t ti = __shfl(i_top, (int) (k - 1u), 32);
+  for (uint32_t b = 1u; b < kTopkSplit; b++) {
+    const float xv = lane < k ? sc[r].pv[(uint64_t) b * k + lane] : -INFINITY;
+    const int32_t xi = lane < k ? sc[r].pi[(uint64_t) b * k + lane] : INT32_MAX;
+    wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, xv, xi);
   }
-  __syncthreads();
-  if (tid != 0) return;
-  for (uint32_t j = 0; j < k; j++) v[j] = sv[j], id[j] = si[j];
-  for (uint32_t l = 1; l < 4; l++) {
-    const uint32_t base = l * k;
-    for (uint32_t m = 0; m < k; m++) {
-      const float x = sv[base + m];
-      const int32_t ii = si[base + m];
-      if (!better(x, ii, v[k - 1], id[k - 1])) break;
-      uint32_t j = k - 1;
-      for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-      v[j] = x, id[j] = ii;
-    }
-  }
-  for (uint32_t j = 0; j < k; j++) val[(uint64_t) r * k + j] = v[j], idx[(uint64_t) r * k + j] = id[j];
+  if (lane < k) val[(uint64_t) r * k + lane] = v_top, idx[(uint64_t) r * k + lane] = i_top;
 }
 
 // 1 wave (32 threads) per lane: cooperatively precomputes ph[r] = q8(pred[prev][r]) * hp[j][r] into LDS in 256-float

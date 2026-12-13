@@ -361,7 +361,51 @@ static void topk() {
     hipFree(dl2), hipFree(dv_f), hipFree(di_f), hipFree(dp_ref), hipFree(dp_got), hipFree(did_ref), hipFree(scr);
   }
   CHECK(!q4x_df_topk(dl, rows, vocab, Q4X_DF_TOPK + 1, dv, di, nullptr));
-  std::printf("  top-k: %u rows of %u, topk_fast & top_sum_given_max (0/30 softcap) match bit for bit\n", rows, vocab);
+  // adversarial edge cases: non-multiple-of-4 vocab (5003 -> tail + unaligned odd rows), k={1,7,16},
+  // all-equal, all--INF, all-NaN, and strictly ascending rows (both q4x_df_topk and q4x_df_topk_fast)
+  {
+    const uint32_t ar = 5, av = 5003;
+    std::vector<float> al((size_t) ar * av);
+    for (uint32_t i = 0; i < av; i++) {
+      al[(size_t) 0 * av + i] = 0.0f;                 // all equal -> 0..k-1
+      al[(size_t) 1 * av + i] = -INFINITY;            // all -INF -> 0..k-1
+      al[(size_t) 2 * av + i] = NAN;                  // all NaN -> (-INF, INT32_MAX)
+      al[(size_t) 3 * av + i] = (float) i * 0.01f;    // strictly ascending -> av-1 .. av-k
+      al[(size_t) 4 * av + i] = (i % 13 == 0) ? NAN : rnd();
+    }
+    float* dal = dev_of(al);
+    float *adv, *adv_f;
+    int32_t *adi, *adi_f;
+    void* scr;
+    CHECK(hipMalloc(&adv, ar * Q4X_DF_TOPK * 4) == hipSuccess && hipMalloc(&adv_f, ar * Q4X_DF_TOPK * 4) == hipSuccess &&
+          hipMalloc(&adi, ar * Q4X_DF_TOPK * 4) == hipSuccess && hipMalloc(&adi_f, ar * Q4X_DF_TOPK * 4) == hipSuccess &&
+          hipMalloc(&scr, q4x_df_topk_scratch(ar)) == hipSuccess);
+    for (uint32_t ak : {1u, 7u, 16u}) {
+      CHECK(q4x_df_topk(dal, ar, av, ak, adv, adi, nullptr));
+      CHECK(q4x_df_topk_fast(dal, ar, av, ak, adv_f, adi_f, scr, nullptr));
+      const std::vector<float> gv = host_of(adv, ar * ak), gvf = host_of(adv_f, ar * ak);
+      const std::vector<int32_t> gi = host_of(adi, ar * ak), gif = host_of(adi_f, ar * ak);
+      CHECK(gv == gvf && gi == gif);
+      for (uint32_t j = 0; j < ak; j++) {
+        CHECK(gi[0 * ak + j] == (int32_t) j && gv[0 * ak + j] == 0.0f);
+        CHECK(gi[1 * ak + j] == (int32_t) j && gv[1 * ak + j] == -INFINITY);
+        CHECK(gi[2 * ak + j] == INT32_MAX && gv[2 * ak + j] == -INFINITY);
+        CHECK(gi[3 * ak + j] == (int32_t) (av - 1u - j) && gv[3 * ak + j] == al[(size_t) 3 * av + (av - 1u - j)]);
+      }
+      std::vector<int32_t> ord;
+      for (uint32_t i = 0; i < av; i++)
+        if (!std::isnan(al[(size_t) 4 * av + i])) ord.push_back((int32_t) i);
+      std::partial_sort(ord.begin(), ord.begin() + ak, ord.end(), [&](int32_t a, int32_t b) {
+        const float x = al[(size_t) 4 * av + a], y = al[(size_t) 4 * av + b];
+        return x > y || (x == y && a < b);
+      });
+      for (uint32_t j = 0; j < ak; j++)
+        CHECK(gi[4 * ak + j] == ord[j] && gv[4 * ak + j] == al[(size_t) 4 * av + ord[j]]);
+    }
+    hipFree(dal), hipFree(adv), hipFree(adv_f), hipFree(adi), hipFree(adi_f), hipFree(scr);
+  }
+  std::printf("  top-k: %u rows of %u, topk_fast & top_sum_given_max (0/30 softcap) + edge cases match bit for bit\n",
+              rows, vocab);
   hipFree(dl), hipFree(dv), hipFree(di);
 }
 
