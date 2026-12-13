@@ -31,6 +31,10 @@ jobs:
           make -j api && python3 tests/api/test_api.py
       - name: the installer
         run: python3 tools/install/test_install.py
+      - name: the bench drivers' pack configs
+        run: python3 tools/serve/test_drive.py
+      - name: the DFlash2 converter's refusals
+        run: python3 tools/convert/test_dflash2_gguf.py
 
   sanitizers:
     runs-on: ubuntu-latest

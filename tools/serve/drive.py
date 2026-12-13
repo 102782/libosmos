@@ -137,8 +137,17 @@ def drop_flag(args, *flags):
 
 
 def override_flag(args, flag, val):
-    """Replace any existing occurrences of `flag` in `args` and append `[flag, str(val)]`."""
-    return drop_flag(args, flag) + [flag, str(val)]
+    """Replace any existing occurrences of `flag` in `args` and append `[flag, str(val)]` (a --dspark given also drops
+    the pack's --drafter-feature: its drafter's, not the one given)."""
+    drop = (flag, "--drafter-feature") if flag == "--dspark" else (flag,)
+    return drop_flag(args, *drop) + [flag, str(val)]
+
+
+def with_drafter(cfg, drafter):
+    """A copy of a pack's config with another drafter: the pack's drafter_feature (its drafter's) dropped."""
+    out = {k: v for k, v in cfg.items() if k != "drafter_feature"}
+    out["drafter"] = drafter
+    return out
 
 
 def pack_serve_args(cfg, include_drafter=True):

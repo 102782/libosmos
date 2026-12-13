@@ -1519,8 +1519,9 @@ class DraftDepthDefault(Served, unittest.TestCase):
 
 class DrafterFeature(Served, unittest.TestCase):
     """osmos.json's drafter_feature (the pack's dflash2_feature with --dflash2): osmos-serve's --drafter-feature - mean
-    or hc_mixed alone, anything else refused before the engine starts; absent, no flag (the file's own)"""
-    settings = {"drafter_feature": "hc_mixed"}
+    or hc_mixed alone, beside a drafter's file; anything else refused before the engine starts; absent, no flag (the
+    file's own)"""
+    settings = {"drafter": "df2.gguf", "drafter_feature": "hc_mixed"}
 
     @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
@@ -1538,6 +1539,19 @@ class DrafterFeature(Served, unittest.TestCase):
                                    capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad!r}")
                 self.assertIn("drafter_feature", r.stderr)
+
+    def test_2_needs_a_drafter_file(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_df_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            for drafter in [{}, {"drafter": "inline"}]:
+                with open(cfg, "w") as f:
+                    json.dump(dict({"pack": "test", "model": MODEL, "max_context": 4096, "drafter_feature": "mean"},
+                                   **drafter), f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal beside {drafter!r}")
+                self.assertIn("drafter_feature", r.stderr)
+                self.assertIn("drafter file", r.stderr)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")

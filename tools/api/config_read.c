@@ -493,6 +493,8 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return fail(err, "is nothing without npu (its kernels' directory)", "npu_share");
   if (ok && c->keep[0] && !c->picks[0])
     return fail(err, "needs picks (experts are ranked by picks)", "keep");
+  if (ok && c->drafter_feature[0] && (!c->drafter[0] || !strcmp(c->drafter, "inline")))
+    return fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return fail(err, "cannot both be set with kv_gb", "kv_tokens");
   return ok;

@@ -23,6 +23,7 @@ from drive import (  # noqa: E402
     install_signal_cleanup,
     load_pack_config,
     pack_serve_args,
+    with_drafter,
     pct,
     read_ids,
 )
@@ -186,7 +187,7 @@ def main():
     if a.stream_ngram:
         cfg["stream_ngram"] = True
     if a.dspark:
-        cfg["drafter"] = a.dspark
+        cfg = with_drafter(cfg, a.dspark)
     if a.picks:
         cfg["picks"] = a.picks
 

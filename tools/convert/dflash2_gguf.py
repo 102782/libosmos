@@ -89,6 +89,8 @@ def main():
         raise SystemExit("not the layers osmos's drafter runs: every one sliding, is_causal stated")
     if cfg.get("attention_bias") or cfg.get("tie_word_embeddings") or cfg["rope_parameters"].get("rope_type") != "default":
         raise SystemExit("biases, tied embeddings or a rope osmos's drafter does not run")
+    if cfg.get("rope_is_neox_style", True) is not True or dc.get("rope_is_neox_style", True) is not True:
+        raise SystemExit("rope_is_neox_style false: an interleaved rope (osmos's drafter rotates halves; q/k unpermuted)")
     # what osmos's drafter does not run, when a config states it (absent: what it runs)
     if cfg.get("use_gemma_norm") or cfg.get("attention_sink_bias") or dc.get("attention_sink_bias"):
         raise SystemExit("gemma norms or an attention sink osmos's drafter does not run")
