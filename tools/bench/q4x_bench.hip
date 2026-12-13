@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
   // the NPU beside the GPU, made with the forward: NPU=<its kernels' dir>, NPU_SHARE (NPU=1 builds)
   const float npu_share = std::getenv("NPU_SHARE") ? std::strtof(std::getenv("NPU_SHARE"), nullptr) : OSMOS_NPU_SHARE_QWEN;
   Q4xOptions qo = {ctx, ctx < kStep ? ctx : kStep, getenv("Q4X_BENCH_STREAM") != nullptr, nullptr, 0, df, FIT_BUDGET_NOW, nullptr, std::getenv("NPU"), npu_share};
-  if (df) qo.df_vocab = Q4X_MTP_VOCAB;
+  if (df) qo.df_vocab = Q4X_DF_VOCAB;
   Q4xForward* fw = q4x_forward_create_with(w, mtp, &qo, ferr);
   Q4xSeq* s = fw ? q4x_seq_create(fw, ferr) : nullptr;
   if (!s) return std::fprintf(stderr, "q4x_bench: %s\n", ferr), 1;

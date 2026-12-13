@@ -163,7 +163,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first,
                                    o->recur_prompt_split},
                          .vision = o->vision,
-                         .df_vocab = e->df ? Q4X_MTP_VOCAB : 0};
+                         .df_vocab = e->df ? Q4X_DF_VOCAB : 0};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
