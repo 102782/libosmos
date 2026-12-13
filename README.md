@@ -64,9 +64,9 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 Installer flags:
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4 and Qwen3.8 packs.
-- `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`, `R5-A`).
-- `--liberated` / `--abliterated`: apply weight overlay without modifying base shards.
-- `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`, `gsq-rco-coder`).
+- `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
+- `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; huihui-ai overlays on the DeepSeek `osmos-evo-1017`/`ud-*` and `qwen38-*` packs).
+- `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1017[-fast]`, `ud-*`, `gsq-rco-coder[-uncensored]`, `qwen38-ud-iq3_xxs`, `osmos1.7b`); needs `amdxdna` + `libxrt-dev`.
 - `--have <dir>`: reuse already-downloaded GGUFs (matched by SHA-256).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) (`--upgrade`, `--rollback`, `--versions`, `--prune`).
 
@@ -116,7 +116,7 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
 - **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`
 - **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
-- **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep`, `lsa`, `rope_stages`, `int8`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
+- **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
 </details>
 
@@ -181,7 +181,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 ### Qwen4 DFlash2 (`--dflash2`) vs inline MTP
 
-Opt-in parallel block drafting on Qwen4 (`--dflash2`): **+4.4–18.1%** faster than inline MTP across `S=1..16` and looped `T=3`, **−1.2–1.5 GiB** less VRAM, 0-ULP bit-exact.
+Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **4.4–18.1%** faster than inline MTP measured in the same runs. Those inline-MTP figures are lower than the multi-stream table's drafted column above (`qwen4-gsq` `S=1`: 85.3 vs 146.2), and on the coding-session replay inline MTP is faster (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 134.5 / 150.6 vs 96.0 tok/s, `qwen4-q4` 122.7 / 122.0 vs 77.4, `qwen4-fp8` 79.9 / 85.1 vs 53.5), so inline MTP stays the default.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dflash2_scaling-dark.png">

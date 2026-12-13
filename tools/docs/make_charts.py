@@ -199,7 +199,7 @@ def make_multi_stream(mode):
     fig.text(
         0.5, 0.015,
         "AMD Strix Halo 128 GB (performance) · osmos v0.29.1 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
-        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small peaks at S=4; see DFlash2 chart below for opt-in --dflash2 (+4.4–18.1% vs MTP on Qwen prompts)",
+        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small peaks at S=4; see DFlash2 chart below for opt-in --dflash2 (faster than MTP on decode_bench, slower on the session replay)",
         ha="center", va="bottom", fontsize=7.4, color=t["muted"],
     )
 
@@ -466,7 +466,7 @@ def make_session_speed(mode):
 
     # (label, color_key, speed, dflash2_speed_or_None, note)
     rows = [
-        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 134.5, 96.0, "134.5 tok/s  ·  1M · inline MTP (150.6 greedy)  |  --dflash2: 96.0 (−1.2 GiB)"),
+        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 134.5, 96.0, "134.5 tok/s  ·  1M · inline MTP (150.6 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
         ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  122.7, 77.4, "122.7 tok/s  ·  1M · inline MTP (122.0 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
         ("osmos1.7b (1.7B)", "osmos1.7b", 103.8, None, "103.8 tok/s  ·  256K · plain (LSA, 104.5 greedy)"),
         ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.3 greedy) · q8 KV · drafted"),
@@ -493,7 +493,7 @@ def make_session_speed(mode):
     ax.scatter(
         df2_x, df2_y, marker="D", s=44,
         facecolor=t["bg"], edgecolor=t["fg"], linewidth=1.6, zorder=5,
-        label="Opt-in --dflash2 (greedy, 8/8 bit-exact, −1.2–1.5 GiB VRAM)",
+        label="Opt-in --dflash2 (greedy, 8/8 bit-exact, −1.1–1.5 GiB VRAM)",
     )
 
     ax.set_yticks(y)
