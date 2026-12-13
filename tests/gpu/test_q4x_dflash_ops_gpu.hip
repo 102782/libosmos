@@ -15,6 +15,7 @@
 #include "../../tools/bench/attn_core_call.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
@@ -118,6 +119,133 @@ static void conv() {
   std::printf("  conv: prepare's and finish's halves + 4-lane causal reset the reference's bits\n");
 }
 
+static void conv_fused() {
+  const uint32_t block = 8, group = 64;
+  const float eps = 1e-6f;
+  // 1) q4x_df_conv_lanes_x16: lanes 1 (total=8 -> pad 8..15) and 5 (total=40 -> pad 40..47), y != NULL and y == NULL
+  {
+    const uint32_t dim = 2048, groups = dim / group, stride = 2 * 2 * groups;
+    const std::vector<float> base = rand_vec(2 * dim);
+    float* db = dev_of(base);
+    for (uint32_t lanes : {1u, 5u}) {
+      const uint32_t total = lanes * block;
+      const uint32_t rows16 = (total + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const size_t x16_u16 = (size_t) rows16 * dim;
+      const std::vector<float> x = rand_vec((size_t) total * dim), dyn = rand_vec((size_t) total * stride);
+      float *dx = dev_of(x), *dd = dev_of(dyn), *dy_ref, *dy_got;
+      uint16_t *dx16_ref, *dx16_got;
+      int32_t *dovf_ref, *dovf_got;
+      CHECK(hipMalloc(&dy_ref, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dy_got, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dx16_ref, x16_u16 * 2) == hipSuccess && hipMalloc(&dx16_got, x16_u16 * 2) == hipSuccess &&
+            hipMalloc(&dovf_ref, 4) == hipSuccess && hipMalloc(&dovf_got, 4) == hipSuccess);
+      CHECK(hipMemset(dx16_ref, 0xAA, x16_u16 * 2) == hipSuccess && hipMemset(dx16_got, 0xAA, x16_u16 * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes(dx, lanes, block, dim, group, db, dd, stride, dy_ref, nullptr) &&
+            mm_x16(dy_ref, dim, total, dim, dx16_ref, dovf_ref, nullptr));
+      const Q4xX16 side = {dx16_got, dovf_got, dim, 0u};
+      CHECK(q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &side, nullptr));
+      CHECK(host_of(dy_ref, (size_t) total * dim) == host_of(dy_got, (size_t) total * dim));
+      CHECK(host_of(dx16_ref, x16_u16) == host_of(dx16_got, x16_u16));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // y == NULL still writes identical x16 including zeroed pad rows
+      CHECK(hipMemset(dx16_got, 0x55, x16_u16 * 2) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, nullptr, &side, nullptr));
+      CHECK(host_of(dx16_ref, x16_u16) == host_of(dx16_got, x16_u16));
+      // fail-closed guards
+      if (lanes == 1) {
+        const Q4xX16 bad_row0 = {dx16_got, dovf_got, dim, 16u};
+        const Q4xX16 bad_cols = {dx16_got, dovf_got, dim - 16u, 0u};
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &bad_row0, nullptr));
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &bad_cols, nullptr));
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group + 1u, db, dd, stride, dy_got, &side, nullptr));
+      }
+      hipFree(dx), hipFree(dd), hipFree(dy_ref), hipFree(dy_got), hipFree(dx16_ref), hipFree(dx16_got),
+          hipFree(dovf_ref), hipFree(dovf_got);
+    }
+    hipFree(db);
+  }
+  // 2) q4x_df_conv_add_rms_x16: narrow (2048) & wide (4096), lanes 1 & 5, skip_anchor false/true, w_next NULL/non-NULL
+  for (uint32_t dim : {2048u, 4096u}) {
+    const uint32_t groups = dim / group, stride = 2 * 2 * groups;
+    const std::vector<float> base = rand_vec(2 * dim), wn = rand_vec(dim);
+    float *db = dev_of(base), *dwn = dev_of(wn);
+    for (uint32_t lanes : {1u, 5u}) {
+      const uint32_t total = lanes * block, out_skip = lanes * (block - 1u);
+      const uint32_t rows16_all = (total + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const uint32_t rows16_skip = (out_skip + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const std::vector<float> x = rand_vec((size_t) total * dim), h0 = rand_vec((size_t) total * dim);
+      const std::vector<float> dyn = rand_vec((size_t) total * stride);
+      float *dx = dev_of(x), *dd = dev_of(dyn), *dc;
+      float *dh_ref = dev_of(h0), *dh_got = dev_of(h0), *dxn_ref, *dxn_got, *dcomp;
+      uint16_t *dx16_ref, *dx16_got;
+      int32_t *dovf_ref, *dovf_got;
+      CHECK(hipMalloc(&dc, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dxn_ref, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dxn_got, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dcomp, (size_t) out_skip * dim * 4) == hipSuccess &&
+            hipMalloc(&dx16_ref, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMalloc(&dx16_got, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMalloc(&dovf_ref, 4) == hipSuccess && hipMalloc(&dovf_got, 4) == hipSuccess);
+      // (a) skip_anchor = false, w_next != NULL, xn != NULL, side != NULL
+      CHECK(hipMemset(dx16_ref, 0xAA, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMemset(dx16_got, 0xAA, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dc, nullptr) &&
+            ops_rms_add_rms_x16(dh_ref, dc, nullptr, dwn, eps, dim, total, dxn_ref, dx16_ref, dovf_ref, nullptr));
+      const Q4xX16 side = {dx16_got, dovf_got, dim, 0u};
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, dwn, eps,
+                                    dxn_got, &side, false, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      CHECK(host_of(dxn_ref, (size_t) total * dim) == host_of(dxn_got, (size_t) total * dim));
+      CHECK(host_of(dx16_ref, (size_t) rows16_all * dim) == host_of(dx16_got, (size_t) rows16_all * dim));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // (b) skip_anchor = false, w_next == NULL (residual add only)
+      CHECK(hipMemcpy(dh_got, h0.data(), h0.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, nullptr, eps,
+                                    nullptr, nullptr, false, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      // (c) skip_anchor = true, w_next != NULL, xn != NULL, side != NULL: matches memcpy2d + ops_rms_x16 0-ULP
+      CHECK(hipMemcpy(dh_got, h0.data(), h0.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemset(dx16_ref, 0xAA, (size_t) rows16_skip * dim * 2) == hipSuccess &&
+            hipMemset(dx16_got, 0xAA, (size_t) rows16_skip * dim * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(hipMemcpy2DAsync(dcomp, (size_t) (block - 1u) * dim * 4, dh_ref + dim, (size_t) block * dim * 4,
+                             (size_t) (block - 1u) * dim * 4, lanes, hipMemcpyDeviceToDevice, nullptr) == hipSuccess &&
+            ops_rms_x16(dcomp, dim, dim, dwn, eps, out_skip, dxn_ref, dim, dx16_ref, dovf_ref, nullptr));
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, dwn, eps,
+                                    dxn_got, &side, true, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      CHECK(host_of(dxn_ref, (size_t) out_skip * dim) == host_of(dxn_got, (size_t) out_skip * dim));
+      CHECK(host_of(dx16_ref, (size_t) rows16_skip * dim) == host_of(dx16_got, (size_t) rows16_skip * dim));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // fail-closed guards
+      if (dim == 2048u && lanes == 1u) {
+        const Q4xX16 bad_row0 = {dx16_got, dovf_got, dim, 16u};
+        const Q4xX16 bad_cols = {dx16_got, dovf_got, dim - 16u, 0u};
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, nullptr, eps, nullptr,
+                                       nullptr, true, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, 1u, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got, &side,
+                                       true, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, nullptr, nullptr,
+                                       false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got,
+                                       &bad_row0, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got,
+                                       &bad_cols, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, OPS_RMS_ADD_MAX_DIM + 64u, group, db, dd, stride, dh_got, dwn,
+                                       eps, dxn_got, nullptr, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, -1.0f, dxn_got, &side,
+                                       false, nullptr));
+      }
+      hipFree(dx), hipFree(dd), hipFree(dc), hipFree(dh_ref), hipFree(dh_got), hipFree(dxn_ref), hipFree(dxn_got),
+          hipFree(dcomp), hipFree(dx16_ref), hipFree(dx16_got), hipFree(dovf_ref), hipFree(dovf_got);
+    }
+    hipFree(db), hipFree(dwn);
+  }
+  std::printf("  conv_fused: conv_lanes_x16 & conv_add_rms_x16 (narrow/wide, skip_anchor, pad rows) match unfused 0-ULP\n");
+}
+
 // heads over kvh (Qwen3.8's 4 a KV head; Qwen4's DFlash2 16 over 2: 8), causal or not; mutation: the causal kernel
 // against the both-ways reference, and the reverse, must miss the bound
 static void ring_attn(uint32_t heads, uint32_t kvh, bool causal) {
@@ -176,8 +304,8 @@ static void ring_attn(uint32_t heads, uint32_t kvh, bool causal) {
   }
   CHECK(!core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from - 1, heads, kvh, window, dout, nullptr,
                           causal));  // past the ring
-  if (causal) {  // causal on another drafter's ring (Inkling's MTP, f16): refused by the core
-    CHECK(!attn_core_draft_call(true, dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr,
+  if (causal) {  // causal on Inkling's MTP f16 ring (window == 0, non-DFlash): refused by the core
+    CHECK(!attn_core_draft_call(true, dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, 0, dout, nullptr,
                                 true));
   }
   hipFree(dkr), hipFree(dvr), hipFree(dkc), hipFree(dvc), hipFree(dq), hipFree(dkb), hipFree(dvb), hipFree(dout);
@@ -569,6 +697,7 @@ int main() {
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_q4x_dflash_ops_gpu] skipped: no GPU\n"), 77;
   rope();
   conv();
+  conv_fused();
   ring_attn(8, 2, false), ring_attn(8, 2, true);    // Qwen3.8 / Inkling-2: 4 a KV head; then causal
   ring_attn(16, 2, true), ring_attn(16, 2, false);  // Qwen4's DFlash2: 16 over 2
   ring_runs();

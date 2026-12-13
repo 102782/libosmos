@@ -9,8 +9,11 @@
 #include "launch.h"
 #include "quant.h"
 #include "round.h"
+#include "x16side.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/qtype.h"
 }
@@ -86,6 +89,99 @@ __global__ __launch_bounds__(kThreads) void conv_lanes_kernel(const float* __res
     z = z + drow[(uint64_t) off * groups + grp] * v;
   }
   y[row * dim + c] = z;
+}
+
+// 2D (dim, ceil16(lanes * block)): fused grouped causal conv + tiled f16 side output (0-ULP vs conv_lanes + mm_x16)
+__global__ __launch_bounds__(kThreads) void conv_lanes_x16_kernel(const float* __restrict__ x, uint32_t total,
+                                                                  uint32_t block, uint32_t dim, uint32_t group,
+                                                                  const float* __restrict__ base,
+                                                                  const float* __restrict__ dyn, uint32_t dyn_stride,
+                                                                  float* __restrict__ y, Q4xX16 side) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= dim) return;
+  const uint32_t row = blockIdx.y;
+  if (row >= total) {
+    x16_side_rc(side, row, c, 0.0f);
+    return;
+  }
+  const uint32_t t = row % block;
+  const uint32_t groups = dim / group, grp = c / group;
+  const float* drow = dyn + (uint64_t) row * dyn_stride;
+  float z = 0.0f;
+  for (uint32_t off = 0; off < 2; off++) {
+    const float v = t >= off ? x[(uint64_t) (row - off) * dim + c] : 0.0f;
+    z = z + base[(uint64_t) off * dim + c] * v;
+    z = z + drow[(uint64_t) off * groups + grp] * v;
+  }
+  if (y) y[(uint64_t) row * dim + c] = z;
+  x16_side_rc(side, row, c, z);
+}
+
+// 1-block/row fused grouped causal conv + residual add (h += z) + optional RMS norm (-> xn and/or tiled f16 side x16).
+// Matches q4x_df_conv_lanes + ops_rms_add_rms[_x16] bit-for-bit (0-ULP). When SKIP_ANCHOR is true, row t == 0 of each
+// lane still updates h in place and is omitted from compacted xn / x16 outputs (out_rows = lanes * (block - 1)).
+constexpr uint32_t kConvRmsNarrow = 8;  // dim <= 2048
+constexpr uint32_t kConvRmsWide = 24;   // dim <= OPS_RMS_ADD_MAX_DIM (6144)
+static_assert(kConvRmsWide * kThreads == OPS_RMS_ADD_MAX_DIM, "conv_add_rms width matches ops_rms_add_rms");
+
+template <bool X16, bool SKIP_ANCHOR, uint32_t REGS>
+__global__ __launch_bounds__(kThreads) void conv_add_rms_kernel(const float* __restrict__ x, uint32_t total,
+                                                                uint32_t out_rows, uint32_t block, uint32_t dim,
+                                                                uint32_t group, const float* __restrict__ base,
+                                                                const float* __restrict__ dyn, uint32_t dyn_stride,
+                                                                float* __restrict__ h, const float* __restrict__ w_next,
+                                                                float eps, float* __restrict__ xn, Q4xX16 side) {
+  if constexpr (X16) {
+    if (blockIdx.x >= total) {
+      const uint32_t pad_row = out_rows + (blockIdx.x - total);
+      for (uint32_t i = threadIdx.x; i < dim; i += kThreads) x16_side_rc(side, pad_row, i, 0.0f);
+      return;
+    }
+  }
+  __shared__ float lds[kThreads];
+  const uint32_t row = blockIdx.x;
+  const uint32_t ln = row / block, t = row % block;
+  const uint32_t groups = dim / group;
+  const float* a0 = x + (uint64_t) row * dim;
+  const float* a1 = t > 0u ? x + (uint64_t) (row - 1u) * dim : nullptr;
+  const float* drow = dyn + (uint64_t) row * dyn_stride;
+  float* hr = h + (uint64_t) row * dim;
+  float hv[REGS];
+  float ss2 = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < REGS; j++) {
+    const uint32_t c = threadIdx.x + j * kThreads;
+    if (c < dim) {
+      const float v0 = a0[c];
+      const float v1 = a1 ? a1[c] : 0.0f;
+      const uint32_t grp = c / group;
+      float z = 0.0f;
+      z = z + base[c] * v0;
+      z = z + drow[grp] * v0;
+      z = z + base[(uint64_t) dim + c] * v1;
+      z = z + drow[(uint64_t) groups + grp] * v1;
+      const float nv = hr[c] + z;
+      hv[j] = nv;
+      hr[c] = nv;
+      ss2 += nv * nv;
+    }
+  }
+  if (!w_next) return;
+  if constexpr (SKIP_ANCHOR) {
+    if (t == 0u) return;
+  }
+  const float r = 1.0f / sqrtf(block_sum<kThreads>(ss2, lds) / (float) dim + eps);
+  const uint32_t out_row = SKIP_ANCHOR ? (ln * (block - 1u) + (t - 1u)) : row;
+  float* xr = xn ? xn + (uint64_t) out_row * dim : nullptr;
+#pragma unroll
+  for (uint32_t j = 0; j < REGS; j++) {
+    const uint32_t c = threadIdx.x + j * kThreads;
+    if (c < dim) {
+      const float ov = (hv[j] * r) * w_next[c];
+      if (xr) xr[c] = ov;
+      if constexpr (X16) x16_side_rc(side, out_row, c, ov);
+    }
+  }
 }
 
 __global__ __launch_bounds__(kThreads) void ring_kernel(float* ring, uint32_t ring_rows, const float* x, uint32_t n,
@@ -672,6 +768,72 @@ extern "C" bool q4x_df_conv_lanes(const float* x, uint32_t lanes, uint32_t block
 extern "C" bool q4x_df_conv(const float* x, uint32_t n_tok, uint32_t dim, uint32_t group, const float* base,
                             const float* dyn, uint32_t dyn_stride, float* y, void* stream) {
   return q4x_df_conv_lanes(x, 1, n_tok, dim, group, base, dyn, dyn_stride, y, stream);
+}
+
+extern "C" bool q4x_df_conv_lanes_x16(const float* x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                                      const float* base, const float* dyn, uint32_t dyn_stride, float* y,
+                                      const Q4xX16* side, void* stream) {
+  if (!side || !side->x16) return q4x_df_conv_lanes(x, lanes, block, dim, group, base, dyn, dyn_stride, y, stream);
+  if (!x || !base || !dyn || !lanes || !block || !dim || !group || dim % group || dyn_stride < 2ull * (dim / group) ||
+      !side_ok(side) || side->cols != dim || side->row0 != 0)
+    return false;
+  const uint64_t total = (uint64_t) lanes * block;
+  const uint64_t rows16 = (total + mm::kTile - 1u) / mm::kTile * mm::kTile;
+  if (total > MM_MAX_TOKENS || rows16 > launches::kMaxGridY) return false;
+  conv_lanes_x16_kernel<<<dim3(grid(dim), (uint32_t) rows16), kThreads, 0, st(stream)>>>(
+      x, (uint32_t) total, block, dim, group, base, dyn, dyn_stride, y, *side);
+  return ok();
+}
+
+extern "C" bool q4x_df_conv_add_rms_x16(const float* x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                                        const float* base, const float* dyn, uint32_t dyn_stride, float* h,
+                                        const float* w_next, float eps, float* xn, const Q4xX16* side, bool skip_anchor,
+                                        void* stream) {
+  if (!x || !base || !dyn || !h || !lanes || !block || !dim || dim > OPS_RMS_ADD_MAX_DIM || !group || dim % group ||
+      dyn_stride < 2ull * (dim / group) || !std::isfinite(eps) || eps < 0.0f)
+    return false;
+  if (skip_anchor && (!w_next || block < 2u)) return false;
+  const bool use_x16 = side && side->x16 && w_next;
+  if (w_next && !xn && !use_x16) return false;
+  const uint64_t total = (uint64_t) lanes * block;
+  const uint64_t out_rows = skip_anchor ? (uint64_t) lanes * (block - 1u) : total;
+  if (use_x16 && (!side_ok(side) || side->cols != dim || side->row0 != 0 || out_rows > MM_MAX_TOKENS)) return false;
+  const uint64_t out_rows16 = use_x16 ? (out_rows + mm::kTile - 1u) / mm::kTile * mm::kTile : out_rows;
+  const uint64_t blocks = total + (out_rows16 - out_rows);
+  if (total > UINT32_MAX || blocks > UINT32_MAX) return false;
+  const Q4xX16 sd = use_x16 ? *side : Q4xX16{nullptr, nullptr, 1, 0};
+  const bool narrow = dim <= kConvRmsNarrow * kThreads;
+  hipStream_t s = st(stream);
+  if (use_x16 && skip_anchor) {
+    if (narrow)
+      conv_add_rms_kernel<true, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<true, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else if (use_x16) {
+    if (narrow)
+      conv_add_rms_kernel<true, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<true, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else if (skip_anchor) {
+    if (narrow)
+      conv_add_rms_kernel<false, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<false, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else {
+    if (narrow)
+      conv_add_rms_kernel<false, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<false, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  }
+  return ok();
 }
 
 extern "C" bool q4x_df_ring(float* ring, uint32_t ring_rows, const float* x, uint32_t n, uint32_t row, int32_t pos0,
