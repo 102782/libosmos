@@ -67,6 +67,7 @@ static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool,
 
 struct Run {
   std::vector<std::vector<float>> logits, taps, last, first;  // a step each: the prompt, then each decode step
+  std::vector<int32_t> picks;  // greedy pick after each step (stock's feeds every config's decode steps)
 };
 
 // [token][kTaps][D] of a step from the probe's visits (by tap index)
@@ -82,7 +83,7 @@ static std::vector<float> rows(const std::map<int, std::vector<float>>& v, uint3
 }
 
 static Run run(const Q4xWeights* w, const char* adapter, uint32_t passes, int feature, bool taps, bool with_probe,
-               const std::vector<int32_t>& p, uint32_t vocab, uint64_t budget) {
+               const std::vector<int32_t>& p, const std::vector<int32_t>* dec, uint32_t vocab, uint64_t budget) {
   Q4xOptions o = {};
   o.max_ctx = kCtx, o.max_tokens = kStep, o.budget = budget;
   o.tap_layers = taps ? kLayers : nullptr, o.n_taps = taps ? kTaps : 0;
@@ -109,9 +110,12 @@ static Run run(const Q4xWeights* w, const char* adapter, uint32_t passes, int fe
   CHECK(s && q4x_batch(f, s, p.data(), kPrompt, 0, err));
   int32_t t;
   CHECK(q4x_greedy(f, kPrompt - 1, 1, &t, err));
+  r.picks.push_back(t);
   keep(kPrompt, kPrompt - 1);
   for (uint32_t i = 0; i < kDecode; i++) {
-    CHECK(q4x_batch(f, s, &t, 1, 0, err) && q4x_greedy(f, 0, 1, &t, err));
+    const int32_t in = dec ? (*dec)[i] : t;  // same token sequence across configs so pass 0 matches stock on every step
+    CHECK(q4x_batch(f, s, &in, 1, 0, err) && q4x_greedy(f, 0, 1, &t, err));
+    r.picks.push_back(t);
     keep(1, 0);
   }
   q4x_seq_destroy(s);
@@ -211,13 +215,16 @@ int main() {
   const Cfg cfgs[] = {{"stock", nullptr, 0}, {"t2", adapter.c_str(), 2}, {"t3", adapter.c_str(), 3}};
   const int kinds[2] = {Q4X_DF_FEATURE_MEAN, Q4X_DF_FEATURE_HC_MIXED};
   std::vector<std::vector<float>> stock_first[2];  // the stock forward's taps by kind: a core layer's pass 0 its bits
+  std::vector<int32_t> stock_dec;                  // stock's greedy tokens fed to every config's decode steps
   for (const Cfg& c : cfgs) {
-    const Run plain = run(w, c.adapter, c.passes, Q4X_DF_FEATURE_MEAN, false, false, p, vocab, budget);
+    const Run plain = run(w, c.adapter, c.passes, Q4X_DF_FEATURE_MEAN, false, false, p,
+                          stock_dec.empty() ? nullptr : &stock_dec, vocab, budget);
+    if (!c.adapter) stock_dec = plain.picks;
     for (int kind = 0; kind < 2; kind++) {
       const char* kn = kind ? "hc_mixed" : "mean";
       const int off = kind ? 1 : 0;  // (the layer read: the tap's own, or the one after it)
-      const Run tapped = run(w, c.adapter, c.passes, kinds[kind], true, false, p, vocab, budget);
-      const Run probed = run(w, c.adapter, c.passes, kinds[kind], true, true, p, vocab, budget);
+      const Run tapped = run(w, c.adapter, c.passes, kinds[kind], true, false, p, &stock_dec, vocab, budget);
+      const Run probed = run(w, c.adapter, c.passes, kinds[kind], true, true, p, &stock_dec, vocab, budget);
       for (size_t i = 0; i < plain.logits.size(); i++)
         CHECK(std::memcmp(plain.logits[i].data(), tapped.logits[i].data(), vocab * 4) == 0 &&
               std::memcmp(plain.logits[i].data(), probed.logits[i].data(), vocab * 4) == 0);

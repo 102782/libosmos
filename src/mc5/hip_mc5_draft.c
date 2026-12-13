@@ -236,27 +236,34 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   const float *taps = f->taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
   const double t0 = f->pf.on > 0 ? mc5_now() : 0.0;
   /* a prompt's rows (past MV_MAX_TOKENS) on the matrix cores, their f16 checked here (past its range: the rows again on
-     the matvec, F32); a round's few on the matvec, nothing to check (no context row past f16 unchecked in the rings) */
+     the matvec, F32, re-checked for F16 ring overflow); a round's few async on the matvec (any F16 ring overflow caught
+     by h_after_sync on the next draft) */
   Mc5DfCtx ctx = {f, n > MV_MAX_TOKENS, false};
   DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
-    return df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
+    return s->df_lo = s->df_pos = 0, df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
   f->st_busy = true;
   if (ctx.mm)
   {
     if (!gpu_stream_wait(f->d.wait_ev, f->st, false))
-      return df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
+      return s->df_lo = s->df_pos = 0, df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
     f->st_busy = false;
     if (*f->df_pin_overflow)
     {
       ctx.mm = false;
-      h = host(&ctx); /* no x16 side: the rows again on F32 alone (nothing sets the flag none reads) */
+      h = host(&ctx); /* no x16 side: the rows again on F32 matvec (F16 ring overflow still sets df_overflow) */
       if (!overflow_reset(&f->df_ovf, err))
-        return false;
-      if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
-        return df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
-      f->st_busy = true;
+        return s->df_lo = s->df_pos = 0, false;
+      if (!df_seed(&h, f->df, &f->d, &r, taps, from, n) || !gpu_stream_wait(f->d.wait_ev, f->st, false))
+        return s->df_lo = s->df_pos = 0, df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
+      if (*f->df_pin_overflow)
+      {
+        char rerr[OSMOS_ERR] = "";
+        overflow_reset(&f->df_ovf, rerr);
+        s->df_lo = s->df_pos = 0;
+        return osmos_fail(err, "the drafter's context past f16's range");
+      }
     }
   }
   if (f->pf.on > 0)
@@ -334,7 +341,11 @@ bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, c
   Mc5DfCtx ctx = {f, false, false};
   const DfHost h = host(&ctx);
   if (!df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns))
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+      s[i]->df_lo = s[i]->df_pos = 0;
     return df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
+  }
   f->st_busy = true;
   if (f->pf.on > 0)
   {
