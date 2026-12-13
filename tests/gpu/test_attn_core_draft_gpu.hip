@@ -105,6 +105,8 @@ static void refusals() {
       {"sink", [](AttnCoreDesc* x) { x->sink = ATTN_SINK_HEAD; }},
       {"slots", [](AttnCoreDesc* x) { x->slots = 0; }},
       {"window", [](AttnCoreDesc* x) { x->k_rows = x->v_rows = ATTN_ROWS_F32, x->window = 0; }},  // DFlash's: at least the block
+      {"causal", [](AttnCoreDesc* x) { x->causal = true; }},  // causal refused on MTP f16 ring
+      {"causal", [](AttnCoreDesc* x) { x->k_rows = x->v_rows = ATTN_ROWS_F32, x->heads = 32, x->kv_heads = 2, x->slots = 64, x->window = 64, x->causal = true; }},  // causal refused on GQA-16 DSpark
   };
   for (const Bad& b : bad) {
     AttnCoreDesc x = d;
@@ -249,6 +251,91 @@ static void df16_x16_pads() {
   for (void* p : {(void*) dkr, (void*) dvr, scratch, (void*) x16, (void*) ovf}) (void) hipFree(p);
 }
 
+// Qwen4 DFlash2 causal (and non-causal) 0-ULP parity across all 4 attn_df dispatch tiers (GB=4, GB=2, GB=1, plain
+// fallback) and multi-lane attn_core_run_many == single-lane attn_core_run
+static void df_causal_tiled_and_many() {
+  const uint32_t H = 16, KH = 2, nq = 8, row = KH * kD, qc = H * kD, win = 512, pos0 = 600, max_ring = 15000;
+  const std::vector<float> qh = rnd((size_t) nq * qc, 1.0f), kbh = rnd((size_t) nq * row, 1.0f),
+                           vbh = rnd((size_t) nq * row, 1.0f);
+  std::vector<float> krh((size_t) max_ring * row, 0.0f), vrh((size_t) max_ring * row, 0.0f);
+  const std::vector<float> ctx_k = rnd((size_t) pos0 * row, 1.0f), ctx_v = rnd((size_t) pos0 * row, 1.0f);
+  std::memcpy(krh.data(), ctx_k.data(), ctx_k.size() * sizeof(float));
+  std::memcpy(vrh.data(), ctx_v.data(), ctx_v.size() * sizeof(float));
+  float *dq = up(qh), *dkb = up(kbh), *dvb = up(vbh), *dkr = up(krh), *dvr = up(vrh);
+  const size_t ob = (size_t) nq * qc * 4;
+  float* dout = dev<float>((size_t) nq * qc);
+  const uint32_t rings[4] = {2056, 4096, 8192, max_ring};  // forces pick_gb -> 4, 2, 1, 0 (plain)
+  for (bool causal : {false, true}) {
+    std::vector<uint8_t> ref;
+    for (uint32_t r = 0; r < 4; r++) {
+      AttnCoreDesc d{};
+      d.heads = H, d.kv_heads = KH, d.dk = d.dv = kD, d.k_rows = d.v_rows = ATTN_ROWS_F32;
+      d.window = win, d.slots = rings[r], d.scaling = 1.0f / std::sqrt((float) kD), d.term = ATTN_TERM_NONE;
+      d.sink = ATTN_SINK_NONE, d.gate = ATTN_GATE_NONE, d.block = ATTN_BLOCK_DRAFT, d.max_tokens = nq;
+      d.max_keys = rings[r] + nq, d.causal = causal;
+      char err[OSMOS_ERR] = "";
+      AttnCore* core = attn_core_create(&d, nullptr, 0, err);
+      HIP_OK(hipMemset(dout, 0x7f, ob));
+      AttnStep st{};
+      st.q = dq, st.n_tok = nq, st.pos0 = pos0, st.out = dout;
+      st.keys.k = dkr, st.keys.v = dvr, st.keys.key0 = 0, st.keys.own_k = dkb, st.keys.own_v = dvb;
+      const bool ok = core && attn_core_run(core, &st, nullptr);
+      const std::vector<uint8_t> got = ok ? down(dout, ob) : std::vector<uint8_t>();
+      if (r == 0) {
+        check(ok, std::string("DFlash Qwen4 ") + (causal ? "causal" : "both-ways") + " GB=4 runs");
+        ref = got;
+      } else {
+        check(ok && same(ref, got),
+              std::string("DFlash Qwen4 ") + (causal ? "causal" : "both-ways") + " ring=" + std::to_string(rings[r]) +
+                  " == GB=4 (0-ULP)");
+      }
+      attn_core_destroy(core);
+    }
+    // 4-lane attn_core_run_many with distinct wrapping positions & lengths == 4 single attn_core_run calls (0-ULP)
+    const uint32_t ring = 2056, lanes = 4;
+    AttnCoreDesc d{};
+    d.heads = H, d.kv_heads = KH, d.dk = d.dv = kD, d.k_rows = d.v_rows = ATTN_ROWS_F32;
+    d.window = 2048, d.slots = ring, d.scaling = 1.0f / std::sqrt((float) kD), d.term = ATTN_TERM_NONE;
+    d.sink = ATTN_SINK_NONE, d.gate = ATTN_GATE_NONE, d.block = ATTN_BLOCK_DRAFT, d.max_tokens = nq;
+    d.max_keys = ring + nq, d.causal = causal;
+    char err[OSMOS_ERR] = "";
+    AttnCore* core = attn_core_create(&d, nullptr, 0, err);
+    std::vector<AttnStep> sts(lanes);
+    std::vector<float*> outs(lanes), refs(lanes);
+    std::vector<void*> owned;
+    const uint32_t pos_l[4] = {120, 2048, 5000, 9013};
+    const uint32_t nq_l[4] = {8, 6, 8, 4};
+    for (uint32_t s = 0; s < lanes; s++) {
+      float *qs = up(rnd((size_t) nq_l[s] * qc, 1.0f)), *kbs = up(rnd((size_t) nq_l[s] * row, 1.0f)),
+            *vbs = up(rnd((size_t) nq_l[s] * row, 1.0f)), *krs = up(rnd((size_t) ring * row, 1.0f)),
+            *vrs = up(rnd((size_t) ring * row, 1.0f));
+      outs[s] = dev<float>((size_t) nq_l[s] * qc), refs[s] = dev<float>((size_t) nq_l[s] * qc);
+      owned.insert(owned.end(), {(void*) qs, (void*) kbs, (void*) vbs, (void*) krs, (void*) vrs, (void*) outs[s],
+                                 (void*) refs[s]});
+      sts[s] = AttnStep{};
+      sts[s].q = qs, sts[s].n_tok = nq_l[s], sts[s].pos0 = pos_l[s], sts[s].out = refs[s];
+      sts[s].keys.k = krs, sts[s].keys.v = vrs, sts[s].keys.key0 = pos_l[s] > 2048 ? pos_l[s] - 2048 : 0;
+      sts[s].keys.own_k = kbs, sts[s].keys.own_v = vbs;
+    }
+    bool ok_s = core != nullptr;
+    for (uint32_t s = 0; ok_s && s < lanes; s++) ok_s = attn_core_run(core, &sts[s], nullptr);
+    for (uint32_t s = 0; s < lanes; s++) {
+      sts[s].out = outs[s];
+      HIP_OK(hipMemset(outs[s], 0x7f, (size_t) nq_l[s] * qc * 4));
+    }
+    const bool ok_m = core && attn_core_run_many(core, sts.data(), lanes, nullptr);
+    bool eq = ok_s && ok_m;
+    for (uint32_t s = 0; eq && s < lanes; s++) {
+      const size_t bytes = (size_t) nq_l[s] * qc * 4;
+      eq = same(down(refs[s], bytes), down(outs[s], bytes));
+    }
+    check(eq, std::string("DFlash Qwen4 ") + (causal ? "causal" : "both-ways") + " 4-lane run_many == single (0-ULP)");
+    attn_core_destroy(core);
+    for (void* p : owned) (void) hipFree(p);
+  }
+  for (void* p : {(void*) dq, (void*) dkb, (void*) dvb, (void*) dkr, (void*) dvr, (void*) dout}) (void) hipFree(p);
+}
+
 int main() {
   // the MTP's (its test's): every context position in one span and past many, a local layer's window over a wrapping ring
   for (const Case& c : {Case{700, 0, 1024, 0}, Case{20000, 37, 20480, 0}, Case{3000, 1960, 1040, 1031}}) {
@@ -265,6 +352,7 @@ int main() {
   refusals();
   paged();
   df16_x16_pads();
+  df_causal_tiled_and_many();
   std::printf("attn_core draft: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

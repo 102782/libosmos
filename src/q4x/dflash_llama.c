@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +133,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
 {
   GgufMeta m = {gg, err, NULL, 0};
   int embd = 0, kernel = 0, rot = 0;
+  if (t->n_embd < 1 || t->n_layers < 1 || t->n_vocab < 1)
+    return osmos_fail(err, "q4x_dflash_llama_create: invalid target geometry");
   const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
   if (valid < 1 || valid > t->n_vocab)
     return osmos_fail(err, "q4x_dflash_llama_create: target valid_vocab past n_vocab");
@@ -162,6 +165,11 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
     return false;
   if (g->n_heads % g->n_kv_heads)
     return meta_fail(&m, SP("attention.head_count_kv"), "the heads not a multiple of it");
+  if ((uint64_t)g->n_heads * (uint64_t)g->head_dim > INT_MAX)
+    return meta_fail(&m, SP("attention.head_count"), "heads * head_dim out of range");
+  if (!(g->rope_base > 1.0f && isfinite(g->rope_base)) ||
+      !isfinite(1.0 / pow((double)g->rope_base, (double)(Q4X_DFLASH_HEAD_DIM - 2) / (double)Q4X_DFLASH_HEAD_DIM)))
+    return meta_fail(&m, SP("rope.freq_base"), "not > 1 or overflows rotary frequencies");
   if (embd % g->conv_group)
     return meta_fail(&m, SP("conv_group_size"), "does not divide the width");
   if (g->sel_rank % 32) /* (q4x_df_select's: its codebooks' rows Q8_0, 32 a block) */
@@ -188,8 +196,10 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
     return false;
   for (size_t i = 0; i < n; i++)
   {
+    if (taps[i] < 1 || taps[i] > t->n_layers)
+      return meta_fail(&m, SP("target_layers"), "a tap at the embedding or past the target's layers, or out of order");
     const int64_t out = taps[i] - 1; /* the layer before's output: the house's tap, the checkpoint's id */
-    if (out < 0 || out >= t->n_layers || (i && out <= g->taps[i - 1]))
+    if (i && out <= g->taps[i - 1])
       return meta_fail(&m, SP("target_layers"), "a tap at the embedding or past the target's layers, or out of order");
     g->taps[i] = (int32_t)out;
   }
@@ -236,6 +246,7 @@ Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, int 
 
 Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *target, int feature, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!g || !target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "no drafter or no target"), NULL;
   if (target->final_tap)

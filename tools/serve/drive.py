@@ -154,6 +154,8 @@ def pack_serve_args(cfg, include_drafter=True):
         args += ["--picks", str(cfg["picks"])]
     if include_drafter and cfg.get("drafter"):
         args += ["--dspark", str(cfg["drafter"])]
+        if cfg.get("drafter_feature"):
+            args += ["--drafter-feature", str(cfg["drafter_feature"])]
     if cfg.get("overlay"):
         args += ["--overlay", str(cfg["overlay"])]
     if cfg.get("lsa"):

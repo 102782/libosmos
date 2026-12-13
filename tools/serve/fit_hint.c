@@ -222,6 +222,8 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
   }
   else
     h = mix_str(h, o->drafter);
+  if (o->drafter_feature)
+    h = mix_str(h, o->drafter_feature);
   h = mix_canon_str(h, o->npu);
   h = hash_path_depth(h, o->npu, 1, &ok);
   h = mix_str(h, o->rope_stages);
