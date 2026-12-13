@@ -21,6 +21,13 @@
 - The packs state the drafter's tap feature, `"dflash2_feature": "hc_mixed"`: the pinned file records none, and its checkpoint was trained on the hc-mixed input. `--dflash2` writes it as `osmos.json`'s `drafter_feature`, which osmos-api passes as osmos-serve's `--drafter-feature` (`OsmosOptions.drafter_feature`). The llama.cpp-layout reader applies it only where the file has no `target_feature`, and refuses a file that states another. By counts on stock (3,342 tokens, one lane), hc_mixed needs 911 rounds, the streams' mean 1,267, and the inline MTP head 933.
 - Not measured yet: end-to-end speed against the inline MTP head.
 
+### Q4x DFlash2 engine fixes & `v0.29.0` integration
+
+- Wired causal DFlash2 block masking into `v0.29.0`'s coalesced GQA-tiled `attn_tiled_body<GB>` and 8-lane batched `run_many()` kernels (`kernels/attn_core_draft.h`), verified 0-ULP across `GB=4/2/1/plain` and 4-lane `run_many` (`tests/gpu/test_attn_core_draft_gpu.hip`).
+- Added `drafter_feature` support to fit hints (`tools/serve/fit_hint.c`), `drive.py`, and `session_bench.py --plain`, plus `v0.29.0` bounds hardening in `src/q4x/dflash_llama.c`.
+- Fixed `q4x_seq_mark_load()` wiping DFlash2's 2,048-token KV ring on every `reads_apart` multi-turn continuation: tracks per-sequence high-water ring position and per-forward monotonic lineage (`DfCursor`, `MarkHeader.df_gen`) so intact ring slots `[max(df.lo, df.hi - df_ring), h.pos)` survive mark restoration while abandoned branches and rollbacks past seeded positions fail closed (`tests/test_q4x_dflash.c`, `tests/gpu/test_q4x_safety_gpu.hip`).
+- Added `osmos_seed_window()` so `q4x` reports DFlash2's actual sliding window (`2048`) to `osmos-serve` instead of MTP's `native_ctx` (1M), avoiding wasted 5-layer K/V projections on prompt chunks older than the ring, and clamped oversized direct calls in `q4x_dflash_seed[_all]()`.
+
 ## [0.29.0]: Full-stack hardening, VRAM reclamation, `osmos-api`/`osmos-serve` UX & safety, and cross-family 0-ULP optimizations
 
 A full-stack quality, correctness, `SCOPE.md` compliance, memory reclamation, UX, and strictly **0-ULP bit-exact** optimization release spanning the core engine, all 6 model families (`ds4`, `q4x`, `ink2`, `hy4`, `mc5`, `lfm3`+`lsa`), `osmos-api`, `osmos-serve`, `Slots`, and every test/benchmark harness. Verified **0 hash diffs vs `v0.28.1`** across all 6 model families (plain, drafted, and `--parallel`), **139/139** GPU tests passing, **0 leaks/races** under ASan+LSan+UBSan and TSan, **0.8–4.4 GiB** of VRAM reclaimed per pack, and **10/10** new `4×8` concurrent agent records on Strix Halo (`performance` mode).
