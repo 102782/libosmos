@@ -181,7 +181,8 @@ static DfHost host(Lfm3DfCtx *ctx)
                   use_mm ? f->df_overflow : NULL,
                   use_mm ? h_mat_n : NULL,
                   use_mm ? h_head_ready : NULL,
-                  use_mm ? f->x16_rows : 0u};
+                  use_mm ? f->x16_rows : 0u,
+                  0u};
 }
 
 static DfRings rings(const Lfm3Forward *f, Lfm3Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

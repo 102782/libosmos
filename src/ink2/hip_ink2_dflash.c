@@ -185,6 +185,7 @@ static DfHost make_host(DfCtx *ctx)
                   all_mm ? f->df_overflow : NULL,
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
+                  0u,
                   0u};
 }
 

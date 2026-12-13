@@ -200,7 +200,8 @@ static DfHost host(Mc5DfCtx *ctx)
                   all_mm ? f->df_overflow : NULL,
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
-                  all_mm ? f->x16_rows : 0u};
+                  all_mm ? f->x16_rows : 0u,
+                  0u};
 }
 
 static DfRings rings(const Mc5Forward *f, Mc5Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

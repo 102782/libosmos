@@ -73,7 +73,8 @@ typedef struct DfHost
   bool (*mat_n)(void *ctx, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
                 uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
   bool (*head_ready)(void *ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);
-  uint32_t x16_rows; /* caller's x16 row capacity (0: defaults to MM_MAX_TOKENS) */
+  uint32_t x16_rows;   /* caller's x16 row capacity (0: defaults to MM_MAX_TOKENS) */
+  uint32_t head_vocab; /* DFlash2 shortlist vocab rows scored by head/topk/softmax (0: full vocab_of(g)) */
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */

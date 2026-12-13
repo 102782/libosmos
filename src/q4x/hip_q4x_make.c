@@ -148,6 +148,13 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
            q4x_forward_destroy(f), NULL;
   if (!taps_ok)
     return osmos_fail(err, "tap layers past the model's, out of order, or more than Q4X_MAX_TAPS"), q4x_forward_destroy(f), NULL;
+  if (f->df)
+  {
+    if (o->df_vocab && o->df_vocab < (uint32_t)f->df->geo.sel_top_k)
+      return osmos_fail(err, "df_vocab smaller than the drafter's selector top-k"), q4x_forward_destroy(f), NULL;
+    const uint32_t vv = (uint32_t)f->df->geo.valid_vocab;
+    f->df_vocab = (o->df_vocab && o->df_vocab < vv) ? o->df_vocab : vv;
+  }
   if (!(f->sub_seq = calloc(Q4X_MAX_RUNS, sizeof *f->sub_seq)))
     return osmos_fail(err, "out of memory"), q4x_forward_destroy(f), NULL;
   if (!q4x_rope((uint32_t)w->geo.rope_dim, (uint32_t)w->geo.rope_dim / 2, w->geo.rope_base, w->geo.native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope))

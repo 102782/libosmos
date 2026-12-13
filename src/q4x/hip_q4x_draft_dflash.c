@@ -63,7 +63,7 @@ static bool h_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, f
 static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready)
 {
   Q4xForward *f = ((Q4xDfCtx *)c)->f;
-  const uint32_t V = (uint32_t)f->df->geo.valid_vocab;
+  const uint32_t V = f->df_vocab;
   return q4x_mat(f, f->w->output, V, (uint32_t)f->df->geo.n_embd, x, xs, n, logits, V, ready);
 }
 
@@ -115,7 +115,8 @@ static DfHost host(Q4xDfCtx *ctx)
                   all_mm ? f->df_overflow : NULL,
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
-                  0u};
+                  0u,
+                  f->df_vocab};
 }
 
 static DfRings rings(const Q4xForward *f, Q4xSeq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

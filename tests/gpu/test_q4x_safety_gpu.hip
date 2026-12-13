@@ -367,6 +367,17 @@ static void check_dflash_mark_ring() {
   CHECK(n_ref == (int)osmos_block(e) && n_mk == n_ref);
   CHECK(std::memcmp(d_ref, d_mk, (size_t)n_ref * sizeof(int32_t)) == 0);
   CHECK(std::memcmp(c_ref, c_mk, (size_t)n_ref * sizeof(float)) == 0);
+  for (int i = 0; i < n_ref; i++) CHECK(d_ref[i] >= 0 && d_ref[i] < Q4X_MTP_VOCAB);
+  // High special-token anchor (>= Q4X_MTP_VOCAB, e.g. </think> = 248069) must still index full selector table
+  {
+    const int32_t y_hi = 248069;
+    int32_t d_hi[OSMOS_MAX_BLOCK] = {};
+    float c_hi[OSMOS_MAX_BLOCK] = {};
+    int n_hi = 0;
+    CHECK(oseq_draft_all(&s_ref, &y_hi, 1, 0.0f, 0.0f, &d_hi, &c_hi, &n_hi, err));
+    CHECK(n_hi == n_ref);
+    for (int i = 0; i < n_hi; i++) CHECK(d_hi[i] >= 0 && d_hi[i] < Q4X_MTP_VOCAB);
+  }
 
   // Loading the same mark a second time (stale df_gen after prior rewind) must fail closed (reset ring)
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));

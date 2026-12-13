@@ -378,6 +378,7 @@ static bool dflash_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_
 {
   const Q4xDflashGeometry *g = &df->geo;
   const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd, V = vocab_of(g), R = (uint32_t)g->sel_rank;
+  const uint32_t Vh = (h->head_vocab && h->head_vocab < V) ? h->head_vocab : V;
   const uint32_t K = (uint32_t)g->sel_top_k;
   const uint32_t rows_per_lane = lanes == 1 ? n[0] : B - 1;
   const uint32_t total_d = lanes * rows_per_lane;
@@ -425,12 +426,12 @@ static bool dflash_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_
        (h->head_ready ? h->head_ready(h->ctx, head_in, D, total_d, d->logits, head_x16)
                       : h->head(h->ctx, head_in, D, total_d, d->logits));
   if (ok && g->softcap > 0.0f && !g->softcap_after)
-    ok = ops_softcap(d->logits, (uint64_t)total_d * V, g->softcap, s);
+    ok = ops_softcap(d->logits, (uint64_t)total_d * Vh, g->softcap, s);
   const float post_cap = g->softcap_after && g->softcap > 0.0f ? g->softcap : 0.0f;
-  ok = ok && q4x_df_topk_fast(d->logits, total_d, V, K, d->val, d->idx, d->top_part, s) &&
+  ok = ok && q4x_df_topk_fast(d->logits, total_d, Vh, K, d->val, d->idx, d->top_part, s) &&
        q4x_df_select_lanes(d->val, d->idx, lanes, rows_per_lane, K, d->hp, R, h->dev(h->ctx, df->sel_pred),
                            h->dev(h->ctx, df->sel_succ), (uint32_t)g->n_vocab, d->yl, post_cap, d->path, s) &&
-       q4x_top_sum_given_max(d->logits, V, total_d, V, d->val, K, post_cap, d->top_p, d->top_part, s) &&
+       q4x_top_sum_given_max(d->logits, Vh, total_d, Vh, d->val, K, post_cap, d->top_p, d->top_part, s) &&
        (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
   if (!ok)
   {
