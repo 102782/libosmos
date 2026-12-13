@@ -18,9 +18,14 @@ typedef osmos_f8 f8;
 typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
 
 #if !defined(__CUDACC__)
-// load one token's 16 query heads (G == 16) into B-operand fragments qa[0..7]
-__device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow, osmos_fa qa[kCols]) {
-  const float4* qr = (const float4*) (q_tok + (uint64_t) (kvh * kTile + hrow) * kHead);
+// load one token's G query heads (1 <= G <= 16) into B-operand fragments qa[0..7]; rows >= G zeroed
+__device__ inline void load_qg(const float* q_tok, uint32_t kvh, uint32_t g_heads, uint32_t hrow, osmos_fa qa[kCols]) {
+  if (hrow >= g_heads) {
+#pragma unroll
+    for (int g = 0; g < kCols; g++) qa[g] = {};
+    return;
+  }
+  const float4* qr = (const float4*) (q_tok + (uint64_t) (kvh * g_heads + hrow) * kHead);
 #pragma unroll
   for (int g = 0; g < kCols; g++) {
     const float4 x0 = qr[g * 4 + 0], x1 = qr[g * 4 + 1], x2 = qr[g * 4 + 2], x3 = qr[g * 4 + 3];
@@ -29,6 +34,11 @@ __device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow,
     qa[g][8] = (_Float16) x2.x, qa[g][9] = (_Float16) x2.y, qa[g][10] = (_Float16) x2.z, qa[g][11] = (_Float16) x2.w;
     qa[g][12] = (_Float16) x3.x, qa[g][13] = (_Float16) x3.y, qa[g][14] = (_Float16) x3.z, qa[g][15] = (_Float16) x3.w;
   }
+}
+
+// load one token's 16 query heads (G == 16) into B-operand fragments qa[0..7]
+__device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow, osmos_fa qa[kCols]) {
+  load_qg(q_tok, kvh, kTile, hrow, qa);
 }
 
 // softmax + P^T packing for one 16-key step over active keys [lo_m, hi_m)

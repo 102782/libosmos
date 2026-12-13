@@ -226,7 +226,7 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const uint32_t gu_r[2] = {ff, ff};
   float *const gu_y[2] = {d->gate, d->up};
   const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
-  const bool att_x16 = use_x16 && df_ring_f16(g, r[0].ring);
+  const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
                          mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->x, D, N)) &&
@@ -263,6 +263,7 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const uint32_t gu_r[2] = {ff, ff};
   float *const gu_y[2] = {d->gate, d->up};
   const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
+  const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, &L->attn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->attn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
          conv(h, df, d, L->attn_conv, d->x, 0, d->xc, lanes, B) &&
@@ -271,8 +272,8 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
                          mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->xc, D, N)) &&
          q4x_df_qk_rms_rope(d->q, d->k, N, H, kh, q, kv, f32(h, L->q_norm), f32(h, L->k_norm), g->eps,
                             lanes > 1 ? d->lpos : NULL, lanes > 1 ? 0 : pos0[0], g->rope_base, s) &&
-         layer_attn(h, g, d, r, l, lanes, B, pos0, ctx_from, false) &&
-         (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, false)
+         layer_attn(h, g, d, r, l, lanes, B, pos0, ctx_from, att_x16) &&
+         (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, att_x16)
                    : h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D)) &&
          conv(h, df, d, L->attn_conv, d->a, 1, d->x, lanes, B) &&
          add_and_norm(h, g, d->h, d->x, L->ffn_norm, N, use_x16, d->x) &&

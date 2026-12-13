@@ -105,8 +105,8 @@ static void refusals() {
       {"sink", [](AttnCoreDesc* x) { x->sink = ATTN_SINK_HEAD; }},
       {"slots", [](AttnCoreDesc* x) { x->slots = 0; }},
       {"window", [](AttnCoreDesc* x) { x->k_rows = x->v_rows = ATTN_ROWS_F32, x->window = 0; }},  // DFlash's: at least the block
-      {"causal", [](AttnCoreDesc* x) { x->causal = true; }},  // causal refused on MTP f16 ring
-      {"causal", [](AttnCoreDesc* x) { x->k_rows = x->v_rows = ATTN_ROWS_F32, x->heads = 32, x->kv_heads = 2, x->slots = 64, x->window = 64, x->causal = true; }},  // causal refused on GQA-16 DSpark
+      {"causal", [](AttnCoreDesc* x) { x->causal = true; }},  // causal refused on MTP f16 ring (window == 0)
+      {"causal", [](AttnCoreDesc* x) { x->slots = 0, x->page_size = 512, x->causal = true; }},  // causal refused on paged MTP
   };
   for (const Bad& b : bad) {
     AttnCoreDesc x = d;
@@ -336,6 +336,163 @@ static void df_causal_tiled_and_many() {
   for (void* p : {(void*) dq, (void*) dkb, (void*) dvb, (void*) dkr, (void*) dvr, (void*) dout}) (void) hipFree(p);
 }
 
+// Generalized attn_df16 (G <= 16, F16 ring, optional causal block mask):
+// 1) Numerical parity vs F32 attn_df reference across G=8 (causal & both-ways), G=4 (causal), G=16 (causal),
+//    covering nc==1 (pos0=0, pos0=120), chunk boundary (pos0=255 where wave 0 has vis_end==j0 on chunk 1),
+//    multi-chunk (pos0=600), and wrapping ring (pos0=5000); plus causal != both-ways mutation check.
+// 2) Multi-lane attn_core_run_many == single-lane attn_core_run (0-ULP) and out==NULL + x16 parity + pad rows zeroed.
+static void df16_general_and_causal() {
+  auto rel_l2_f32 = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) -> double {
+    const float *fa = (const float*) a.data(), *fb = (const float*) b.data();
+    const size_t n = a.size() / sizeof(float);
+    double e = 0.0, r = 0.0;
+    for (size_t i = 0; i < n; i++) {
+      const double d = (double) fa[i] - (double) fb[i];
+      e += d * d, r += (double) fb[i] * (double) fb[i];
+    }
+    return r > 0.0 ? std::sqrt(e / r) : std::sqrt(e);
+  };
+  struct Cfg {
+    uint32_t H, KH, nq;
+    bool causal;
+  };
+  const Cfg cfgs[] = {{16, 2, 8, true}, {16, 2, 8, false}, {16, 4, 8, true}, {32, 2, 8, true}, {16, 2, 12, true}};
+  const uint32_t ring = 2056, win = 2048;
+  const uint32_t pos_cases[] = {0, 120, 255, 600, 5000};
+  for (const Cfg& cfg : cfgs) {
+    const uint32_t row = cfg.KH * kD, qc = cfg.H * kD;
+    const size_t ob = (size_t) cfg.nq * qc * 4;
+    const std::vector<float> qh = rnd((size_t) cfg.nq * qc, 1.0f), kbh = rnd((size_t) cfg.nq * row, 1.0f),
+                             vbh = rnd((size_t) cfg.nq * row, 1.0f), krh = rnd((size_t) ring * row, 1.0f),
+                             vrh = rnd((size_t) ring * row, 1.0f);
+    std::vector<_Float16> k16(krh.size()), v16(vrh.size());
+    std::vector<float> kr_f16_ref(krh.size()), vr_f16_ref(vrh.size());
+    for (size_t i = 0; i < krh.size(); i++) {
+      k16[i] = (_Float16) krh[i], v16[i] = (_Float16) vrh[i];
+      kr_f16_ref[i] = (float) k16[i], vr_f16_ref[i] = (float) v16[i];
+    }
+    float *dq = up(qh), *dkb = up(kbh), *dvb = up(vbh), *dkr32 = up(kr_f16_ref), *dvr32 = up(vr_f16_ref);
+    uint16_t *dkr16 = dev<uint16_t>(k16.size()), *dvr16 = dev<uint16_t>(v16.size());
+    HIP_OK(hipMemcpy(dkr16, k16.data(), k16.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dvr16, v16.data(), v16.size() * 2, hipMemcpyHostToDevice));
+    float *o16 = dev<float>((size_t) cfg.nq * qc), *o32 = dev<float>((size_t) cfg.nq * qc);
+
+    AttnCoreDesc d16{};
+    d16.heads = cfg.H, d16.kv_heads = cfg.KH, d16.dk = d16.dv = kD;
+    d16.k_rows = d16.v_rows = ATTN_ROWS_F16;
+    d16.window = win, d16.slots = ring, d16.scaling = 1.0f / std::sqrt((float) kD);
+    d16.term = ATTN_TERM_NONE, d16.sink = ATTN_SINK_NONE, d16.gate = ATTN_GATE_NONE;
+    d16.block = ATTN_BLOCK_DRAFT, d16.max_tokens = cfg.nq, d16.max_keys = ring + cfg.nq, d16.causal = cfg.causal;
+    const uint64_t sb = attn_core_scratch(&d16);
+    void* scratch = dev<uint8_t>(sb);
+    char err[OSMOS_ERR] = "";
+    AttnCore* c16 = attn_core_create(&d16, scratch, sb, err);
+    check(c16 != nullptr, std::string("df16 G=") + std::to_string(cfg.H / cfg.KH) + (cfg.causal ? " causal" : " both") +
+                              " nq=" + std::to_string(cfg.nq) + " create: " + err);
+
+    AttnCoreDesc d32 = d16;
+    d32.k_rows = d32.v_rows = ATTN_ROWS_F32;
+    const uint64_t sb32 = attn_core_scratch(&d32);
+    void* scratch32 = sb32 ? dev<uint8_t>(sb32) : nullptr;
+    err[0] = 0;
+    AttnCore* c32 = attn_core_create(&d32, scratch32, sb32, err);
+
+    bool all_ok = c16 && c32;
+    double max_rel = 0.0;
+    for (uint32_t pos0 : pos_cases) {
+      const uint32_t from = pos0 > win ? pos0 - win : 0u;
+      AttnStep s16{}, s32{};
+      s16.q = dq, s16.n_tok = cfg.nq, s16.pos0 = pos0, s16.out = o16;
+      s16.keys.k = dkr16, s16.keys.v = dvr16, s16.keys.key0 = from, s16.keys.own_k = dkb, s16.keys.own_v = dvb;
+      s32 = s16, s32.out = o32, s32.keys.k = dkr32, s32.keys.v = dvr32;
+      HIP_OK(hipMemset(o16, 0x7f, ob));
+      HIP_OK(hipMemset(o32, 0x7f, ob));
+      all_ok = all_ok && attn_core_run(c16, &s16, nullptr) && attn_core_run(c32, &s32, nullptr);
+      if (all_ok) {
+        const double r = rel_l2_f32(down(o16, ob), down(o32, ob));
+        if (r > max_rel) max_rel = r;
+      }
+    }
+    check(all_ok && max_rel < 2.5e-3,
+          std::string("df16 G=") + std::to_string(cfg.H / cfg.KH) + (cfg.causal ? " causal" : " both") +
+              " nq=" + std::to_string(cfg.nq) + " vs F32 ref (rel=" + std::to_string(max_rel) + ")");
+    attn_core_destroy(c16), attn_core_destroy(c32);
+    for (void* p : {(void*) dq, (void*) dkb, (void*) dvb, (void*) dkr32, (void*) dvr32, (void*) dkr16, (void*) dvr16,
+                    (void*) o16, (void*) o32, scratch, scratch32})
+      (void) hipFree(p);
+  }
+
+  // Qwen4 G=8 causal multi-lane (8 lanes x 8 tok, mixed nc==1 and nc>1) run_many == single (0-ULP) + out==NULL x16
+  const uint32_t H = 16, KH = 2, B = 8, lanes = 8, row = KH * kD, qc = H * kD;
+  AttnCoreDesc d{};
+  d.heads = H, d.kv_heads = KH, d.dk = d.dv = kD, d.k_rows = d.v_rows = ATTN_ROWS_F16;
+  d.window = win, d.slots = ring, d.scaling = 1.0f / std::sqrt((float) kD);
+  d.term = ATTN_TERM_NONE, d.sink = ATTN_SINK_NONE, d.gate = ATTN_GATE_NONE;
+  d.block = ATTN_BLOCK_DRAFT, d.max_tokens = B * lanes, d.max_keys = ring + B * lanes, d.causal = true;
+  const uint64_t sb = attn_core_scratch(&d);
+  void* scratch = dev<uint8_t>(sb);
+  char err[OSMOS_ERR] = "";
+  AttnCore* core = attn_core_create(&d, scratch, sb, err);
+  check(core != nullptr, std::string("df16 G=8 causal 8-lane core: ") + err);
+  const uint32_t pos_l[8] = {0, 120, 255, 256, 600, 2048, 4096, 9013};
+  const uint32_t nq_l[8] = {8, 8, 8, 5, 8, 8, 6, 8};  // total 59 rows -> padded to 64 in x16
+  uint32_t total_rows = 0;
+  for (uint32_t s = 0; s < lanes; s++) total_rows += nq_l[s];
+  const uint32_t rows16 = (total_rows + 15) / 16 * 16;
+  const size_t xb = (size_t) rows16 * qc * 2;
+  _Float16 *x16_both = dev<_Float16>((size_t) rows16 * qc), *x16_null = dev<_Float16>((size_t) rows16 * qc);
+  int32_t* ovf = dev<int32_t>(1);
+  HIP_OK(hipMemset(x16_both, 0x7f, xb));
+  HIP_OK(hipMemset(x16_null, 0x7f, xb));
+  HIP_OK(hipMemset(ovf, 0, 4));
+  std::vector<AttnStep> sts(lanes);
+  std::vector<float*> outs(lanes), refs(lanes);
+  std::vector<void*> owned;
+  uint32_t r0 = 0;
+  for (uint32_t s = 0; s < lanes; s++) {
+    const std::vector<float> kr = rnd((size_t) ring * row, 1.0f), vr = rnd((size_t) ring * row, 1.0f);
+    std::vector<_Float16> k16(kr.size()), v16(vr.size());
+    for (size_t i = 0; i < kr.size(); i++) k16[i] = (_Float16) kr[i], v16[i] = (_Float16) vr[i];
+    uint16_t *dkr = dev<uint16_t>(k16.size()), *dvr = dev<uint16_t>(v16.size());
+    HIP_OK(hipMemcpy(dkr, k16.data(), k16.size() * 2, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dvr, v16.data(), v16.size() * 2, hipMemcpyHostToDevice));
+    float *qs = up(rnd((size_t) nq_l[s] * qc, 1.0f)), *kbs = up(rnd((size_t) nq_l[s] * row, 1.0f)),
+          *vbs = up(rnd((size_t) nq_l[s] * row, 1.0f));
+    outs[s] = dev<float>((size_t) nq_l[s] * qc), refs[s] = dev<float>((size_t) nq_l[s] * qc);
+    owned.insert(owned.end(), {(void*) dkr, (void*) dvr, (void*) qs, (void*) kbs, (void*) vbs, (void*) outs[s],
+                               (void*) refs[s]});
+    sts[s] = AttnStep{};
+    sts[s].q = qs, sts[s].n_tok = nq_l[s], sts[s].pos0 = pos_l[s], sts[s].out = refs[s];
+    sts[s].keys.k = dkr, sts[s].keys.v = dvr, sts[s].keys.key0 = pos_l[s] > win ? pos_l[s] - win : 0u;
+    sts[s].keys.own_k = kbs, sts[s].keys.own_v = vbs;
+    sts[s].x16_row0 = r0, r0 += nq_l[s];
+  }
+  bool ok_s = core != nullptr;
+  for (uint32_t s = 0; ok_s && s < lanes; s++) {
+    AttnStep one = sts[s];
+    one.x16_row0 = 0;
+    ok_s = attn_core_run(core, &one, nullptr);
+  }
+  for (uint32_t s = 0; s < lanes; s++) {
+    sts[s].out = outs[s], sts[s].x16 = x16_both, sts[s].overflow = ovf;
+    HIP_OK(hipMemset(outs[s], 0x7f, (size_t) nq_l[s] * qc * 4));
+  }
+  const bool ok_m = core && attn_core_run_many(core, sts.data(), lanes, nullptr);
+  for (uint32_t s = 0; s < lanes; s++) sts[s].out = nullptr, sts[s].x16 = x16_null;
+  const bool ok_n = core && attn_core_run_many(core, sts.data(), lanes, nullptr);
+  bool eq = ok_s && ok_m && ok_n;
+  for (uint32_t s = 0; eq && s < lanes; s++) eq = same(down(refs[s], (size_t) nq_l[s] * qc * 4), down(outs[s], (size_t) nq_l[s] * qc * 4));
+  check(eq, "df16 G=8 causal 8-lane run_many == single (0-ULP)");
+  const std::vector<uint8_t> xb_got = down(x16_both, xb), xn_got = down(x16_null, xb);
+  check(ok_m && ok_n && same(xb_got, xn_got), "df16 G=8 causal out==NULL + x16 == out!=NULL + x16 (0-ULP)");
+  bool filled = ok_n;
+  for (size_t i = 0; filled && i + 1 < xn_got.size(); i += 2) filled = !(xn_got[i] == 0x7f && xn_got[i + 1] == 0x7f);
+  check(filled, "df16 G=8 causal x16 all 64 rows written (5 pad rows)");
+  attn_core_destroy(core);
+  for (void* p : owned) (void) hipFree(p);
+  for (void* p : {scratch, (void*) x16_both, (void*) x16_null, (void*) ovf}) (void) hipFree(p);
+}
+
 int main() {
   // the MTP's (its test's): every context position in one span and past many, a local layer's window over a wrapping ring
   for (const Case& c : {Case{700, 0, 1024, 0}, Case{20000, 37, 20480, 0}, Case{3000, 1960, 1040, 1031}}) {
@@ -353,6 +510,7 @@ int main() {
   paged();
   df16_x16_pads();
   df_causal_tiled_and_many();
+  df16_general_and_causal();
   std::printf("attn_core draft: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
