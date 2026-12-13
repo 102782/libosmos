@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -115,8 +116,8 @@ bool meta_real(GgufMeta *m, const char *key, float *out)
   const GgufKv *kv = meta_find(m, key, GGUF_FLOAT32);
   if (!kv)
     return false;
-  if (!(kv->v.f > 0))
-    return meta_fail(m, key, "not positive");
+  if (!isfinite(kv->v.f) || !(kv->v.f > 0))
+    return meta_fail(m, key, "not finite and positive");
   *out = (float)kv->v.f;
   return true;
 }

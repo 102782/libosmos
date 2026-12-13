@@ -49,7 +49,7 @@ __device__ inline void token(const float* logits, const float* bias, uint32_t n_
 // the same bits; a block's waves each a token at once (no barrier: the wave's registers and shuffles alone)
 template <int Score, int R>
 __device__ inline void token_wave(const float* logits, const float* bias, uint32_t n_exp, uint32_t k, float scale,
-                                  uint32_t t, int32_t* idx, float* w, int32_t* idx_lds) {
+                                  uint32_t t, int32_t* idx, float* w, int32_t* idx_lds, float* w_lds = nullptr) {
   const uint32_t lane = threadIdx.x % 32;
   float sc[R], key[R];
 #pragma unroll
@@ -77,8 +77,10 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
   float sum = 0;
   for (uint32_t s = 0; s < k; s++) sum += wt[s];
   for (uint32_t s = 0; s < k; s++) {
-    if (idx) idx[t * k + s] = pick[s], w[t * k + s] = wt[s] / (sum + kRouteEps) * scale;
+    const float ws = wt[s] / (sum + kRouteEps) * scale;
+    if (idx) idx[t * k + s] = pick[s], w[t * k + s] = ws;
     if (idx_lds) idx_lds[t * k + s] = pick[s];
+    if (w_lds) w_lds[t * k + s] = ws;
   }
 }
 }  // namespace router

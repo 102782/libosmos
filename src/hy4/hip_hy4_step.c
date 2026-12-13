@@ -1,69 +1,91 @@
-/* the hy4 forward's step (osmos/hy4/forward.h): the runs checked, their tokens into their histories, Engram's rows
-   read, the embedding into the hc streams, the layers (hip_hy4_layer.c), the kept rows' head - the reference's
-   order, one stream */
-#include <stdio.h>
+/* the hy4 forward's step (osmos/hy4/forward.h) */
+#include <hip/hip_runtime_api.h>
 #include <string.h>
 
-#include <hip/hip_runtime_api.h>
-
+#include "hy4_impl.h"
+#include "osmos/err.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/kept.h"
-#include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
-#include "hy4_impl.h"
-#include "osmos/err.h"
 
-/* the tokens' embedding rows (decoded, unrounded: the file's values) copied into each of the hc streams */
+/* Reuse idle f->xn for decoded embedding rows and broadcast across hc streams in one launch */
 static bool embed(Hy4Forward *f, uint32_t n)
 {
   const Hy4Geometry *g = &f->w->geo;
   const GgufTensor *t = f->w->embed;
-  const uint64_t D = (uint64_t)g->n_embd, hc = (uint64_t)g->hc;
-  bool ok = q4x_rows(t->type, hy4_dev(f, t), t->bytes / t->dims[1], (uint32_t)D, f->tok, n, f->y, f->st);
-  for (uint64_t k = 0; ok && k < hc; k++)
-    ok = hipMemcpy2DAsync(f->h + k * D, hc * D * F, f->y, D * F, D * F, n, hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  return ok;
+  const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
+  return q4x_rows(t->type, hy4_dev(f, t), t->bytes / t->dims[1], D, f->tok, n, f->xn, f->st) &&
+         q4x_streams(f->xn, n, hc, D, f->h, f->st);
 }
 
-/* a step's launches: the embedding, the layers (a tap after each), the kept rows' streams gathered, the head's
-   collapse and the head on them */
 static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, uint32_t kept, bool read)
 {
+  _Static_assert(HY4_DFLY_KEEP <= HY4_DFLY_SNAP_MAX, "DFly2 snapshot rows fit Hy4DflySnapHidRun");
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, V = (uint32_t)g->n_vocab;
+  const bool dense_kept = kept == n;
   double t0 = f->pf.on > 1 ? hy4_now() : 0;
   bool ok = embed(f, n);
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
     ok = gpu_stream_drain((void *)f->st), f->pf.part_s[6] += hy4_now() - t0;
+  bool dot_ready = false;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
-    ok = hy4_layer(f, run, runs, n, l, read);
+    const float *next_fn = NULL;
+    uint32_t next_rows = 0;
+    if (!f->tap)
+    {
+      if (l + 1 < g->n_layers)
+      {
+        if (!g->engram[l + 1])
+          next_fn = f->fn_attn[l + 1], next_rows = 2 * hc;
+      }
+      else if (dense_kept && kept)
+        next_fn = f->fn_out, next_rows = hc;
+    }
+    ok = hy4_layer(f, run, runs, n, l, read, dot_ready, next_fn, next_rows);
+    dot_ready = next_fn != NULL;
     if (ok && f->tap && (ok = gpu_stream_drain(f->st)))
       f->tap(f->tap_arg, l, f->h, n, hc, D);
   }
-  const bool dense_kept = kept == n;
+  f->x16 = f->x16_head;
   if (!dense_kept)
     for (uint32_t row = 0; ok && row < n; row++)
       if (f->slot[row] >= 0)
-        ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D, (uint64_t)hc * D * F,
-                            hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  ok = ok && (!kept || hy4_hc_pre(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
-                                  hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
-                                  hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs, f->st));
-  /* DFly2's snapshot: each run's last rows' normed head input (its fusion's target hidden), where the head ran */
-  for (uint32_t r = 0; ok && f->dfly && r < runs; r++)
+        ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D,
+                            (uint64_t)hc * D * F, hipMemcpyDeviceToDevice, f->st) == hipSuccess;
+  ok = ok && (!kept || (dot_ready && dense_kept
+                            ? hy4_hc_pre_from_dot(f->h, hy4_fv(f, f->w->out_hc_scale), hy4_fv(f, f->w->out_hc_base),
+                                                  hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
+                                                  hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs, f->st)
+                            : hy4_hc_pre(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
+                                         hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps,
+                                         g->hc_magnitude, hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs,
+                                         f->st)));
+  if (ok && f->dfly)
   {
-    const uint32_t len = run[r].len, keep = len < HY4_DFLY_KEEP ? len : HY4_DFLY_KEEP;
-    for (uint32_t i = 0; ok && i < keep; i++)
+    Hy4DflySnapHidRun hsnaps[HY4_MAX_RUNS];
+    uint32_t nh = 0;
+    for (uint32_t r = 0; r < runs; r++)
     {
-      const int32_t sl = f->slot[run[r].off + len - keep + i];
-      run[r].s->dhid_ok[i] = sl >= 0;
-      if (sl >= 0)
-        ok = hipMemcpyAsync(run[r].s->dhid + (uint64_t)i * D, f->xn + (uint64_t)sl * D, (uint64_t)D * F,
-                            hipMemcpyDeviceToDevice, f->st) == hipSuccess;
+      const uint32_t len = run[r].len, keep = len < HY4_DFLY_KEEP ? len : HY4_DFLY_KEEP;
+      bool any = false;
+      Hy4DflySnapHidRun hr = {.dst = run[r].s->dhid, .src = f->xn, .keep = keep};
+      for (uint32_t i = 0; i < keep; i++)
+      {
+        const int32_t sl = f->slot[run[r].off + len - keep + i];
+        run[r].s->dhid_ok[i] = sl >= 0;
+        hr.slots[i] = sl;
+        if (sl >= 0)
+          any = true;
+      }
+      if (any)
+        hsnaps[nh++] = hr;
     }
+    if (nh)
+      ok = hy4_dfly_snap_hid_runs(hsnaps, nh, D, f->st);
   }
   ok = ok && (!kept || hy4_seen(f, "head_x", -1, f->xn, (uint64_t)kept * D, false));
   t0 = f->pf.on > 1 ? hy4_now() : 0;
@@ -74,17 +96,16 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   return ok;
 }
 
-/* the step (hy4_step_runs); keep_from: rows below it not kept whatever the prompts say (hy4_step's: its last rows) */
 static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                  bool read, uint32_t keep_from, char *err)
 {
+  osmos_clear(err);
+  if (f)
+    f->kv_full = false, f->rows = 0;
   if (!f || !seqs || !lens || !tokens || !runs || runs > HY4_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or past HY4_MAX_RUNS runs");
-  f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
-  if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
+  if (!overflow_settle(&f->ovf, err))
     return false;
-  f->rows = 0; /* no row kept until the step runs: a refused one leaves none, not the step before's through a
-                  half-rewritten slot table */
   Hy4Run run[HY4_MAX_RUNS];
   uint32_t n = 0, kept = 0;
   for (uint32_t r = 0; r < runs; r++)
@@ -101,7 +122,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
       return osmos_fail(err, "the tokens past the forward's step, or a sequence past its context");
     run[r] = (Hy4Run){s, n, lens[r]};
     for (uint32_t t = 0; t < lens[r]; t++)
-      kept += n + t >= keep_from && (!s->prompt_end || s->pos + t + 1 >= s->prompt_end);
+      kept += n + t >= keep_from && (!s->prompt_end || (uint64_t)s->pos + t + 1 >= s->prompt_end);
     n += lens[r];
   }
   if (kept > f->logit_rows)
@@ -109,7 +130,7 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
-  { /* atomic page reservation before mutating any sequence state: pool-full refusal is non-breaking */
+  {
     KvSeqPages *sp[HY4_MAX_RUNS];
     uint64_t need[HY4_MAX_RUNS];
     for (uint32_t r = 0; r < runs; r++)
@@ -119,36 +140,29 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   }
   for (uint32_t r = 0; r < runs; r++)
     for (uint32_t t = 0; t < run[r].len; t++)
-    {
-      run[r].s->tokens[run[r].s->pos + t] = tokens[run[r].off + t];
       f->pin_pos[run[r].off + t] = run[r].s->pos + (int32_t)t;
-    }
-  /* the kept rows (the head's): their slots in the logits */
   for (uint32_t r = 0, k = 0; r < runs; r++)
     for (uint32_t t = 0; t < run[r].len; t++)
     {
       const uint32_t row = run[r].off + t;
-      const bool keep = row >= keep_from && (!run[r].s->prompt_end || run[r].s->pos + t + 1 >= run[r].s->prompt_end);
+      const bool keep = row >= keep_from && (!run[r].s->prompt_end || (uint64_t)run[r].s->pos + t + 1 >= run[r].s->prompt_end);
       f->slot[row] = keep ? (int32_t)k : -1;
       k += keep;
     }
+  /* Coherent mapped host/device buffers: zero H2D/D2H SDMA copies for tok, pos, overflow+fault */
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
   const double pf0 = f->pf.on ? hy4_now() : 0;
   f->pf.read = read;
-  bool ok = hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
-            hipMemcpyAsync(f->pos, f->pin_pos, (size_t)n * 4, hipMemcpyHostToDevice, f->st) == hipSuccess &&
-            hy4_engram_offsets(f, run, runs, n); /* (each Engram layer's rows read as it is queued) */
+  bool ok = hy4_engram_offsets(f, run, runs, n, tokens);
   ok = ok && launches(f, run, runs, n, kept, read);
-  ok = ok && overflow_read(&f->ovf, f->st);
-  /* one sync, whatever failed: the flags read, and the kernels done before membrane_end lets their experts go */
-  const bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
+  bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (!drained)
-    (void)gpu_stream_drain(f->st);
+    drained = gpu_stream_drain(f->st);
   ok = ok && drained;
   if (f->pf.on)
     f->pf.steps++, f->pf.dsteps += read == (f->pf.on > 2), f->pf.tokens += n, f->pf.step_s += hy4_now() - pf0;
-  if (f->ex.mem)
-    membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
+  if (f->ex.mem && drained)
+    membrane_end(f->ex.mem); /* release expert holds ONLY once GPU stream is confirmed drained */
   const int32_t over = ok ? f->pin_flags[0] : 0, fault = ok ? f->pin_flags[1] : 0;
   f->rows = ok && !over && !fault ? n : 0;
   if (!ok || over || fault)
@@ -160,7 +174,8 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
         kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
       run[r].s->broken = true;
     }
-    { char rerr_[OSMOS_ERR] = ""; overflow_reset(&f->ovf, rerr_); } /* (failing: owed, the next step says so) */
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->ovf, rerr);
     return osmos_fail(err, "%s", over    ? "an activation past f16's range (the step refused)"
                                  : fault ? "the router picked an expert out of range or twice (the step refused)"
                                          : "a GPU call or an Engram read failed in the step");
@@ -168,10 +183,14 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   for (uint32_t r = 0; r < runs; r++)
   {
     Hy4Seq *s = run[r].s;
-    s->dkeep = run[r].len < HY4_DFLY_KEEP ? run[r].len : HY4_DFLY_KEEP;
-    s->dpos0 = s->pos + (int32_t)(run[r].len - s->dkeep);
-    s->pos += (int32_t)run[r].len;
-    s->back = s->back + run[r].len < HY4_MAX_BACK ? s->back + run[r].len : HY4_MAX_BACK;
+    const uint32_t len = run[r].len;
+    const uint32_t t0 = len > HY4_TOK_RING ? len - HY4_TOK_RING : 0;
+    for (uint32_t t = t0; t < len; t++)
+      s->tokens[(uint32_t)(s->pos + (int32_t)t) & HY4_TOK_MASK] = tokens[run[r].off + t];
+    s->dkeep = len < HY4_DFLY_KEEP ? len : HY4_DFLY_KEEP;
+    s->dpos0 = s->pos + (int32_t)(len - s->dkeep);
+    s->pos += (int32_t)len;
+    s->back = s->back + len < HY4_MAX_BACK ? s->back + len : HY4_MAX_BACK;
   }
   return true;
 }
@@ -190,11 +209,21 @@ bool hy4_step_read(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uin
 
 bool hy4_step(Hy4Forward *f, Hy4Seq *s, const int32_t *tokens, uint32_t n, uint32_t rows, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (f)
+    f->kv_full = false, f->rows = 0;
   if (!f || !s || !n || !rows || rows > n || rows > f->logit_rows)
     return osmos_fail(err, "a step of no tokens, or more rows than tokens or the logits'");
+  if (s->prompt_end && (uint64_t)s->pos + (n - rows) + 1 < s->prompt_end)
+    return osmos_fail(err, "hy4_step: prompt_end suppresses requested logit rows");
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
-  if (!f->pin_logits && !hy4_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
-    return osmos_fail(err, "out of memory (the logits' pinned buffer)");
+  if (!f->pin_logits)
+  {
+    const uint64_t before = f->bufs.bytes;
+    if (!hy4_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
+      return osmos_fail(err, "out of memory (the logits' pinned buffer)");
+    f->fixed_bytes += f->bufs.bytes - before;
+  }
   if (!step(f, &s, &n, 1, tokens, n > HY4_MV_TOKENS, n - rows, err))
     return false;
   return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * F, hipMemcpyDeviceToHost) == hipSuccess ||
@@ -203,11 +232,18 @@ bool hy4_step(Hy4Forward *f, Hy4Seq *s, const int32_t *tokens, uint32_t n, uint3
 
 const float *hy4_logits(const Hy4Forward *f) { return f ? f->pin_logits : NULL; }
 
+static bool kept_settle(void *ctx)
+{
+  const Hy4Forward *f = ctx;
+  return gpu_stream_wait(f->wait_ev, f->st, true);
+}
+
 void hy4_kept(const Hy4Forward *f, KeptView *k)
 {
   *k = (KeptView){0};
   if (f)
-    *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, NULL, NULL, NULL};
+    *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, f->pin_ids,
+                    kept_settle, (void *)f};
 }
 
 const float *hy4_row_logits(const Hy4Forward *f, uint32_t row)
@@ -219,6 +255,7 @@ const float *hy4_row_logits(const Hy4Forward *f, uint32_t row)
 
 bool hy4_greedy(Hy4Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   KeptView k;
   hy4_kept(f, &k);
   const char *why = kept_greedy(&k, row0, rows, ids);

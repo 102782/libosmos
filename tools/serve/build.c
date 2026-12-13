@@ -1,18 +1,11 @@
-#include <errno.h>
-#include <limits.h>
-#include <stdio.h>
-#include <stdlib.h>
+/* engine build and auto-fit sizing with durable versioned fit hints (serve.h, fit_hint.h) */
 #include <string.h>
-#include <unistd.h>
 
+#include "fit_hint.h"
+#include "osmos/err.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/run/fit.h"
 #include "serve.h"
-#include "osmos/err.h"
-
-/* the engine whole - the model's forward and drafter (osmos_create), every lane's conversation - built at a budget,
-   or sized to this machine (osmos/run/fit.h's fit_sized): built with the dense weights alone, then again with the
-   room each build left, but the headroom, given to experts - each build holds everything but more experts, so what it
-   leaves is what they may take, on any machine, context, lane count or drafter */
 
 void serve_unbuild(Server *sv, Conv *conv, int lanes)
 {
@@ -22,7 +15,8 @@ void serve_unbuild(Server *sv, Conv *conv, int lanes)
   sv->e = NULL;
 }
 
-static bool build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_ERR])
+static bool build_once(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const OsmosOptions *o,
+                       char err[OSMOS_ERR])
 {
   if (!(sv->e = osmos_create(m, o, err)))
     return false;
@@ -34,6 +28,23 @@ static bool build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const 
       return false;
     }
   return true;
+}
+
+static void cache_kv_geometry(Server *sv)
+{
+  OsmosStats st;
+  osmos_stats(sv->e, &st);
+  sv->kv_pages = st.kv_pages;
+  sv->kv_page_tokens = st.kv_page_tokens ? st.kv_page_tokens : KV_PAGE_TOKENS;
+}
+
+static bool is_memory_refusal(const char *err)
+{
+  if (!err || !err[0])
+    return false;
+  return strstr(err, "ledger") || strstr(err, "memory") || strstr(err, "room") || strstr(err, "budget") ||
+         strstr(err, "RAM") || strstr(err, "VRAM") || strstr(err, "free") || strstr(err, "fit") ||
+         strstr(err, "alloc");
 }
 
 typedef struct Sizing
@@ -50,9 +61,9 @@ static bool sized_build(void *ctx, uint64_t budget, uint64_t *built, uint64_t *r
   Sizing *z = ctx;
   char ferr[OSMOS_ERR] = "";
   z->o.budget = budget;
-  if (!build(z->sv, z->conv, z->lanes, z->m, &z->o, ferr) || !osmos_room(z->sv->e, room))
+  if (!build_once(z->sv, z->conv, z->lanes, z->m, &z->o, ferr) || !osmos_room(z->sv->e, room))
   {
-    serve_unbuild(z->sv, z->conv, z->lanes); /* the failed build's own (fit_sized unbuilt the ones before it) */
+    serve_unbuild(z->sv, z->conv, z->lanes);
     return osmos_fail(err, "%s", ferr[0] ? ferr : "the GPU's free memory could not be read"), false;
   }
   OsmosStats st;
@@ -69,71 +80,35 @@ static void sized_unbuild(void *ctx)
   serve_unbuild(z->sv, z->conv, z->lanes);
 }
 
-/* parse 5 unsigned fields of a .osmos-fit-* line strictly (no signs, overflow, FIT_BUDGET_NOW, or trailing junk) */
-static bool read_fit_hint(const char *path, FitHint *out)
-{
-  FILE *hf = path && path[0] ? fopen(path, "r") : NULL;
-  if (!hf)
-    return false;
-  char line[256];
-  const bool got = fgets(line, sizeof line, hf) != NULL;
-  fclose(hf);
-  if (!got)
-    return false;
-  uint64_t v[5] = {0};
-  const uint64_t lim = (uint64_t)INT64_MAX / 2;
-  const char *p = line;
-  for (int i = 0; i < 5; i++)
-  {
-    while (*p == ' ' || *p == '\t')
-      p++;
-    if (*p < '0' || *p > '9')
-      return false;
-    char *end = NULL;
-    errno = 0;
-    const unsigned long long x = strtoull(p, &end, 10);
-    if (errno || end == p || (i < 4 ? x > lim : x > 1) || (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n'))
-      return false;
-    v[i] = (uint64_t)x;
-    p = end;
-  }
-  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-    p++;
-  if (*p || v[1] == FIT_BUDGET_NOW)
-    return false;
-  *out = (FitHint){v[0], v[1], v[2], v[3], v[4] != 0};
-  return true;
-}
-
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR])
 {
-  if (o.budget || !osmos_facts(m).streams) /* a budget given: as it is; a family streaming none: once, at 0 */
-    return build(sv, conv, lanes, m, &o, err);
+  if (o.budget || !osmos_facts(m).streams)
+  {
+    if (!build_once(sv, conv, lanes, m, &o, err))
+      return false;
+    cache_kv_geometry(sv);
+    return true;
+  }
   Sizing z = {sv, conv, lanes, m, o};
   uint64_t budget = 0, room = 0;
   char ferr[OSMOS_ERR] = "";
   FitHint hint = {0, 0, 0, 0, false};
-  uint64_t start_room = 0; /* the room before any build: the hint's build alone, no dense one (fit_sized_hint) */
+  uint64_t start_room = 0;
   if (!osmos_machine_room(sv->ram_kept, &start_room))
     start_room = 0;
-  (void)read_fit_hint(sv->fit_hint, &hint);
+  (void)serve_fit_hint_read(sv->fit_hint, &hint);
   if (hint.budget)
-    out("NOTE sizing: the last start's budget first (%.2f GiB, %s)\n", (double)hint.budget / (1ull << 30), sv->fit_hint);
+    out("NOTE sizing: the last start's budget first (%.2f GiB, %s)\n", (double)hint.budget / (1ull << 30),
+        sv->fit_hint);
   if (!fit_sized_hint(sized_build, sized_unbuild, &z, FIT_HEADROOM, start_room, &hint, &budget, ferr))
-    return osmos_fail(err, "%s; the smallest build does not fit (a smaller --fill, pack or --max-context)", ferr);
-  if (sv->fit_hint[0]) /* (not kept: the next start sizes as this one did) */
   {
-    char tmp[sizeof sv->fit_hint + 32];
-    const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", sv->fit_hint, (long)getpid());
-    FILE *w = tw > 0 && (size_t)tw < sizeof tmp ? fopen(tmp, "w") : NULL;
-    const bool ok =
-        w && fprintf(w, "%llu %llu %llu %llu %d\n", (unsigned long long)hint.dense_room,
-                     (unsigned long long)hint.budget, (unsigned long long)hint.start_room,
-                     (unsigned long long)hint.room, hint.capped ? 1 : 0) > 0;
-    const bool kept = w && !fclose(w) && ok && !rename(tmp, sv->fit_hint);
-    if (!kept)
-      remove(tmp), out("NOTE sizing: the hint not kept (%s)\n", sv->fit_hint);
+    if (is_memory_refusal(ferr))
+      return osmos_fail(err, "%s; the smallest build does not fit (a smaller --fill, pack or --max-context)", ferr);
+    return osmos_fail(err, "%s", ferr);
   }
+  cache_kv_geometry(sv);
+  if (sv->fit_hint[0] && !serve_fit_hint_write(sv->fit_hint, &hint))
+    out("NOTE sizing: the hint not kept (%s)\n", sv->fit_hint);
   osmos_room(sv->e, &room);
   out("NOTE the budget sized to this GPU: %.2f GiB (%.2f GiB left free; %.2f GiB of RAM kept free, --fill)\n",
       (double)budget / (1ull << 30), (double)room / (1ull << 30), (double)sv->ram_kept / (1ull << 30));

@@ -1,25 +1,20 @@
 /* an adapter's values into the kernels' layouts (osmos/recur/fold.h): read from its file, transposed, gated per pass,
    Gated DeltaNet value heads moved to the GGUF's order */
-#include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "osmos/model/qtype.h"
+#include "osmos/model/tensor.h"
 #include "osmos/recur/fold.h"
 
 bool recur_tensor_f32(const Gguf *f, const GgufTensor *t, float *out, char err[OSMOS_ERR])
 {
   if (t->type != QTYPE_F32 && t->type != QTYPE_BF16)
     return osmos_fail(err, "%s: F32 or BF16", t->name);
-  const int fd = open(f->paths[t->file], O_RDONLY);
-  if (fd < 0)
-    return osmos_fail(err, "%s: cannot open", f->paths[t->file]);
   const uint64_t n = gguf_values(t);
   void *raw = t->type == QTYPE_F32 ? (void *)out : malloc(t->bytes);
-  bool ok = raw && pread(fd, raw, t->bytes, (off_t)t->offset) == (ssize_t)t->bytes;
-  close(fd);
+  const bool ok = raw && tensor_read(f, t, raw);
   if (ok && t->type == QTYPE_BF16)
     for (uint64_t i = 0; i < n; i++)
     {
@@ -144,7 +139,7 @@ bool recur_fold_pass(const RecurSpec *ad, int bi, int T, int pass, RecurPassHost
   return true;
 }
 
-uint32_t recur_perm_index(const RecurSite *s, uint32_t i)
+static uint32_t recur_perm_index(const RecurSite *s, uint32_t i)
 {
   if (s->perm == RECUR_PERM_NONE || i < s->perm_at || !s->perm_k || !s->perm_w || s->perm_v % s->perm_k)
     return i;
@@ -193,6 +188,70 @@ bool recur_fold_lora(const RecurSpec *ad, int li, const RecurModel *m, int T, in
   *zero = ok && all_zero;
   if (!ok)
     return recur_lora_host_free(out), osmos_fail(err, "recur: LoRA %d could not be folded", li);
+  return true;
+}
+
+bool recur_fold_lora_all(const RecurSpec *ad, int li, const RecurModel *m, int T, float **a_out,
+                         float *b_out[RECUR_PASSES_MAX], uint32_t *in_out, uint32_t *out_dim, uint32_t *rank_out,
+                         float *scale_out, bool *zero, char err[OSMOS_ERR])
+{
+  *a_out = NULL, *in_out = 0, *out_dim = 0, *rank_out = 0, *scale_out = 0.0f, *zero = false;
+  memset(b_out, 0, RECUR_PASSES_MAX * sizeof *b_out);
+  if (li < 0 || li >= ad->n_lora || ad->lora[li].site >= m->n_sites || ad->format != RECUR_FMT_V3)
+    return osmos_fail(err, "recur: no alesha-v3 LoRA %d", li);
+  const RecurLora *l = &ad->lora[li];
+  const RecurSite *site = &m->site[l->site];
+  const bool core = !l->coda;
+  if (core && (T < 2 || T > RECUR_PASSES_MAX))
+    return osmos_fail(err, "recur: LoRA %d (%s, layer %d): T %d", li, site->name, l->layer, T);
+  const uint32_t R = l->rank, in = site->in, nout = site->out;
+  float *A = values(&l->a[0], err), *B = A ? values(&l->b[0], err) : NULL, *gp = NULL, *gr = NULL;
+  bool ok = B != NULL;
+  if (ok && core)
+    ok = (gp = values(&l->pass_gate, err)) && (gr = values(&l->rem_gate, err));
+  bool all_zero = true;
+  for (uint64_t i = 0; ok && i < (uint64_t)nout * R; i++)
+    all_zero = all_zero && B[i] == 0.0f;
+  if (ok && !all_zero)
+  {
+    const bool ins = site->perm == RECUR_PERM_VHEAD_TILED_IN;
+    *a_out = malloc(sizeof **a_out * in * R);
+    ok = *a_out != NULL;
+    for (uint32_t i = 0; ok && i < in; i++)
+    {
+      const uint64_t dst_i = ins ? recur_perm_index(site, i) : i;
+      for (uint32_t r = 0; r < R; r++)
+        (*a_out)[dst_i * R + r] = A[(uint64_t)r * in + i];
+    }
+    const int p0 = core ? 1 : 0, p_end = core ? T : 1;
+    for (int p = p0; ok && p < p_end; p++)
+    {
+      float gate[RECUR_RANK_MAX];
+      const int pi = core ? recur_slot(ad, p - 1) : 0, ri = core ? recur_slot(ad, T - 1 - p) : 0;
+      for (uint32_t r = 0; r < R; r++)
+        gate[r] = core ? 1.0f + gp[(uint64_t)pi * R + r] + gr[(uint64_t)ri * R + r] : 1.0f;
+      float *bp = malloc(sizeof *bp * nout * R);
+      if (!(ok = bp != NULL))
+        break;
+      b_out[p] = bp;
+      for (uint32_t o = 0; o < nout; o++)
+      {
+        const uint32_t dst_o = ins ? o : recur_perm_index(site, o);
+        for (uint32_t r = 0; r < R; r++)
+          bp[(uint64_t)r * nout + dst_o] = B[(uint64_t)o * R + r] * gate[r];
+      }
+    }
+    *in_out = in, *out_dim = nout, *rank_out = R, *scale_out = l->scale;
+  }
+  free(A), free(B), free(gp), free(gr);
+  *zero = ok && all_zero;
+  if (!ok)
+  {
+    free(*a_out), *a_out = NULL;
+    for (int p = 0; p < RECUR_PASSES_MAX; p++)
+      free(b_out[p]), b_out[p] = NULL;
+    return osmos_fail(err, "recur: LoRA %d could not be folded", li);
+  }
   return true;
 }
 

@@ -1,20 +1,28 @@
 /* the mc5 forward's step (osmos/mc5/forward.h): the runs checked, their pages reserved, the embedding, the layers
    (hip_mc5_layer.c), the kept rows' final norm and head - the reference's order, one stream */
-#include <stdio.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
 
+#include "mc5_impl.h"
+#include "osmos/err.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/run/gpu.h"
-#include "mc5_impl.h"
-#include "osmos/err.h"
 
-void mc5_forward_tap(Mc5Forward *f, mc5_tap_fn fn, void *arg) { f->tap = fn, f->tap_arg = arg; }
-void mc5_forward_probe(Mc5Forward *f, OsmosProbe fn, void *arg) { f->probe = fn, f->probe_arg = arg; }
+void mc5_forward_tap(Mc5Forward *f, mc5_tap_fn fn, void *arg)
+{
+  if (f)
+    f->tap = fn, f->tap_arg = arg;
+}
+
+void mc5_forward_probe(Mc5Forward *f, OsmosProbe fn, void *arg)
+{
+  if (f)
+    f->probe = fn, f->probe_arg = arg;
+}
 
 /* the embedding, the first norm, the layers (a tap after each), the kept rows' residuals gathered, their norm, the head */
 static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, uint32_t kept, bool read)
@@ -22,17 +30,19 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? mc5_now() : 0;
-  const bool x16_0 = n <= f->x16_rows && g->n_layers > 0 && mc5_attn_x16(f, 0);
+  const bool x16_0 = !f->probe && n <= f->x16_rows && g->n_layers > 0 && mc5_attn_x16(f, 0);
+  float *xn0 = (x16_0 && mc5_attn_all_mm(f, 0)) ? NULL : f->xn;
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
-            (x16_0 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
+            (x16_0 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, xn0, D, f->x16,
                                  f->overflow, f->st)
                    : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
-            mc5_part(f, 11, &t);
+            mc5_part(f, 10, &t);
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
   {
-    ok = mc5_layer(f, run, runs, n, l, read);
-    if (ok && f->df && f->tap_of[l] >= 0) /* the drafter's feature: the layer's output, every row of the step */
+    bool tap_done = false;
+    ok = mc5_layer(f, run, runs, n, l, read, &tap_done);
+    if (ok && f->df && f->tap_of[l] >= 0 && !tap_done) /* fallback copy if layer didn't fuse the tap write */
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
     if (ok && f->tap && (ok = gpu_stream_drain((void *)f->st)))
@@ -73,8 +83,9 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
     const GgufTensor *ot = f->w->output;
     const uint32_t v16 = V & ~15u, rem = V - v16;
     const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
-    const bool head_x16 = head_mm && kept <= f->x16_rows;
-    ok = (head_x16 ? ops_rms_x16(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->x16,
+    const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;
+    float *xf_dst = (head_x16 && !rem) ? NULL : f->xf;
+    ok = (head_x16 ? ops_rms_x16(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, xf_dst, D, f->x16,
                                  f->overflow, f->st)
                    : ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
          mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false);
@@ -90,19 +101,22 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
     else if (ok)
       ok = mc5_mat(f, ot, V, D, f->xf, kept, f->logits);
   }
-  return ok && mc5_part(f, 11, &t);
+  return ok && mc5_part(f, 10, &t);
 }
 
 /* the step (mc5_step_runs); keep_from: rows below it not kept whatever the prompts say (mc5_step's: its last rows) */
 static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                  bool read, uint32_t keep_from, char *err)
 {
-  if (!f || !seqs || !lens || !tokens || !runs || runs > MC5_MAX_RUNS)
+  osmos_clear(err);
+  if (!f)
     return osmos_fail(err, "no forward, sequences or tokens, or past MC5_MAX_RUNS runs");
   f->kv_full = false;
+  f->rows = 0; /* no row kept until the step runs */
+  if (!seqs || !lens || !tokens || !runs || runs > MC5_MAX_RUNS)
+    return osmos_fail(err, "no forward, sequences or tokens, or past MC5_MAX_RUNS runs");
   if (!overflow_settle(&f->ovf, err))
     return false;
-  f->rows = 0; /* no row kept until the step runs */
   Mc5Run run[MC5_MAX_RUNS];
   uint32_t n = 0, kept = 0;
   for (uint32_t r = 0; r < runs; r++)
@@ -120,8 +134,7 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
     run[r] = (Mc5Run){s, n, lens[r]};
     for (uint32_t t = 0; t < lens[r]; t++)
     {
-      const bool keep = n + t >= keep_from && (!s->prompt_end || s->pos + t + 1 >= s->prompt_end);
-      f->slot[n + t] = keep ? (int32_t)kept : -1;
+      const bool keep = n + t >= keep_from && (!s->prompt_end || (uint64_t)s->pos + t + 1 >= s->prompt_end);
       kept += keep;
     }
     n += lens[r];
@@ -139,28 +152,60 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
     if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
       return false;
   }
+  /* stage slot map only after every pre-check and KV reservation succeeded */
+  for (uint32_t r = 0, kslot = 0; r < runs; r++)
+  {
+    Mc5Seq *s = run[r].s;
+    for (uint32_t t = 0; t < run[r].len; t++)
+    {
+      const uint32_t row = run[r].off + t;
+      const bool keep = row >= keep_from && (!s->prompt_end || (uint64_t)s->pos + t + 1 >= s->prompt_end);
+      f->slot[row] = keep ? (int32_t)kslot++ : -1;
+    }
+  }
+  /* coherent mapped pin_tok: prior step() already drained f->st, and async dspark_seed never reads f->tok */
   memcpy(f->pin_tok, tokens, (size_t)n * 4);
-  f->pf.read = read, f->pf.steps += f->pf.on > 1 && !read;
-  bool ok = hipMemcpyAsync(f->tok, f->pin_tok, (size_t)n * 4, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
-            launches(f, run, runs, n, kept, read) && overflow_read(&f->ovf, f->st);
+  const double t0 = f->pf.on > 0 ? mc5_now() : 0.0;
+  f->pf.read = read;
+  bool ok = launches(f, run, runs, n, kept, read);
   const bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
+  if (drained)
+    f->st_busy = false;
   ok = ok && drained;
   const int32_t over = ok ? f->pin_flags[0] : 0, fault = ok ? f->pin_flags[1] : 0;
   f->rows = ok && !over && !fault ? n : 0;
   if (!ok || over || fault)
   {
-    if (!drained)
-      (void)gpu_stream_drain((void *)f->st);
-    (void)gpu_stream_drain((void *)f->s2);
-    if (f->ex.mem)
-      membrane_end(f->ex.mem); /* release holds only after all GPU streams are drained */
+    const bool st_ok = drained || gpu_stream_drain((void *)f->st);
+    if (st_ok)
+      f->st_busy = false;
+    const bool s2_ok = gpu_stream_drain((void *)f->s2);
     for (uint32_t r = 0; r < runs; r++)
-      kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos), run[r].s->broken = true;
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->ovf, rerr); /* (failing: owed, the next step says so) */
+      run[r].s->broken = true;
+    if (st_ok && s2_ok)
+    {
+      if (f->ex.mem)
+        membrane_end(f->ex.mem); /* release holds ONLY after both GPU streams are confirmed drained */
+      for (uint32_t r = 0; r < runs; r++)
+        kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
+      char rerr[OSMOS_ERR] = "";
+      overflow_reset(&f->ovf, rerr); /* (failing: owed, the next step says so) */
+    }
+    else
+    {
+      f->ovf.owed = true;
+    }
     return osmos_fail(err, "%s", over    ? "an activation past f16's range (the step refused)"
                                  : fault ? "the router picked an expert out of range or twice (the step refused)"
                                          : "a GPU call failed in the step (its sequences refused until a load)");
+  }
+  if (f->pf.on > 0)
+  {
+    const double dt = mc5_now() - t0;
+    if (read)
+      f->pf.read_steps++, f->pf.read_wall_s += dt;
+    else
+      f->pf.dec_steps++, f->pf.dec_wall_s += dt;
   }
   if (f->ex.mem)
     membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
@@ -189,11 +234,23 @@ bool mc5_step_read(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uin
 
 bool mc5_step(Mc5Forward *f, Mc5Seq *s, const int32_t *tokens, uint32_t n, uint32_t rows, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (f)
+    f->kv_full = false;
   if (!f || !s || !n || !rows || rows > n || rows > f->logit_rows)
     return osmos_fail(err, "a step of no tokens, or more rows than tokens or the logits'");
+  if (s->f != f)
+    return osmos_fail(err, "a sequence of another forward");
+  if (s->prompt_end && (uint64_t)s->pos + (n - rows) + 1 < s->prompt_end)
+    return osmos_fail(err, "mc5_step: requested rows suppressed by prompt_end");
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
-  if (!f->pin_logits && !mc5_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
-    return osmos_fail(err, "out of memory (the logits' pinned buffer)");
+  if (!f->pin_logits)
+  {
+    const uint64_t before = f->bufs.bytes;
+    if (!mc5_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
+      return osmos_fail(err, "out of memory (the logits' pinned buffer)");
+    f->fixed_bytes += f->bufs.bytes - before;
+  }
   if (!step(f, &s, &n, 1, tokens, n > MC5_MV_TOKENS, n - rows, err))
     return false;
   return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * F, hipMemcpyDeviceToHost) == hipSuccess ||
@@ -202,11 +259,24 @@ bool mc5_step(Mc5Forward *f, Mc5Seq *s, const int32_t *tokens, uint32_t n, uint3
 
 const float *mc5_logits(const Mc5Forward *f) { return f ? f->pin_logits : NULL; }
 
+static bool mc5_kept_settle(void *ctx)
+{
+  Mc5Forward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
+  if (ok)
+    f->st_busy = false;
+  return ok;
+}
+
 void mc5_kept(const Mc5Forward *f, KeptView *k)
 {
+  if (!k)
+    return;
   *k = (KeptView){0};
   if (f)
-    *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, NULL, NULL, NULL};
+    *k = (KeptView){f->slot,   f->rows,    f->logits,       (uint32_t)f->w->geo.n_vocab,
+                    f->ids,    f->argmax,  f->st,           f->pin_ids,
+                    mc5_kept_settle,       (void *)f};
 }
 
 const float *mc5_row_logits(const Mc5Forward *f, uint32_t row)
@@ -218,9 +288,9 @@ const float *mc5_row_logits(const Mc5Forward *f, uint32_t row)
 
 bool mc5_greedy(Mc5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   KeptView k;
   mc5_kept(f, &k);
   const char *why = kept_greedy(&k, row0, rows, ids);
   return !why || osmos_fail(err, "%s", why);
 }
-

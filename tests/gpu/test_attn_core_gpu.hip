@@ -504,6 +504,24 @@ static void paged() {
     st.keys.block_table = dummy_bt;
     check(cc && !attn_core_run(cc, &st, nullptr), "paged refusal unexpected block_table on unpaged core");
     attn_core_destroy(cp), attn_core_destroy(cc);
+    {  // invalid scaling (0, -1, NaN, +Inf) refused; ATTN_BLOCK_TOKENS gate mismatch refused
+      for (float bad_sc : {0.0f, -1.0f, (float) NAN, (float) INFINITY}) {
+        AttnCoreDesc ds = good;
+        ds.scaling = bad_sc;
+        err[0] = 0;
+        AttnCore* xs = attn_core_create(&ds, scratch, sb, err);
+        check(!xs && err[0], "refusal invalid scaling");
+        attn_core_destroy(xs);
+      }
+      AttnCoreDesc dg = good;
+      dg.gate = ATTN_GATE_VALUE;
+      AttnCore* cg = attn_core_create(&dg, scratch, sb, err);
+      AttnStep sg = st;
+      sg.keys.block_table = nullptr;
+      sg.gate = nullptr;
+      check(cg && !attn_core_run(cg, &sg, nullptr), "refusal missing gate on ATTN_GATE_VALUE");
+      attn_core_destroy(cg);
+    }
     (void) hipFree(dummy_bt), (void) hipFree(scratch);
     free_inputs(in);
   }

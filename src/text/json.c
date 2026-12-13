@@ -14,6 +14,7 @@ typedef struct Cur
   char *err;
   int depth;
   size_t budget, used; /* the tree's bytes at most (json_parse_within), and taken: every allocation counted */
+  bool reject_dup;     /* reject duplicate object keys instead of collapsing last-wins */
 } Cur;
 
 /* the bytes an allocation takes counted against the budget: false past it */
@@ -285,14 +286,15 @@ static void merge_sort(const Json *j, size_t *x, size_t *tmp, size_t n)
 }
 
 /* an object's duplicate keys made one (Python's dict: the first's place, the last's value) once it closes - by a
-   merge sort of its keys, n log n whatever the keys (a client's body bounds no key count) */
-static bool dedupe(Json *j)
+   merge sort of its keys, n log n whatever the keys (a client's body bounds no key count). when reject_dup is set,
+   returns -1 on a duplicate key, 0 on OOM, 1 on ok */
+static int dedupe(Json *j, bool reject_dup)
 {
   if (j->n < 2)
-    return true;
+    return 1;
   size_t *x = malloc(2 * j->n * sizeof *x);
   if (!x)
-    return false;
+    return 0;
   for (size_t i = 0; i < j->n; i++)
     x[i] = i;
   merge_sort(j, x, x + j->n, j->n);
@@ -304,6 +306,8 @@ static bool dedupe(Json *j)
       e++;
     if (e - r > 1) /* x[r] the first place, x[e - 1] the last value */
     {
+      if (reject_dup)
+        return free(x), -1;
       dup = true;
       json_free(j->item[x[r]]), j->item[x[r]] = j->item[x[e - 1]];
       for (size_t k = r + 1; k < e; k++)
@@ -317,13 +321,13 @@ static bool dedupe(Json *j)
   }
   free(x);
   if (!dup)
-    return true;
+    return 1;
   size_t o = 0;
   for (size_t i = 0; i < j->n; i++)
     if (j->key[i])
       j->item[o] = j->item[i], j->key[o] = j->key[i], j->klen[o] = j->klen[i], o++;
   j->n = o;
-  return true;
+  return 1;
 }
 
 static Json *container(Cur *c, JsonType t)
@@ -362,7 +366,16 @@ static Json *container(Cur *c, JsonType t)
     if (take(c, ","))
       continue;
     if (c->p < c->end && *c->p == close)
-      return c->p++, t == JSON_OBJECT && !dedupe(j) ? json_free(j), fail(c, "out of memory") : j;
+    {
+      c->p++;
+      if (t == JSON_OBJECT)
+      {
+        const int d = dedupe(j, c->reject_dup);
+        if (d <= 0)
+          return json_free(j), fail(c, d < 0 ? "duplicate key" : "out of memory");
+      }
+      return j;
+    }
     return json_free(j), fail(c, t == JSON_ARRAY ? "no ',' or ']'" : "no ',' or '}'");
   }
 }
@@ -401,10 +414,10 @@ static Json *value(Cur *c)
   return j;
 }
 
-Json *json_parse_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR])
+static Json *parse_opt(const char *text, size_t len, size_t budget, size_t *used, bool reject_dup, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  Cur c = {text, text, text + len, err, 0, budget, 0};
+  Cur c = {text, text, text + len, err, 0, budget, 0, reject_dup};
   Json *j = text ? value(&c) : NULL;
   if (used)
     *used = c.used;
@@ -416,9 +429,24 @@ Json *json_parse_within(const char *text, size_t len, size_t budget, size_t *use
   return j;
 }
 
+Json *json_parse_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR])
+{
+  return parse_opt(text, len, budget, used, false, err);
+}
+
 Json *json_parse(const char *text, size_t len, char err[OSMOS_ERR])
 {
-  return json_parse_within(text, len, SIZE_MAX, NULL, err);
+  return parse_opt(text, len, SIZE_MAX, NULL, false, err);
+}
+
+Json *json_parse_unique(const char *text, size_t len, char err[OSMOS_ERR])
+{
+  return parse_opt(text, len, SIZE_MAX, NULL, true, err);
+}
+
+Json *json_parse_unique_within(const char *text, size_t len, size_t budget, size_t *used, char err[OSMOS_ERR])
+{
+  return parse_opt(text, len, budget, used, true, err);
 }
 
 void json_free(Json *j)
@@ -450,4 +478,27 @@ const char *json_str(const Json *obj, const char *key)
 {
   const Json *v = json_get(obj, key);
   return v && v->type == JSON_STRING ? v->s : NULL;
+}
+
+bool json_truthy(const Json *v)
+{
+  if (!v)
+    return false;
+  switch (v->type)
+  {
+  case JSON_NULL:
+  case JSON_FALSE:
+    return false;
+  case JSON_INT:
+    return strcmp(v->s, "0") != 0;
+  case JSON_FLOAT:
+    return v->f != 0.0;
+  case JSON_STRING:
+    return v->len != 0;
+  case JSON_ARRAY:
+  case JSON_OBJECT:
+    return v->n != 0;
+  default:
+    return true;
+  }
 }

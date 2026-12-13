@@ -94,29 +94,6 @@ void hchat_refused(const HchatTokens *t, const char *out[HCHAT_REFUSED + 1])
   out[HCHAT_REFUSED] = NULL;
 }
 
-/* Jinja's truthiness of a JSON value (absent: false) */
-static bool truthy(const Json *v)
-{
-  if (!v)
-    return false;
-  switch (v->type)
-  {
-  case JSON_NULL:
-  case JSON_FALSE:
-    return false;
-  case JSON_INT:
-    return strcmp(v->s, "0") != 0;
-  case JSON_FLOAT:
-    return v->f != 0;
-  case JSON_STRING:
-  case JSON_ARRAY:
-  case JSON_OBJECT:
-    return v->type == JSON_STRING ? v->len > 0 : v->n > 0;
-  default:
-    return true;
-  }
-}
-
 static bool equal(const Json *a, const Json *b) /* Python's == of two ids (strings or numbers, as JSON gives them) */
 {
   if (!a || !b || a->type != b->type)
@@ -173,7 +150,7 @@ static bool tool_json(JsonBuf *b, const Json *t, char *err)
   {
     if (!strcmp(t->key[i], "defer_loading") || !strcmp(t->key[i], "strict"))
       continue;
-    json_puts(b, first ? "\"" : ", \""), json_put(b, t->key[i], t->klen[i]), json_puts(b, "\": ");
+    json_puts(b, first ? "" : ", "), json_dump_string(b, t->key[i], t->klen[i]), json_puts(b, ": ");
     json_dump(b, t->item[i]);
     first = false;
   }
@@ -194,7 +171,7 @@ static bool tools_prompt(JsonBuf *b, const Json *tools, const HchatTokens *t, ch
   for (size_t i = 0; i < tools->n; i++)
   {
     const Json *f = fn_of(tools->item[i]);
-    if (f && f->type == JSON_OBJECT && truthy(json_get(f, "defer_loading")))
+    if (f && f->type == JSON_OBJECT && json_truthy(json_get(f, "defer_loading")))
       continue;
     json_puts(b, first ? "" : "\n");
     if (!tool_json(b, f, err))
@@ -285,7 +262,7 @@ static bool assistant(JsonBuf *b, const Json *m, bool think_kept, const HchatTok
     return false;
   const Json *calls = json_get(m, "tool_calls");
   *n_ids = 0;
-  if (truthy(calls))
+  if (json_truthy(calls))
   {
     if (calls->type != JSON_ARRAY || calls->n > MAX_CLUSTER)
       return osmos_fail(err, "an assistant's tool_calls not an array, or past the calls read");
@@ -293,9 +270,9 @@ static bool assistant(JsonBuf *b, const Json *m, bool think_kept, const HchatTok
     for (size_t i = 0; i < calls->n; i++)
     {
       const Json *id = json_get(calls->item[i], "id");
-      if (!truthy(id))
+      if (!json_truthy(id))
         id = json_get(calls->item[i], "tool_call_id");
-      if (truthy(id))
+      if (json_truthy(id))
         ids[(*n_ids)++] = id;
       else
         complete = false;
@@ -346,7 +323,7 @@ bool hchat_render(const Json *messages, const Json *tools, const char *effort, i
     snprintf(why, sizeof why, "reasoning_effort error : %.64s, not one the template names", e);
     return osmos_fail(err, "%s", why);
   }
-  const bool has_tools = truthy(tools), keep = preserve < 0 ? has_tools : preserve > 0;
+  const bool has_tools = json_truthy(tools), keep = preserve < 0 ? has_tools : preserve > 0;
   const bool thinks = strcmp(e, "no_think") != 0;
   /* the normed messages' count and the last user turn's place among them (a tool run one) */
   size_t last_user = (size_t)-1, normed = 0;
@@ -394,7 +371,9 @@ bool hchat_render(const Json *messages, const Json *tools, const char *effort, i
       if (k == 0)
       {
         JsonBuf c = {0};
-        const bool ok = content(&c, json_get(m, "content"), err);
+        bool ok = content(&c, json_get(m, "content"), err);
+        if (ok && c.oom)
+          ok = osmos_fail(err, "out of memory");
         if (ok && has_tools && !tools_prompt(out, tools, t, err))
           return free(c.p), false;
         if (ok && has_tools && c.n)

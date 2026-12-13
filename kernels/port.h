@@ -125,8 +125,10 @@ __device__ inline float osmos_other_half(float v) { return __shfl_xor_sync(0xFFF
 __device__ inline uint32_t osmos_other_half_u(uint32_t v) { return __shfl_xor_sync(0xFFFFFFFFu, v, 16); }
 __device__ inline float osmos_exp2f(float x) { return exp2f(x); }
 __device__ inline uint32_t osmos_cvt_pkrtz_u32(float a, float b) {
-  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-  return __builtin_bit_cast(uint32_t, h2{(_Float16) a, (_Float16) b});
+  uint16_t ha, hb;
+  asm("cvt.rz.f16.f32 %0, %1;" : "=h"(ha) : "f"(a));
+  asm("cvt.rz.f16.f32 %0, %1;" : "=h"(hb) : "f"(b));
+  return (uint32_t) ha | ((uint32_t) hb << 16);
 }
 __device__ inline void osmos_wave_fence() { __syncwarp(); }  // __syncwarp orders the warp's shared memory too
 

@@ -3,6 +3,7 @@
    read one answer, the one the GPU's read is held to */
 #include "osmos/lsa.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,15 +14,22 @@ static float bf16(float v)
 {
   uint32_t u;
   memcpy(&u, &v, 4);
-  if ((u & 0x7F800000u) != 0x7F800000u) /* finite: to nearest, ties to even */
-    u += 0x7FFFu + ((u >> 16) & 1u);
-  u &= 0xFFFF0000u;
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) /* preserve sNaN as qNaN (never turn sNaN into +Inf) */
+    u = (u | 0x00400000u) & 0xFFFF0000u;
+  else
+  {
+    if ((u & 0x7F800000u) != 0x7F800000u) /* finite: to nearest, ties to even */
+      u += 0x7FFFu + ((u >> 16) & 1u);
+    u &= 0xFFFF0000u;
+  }
   memcpy(&v, &u, 4);
   return v;
 }
 
 void lsa_index(const float *x, uint32_t in, const float *W, bool round_bf16, float *out)
 {
+  if (!x || !in || !W || !out)
+    return;
   double y[LSA_DIM] = {0}, n = 0;
   for (uint32_t i = 0; i < in; i++)
     for (int d = 0; d < LSA_DIM; d++)
@@ -67,15 +75,23 @@ static void dots_row(double sums[POOLS][LSA_DIM], double g[POOLS][POOLS], int i,
     g[i][js[k]] = g[js[k]][i] = dot(sums[i], sums[js[k]]);
 }
 
+/* Ward's workspace (320 KB): heap-allocated per lsa_block() call so non-LSA threads never carry 320 KB TLS */
+typedef struct LsaWork
+{
+  double g[POOLS][POOLS], cc[POOLS][POOLS]; /* (cc: each pair's cost, an's as g's) */
+  double sums[POOLS][LSA_DIM];
+} LsaWork;
+
 /* Ward over a block's pools (lsa.py's ward): each round every pool's cheapest partner within the cap (cost |a| + |b|
    - |a + b|, a tie the lower index); the mutual pairs merged cheapest first (a tie the lower pool), as many as the
    bucket count still needs; a pool's label its root's rank among the pools left, in pool order. g holds every alive
    pair's dot(sums[i], sums[j]) - made once, then a merged pool's row again after its round: the same dot() on the same
    sums (a product's operands commute exactly, its sum the same order), so each cost and tie the same as each round's
    every dot again (0.18.0: 0.83 ms -> ... a block) */
-static bool ward(double sums[POOLS][LSA_DIM], int *label)
+static bool ward(LsaWork *w, int *label)
 {
-  static __thread double g[POOLS][POOLS], cc[POOLS][POOLS]; /* (cc: each pair's cost, an's as g's) */
+  double (*sums)[LSA_DIM] = w->sums;
+  double (*g)[POOLS] = w->g, (*cc)[POOLS] = w->cc;
   int sz[POOLS], parent[POOLS], best[POOLS];
   bool alive[POOLS], moved[POOLS];
   double cost[POOLS], an[POOLS];
@@ -91,8 +107,11 @@ static bool ward(double sums[POOLS][LSA_DIM], int *label)
   for (int i = 0; i < POOLS; i++)
     an[i] = sqrt(fmax(g[i][i], 0));
   for (int i = 0; i < POOLS; i++)
-    for (int j = 0; j < POOLS; j++)
-      cc[i][j] = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+    for (int j = i + 1; j < POOLS; j++)
+    {
+      const double c = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+      cc[i][j] = cc[j][i] = c;
+    }
   int left = POOLS;
   for (int round = 0; round < 256 && left > LSA_BUCKETS; round++)
   {
@@ -130,22 +149,26 @@ static bool ward(double sums[POOLS][LSA_DIM], int *label)
         sums[i][d] += sums[j][d];
       sz[i] += sz[j], alive[j] = false, parent[j] = i, left--, moved[i] = true;
     }
-    for (int i = 0; i < POOLS; i++) /* a merged pool's dots with every pool alive, its sums as they now are */
+    for (int i = 0; i < POOLS; i++) /* a merged pool's dots with every pool alive (skipping j < i already moved) */
       if (moved[i])
       {
         int n = 0;
         for (int j = 0; j < POOLS; j++)
-          if (alive[j])
+          if (alive[j] && !(j < i && moved[j]))
             js[n++] = j;
         dots_row(sums, g, i, js, n);
       }
-    for (int i = 0; i < POOLS; i++) /* its norm, then its costs (cost(i, j) and cost(j, i) each its own expression) */
+    for (int i = 0; i < POOLS; i++) /* its norm, then its symmetric costs (addition commutes bit-exact) */
       if (moved[i])
         an[i] = sqrt(fmax(g[i][i], 0));
     for (int i = 0; i < POOLS; i++)
-      for (int j = 0; j < POOLS; j++)
-        if ((moved[i] || moved[j]) && alive[i] && alive[j])
-          cc[i][j] = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+      if (alive[i])
+        for (int j = i + 1; j < POOLS; j++)
+          if (alive[j] && (moved[i] || moved[j]))
+          {
+            const double c = an[i] + an[j] - sqrt(fmax(an[i] * an[i] + an[j] * an[j] + 2 * g[i][j], 0));
+            cc[i][j] = cc[j][i] = c;
+          }
   }
   if (left != LSA_BUCKETS)
     return false;
@@ -162,19 +185,32 @@ static bool ward(double sums[POOLS][LSA_DIM], int *label)
   return true;
 }
 
-bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
+LsaWork *lsa_work_create(void) { return malloc(sizeof(LsaWork)); }
+void lsa_work_destroy(LsaWork *w) { free(w); }
+
+bool lsa_block_with(const float *ik, uint32_t block, float *cent, int32_t *members, LsaWork *work)
 {
-  static __thread double sums[POOLS][LSA_DIM];
+  if (!ik || !cent || !members || (uint64_t)block * LSA_WINDOW + (LSA_WINDOW - 1u) > (uint64_t)INT_MAX)
+    return false;
+  for (uint64_t i = 0; i < (uint64_t)LSA_WINDOW * LSA_DIM; i++)
+    if (!isfinite(ik[i]))
+      return false;
+  LsaWork *w = work ? work : malloc(sizeof *w);
+  if (!w)
+    return false;
   for (int p = 0; p < POOLS; p++)
     for (int d = 0; d < LSA_DIM; d++)
     {
       double s = 0;
       for (int k = 0; k < LSA_POOL; k++)
         s += ik[(uint64_t)(p * LSA_POOL + k) * LSA_DIM + d];
-      sums[p][d] = s;
+      w->sums[p][d] = s;
     }
   int label[POOLS];
-  if (!ward(sums, label))
+  const bool ok = ward(w, label);
+  if (!work)
+    free(w);
+  if (!ok)
     return false;
   double c[LSA_BUCKETS][LSA_DIM];
   int fill[LSA_BUCKETS] = {0};
@@ -200,27 +236,46 @@ bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
   return true;
 }
 
+bool lsa_block(const float *ik, uint32_t block, float *cent, int32_t *members)
+{
+  return lsa_block_with(ik, block, cent, members, NULL);
+}
+
 typedef struct
 {
   double s;
   uint32_t b;
 } Pick;
 
-static int by_score(const void *x, const void *y) /* best first, a tie the lower bucket (lsa.py's stable sort) */
+static int by_score(const void *x, const void *y) /* best first, NaN last (GPU ordered()), tie: lower bucket */
 {
   const Pick *a = x, *b = y;
-  return a->s > b->s ? -1 : a->s < b->s ? 1 : (a->b > b->b) - (a->b < b->b);
+  const bool an = isnan(a->s), bn = isnan(b->s);
+  if (an != bn)
+    return an ? 1 : -1;
+  if (!an && a->s != b->s)
+    return a->s > b->s ? -1 : 1;
+  return (a->b > b->b) - (a->b < b->b);
 }
 
 uint32_t lsa_read(const float *iq, uint32_t p, const float *cent, const int32_t *members, uint32_t blocks,
                   uint32_t *out)
 {
+  if (!iq || !out || p == UINT32_MAX)
+    return 0;
   const uint32_t win0 = p + 1 > LSA_WINDOW ? p + 1 - LSA_WINDOW : 0;
-  uint32_t visible = p / LSA_WINDOW * LSA_BUCKETS, n = 0;
-  visible = visible < blocks * LSA_BUCKETS ? visible : blocks * LSA_BUCKETS;
+  const uint64_t vis_p = (uint64_t)(p / LSA_WINDOW) * LSA_BUCKETS;
+  const uint64_t vis_b = (uint64_t)blocks * LSA_BUCKETS;
+  const uint64_t vis64 = vis_p < vis_b ? vis_p : vis_b;
+  if (vis64 > UINT32_MAX)
+    return 0;
+  const uint32_t visible = (uint32_t)vis64;
+  uint32_t n = 0;
   if (visible)
   {
-    Pick *pk = malloc(visible * sizeof *pk);
+    if (!cent || !members)
+      return 0;
+    Pick *pk = malloc((size_t)visible * sizeof *pk);
     if (!pk)
       return 0;
     for (uint32_t b = 0; b < visible; b++)

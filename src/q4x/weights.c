@@ -15,7 +15,6 @@
 #define MAT QTYPE_MV        /* a matrix a token reads: the matvec */
 #define EXPERTS QTYPE_MV_TOK /* the experts, by their tokens */
 #define EMBED QTYPE_EMBED   /* a token's row */
-#define ROWS QTYPE_DECODE   /* the n-gram table's rows, decoded a row at a time */
 #define RAW 0               /* read as its bytes: `types` */
 #define NAME_MAX_LEN 96
 
@@ -296,8 +295,18 @@ Q4xWeights *q4x_weights_create_with(const Gguf *model, const Gguf *table, const 
   const Claim c = {model, overlay, taken, taken_ov};
   Q4xGeometry *g = &w->geo;
   const GgufTensor *embed = gguf_tensor(model, "token_embd.weight");
-  bool ok = q4x_geometry(model, g, err) &&
-            (embed && embed->n_dims == 2 ? (g->n_vocab = (int)embed->dims[1]) > 0 : osmos_fail(err, "%s: %s", "token_embd.weight", "missing"));
+  bool ok = q4x_geometry(model, g, err);
+  if (ok)
+  {
+    if (!embed || embed->n_dims != 2 || embed->dims[1] == 0 || embed->dims[1] > INT32_MAX)
+      ok = osmos_fail(err, "%s: %s", "token_embd.weight", embed ? "invalid vocabulary dimension" : "missing");
+    else
+      g->n_vocab = (int)embed->dims[1];
+  }
+  if (ok && (g->ple_eos < 0 || g->ple_eos >= g->n_vocab))
+    ok = osmos_fail(err, "qwen4exp.ple.eos_token_id: outside the vocabulary");
+  if (ok && (g->ple_image < 0 || g->ple_image >= g->n_vocab))
+    ok = osmos_fail(err, "qwen4exp.ple.image_token_id: outside the vocabulary");
   for (size_t i = 0; ok && i < N_TOPS; i++)
   {
     if (table && !strcmp(tops[i].name, GGUF_ENGRAM_TABLE))
@@ -403,6 +412,40 @@ static bool mtp_meta(const Gguf *mtp, const Q4xWeights *w, char *err)
   for (size_t i = 0; i < sizeof same / sizeof *same; i++)
     if (!meta_uint_is(&m, same[i].key, (uint64_t)same[i].want))
       return false;
+  const struct
+  {
+    const char *key;
+    int want;
+  } opt_same[] = {
+      {"qwen4exp.attention.value_length", g->head_dim},
+      {"qwen4exp.attention.indexer.head_count", g->ix_heads},
+      {"qwen4exp.attention.indexer.key_length", g->ix_dim},
+      {"qwen4exp.attention.indexer.top_k", g->ix_top_k},
+  };
+  for (size_t i = 0; i < sizeof opt_same / sizeof *opt_same; i++)
+    if (meta_present(&m, opt_same[i].key) && !meta_uint_is(&m, opt_same[i].key, (uint64_t)opt_same[i].want))
+      return false;
+  if (meta_present(&m, "qwen4exp.rope.freq_base"))
+  {
+    float rb = 0.0f;
+    if (!meta_real(&m, "qwen4exp.rope.freq_base", &rb) || rb != g->rope_base)
+      return meta_fail(&m, "qwen4exp.rope.freq_base", "not the model's");
+  }
+  if (meta_present(&m, "qwen4exp.attention.layer_norm_rms_epsilon"))
+  {
+    float eps = 0.0f;
+    if (!meta_real(&m, "qwen4exp.attention.layer_norm_rms_epsilon", &eps) || eps != g->rms_eps)
+      return meta_fail(&m, "qwen4exp.attention.layer_norm_rms_epsilon", "not the model's");
+  }
+  if (meta_present(&m, "qwen4exp.attention.compress_ratios"))
+  {
+    int64_t r[GGUF_META_LIST_MAX];
+    size_t n = 0;
+    const size_t want_n = (size_t)g->n_layers + 1u;
+    if (!meta_ints(&m, "qwen4exp.attention.compress_ratios", want_n, want_n, r, &n) ||
+        (r[g->n_layers] != 0 && r[g->n_layers] != g->ix_ratio))
+      return meta_fail(&m, "qwen4exp.attention.compress_ratios", "the MTP layer's ratio not the model's");
+  }
   const bool shares_by_design = mtp == w->model || qwen4_model(w->model);
   if ((meta_present(&m, "qwen4exp.nextn_shared_target_tensors") || !shares_by_design) &&
       !meta_flag_set(&m, "qwen4exp.nextn_shared_target_tensors"))
@@ -420,6 +463,7 @@ Q4xMtp *q4x_mtp_create(const Gguf *mtp, const Q4xWeights *w, char err[OSMOS_ERR]
   if (!m || !taken)
     return free(m), free(taken), osmos_fail(err, "%s: %s", "q4x_mtp_create", "out of memory"), NULL;
   m->model = mtp;
+  m->geo = w->geo;
   const Claim c = {mtp, NULL, taken, NULL}; /* the head's own file: no overlay */
   const Q4xGeometry *g = &w->geo;
   const int l = g->n_layers;

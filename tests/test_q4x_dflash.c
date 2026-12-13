@@ -130,6 +130,25 @@ static void ink2_mini_dflash(const char *home)
   assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "selector_softcap_mode"));
   mode->v.s[0] = m0;
 
+  /* H11: target->n_embd <= 0 or n_layers <= 0 refused; non-Q8_0 DFlash2 selector codebook refused */
+  Q4xDflashTarget bad_t = t;
+  bad_t.n_embd = 0;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &bad_t, err) && err[0]);
+  bad_t = t;
+  bad_t.n_layers = 0;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &bad_t, err) && err[0]);
+  GgufTensor *sp = (GgufTensor *)gguf_tensor(df, "sel_pred.weight");
+  assert(sp);
+  const uint32_t sp_ty = sp->type;
+  const uint64_t sp_bytes = sp->bytes;
+  sp->type = 12; /* Q4_K: in QTYPE_EMBED, but select_kernel hardcodes Q8_0 */
+  sp->bytes = (sp->dims[0] / 256) * 144 * sp->dims[1];
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && (strstr(err, "type") || strstr(err, "Q8_0")));
+  sp->type = sp_ty, sp->bytes = sp_bytes;
+
   osmos_clear(err);
   d = q4x_dflash_create_for(df, &t, err);
   assert(d);

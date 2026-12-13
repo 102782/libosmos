@@ -5,6 +5,7 @@
 // C1 - C3); one order and one precision across them next, a family at a time, by KL
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdlib>
 
 #include "attn_core_dec16.h"
@@ -15,6 +16,7 @@
 #include "attn_core_mla.h"
 #include "attn_core_q35.h"
 #include "attn_core_kernel.h"
+#include "paged.h"
 
 using namespace attn;
 
@@ -27,8 +29,8 @@ struct AttnCore {
 namespace {
 
 bool refuse(char* err, const char* what) { return osmos_fail(err, "the attention core: %s", what); }
-bool pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
-uint32_t log2_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
+inline bool pow2(uint32_t x) { return paged::is_pow2(x); }
+inline uint32_t log2_u32(uint32_t x) { return paged::ctz_u32(x); }
 
 // the keys' and values' type in memory for the desc's rows (the kernels' KV); false: a pairing not made
 enum class Kv { F32, F16, KV8, KV85, NONE };
@@ -53,8 +55,14 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
   uint32_t grand_tok = 0;
   bool pad_x16 = x16 != nullptr;
   for (uint32_t i = 0; i < n_steps; i++) {
-    if (steps[i].x16_row0 != grand_tok) pad_x16 = false;
-    grand_tok += steps[i].n_tok;
+    const AttnStep& s = steps[i];
+    const uint32_t n_tok = s.n_tok, n_keys = s.keys.n_keys, pos0 = s.keys.key0;
+    const uint32_t qlo = n_keys - n_tok, qhi = n_keys - 1;
+    const uint32_t klo = d.window && qlo + 1 > d.window ? (qlo + 1 - d.window) / kFaTile * kFaTile : 0;
+    const uint32_t u0 = (pos0 + klo) / kFaUnit, units = (pos0 + qhi) / kFaUnit - u0 + 1;
+    if ((uint64_t) units * n_tok * d.heads * (kFaHead + 2) > scratch_floats) return false;
+    if (s.x16_row0 != grand_tok) pad_x16 = false;
+    grand_tok += n_tok;
   }
   const uint32_t pad_total = pad_x16 ? (grand_tok + mm::kTile - 1) / mm::kTile * mm::kTile - grand_tok : 0;
 
@@ -207,9 +215,10 @@ bool mla_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
       (k.sel && (!k.npick || !k.stride || (uint64_t) k.stride * d.ratio > d.max_keys)) || s.x16 || !s.n_tok ||
       s.n_tok > d.max_tokens || (k.block_table != nullptr) != (d.page_size != 0))
     return false;
+  const uint32_t mk = k.n_keys && k.n_keys < d.max_keys ? k.n_keys : d.max_keys;
   return attn_hy4::run(s.q, k.k, d.slots, d.k_rows == ATTN_ROWS_MLA_Q8, s.sink, d.heads, d.dv, d.dk - d.dv, d.window,
                        k.sel, k.npick, k.stride, d.ratio, d.scaling, s.pos, s.n_tok, s.out, c.part, s.read, stream,
-                       k.block_table, log2_u32(d.page_size));
+                       k.block_table, log2_u32(d.page_size), mk);
 }
 
 // a latent's rows (DeepSeek's: one row a key, its value the same row, for every head)
@@ -258,8 +267,8 @@ bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 
 // DSpark's GQA-16 ring draft attention (F32 or F16 ring; does not overlap Qwen / Ink2 / osmos1.7b DFlash2, G == 4/6)
 bool is_df16(const AttnCoreDesc& d) {
-  return d.block == ATTN_BLOCK_DRAFT && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16) &&
-         d.v_rows == d.k_rows && d.dk == Q4X_DF_HEAD && d.kv_heads &&
+  return !osmos_cuda && d.block == ATTN_BLOCK_DRAFT && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16) &&
+         d.v_rows == d.k_rows && d.dk == Q4X_DF_HEAD && d.kv_heads && !(d.heads % d.kv_heads) &&
          d.heads / d.kv_heads == (uint32_t) ATTN_DRAFT_G16 && d.slots >= attn_df16::kStep && !d.page_size;
 }
 static_assert(ATTN_DRAFT_G16 == attn_df16::kTile, "DSpark's group the GQA-16 kernel's tile");
@@ -303,10 +312,10 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   if (df16) return attn_df16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   if (d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const uint16_t*) k.k, (const uint16_t*) k.v,
-                         d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream, k.block_table,
-                         log2_u32(d.page_size));
+                         d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, d.scaling, c.part, s.out, stream,
+                         k.block_table, log2_u32(d.page_size));
   return attn_df::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const float*) k.k, (const float*) k.v, d.slots,
-                      (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream);
+                      (int32_t) k.key0, d.heads, d.kv_heads, d.window, d.scaling, s.out, stream);
 }
 
 // a heads block's desc (Qwen's; osmos1.7b's and q35's, apart): its refusal, or nullptr
@@ -321,7 +330,8 @@ const char* heads_bad(const AttnCoreDesc& d) {
          : d.term != ATTN_TERM_NONE ? "term: a heads block's none"
          : d.sink != ATTN_SINK_NONE ? "sink: a heads block's none"
          : d.gate == ATTN_GATE_NONE ? "gate: a heads block's a value's or a head's"
-         : d.slots && (!d.window || d.slots < d.window + d.max_tokens - 1) ? "slots: a ring of the window and a step past it"
+         : d.slots && (!d.window || (uint64_t) d.slots < (uint64_t) d.window + d.max_tokens - 1u)
+               ? "slots: a ring of the window and a step past it"
          : d.page_size && (!pow2(d.page_size) || d.page_size < (uint32_t) attn_q4x::kChunk)
                ? "page_size: a power of two, at least 128"
          : d.page_size && d.slots ? "page_size: not with a ring's slots"
@@ -335,10 +345,11 @@ const char* heads_bad(const AttnCoreDesc& d) {
 // MiniCPM5 decode/verify (HD == 128, G == 16, Q8_0, dense causal, non-read): fixed chunks across single & batched runs
 // (the kernel's own: Q8_0 rows, the sigmoid gate, no term or sink - heads_bad's too today, here whatever it allows)
 bool is_dec16_desc(const AttnCoreDesc& d) {
-  return d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW && d.kv_heads &&
-         d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile && d.k_rows == ATTN_ROWS_Q8_0 &&
-         d.v_rows == ATTN_ROWS_Q8_0 && d.gate != ATTN_GATE_NONE && d.term == ATTN_TERM_NONE &&
-         d.sink == ATTN_SINK_NONE && !d.apart && !d.slots && (!d.window || d.window >= d.max_keys);
+  return !osmos_cuda && d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW && d.kv_heads &&
+         !(d.heads % d.kv_heads) && d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile &&
+         d.k_rows == ATTN_ROWS_Q8_0 && d.v_rows == ATTN_ROWS_Q8_0 && d.gate != ATTN_GATE_NONE &&
+         d.term == ATTN_TERM_NONE && d.sink == ATTN_SINK_NONE && !d.apart && !d.slots &&
+         (!d.window || d.window >= d.max_keys);
 }
 bool is_dec16_step(const AttnCoreDesc& d, const AttnStep& s) {
   return is_dec16_desc(d) && !s.read && !s.keys.lists && !s.keys.sel;
@@ -358,24 +369,26 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   if (k.lists) {
     if (d.apart && !s.read) {
       for (uint32_t t = 0; t < s.n_tok; t++)
-        if (!attn_q35::run(s.q + t * qs, k.k, k.v, 1, d.heads, d.kv_heads, d.dk, &sh, 0, k.lists + (uint64_t) t * k.stride,
-                           (const uint32_t*) k.counts + t, k.stride, s.gate + (uint64_t) t * gstride, c.part,
-                           s.out + t * os, stream, k.block_table, psh))
+        if (!attn_q35::run(s.q + t * qs, k.k, k.v, 1, d.heads, d.kv_heads, d.dk, &sh, 0, d.scaling,
+                           k.lists + (uint64_t) t * k.stride, (const uint32_t*) k.counts + t, k.stride,
+                           s.gate + (uint64_t) t * gstride, c.part, s.out + t * os, stream, k.block_table, psh))
           return false;
       return true;
     }
     if (d.dk != Q4X_QK_HEAD_NARROW || d.heads / d.kv_heads > (uint32_t) attn_q4x::kListGqa || d.window || d.slots)
       return false;
+    const Q4xX16 side = {s.x16, s.overflow, d.heads * d.dv, s.x16_row0};
     attn_q4x::fa_list_kernel<<<dim3(s.n_tok, d.kv_heads), 32, 0, stream>>>(
         s.q, (const uint8_t*) k.k, (const uint8_t*) k.v, d.heads, d.kv_heads, k.lists, k.counts, k.stride,
-        k.block_table, psh, s.gate, span, d.scaling, s.out);
+        k.block_table, psh, s.gate, span, d.scaling, s.out, s.x16 ? side : Q4xX16{nullptr, nullptr, 1, 0});
     return hipGetLastError() == hipSuccess;
   }
   if (d.apart && !s.read) {
     for (uint32_t t0 = 0; t0 < s.n_tok; t0 += Q35_ATTN_DECODE_MAX) {
       const uint32_t m = s.n_tok - t0 < Q35_ATTN_DECODE_MAX ? s.n_tok - t0 : Q35_ATTN_DECODE_MAX;
-      if (!attn_q35::run(s.q + t0 * qs, k.k, k.v, m, d.heads, d.kv_heads, d.dk, &sh, s.pos0 + t0, nullptr, nullptr, 0,
-                         s.gate + (uint64_t) t0 * gstride, c.part, s.out + t0 * os, stream, k.block_table, psh))
+      if (!attn_q35::run(s.q + t0 * qs, k.k, k.v, m, d.heads, d.kv_heads, d.dk, &sh, s.pos0 + t0, d.scaling, nullptr,
+                         nullptr, 0, s.gate + (uint64_t) t0 * gstride, c.part, s.out + t0 * os, stream, k.block_table,
+                         psh))
         return false;
     }
     return true;
@@ -383,12 +396,12 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const Q4xPick pick = {k.sel, k.npick, d.ratio, k.stride};
   const Q4xX16 side = {s.x16, s.overflow, d.heads * d.dv, s.x16_row0};
   return d.dk == Q4X_HEAD_DIM
-             ? attn_q4x::attn<Q4X_HEAD_DIM>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, s.gate,
+             ? attn_q4x::attn<Q4X_HEAD_DIM>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, d.scaling, s.gate,
                                             k.sel ? &pick : nullptr, sh, c.part, s.out, s.x16 ? &side : nullptr, stream,
                                             k.block_table, psh)
-             : attn_q4x::attn<Q4X_QK_HEAD_NARROW>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, s.gate,
-                                                  k.sel ? &pick : nullptr, sh, c.part, s.out, s.x16 ? &side : nullptr,
-                                                  stream, k.block_table, psh);
+             : attn_q4x::attn<Q4X_QK_HEAD_NARROW>(s.q, k.k, k.v, s.n_tok, d.heads, d.kv_heads, s.pos0, d.scaling,
+                                                  s.gate, k.sel ? &pick : nullptr, sh, c.part, s.out,
+                                                  s.x16 ? &side : nullptr, stream, k.block_table, psh);
 }
 
 }  // namespace
@@ -398,7 +411,8 @@ extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
   if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's / DSpark's spans' partials; DFlash2's in its LDS
     return is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys)
                        : d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads) : 0;
-  if (d->block == ATTN_BLOCK_HEADS && is_mla(*d)) return attn_hy4::scratch_floats(d->heads) * sizeof(float);
+  if (d->block == ATTN_BLOCK_HEADS && is_mla(*d))
+    return attn_hy4::scratch_floats(d->heads, d->dv, d->max_keys, d->window) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS && is_latent(*d))
     return OPS_ATTN_SCRATCH(d->max_tokens, d->heads, (uint64_t) d->window + d->max_sel) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS) {  // the prompt's (q4x_attn's) and, apart, the decode's (q35_attn's): one at a time
@@ -413,6 +427,7 @@ extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
 extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint64_t scratch_bytes,
                                       char err[OSMOS_ERR]) {
   if (!d) return refuse(err, "no desc"), nullptr;
+  if (!std::isfinite(d->scaling) || !(d->scaling > 0.0f)) return refuse(err, "scaling: must be finite and > 0"), nullptr;
   if (d->block == ATTN_BLOCK_DRAFT) {
     const char* bad = draft_bad(*d);
     const uint64_t need = bad ? 0 : attn_core_scratch(d);
@@ -428,6 +443,7 @@ extern "C" AttnCore* attn_core_create(const AttnCoreDesc* d, void* scratch, uint
     if (!bad && !d->max_tokens) bad = "max_tokens: 0";
     if (!bad && !d->max_keys) bad = "max_keys: 0";
     if (!bad && (!scratch || scratch_bytes < attn_core_scratch(d))) bad = "max_keys: past the scratch given";
+    if (!bad && is_mla(*d) && ((uintptr_t) scratch % 16)) bad = "scratch: not 16-byte aligned";
     if (bad) return refuse(err, bad), nullptr;
     AttnCore* c = (AttnCore*) std::calloc(1, sizeof *c);
     if (!c) return refuse(err, "out of memory"), nullptr;
@@ -468,9 +484,11 @@ extern "C" void attn_core_destroy(AttnCore* c) { std::free(c); }
 namespace {
 
 bool step_valid(const AttnCore& c, const AttnStep& s) {
-  if (!s.q || !s.out || !s.keys.k || !s.keys.v) return false;
+  if (!s.q || !s.keys.k || !s.keys.v) return false;
   const AttnCoreDesc& d = c.d;
   const AttnKeys& k = s.keys;
+  const bool heads_plain = d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d);
+  if (!s.out && !((heads_plain || is_df16(d)) && s.x16)) return false;
   if (d.block == ATTN_BLOCK_DRAFT)
     return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
            (!s.x16 || (is_df16(d) && s.overflow)) && s.pos0 <= (uint32_t) INT32_MAX &&
@@ -488,9 +506,11 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   if (d.block == ATTN_BLOCK_HEADS) {
     if (!s.n_tok || s.n_tok > d.max_tokens || k.key0 || k.n_keys > d.max_keys || !s.gate ||
         (k.block_table != nullptr) != (d.page_size != 0) ||
-        (!k.lists && !d.slots && s.pos0 + s.n_tok > k.n_keys) || (k.lists && (!k.counts || !k.stride || k.sel)) ||
+        (!k.lists && (uint64_t) s.pos0 + s.n_tok > UINT32_MAX) ||
+        (!k.lists && !d.slots && (uint64_t) s.pos0 + s.n_tok > k.n_keys) ||
+        (k.lists && (!k.counts || !k.stride || k.sel)) ||
         (k.sel != nullptr) != (k.npick != nullptr) || (k.sel && (!d.ratio || !k.stride)) || (s.x16 && !s.overflow) ||
-        (s.x16 && (k.lists || (d.apart && !s.read))))
+        (s.x16 && d.apart && !s.read))
       return false;
     if (k.lists && (d.window || d.slots)) return false;
     if (k.lists && !(d.apart && !s.read) &&
@@ -498,7 +518,7 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
       return false;
     return true;
   }
-  if (!s.rel || !s.rel_proj || !s.sink) return false;
+  if (!s.rel || !s.rel_proj || !s.sink || (s.gate != nullptr) != (d.gate == ATTN_GATE_VALUE)) return false;
   if (!s.n_tok || s.n_tok > d.max_tokens || k.n_keys > d.max_keys || s.n_tok > k.n_keys || k.key0 % ATTN_TILE ||
       (k.block_table != nullptr) != (d.page_size != 0) || k.lists || k.sel || k.npick || (s.x16_row0 && !s.x16) ||
       s.pos0 != k.key0 + k.n_keys - s.n_tok)
@@ -536,6 +556,8 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
   if (is_df16(d)) return attn_df16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
+  if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F32)
+    return attn_df::run_many(d, steps, n_steps, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
     bool all_decode = true;
     const float* sinks = steps[0].sink;

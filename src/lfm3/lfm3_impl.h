@@ -1,128 +1,156 @@
 #ifndef OSMOS_LFM3_IMPL_H
 #define OSMOS_LFM3_IMPL_H
 
-/* the lfm3 forward's state (osmos/lfm3/forward.h), shared by hip_lfm3_make.c (the weights, buffers, sequences) and
-   hip_lfm3_step.c (the step) */
+/* LFM3 forward state & internal module boundaries (osmos/lfm3/forward.h):
+   geo.c / weights.c        — GGUF metadata, stage parser, strict weight validation
+   hip_lfm3_bufs.c          — KV pool, persistent buffers, coherent mapped controls, phase-aliased scratch arena
+   hip_lfm3_draft_make.c    — DFlash2 validation, upload, arena-borrowed DfBuf setup
+   hip_lfm3_make.c          — forward create/destroy, cached identity, LSA map load, weight joints, Q8_0 head
+   hip_lfm3_mat.c           — matrix/FFN/NPU dispatch helpers
+   hip_lfm3_layer.c         — shortconv, attention, paged KV put, LSA prefill/decode & block closing
+   hip_lfm3_step.c          — step orchestration, kept-row gather, head, greedy, LFM3_PROFILE=1/2
+   hip_lfm3_seq.c           — sequence lifecycle, reset, rollback, reach
+   hip_lfm3_state.c         — full state & checksummed lightweight mark save/load
+   hip_lfm3_draft.c         — DFlash2 seed & draft */
 
-#include "osmos/gpu/lsa_close.h"
+#include <hip/hip_runtime_api.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
-#include "osmos/mem/kv_pool_hip.h"
-#include "osmos/mem/ledger_hip.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/lsa_close.h"
 #include "osmos/gpu/lsa_ops.h"
 #include "osmos/gpu/npu_pack.h"
+#include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
-#include "osmos/lsa.h"
 #include "osmos/lfm3/forward.h"
+#include "osmos/lsa.h"
+#include "osmos/mem/kv_pool_hip.h"
+#include "osmos/mem/ledger_hip.h"
 #include "osmos/npu/npu.h"
 #include "osmos/q4x/dflash.h"
-#include "osmos/dflash/dflash_core.h"
-#include "osmos/gpu/overflow.h"
 
-#define F 4ull               /* a float's bytes */
-#define LFM3_CONV_SLOTS (LFM3_MAX_BACK + 1) /* a convolution's states a sequence keeps: the current, and a rollback's */
+#define F 4ull                               /* a float's bytes */
+#define LFM3_CONV_SLOTS (LFM3_MAX_BACK + 1)  /* a convolution's states a sequence keeps: current + rollback reach */
+#define LFM3_X16_ROWS_MAX MM_X16_ROWS_MAX    /* cap x16 slab at mm's max tiled rows */
 
-typedef DfBuf Lfm3DfBuf; /* the drafter's buffers: the DFlash2 core's (osmos/dflash/dflash_core.h) */
+typedef DfBuf Lfm3DfBuf;
+
+/* Optional zero-sync / per-part profiler (LFM3_PROFILE=1: total step time, =2: per-sublayer breakdown) */
+typedef struct Lfm3Prof
+{
+  int level;
+  uint64_t dec_steps, dec_toks, rd_steps, rd_toks;
+  double dec_us, rd_us;
+  double t_emb, t_conv, t_attn_qkv, t_attn_qk, t_attn_lsa, t_attn_core, t_attn_out, t_ffn, t_norm, t_head, t_wait;
+} Lfm3Prof;
 
 struct Lfm3Forward
 {
   OsmosLedger *ledger; /* borrowed (Lfm3Options'): every allocation of the forward and its sequences */
   const Lfm3Weights *w;
   void **dev; /* each tensor's device copy, by the model's index */
-  uint32_t max_tokens, max_ctx, logit_rows;
-  uint32_t ring; /* a sliding layer's cache rows: window + max_tokens + LFM3_MAX_BACK (DESIGN.md, step 2) */
-  Q4xRope rope_full[LFM3_MAX_STAGES], rope_swa; /* the full layers' a stage's: plain, then YaRN x2, x4, ... */
-  uint32_t stages, yarn_from;                    /* the stages made, YaRN's original positions */
-  Lfm3Stage stage[LFM3_MAX_STAGES];              /* their table (Lfm3Options' or lfm3_stages_default) */
-  uint32_t yarn_static_ctx;                      /* Lfm3Options' (0: the stages) */
-  const void *head;   /* the tied head as the step reads it: head_q8 (LFM3_HEAD_Q8_0) or the embedding's table */
+  uint32_t max_tokens, max_ctx, logit_rows, x16_rows;
+  uint32_t ring; /* a sliding layer's cache rows: window + max_tokens + LFM3_MAX_BACK */
+  uint64_t identity; /* cached once at create (no re-stat per call; includes sparse_from) */
+  Q4xRope rope_full[LFM3_MAX_STAGES], rope_swa;
+  uint32_t stages, yarn_from;
+  Lfm3Stage stage[LFM3_MAX_STAGES];
+  uint32_t yarn_static_ctx;
+  const void *head; /* tied head: head_q8 (LFM3_HEAD_Q8_0) or embedding table */
   uint32_t head_type;
-  void *head_q8;      /* its Q8_0 copy (owned), NULL for the file's */
-  /* a one-token step's joints: an attention layer's q, k, v and gate one matrix, every layer's FFN gate and up one -
-     their rows concatenated at load (a row's sums its own: the same bits), each tensor's device pointer into it */
-  const void *j_attn[LFM3_MAX_LAYERS], *j_ffn[LFM3_MAX_LAYERS]; /* NULL: not joined (types unlike) */
+  void *head_q8; /* adopted into f->bufs when allocated */
+  const void *j_attn[LFM3_MAX_LAYERS], *j_ffn[LFM3_MAX_LAYERS];
   void *joints[2 * LFM3_MAX_LAYERS];
   uint32_t n_joints;
-  bool *in_joint;     /* a tensor's bytes inside a joint (not freed alone) */
-  float *jo;          /* a joint's outputs (a token's) */
-  void *x16;          /* a read's matrices' f16 input (a step's rows, whole tiles, of the widest: mm_x16_whole once) */
-  float *fa_scratch;  /* the attention cores' scratch (borrowed by both: attn_core_scratch, a step's one at a time) */
-  AttnCore *attn[2];  /* a full layer's attention, a sliding layer's (its window over the ring) */
-  /* latent sparse attention (Lfm3Options' lsa): a full layer's maps (device, lsa_in x LSA_DIM), the read's scratch,
-     a query's index and read (device), a block's index vectors, centroids and buckets on the host (Ward's) */
+  bool *in_joint;
+  void *x16;
+  uint8_t *scratch;       /* single phase-aliased device scratch arena */
+  uint64_t scratch_bytes;
+  uint64_t fa_scratch_bytes;
+  float *fa_scratch;      /* carved from f->scratch (Phase B) */
+  AttnCore *attn[2];      /* [0] full layer, [1] sliding layer */
+  /* latent sparse attention (Lfm3Options' lsa) */
   bool lsa;
-  bool bf16_mm; /* the model's matrices BF16 (v-r15, as released): a read's on mm (lfm3_mm_takes), mm's by name */
-  uint64_t lsa_id; /* the maps file's (fnv_file): a state's index vectors and buckets theirs (lfm3_identity) */
+  bool lsa_sparse_bufs;   /* true when f->lsa && f->max_ctx > f->sparse_from */
+  bool bf16_mm;
+  uint64_t lsa_id;
   uint32_t lsa_in;
   float *wq[LFM3_MAX_LAYERS], *wk[LFM3_MAX_LAYERS];
-  LsaScratch *lsa_s;
-  LsaCloser *closer; /* a step that reads none of the blocks it closes: their buckets beside the GPU (0.18.1) */
-  float *iq;
-  uint32_t *list, *list_n;
-  /* a prompt's sparse reads: from position sparse_from, its queries' index vectors, lists and counts (max_tokens
-     each), their scores sub_n tokens at a time (lsa_batch_scratch) */
+  LsaCloser *closer;
   uint32_t sparse_from, sub_n, max_buckets;
-  float *iqb, *lsa_sc;
-  uint32_t *lists;
-  int32_t *counts;
-  float *h_ik, *h_cent; /* close_max blocks of each (close_blocks: a layer's closed blocks a copy, one wait) */
+  float *iqb, *lsa_sc;    /* carved from f->scratch (Phase B) when lsa_sparse_bufs */
+  uint32_t *lists;        /* carved from f->scratch (Phase B) when lsa_sparse_bufs */
+  int32_t *counts;        /* carved from f->scratch (Phase B) when lsa_sparse_bufs */
+  float *h_ik, *h_cent;   /* pinned host staging via gpu_bufs_host */
   uint32_t close_max;
-  int32_t *h_mem;
-  OverflowFlag ovf;              /* its reset (osmos/gpu/overflow.h): owed when one failed */
-  int32_t *overflow, *pin_overflow; /* an activation past f16's range in a read (mm_x16's): the step refused */
-  void *st;
-  void *wait_ev; /* spin-wait on decode steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
-  /* a step's buffers: max_tokens rows each */
+  int32_t *h_mem;         /* pinned host staging via gpu_bufs_host */
+  LsaWork **lsa_work;     /* close_max reusable Ward workspaces (zero per-block mmap/munmap churn) */
+  /* coherent mapped step controls */
+  OverflowFlag ovf;
+  int32_t *overflow, *pin_overflow;
   int32_t *tok, *pin_tok;
-  float *h, *xn, *y, *bcx, *u, *qf, *kf, *vf, *qr, *kr, *g, *att, *ga, *up, *act;
-  float *xf, *logits, *pin_logits; /* the kept rows' final norm and logits */
-  float *hk;                        /* the kept rows' residuals, gathered */
-  int32_t *slot;                    /* each row of the last step its logits' row, -1 not kept (host) */
-  uint32_t rows;                    /* the last step's rows (0 after a failed one) */
-  int32_t *ids;                     /* lfm3_greedy's: rows' picks (device) */
-  void *argmax;                     /* ops_argmax's scratch */
+  void *st;
+  void *wait_ev;
+  bool st_busy; /* true after async work on f->st (e.g., lfm3_dflash_seed); drained before seq destroy/reset/rollback/load */
+  /* persistent step buffers */
+  float *h, *xn;
+  float *logits, *pin_logits;
+  int32_t *slot;
+  uint32_t rows;
+  int32_t *ids, *pin_ids;
+  void *argmax;
+  /* phase-aliased scratch pointers carved from f->scratch (ga/up live in persist[] when f->npu != NULL) */
+  float *y, *jo;
+  float *bcx, *u;
+  float *qf, *kf, *vf, *g, *att;
+  float *ga, *up;
+  float *hk, *xf;
   lfm3_tap_fn tap;
   void *tap_arg;
-  /* a DFlash2 drafter (Lfm3Options' dflash), or none: its tensors on the device (its file's table), its taps' rows
-     of every step ([token][n_taps][n_embd]), a layer's place among them (-1 none), its buffers, a sequence's ring rows */
+  /* DFlash2 drafter */
   const Q4xDflash *df;
   void **df_dev;
   float *taps;
   int tap_of[LFM3_MAX_LAYERS];
   uint32_t df_ring;
-  uint64_t steps; /* the steps run: a sequence's taps its last step's (Lfm3Seq.step_id) */
+  uint64_t steps;
+  bool df_all_mm;
+  OverflowFlag df_ovf;
+  int32_t *df_overflow, *df_pin_overflow;
   Lfm3DfBuf d;
-  /* optional XDNA 2 dense Q8_0 FFN gate+up offload (Lfm3Options' npu): static [0, NPU_DENSE_LFM3_COLS) partition */
+  /* optional XDNA 2 dense Q8_0 FFN gate+up offload */
   Npu *npu;
   hipStream_t npu_st;
   hipEvent_t npu_ready, npu_packed;
   uint32_t npu_slices;
   const void **npu_wg, **npu_wu;
   void **npu_c0, **npu_c1;
-  /* shared paged KV + LSA pool across all sequences (LFM3_FULL layers only; 1 page == LSA_WINDOW == 512 tokens) */
+  /* shared paged KV + LSA pool (LFM3_FULL layers only; 1 page == LSA_WINDOW == 512 tokens) */
   KvPool *kv_pool;
   uint64_t kv_bytes;
   bool kv_full;
   void *kc_pool[LFM3_MAX_LAYERS], *vc_pool[LFM3_MAX_LAYERS];
   float *ik_pool[LFM3_MAX_LAYERS], *cent_pool[LFM3_MAX_LAYERS];
   int32_t *mem_pool[LFM3_MAX_LAYERS];
-  GpuBufs bufs; /* the step's buffers (want[]'s): freed from it */
+  GpuBufs bufs;
+  Lfm3Prof prof;
 };
 
 struct Lfm3Seq
 {
-  GpuBufs bufs; /* its GPU buffers, recorded as made (its forward's ledger's) */
+  GpuBufs bufs;
   Lfm3Forward *f;
-  KvSeqPages kv; /* physical page table for LFM3_FULL layers' kc/vc + LSA ik/cent/mem */
+  KvSeqPages kv;
   int32_t pos;
-  uint32_t stage, turned; /* its YaRN stage; the position its last crossing turned the keys at (a rollback's floor) */
-  uint32_t back, prompt_end, cur; /* the reach; the prompt's end (0: none); the convolutions' current slot */
+  uint32_t stage;
+  uint32_t back, prompt_end, cur;
   bool broken;
-  float *conv[LFM3_MAX_LAYERS];                   /* a convolution layer's state ring (LFM3_CONV_SLOTS x (taps - 1) x D) */
-  void *kc[LFM3_MAX_LAYERS], *vc[LFM3_MAX_LAYERS]; /* LFM3_SLIDING layers' O(1) Q8_0 ring of f->ring rows */
-  uint32_t closed;                                /* with LSA, closed blocks count (every full layer's the same) */
-  /* the last step's rows (its taps': positions step_pos0 .., rows step_t0 .. of step step_id), and with a drafter
-     each of its layers' key and value rings (df_ring rows, position p at p % df_ring) holding df_lo .. df_pos - 1 */
+  float *conv[LFM3_MAX_LAYERS];
+  void *kc[LFM3_MAX_LAYERS], *vc[LFM3_MAX_LAYERS];
+  uint32_t closed;
   int32_t step_pos0;
   uint32_t step_n, step_t0;
   uint64_t step_id;
@@ -130,29 +158,61 @@ struct Lfm3Seq
   int32_t df_lo, df_pos;
 };
 
-/* a step's runs: each sequence's tokens at rows off .. off + len - 1 of the step */
 typedef struct Lfm3Run
 {
   Lfm3Seq *s;
   uint32_t off, len;
 } Lfm3Run;
 
-/* a head's position-free dims, LSA's index input: the zero tail's (the rotated pairs (i, i + head_dim / 2), i <
-   rope_pairs; the rest the free) */
 static inline LsaDims lfm3_free_dims(const Lfm3Geometry *g)
 {
   const uint32_t half = (uint32_t)g->head_dim / 2, p = (uint32_t)g->rope_pairs;
   return (LsaDims){p, half, half + p, (uint32_t)g->head_dim};
 }
 
-/* a GPU buffer recorded in b (the forward's, or a sequence's: its ledger the forward's), freed from the record at its
-   owner's destroy; lfm3_free gives back one the record does not hold (a tensor's, made by the upload) */
-bool lfm3_alloc(GpuBufs *b, void *p, uint64_t bytes);
-void lfm3_free(Lfm3Forward *f, void *p);
 static inline const void *lfm3_dev(const Lfm3Forward *f, const GgufTensor *t)
 {
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *lfm3_fv(const Lfm3Forward *f, const GgufTensor *t) { return (const float *)lfm3_dev(f, t); }
+
+/* hip_lfm3_bufs.c */
+bool lfm3_fail_alloc(Lfm3Forward *f, char *err, const char *fallback);
+bool lfm3_alloc(GpuBufs *b, void *p, uint64_t bytes);
+bool lfm3_pinned(GpuBufs *b, void *p, uint64_t bytes);
+bool lfm3_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes);
+bool lfm3_drain_st(Lfm3Forward *f);
+AttnCoreDesc lfm3_attn_desc(const Lfm3Forward *f, bool sliding);
+bool lfm3_kv_pool_make(Lfm3Forward *f, uint32_t kv_tokens, char *err);
+bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scratch, bool has_npu, char *err);
+
+/* hip_lfm3_draft_make.c */
+bool lfm3_df_validate(Lfm3Forward *f, const Q4xDflash *df, Q4xDflashGeometry *gw_out, uint64_t *scratch_out, char *err);
+bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, char *err);
+
+/* hip_lfm3_mat.c */
+bool lfm3_mm_takes(const Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
+bool lfm3_op_takes(const Lfm3Forward *f, int l, uint32_t D);
+bool lfm3_mat(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
+              bool read);
+bool lfm3_x16_once(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
+                   bool read);
+bool lfm3_mat16(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
+                bool read, bool have16);
+bool lfm3_mat2_16(Lfm3Forward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
+                  float *y1, uint32_t cols, const float *x, uint32_t n, bool read, bool have16);
+bool lfm3_ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, uint32_t n, float *ga, float *up,
+                 bool read, bool have16, char *err);
+
+/* hip_lfm3_layer.c */
+bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool fuse_out,
+                bool *xn16, char *err);
+
+/* hip_lfm3_seq.c */
+uint64_t lfm3_conv_bytes(const Lfm3Geometry *g);
+uint64_t lfm3_kv_row_bytes(const Lfm3Geometry *g);
+
+/* hip_lfm3_draft.c */
+bool lfm3_dflash_ready(const Lfm3Seq *s);
 
 #endif

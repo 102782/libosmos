@@ -6,6 +6,7 @@
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/route.h"
 #include "osmos/model/dspark.h"
+#include "osmos/model/qtype.h"
 #include "osmos/ds4/drafter.h"
 
 #define DRAFTER_BLOCKS 3          /* mtp.0 .. mtp.2 */
@@ -14,12 +15,6 @@
 #define DRAFTER_PAIRS (DRAFTER_BLOCK * DRAFTER_TOPK)
 #define DRAFTER_ROWS (DRAFTER_LANES * DRAFTER_BLOCK)  /* a pass's rows: its lanes' blocks, lane i's from i * BLOCK */
 #define DRAFTER_LANE_PAIRS (DRAFTER_LANES * DRAFTER_PAIRS)
-/* the GGUF type ids of the drafter's weights (dspark.json's: its dense matrices Q8_0, gate and heads BF16, experts
-   MXFP4, vectors F32 or BF16) */
-#define DRAFTER_F32 0
-#define DRAFTER_Q8_0 8
-#define DRAFTER_BF16 30
-#define DRAFTER_MXFP4 39
 
 /* a block's weights in the drafter's GPU memory: the matrices (Q8_0, the gate BF16) where they lie; its F32 vectors
    where they lie; its BF16 vectors widened to F32; its experts' w1 (gate), w3 (up), w2 (down) each a table of
@@ -34,15 +29,12 @@ typedef struct DBlock
   const void **oa_tab;   /* wo_a's G groups, [row][group], DRAFTER_ROWS rows (first G rows: mm_group's) */
 } DBlock;
 
-/* host memory the GPU copies to and from (pinned) */
+/* host memory the GPU copies to (pinned): tap_pos ring-buffered across DRAFTER_LANES slots for zero-drain seeding */
 typedef struct DPin
 {
   int32_t ids[DRAFTER_ROWS], pos_q[DRAFTER_ROWS], pos_a[DRAFTER_ROWS];
-  int32_t tap_pos[FWD_MAX_BATCH];
+  int32_t tap_pos[DRAFTER_LANES][OPS_MAX_WINDOW];
   int32_t oa_cnt[FWD_MAX_GROUPS];
-  int32_t overflow;
-  float conf[DRAFTER_LANES];
-  int32_t best[DRAFTER_LANES]; /* each lane's row's greatest token (ops_argmax's): -1 for a NaN in it */
 } DPin;
 
 struct Drafter
@@ -62,18 +54,23 @@ struct Drafter
   /* a pass's device scratch, DRAFTER_ROWS rows (its lanes' blocks) */
   float *h, *mid, *x, *qa, *q, *kv, *o, *oa, *y, *xf, *logits, *rw, *ga, *up, *hh, *ye, *moe, *sga, *sup, *shh,
       *sye, *hcp, *a_pre, *a_post, *a_comb, *f_pre, *f_post, *f_comb, *pre0, *att, *xc, *xn, *vocab, *mk, *cat,
-      *cval, *main_x, *kvs;
-  uint8_t *kvs_p; /* those rows packed as the ring keeps them (kvfmt.h's KV_FP8) */
-  int32_t *ridx, *sel, *n_sel, *pos_q, *pos_a, *ids, *pair, *tap_pos, *best;
+      *main_x, *kvs;
+  float *cval_h, *cval;       /* mapped coherent: confidence dot outputs (host / device) */
+  int32_t *best_h, *best;     /* mapped coherent: argmax picks per lane (host / device) */
+  int32_t *overflow_h, *overflow; /* mapped coherent: f16/route overflow flag (host / device) */
+  int32_t *ridx, *sel, *n_sel, *pos_q, *pos_a, *ids, *pair, *tap_pos;
   void *best_part; /* ops_argmax's scratch, a row */
   const void **tab; /* [w1, w3, w2][pair]: a pass's picks' pointers (route_tok / mv_group), DRAFTER_LANE_PAIRS */
   void *x16;        /* mm_tokens / mm_x16_attn f16 activations for DRAFTER_ROWS */
-  int32_t *overflow, *oa_cnt;
+  int32_t *oa_cnt;
   OverflowFlag ovf;
   int32_t *q_gidx, *q_sidx, *q_cnt, *q_xrow;
   float *q_wsel, *q_xd, *q_hd;
   int8_t *q_x, *q_h;
   DPin *pin;
+  hipEvent_t tap_ev[DRAFTER_LANES]; /* H2D completion per tap_pos ring slot (zero-drain seeding) */
+  bool tap_busy[DRAFTER_LANES];
+  uint32_t tap_slot;
 };
 
 /* hip_ds4_draft_round.c: a pass's blocks on the d->ids rows (lane i's sequence s[i], its rows from i * BLOCK), into

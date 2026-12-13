@@ -18,7 +18,6 @@ typedef struct V3Cfg
   RecurCd cd;
 } V3Cfg;
 
-bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *file, V3Cfg *c, char *err);
 bool recur_v3_map(RecurSpec *s, const RecurModel *m, const V3Cfg *c, const char *file, char *err);
 
 #endif

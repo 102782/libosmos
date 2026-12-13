@@ -2,6 +2,8 @@
 #include <string.h>
 
 #include "../model/gguf_meta.h"
+#include "osmos/err.h"
+#include "osmos/gpu/ink2_ops.h"
 #include "osmos/ink2/weights.h"
 
 #define ARCH "inkling2"
@@ -141,7 +143,7 @@ static bool unsloth_small_keys(GgufMeta *m, Ink2Geometry *g)
          meta_uint_in(m, ARCH ".log_scaling_n_floor", 1, CTX_MAX, &g->log_floor) &&
          meta_real(m, ARCH ".log_scaling_alpha", &g->log_alpha) && meta_real(m, ARCH ".qk_clip_threshold", &g->q_clip) &&
          meta_real(m, ARCH ".rel_clip_threshold", &g->rel_clip) &&
-         meta_uint_in(m, ARCH ".shortconv_kernel", 1, INK2_CONV_TAPS_MAX, &g->conv) &&
+         meta_uint_in(m, ARCH ".shortconv_kernel", 2, INK2_CONV_TAPS_MAX, &g->conv) &&
          meta_real(m, ARCH ".expert_weights_scale", &g->route_scale) &&
          meta_real(m, ARCH ".mlp_gate_softcap", &g->gate_softcap) &&
          meta_real(m, ARCH ".mlp_up_softcap", &g->up_softcap) &&
@@ -184,8 +186,16 @@ static bool upstream_keys(GgufMeta *m, Ink2Geometry *g, const char *arch, bool l
 
 static bool ours(GgufMeta *m, Ink2Geometry *g);
 
+static bool gqa_ratio_ok(int ratio)
+{
+  return ratio == 1 || ratio == 2 || ratio == 3 || ratio == 4 || ratio == 6 || ratio == 8;
+}
+
 bool ink2_geometry(const Gguf *model, Ink2Geometry *g, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (!model || !g)
+    return osmos_fail(err, "ink2_geometry: no model or geometry");
   GgufMeta m = {model, err, NULL, 0};
   memset(g, 0, sizeof *g);
   const GgufKv *ak = meta_find(&m, "general.architecture", GGUF_STRING);
@@ -218,18 +228,28 @@ bool ink2_geometry(const Gguf *model, Ink2Geometry *g, char err[OSMOS_ERR])
       slot_uint(&m, g, arch, loop_arch, "attention.head_count_kv", 1, g->n_heads, &g->n_kv_heads) &&
       (g->n_heads % g->n_kv_heads == 0 ||
        meta_fail(&m, kname(k, arch, "attention.head_count_kv"), "not a heads' divisor")) &&
-      meta_uint_in(&m, kname(k, arch, "attention.key_length"), 1, DIM_MAX, &g->head_dim) &&
+      (gqa_ratio_ok(g->n_heads / g->n_kv_heads) ||
+       meta_fail(&m, kname(k, arch, "attention.head_count_kv"), "GQA ratio not implemented by attention kernels")) &&
+      meta_uint_in(&m, kname(k, arch, "attention.key_length"), INK2_MAX_HEAD, INK2_MAX_HEAD, &g->head_dim) &&
       meta_uint_is(&m, kname(k, arch, "attention.value_length"), (uint64_t)g->head_dim) &&
-      meta_uint_in(&m, kname(k, arch, "attention.sliding_window"), 1, CTX_MAX, &g->window) &&
+      meta_uint_in(&m, kname(k, arch, "attention.sliding_window"), ATTN_TILE, INK2_MAX_EXTENT, &g->window) &&
+      (g->window % ATTN_TILE == 0 ||
+       meta_fail(&m, kname(k, arch, "attention.sliding_window"), "not a multiple of ATTN_TILE")) &&
       (g->res_block <= g->n_layers || meta_fail(&m, kname(k, arch, "attn_res.block_size"), "past the layers")) &&
-      meta_uint_in(&m, kname(k, arch, "expert_count"), 1, DIM_MAX, &g->n_experts) &&
-      meta_uint_in(&m, kname(k, arch, "expert_used_count"), 1, g->n_experts, &g->n_used) &&
+      ((g->n_layers + g->res_block - 1) / g->res_block + 1 <= INK2_MAX_RES ||
+       meta_fail(&m, kname(k, arch, "attn_res.block_size"), "attn_res states past INK2_MAX_RES")) &&
+      meta_uint_in(&m, kname(k, arch, "expert_count"), 1, Q4X_EXPERTS_MAX, &g->n_experts) &&
+      meta_uint_in(&m, kname(k, arch, "expert_used_count"), 1,
+                   g->n_experts < OPS_MAX_TOPK ? g->n_experts : OPS_MAX_TOPK, &g->n_used) &&
       meta_uint_in(&m, kname(k, arch, "expert_feed_forward_length"), 1, DIM_MAX, &g->ff_exp) &&
       meta_real(&m, kname(k, arch, "final_logit_softcapping"), &g->logit_softcap);
-  const bool ok = common && (loop_arch || meta_present(&m, ARCH ".attention.relative_length")
-                                 ? upstream_keys(&m, g, arch, loop_arch)
-                             : meta_present(&m, ARCH ".d_rel") ? unsloth_small_keys(&m, g)
-                                                               : ours(&m, g));
+  const bool ok = common &&
+                  (loop_arch || meta_present(&m, ARCH ".attention.relative_length")
+                       ? upstream_keys(&m, g, arch, loop_arch)
+                   : meta_present(&m, ARCH ".d_rel") ? unsloth_small_keys(&m, g)
+                                                     : ours(&m, g)) &&
+                  (g->d_rel == ATTN_REL || meta_fail(&m, "d_rel", "not ATTN_REL (16)")) &&
+                  (g->rel_extent <= INK2_MAX_EXTENT || meta_fail(&m, "rel_extent", "past INK2_MAX_EXTENT"));
   g->native_ctx = (uint32_t)ctx;
   return ok;
 }
@@ -254,7 +274,7 @@ static bool ours(GgufMeta *m, Ink2Geometry *g)
       meta_real(m, ARCH ".attention.log_scaling_alpha", &g->log_alpha) &&
       meta_real(m, ARCH ".attention.q_clip", &g->q_clip) && meta_real(m, ARCH ".attention.k_clip", &g->k_clip) &&
       meta_real(m, ARCH ".attention.relative_clip", &g->rel_clip) &&
-      meta_uint_in(m, ARCH ".conv_kernel", 1, INK2_CONV_TAPS_MAX, &g->conv) &&
+      meta_uint_in(m, ARCH ".conv_kernel", 2, INK2_CONV_TAPS_MAX, &g->conv) &&
       router(m, g) && meta_real(m, ARCH ".expert_gate_softcap", &g->gate_softcap) &&
       meta_real(m, ARCH ".expert_up_softcap", &g->up_softcap);
 }

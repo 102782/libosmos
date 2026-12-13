@@ -12,11 +12,10 @@ void q4x_ple_rows(const Q4xGeometry *g, int32_t token, const int32_t *prev, int 
     cut = cut || t < 0 || t == g->ple_eos;
     ctx[s] = (uint64_t)(int64_t)(cut ? g->ple_eos : t);
   }
+  uint64_t mixed = ctx[0] * (uint64_t)g->ple_mult[0];
   for (int n = 2; n <= g->ple_ngram; n++)
   {
-    uint64_t mixed = ctx[0] * (uint64_t)g->ple_mult[0];
-    for (int j = 1; j < n; j++)
-      mixed ^= ctx[j] * (uint64_t)g->ple_mult[j];
+    mixed ^= ctx[n - 1] * (uint64_t)g->ple_mult[n - 1];
     for (int k = 0; k < g->ple_heads_per_ngram; k++)
     {
       const int h = (n - 2) * g->ple_heads_per_ngram + k;

@@ -25,12 +25,12 @@ static inline void *moe_stage_carve(MoeStage *s, uint64_t bytes, void **dev_out)
   const uint64_t at = moe_stage_align(s->used);
   if (dev_out)
     *dev_out = NULL;
-  if (bytes > s->cap || at > s->cap - bytes)
+  if (bytes > s->cap || at > s->cap - bytes || (!s->host && !s->dev))
     return NULL;
   if (dev_out)
     *dev_out = s->dev ? s->dev + at : NULL;
   s->used = at + bytes;
-  return s->host + at;
+  return s->host ? (void *)(s->host + at) : (void *)(s->dev + at);
 }
 
 #endif

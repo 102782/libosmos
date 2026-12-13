@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,7 +46,11 @@ int main(void)
   assert(!rope_freqs(NULL, f) && !rope_freqs(&(Rope){63, 10000.0f, 0, 0, 0, 0}, f));
   assert(!rope_freqs(&(Rope){512, 10000.0f, 0, 0, 0, 0}, f) && !rope_freqs(&(Rope){64, 1.0f, 0, 0, 0, 0}, f));
   assert(!rope_freqs(&(Rope){64, 10000.0f, 65536, 0, 32.0f, 1.0f}, f));
-  printf("  refusals: no rope, an odd or too-wide dim, base 1, YaRN without a factor\n");
+  assert(!rope_freqs(&(Rope){64, INFINITY, 0, 0, 0, 0}, f));
+  assert(!rope_freqs(&(Rope){64, 10000.0f, 65536, INFINITY, 32.0f, 1.0f}, f));
+  assert(!rope_freqs(&(Rope){64, 10000.0f, 65536, 16.0f, INFINITY, 1.0f}, f));
+  assert(!rope_freqs(&(Rope){64, 10000.0f, 65536, 16.0f, 32.0f, INFINITY}, f));
+  printf("  refusals: no rope, an odd or too-wide dim, base 1, +inf, YaRN without finite positive params\n");
   printf("[test_rope] ok\n");
   return 0;
 }

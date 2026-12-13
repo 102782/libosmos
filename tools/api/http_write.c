@@ -1,0 +1,221 @@
+/* HTTP/1.1 response writer, SSE stream helpers, JSON error responses, and bounded socket linger (api.h) */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <time.h>
+
+#include "api.h"
+
+static bool send_all(int fd, const char *p, size_t n)
+{
+  while (n)
+  {
+    ssize_t k;
+    do
+      k = send(fd, p, n, MSG_NOSIGNAL);
+    while (k < 0 && errno == EINTR);
+    if (k <= 0)
+      return false;
+    p += k, n -= (size_t)k;
+  }
+  return true;
+}
+
+static bool send_iov(int fd, struct iovec *iov, int iovcnt)
+{
+  int i = 0;
+  while (i < iovcnt)
+  {
+    if (!iov[i].iov_len)
+    {
+      i++;
+      continue;
+    }
+    struct msghdr msg = {.msg_iov = iov + i, .msg_iovlen = (size_t)(iovcnt - i)};
+    ssize_t k;
+    do
+      k = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    while (k < 0 && errno == EINTR);
+    if (k <= 0)
+      return false;
+    size_t sent = (size_t)k;
+    while (i < iovcnt && sent >= iov[i].iov_len)
+      sent -= iov[i].iov_len, i++;
+    if (i < iovcnt && sent)
+      iov[i].iov_base = (char *)iov[i].iov_base + sent, iov[i].iov_len -= sent;
+  }
+  return true;
+}
+
+static const char *reason(int status)
+{
+  switch (status)
+  {
+  case 200: return "OK";
+  case 400: return "Bad Request";
+  case 401: return "Unauthorized";
+  case 403: return "Forbidden";
+  case 404: return "Not Found";
+  case 405: return "Method Not Allowed";
+  case 408: return "Request Timeout";
+  case 411: return "Length Required";
+  case 413: return "Payload Too Large";
+  case 414: return "URI Too Long";
+  case 417: return "Expectation Failed";
+  case 431: return "Request Header Fields Too Large";
+  case 500: return "Internal Server Error";
+  case 501: return "Not Implemented";
+  case 503: return "Service Unavailable";
+  default: return "Error";
+  }
+}
+
+bool http_send(const Http *h, int status, const char *type, const char *body, size_t n)
+{
+  return http_send_h(h, status, type, body, n, NULL);
+}
+
+bool http_send_h(const Http *h, int status, const char *type, const char *body, size_t n, const char *head)
+{
+  char t[1536];
+  const int k = snprintf(t, sizeof t,
+                         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
+                         status, reason(status), type, n, h->cors, head ? head : "");
+  if (k <= 0 || (size_t)k >= sizeof t)
+    return false;
+  struct iovec iov[2] = {{t, (size_t)k}, {(void *)body, n}};
+  return send_iov(h->fd, iov, n ? 2 : 1);
+}
+
+bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head)
+{
+  char t[1536];
+  const int k = snprintf(t, sizeof t,
+                         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
+                         status, reason(status), type, n, h->cors, head ? head : "");
+  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
+}
+
+bool http_preflight(const Http *h)
+{
+  char t[1536];
+  const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
+  const int k = snprintf(t, sizeof t,
+                         "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+                         "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: 600\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         h->cors, hdrs);
+  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
+}
+
+bool http_stream_open_h(const Http *h, const char *head)
+{
+  char t[1536];
+  const int k = snprintf(t, sizeof t, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                                      "Connection: close\r\n%s%s\r\n", h->cors, head ? head : "");
+  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
+}
+
+bool http_stream_raw(int fd, const char *data, size_t n) { return send_all(fd, data, n); }
+
+bool http_stream_event(int fd, const char *data, size_t n)
+{
+  struct iovec iov[3] = {{"data: ", 6}, {(void *)data, n}, {"\n\n", 2}};
+  return send_iov(fd, iov, 3);
+}
+
+bool http_stream_comment_text(int fd, const char *text)
+{
+  struct iovec iov[3] = {{": ", 2}, {(void *)text, strlen(text)}, {"\n\n", 2}};
+  return send_iov(fd, iov, 3);
+}
+
+bool http_stream_comment(int fd) { return http_stream_comment_text(fd, "keep-alive"); }
+
+bool http_error(const Http *h, int status, const char *message) { return http_error_code(h, status, message, NULL, NULL); }
+
+bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code)
+{
+  return http_error_head(h, status, message, param, code, NULL);
+}
+
+bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
+                     const char *head)
+{
+  static const char kOomBody[] = "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\"}}";
+  JsonBuf b = {0};
+  json_puts(&b, "{\"error\": {\"message\": ");
+  json_dump_string(&b, message, strlen(message));
+  json_puts(&b, status >= 500 ? ", \"type\": \"server_error\"" : ", \"type\": \"invalid_request_error\"");
+  if (param)
+    json_puts(&b, ", \"param\": "), json_dump_string(&b, param, strlen(param));
+  if (code)
+    json_puts(&b, ", \"code\": "), json_dump_string(&b, code, strlen(code));
+  json_puts(&b, "}}");
+  const bool ok = b.oom ? http_send_h(h, 500, "application/json", kOomBody, sizeof kOomBody - 1, head)
+                        : http_send_h(h, status, "application/json", b.p, b.n, head);
+  free(b.p);
+  return ok;
+}
+
+static int64_t now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* graceful half-close drain after early refusal: non-blocking mode capped at API_LINGER_NONBLOCK_MAX (never DoS
+   accept thread); blocking mode strictly bounded to API_LINGER_MS via poll() + MSG_DONTWAIT */
+void http_linger(int fd, bool wait)
+{
+  (void)shutdown(fd, SHUT_WR);
+  char sink[16384];
+  if (!wait)
+  {
+    size_t drained = 0;
+    while (drained < API_LINGER_NONBLOCK_MAX)
+    {
+      const size_t want = API_LINGER_NONBLOCK_MAX - drained < sizeof sink ? API_LINGER_NONBLOCK_MAX - drained
+                                                                          : sizeof sink;
+      ssize_t k;
+      do
+        k = recv(fd, sink, want, MSG_DONTWAIT);
+      while (k < 0 && errno == EINTR);
+      if (k <= 0)
+        return;
+      drained += (size_t)k;
+    }
+    return;
+  }
+  const int64_t deadline = now_ms() + API_LINGER_MS;
+  for (;;)
+  {
+    const int64_t rem = deadline - now_ms();
+    if (rem <= 0)
+      return;
+    struct pollfd p = {fd, POLLIN, 0};
+    const int r = poll(&p, 1, (int)rem);
+    if (r == 0)
+      return;
+    if (r < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      return;
+    }
+    ssize_t k;
+    do
+      k = recv(fd, sink, sizeof sink, MSG_DONTWAIT);
+    while (k < 0 && errno == EINTR);
+    if (k == 0)
+      return;
+    if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+      return;
+  }
+}

@@ -8,17 +8,18 @@
    no folder not kept); a state handed over, not copied (RAM's take-back the same buffer) */
 #include <assert.h>
 #include <dirent.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-#include <stdint.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "osmos/serve/slots.h"
+#include "../src/serve/slots_impl.h" /* slots_name_of, SLOTS_NAME_CAP: a slot's file name, to block its .meta */
 
 enum { STATE = 4096, N = 2000 };
 
@@ -142,17 +143,41 @@ static void first(const char *suffix, char *out, size_t cap)
   assert(0);
 }
 
+static bool g_dir_made = false;
+
 static void clear(void)
 {
-  char cmd[600];
-  snprintf(cmd, sizeof cmd, "rm -f %s/*", dir);
-  assert(system(cmd) == 0);
+  if (!g_dir_made)
+    return;
+  (void)chmod(dir, 0700);
+  DIR *d = opendir(dir);
+  if (!d)
+    return;
+  for (struct dirent *de; (de = readdir(d));)
+  {
+    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+      continue;
+    char p[700];
+    snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+    unlink(p);
+  }
+  closedir(d);
+}
+
+static void cleanup_dir(void)
+{
+  if (!g_dir_made)
+    return;
+  clear();
+  rmdir(dir);
 }
 
 int main(void)
 {
   printf("[test_slots] start\n");
   assert(mkdtemp(dir));
+  g_dir_made = true;
+  atexit(cleanup_dir);
   SlotsOptions o = opts(NULL, 0, 0, 0, 7);
   assert(!slots_create(NULL, err) && !slots_create(&o, err));
   printf("  refusals: no options, a cap of 0\n");
@@ -252,11 +277,6 @@ int main(void)
     {
       first(".meta", path, sizeof path);
       assert(unlink(path) == 0);
-      first(".bin", path, sizeof path);
-      char m[700];
-      snprintf(m, sizeof m, "%.*s.meta", (int)(strlen(path) - 4), path);
-      for (int k = 0; k < 2 && access(m, F_OK) == 0; k++) /* the .bin whose .meta went */
-        first(".bin", path, sizeof path);
       const struct timeval old[2] = {{time(NULL) - 7200, 0}, {time(NULL) - 7200, 0}};
       DIR *dd = opendir(dir);
       for (struct dirent *de; dd && (de = readdir(dd));) /* every .bin aged: the one alone removed, its peer kept */
@@ -296,8 +316,8 @@ int main(void)
   assert((s = slots_create(&o, err)));
   put(s, 1, N, STATE, true), slots_flush(s, err);
   slots_destroy(s);
-  sleep(2);
-  SlotsOptions young = opts(dir, 1, 0, 1.0 / 86400.0, 7); /* a second */
+  usleep(25000); /* 25 ms */
+  SlotsOptions young = opts(dir, 1, 0, 0.005 / 86400.0, 7); /* 5 ms */
   assert((s = slots_create(&young, err)) && slots_in_dir(s) == 0 && files(".bin") == 0);
   slots_destroy(s);
   printf("  a conversation unused past `days`: removed at start\n");
@@ -495,9 +515,129 @@ int main(void)
   slots_destroy(s);
   printf("  slots_pin: a put dropped by its own trim reported not kept\n");
 
-  char cmd[600];
-  snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
-  assert(system(cmd) == 0);
+  /* 0.29.0 (S7, S13, D3): finite options, n==0 refusal, per-identity lock, corrupt-identity cleanup,
+     symlink refusal, non-destructive replacement on write fail, slots_room cap check, slots_flush newest-on-disk */
+  {
+    /* 1) !isfinite(gb) / !isfinite(days) refused */
+    SlotsOptions bad_gb = opts(dir, 1, NAN, 0, 7);
+    assert(!slots_create(&bad_gb, err));
+    SlotsOptions inf_gb = opts(dir, 1, INFINITY, 0, 7);
+    assert(!slots_create(&inf_gb, err));
+    SlotsOptions bad_days = opts(dir, 1, 0, NAN, 7);
+    assert(!slots_create(&bad_days, err));
+
+    /* 2) per-identity flock: same identity refused while open, different identity allowed */
+    clear();
+    SlotsOptions id_same = opts(dir, 1, 0, 0, 303), id_diff = opts(dir, 1, 0, 0, 404);
+    Slots *s1 = slots_create(&id_same, err);
+    assert(s1);
+    assert(!slots_create(&id_same, err) && err[0]); /* same identity locked out */
+    Slots *s2 = slots_create(&id_diff, err);
+    assert(s2); /* different identity still shares dir */
+    slots_destroy(s2);
+    slots_destroy(s1);
+    assert((s1 = slots_create(&id_same, err))); /* lock released on destroy */
+    slots_destroy(s1);
+
+    /* 3) n == 0 refused cleanly even when min_tokens == 0 (frees caller state) */
+    SlotsOptions min0 = opts(NULL, 2, 0, 0, 7);
+    min0.min_tokens = 0;
+    assert((s = slots_create(&min0, err)));
+    int32_t dummy = 1;
+    bool kept0 = true;
+    assert(!slots_put(s, &dummy, 0, state(1, STATE), STATE, &kept0, err) && !kept0);
+    slots_destroy(s);
+
+    /* 4) corrupt .meta whose identity field got bit-flipped must be removed (not mistaken for foreign) */
+    clear();
+    assert((s = slots_create(&o, err)));
+    put(s, 1, N, STATE, true);
+    assert(slots_flush(s, err));
+    slots_destroy(s);
+    char mp[700];
+    first(".meta", mp, sizeof mp);
+    FILE *mf = fopen(mp, "r+b");
+    assert(mf);
+    uint64_t hdr[2];
+    assert(fread(hdr, sizeof hdr, 1, mf) == 1);
+    hdr[1] ^= 1ull; /* flip 1 bit in identity without updating FNV checksum */
+    assert(fseek(mf, 0, SEEK_SET) == 0 && fwrite(hdr, sizeof hdr, 1, mf) == 1 && fclose(mf) == 0);
+    assert((s = slots_create(&o, err)) && slots_in_dir(s) == 0 && files(".meta") == 0 && files(".bin") == 0);
+    slots_destroy(s);
+
+    /* 5) symlinked .meta rejected (not followed) */
+    clear();
+    char real_f[700], sym_m[700];
+    snprintf(real_f, sizeof real_f, "%s/target", dir);
+    FILE *tf = fopen(real_f, "wb");
+    assert(tf && fwrite("junk", 1, 4, tf) == 4 && fclose(tf) == 0);
+    snprintf(sym_m, sizeof sym_m, "%s/slot-00000000000000000000000000000001.meta", dir);
+    assert(symlink(real_f, sym_m) == 0);
+    assert((s = slots_create(&o, err)) && slots_in_dir(s) == 0);
+    slots_destroy(s);
+
+    /* 6) non-destructive replacement: failed write replacing existing disk slot keeps old slot intact */
+    SlotsOptions ro_rep = opts(dir, 1, 0, 0, 7);
+    ro_rep.ram_bytes = 0; /* straight to folder */
+    if (geteuid() != 0) /* (root writes a read-only folder) */
+    {
+      clear();
+      assert((s = slots_create(&ro_rep, err)));
+      put(s, 1, N, STATE, true);
+      assert(slots_in_dir(s) == 1);
+      assert(chmod(dir, 0500) == 0);
+      int32_t *tr1 = conv(1, N);
+      bool kept_r = true;
+      assert(!slots_put(s, tr1, N, state(9, STATE), STATE, &kept_r, err) && !kept_r);
+      assert(chmod(dir, 0700) == 0);
+      assert(slots_in_dir(s) == 1 && slots_find(s, tr1, N, 0, &len) >= 0);
+      free(tr1);
+      slots_destroy(s);
+    }
+
+    /* 6b) a put straight to the folder whose .meta cannot be written (a directory in its place): the new .bin
+       removed too - no orphan uncounted in dir_bytes - and the store says so */
+    clear();
+    assert((s = slots_create(&ro_rep, err)));
+    int32_t *tm = conv(2, N);
+    char nm[SLOTS_NAME_CAP], blocker[700];
+    slots_name_of(s, tm, N, nm);
+    snprintf(blocker, sizeof blocker, "%s/%s.meta", dir, nm);
+    assert(mkdir(blocker, 0700) == 0);
+    bool kept_m = true;
+    assert(!slots_put(s, tm, N, state(2, STATE), STATE, &kept_m, err) && !kept_m && err[0]);
+    assert(files(".bin") == 0 && slots_in_dir(s) == 0 && slots_find(s, tm, N, 0, &len) < 0);
+    assert(rmdir(blocker) == 0);
+    free(tm);
+    slots_destroy(s);
+
+    /* 7) slots_room respects s->o.cap when the only RAM slot is pinned */
+    SlotsOptions cap1 = opts(NULL, 1, 0, 0, 7);
+    cap1.ram_bytes = 4 * STATE;
+    assert((s = slots_create(&cap1, err)));
+    put(s, 1, N, STATE, true);
+    int32_t *cp = conv(1, N);
+    slots_pin(s, slots_find(s, cp, N, 0, &len));
+    assert(!slots_room(s, STATE, err)); /* cap == 1 is full & pinned -> must not claim room */
+    slots_pin(s, -1);
+    free(cp);
+    slots_destroy(s);
+
+    /* 8) slots_flush keeps the newest slot even when it went straight to disk (past_ram) */
+    clear();
+    SlotsOptions flush_o = opts(dir, 2, 1.0 * STATE / (1u << 30), 0, 7);
+    flush_o.ram_bytes = STATE;
+    assert((s = slots_create(&flush_o, err)));
+    put(s, 1, N, STATE, true);     /* older, sits in RAM */
+    put(s, 2, N, STATE * 2, true); /* newer, past_ram -> straight to folder (bigger than cap) */
+    assert(slots_flush(s, err));
+    int32_t *cf2 = conv(2, N);
+    assert(slots_find(s, cf2, N, 0, &len) >= 0); /* newest slot kept, not evicted by older RAM flush */
+    free(cf2);
+    slots_destroy(s);
+    printf("  0.29.0 hardening: finite opts, identity lock, corrupt/symlink cleanup, non-destructive replace, cap/flush\n");
+  }
+
   printf("[test_slots] ok\n");
   return 0;
 }

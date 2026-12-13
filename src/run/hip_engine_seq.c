@@ -1,16 +1,8 @@
 /* the engine's sequences (osmos/run/engine.h): made, reset and destroyed; a prompt's end, rollback and reach;
    saved and loaded whole or streamed, a mark's; a drafter's seed and drafts - each its family's */
-#include <hip/hip_runtime_api.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "engine_impl.h"
-#include "osmos/gpu/ops.h"
-#include "osmos/model/gguf.h"
-#include "osmos/text/answer.h"
-#include "osmos/run/fit.h"
-#include "osmos/mem/ledger_hip.h"
-#include "osmos/err_hip.h"
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {
@@ -115,11 +107,6 @@ uint64_t oseq_mark_bytes(const OsmosSeq *s)
   return !s ? 0 : s->e->fam->mark_bytes ? s->e->fam->mark_bytes(s->impl) : oseq_state_bytes(s);
 }
 
-bool oseq_mark_is_state(const OsmosSeq *s)
-{
-  return s && !s->e->fam->mark_save;
-}
-
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
@@ -185,7 +172,10 @@ int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t dr
   OsmosSeq *const one[1] = {s};
   if (!oseq_draft_all(one, &y, 1, conf_min, cum_min, d, c, &count, err))
     return -1;
-  memcpy(drafts, d[0], (size_t)count * sizeof *drafts), memcpy(conf, c[0], (size_t)count * sizeof *conf);
+  if (count < 0 || count > OSMOS_MAX_BLOCK)
+    return osmos_fail(err, "drafter returned invalid count"), -1;
+  if (count)
+    memcpy(drafts, d[0], (size_t)count * sizeof *drafts), memcpy(conf, c[0], (size_t)count * sizeof *conf);
   return count;
 }
 
@@ -197,6 +187,7 @@ bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf
   if (!s || !y || !n || !drafts || !conf || !counts || !s[0] || !osmos_block(s[0]->e))
     return osmos_fail(err, "no sequences, room or drafter");
   Osmos *e = s[0]->e;
+  e->kv_refused = false;
   for (uint32_t i = 0; i < n; i++)
   {
     if (!s[i] || s[i]->e != e)
@@ -207,5 +198,7 @@ bool oseq_draft_all(OsmosSeq *const *s, const int32_t *y, uint32_t n, float conf
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
   }
-  return engine_named(e->fam, err, e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err));
+  const bool ok = e->fam->draft_all(e->impl, s, y, n, conf_min, cum_min, drafts, conf, counts, err);
+  e->kv_refused = !ok && e->fam->kv_full && e->fam->kv_full(e->impl);
+  return engine_named(e->fam, err, ok);
 }

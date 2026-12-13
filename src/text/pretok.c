@@ -9,8 +9,21 @@
    categories to; above, by its Unicode category - whitespace first (collapsed to \v: \s), then N L P M S, any other
    in none (unicode.cpp's k_ucat_map, its text_collapsed) */
 
+static const uint8_t kAsciiFlags[128] = {
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    0x08, 0x20, 0x20, 0x20, 0x40, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x40, 0x20, 0x20, 0x20, 0x20,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x20, 0x20, 0x40, 0x40, 0x40, 0x20,
+    0x20, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x20, 0x20, 0x20, 0x40, 0x20,
+    0x40, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x20, 0x40, 0x20, 0x40, 0x80,
+};
+
 uint16_t pretok_flags(uint32_t c)
 {
+  if (c < 128)
+    return kAsciiFlags[c];
   size_t lo = 0, hi = UC_RANGES; /* the last range starting at or before c */
   while (hi - lo > 1)
   {
@@ -45,11 +58,11 @@ static int category(uint32_t c) { return pretok_space(c) ? 0 : pretok_flags(c) &
 
 static bool ascii_letter(uint32_t c) { return (c | 0x20) >= 'a' && (c | 0x20) <= 'z'; }
 
-static bool ascii_symbol(uint32_t c) { return c && strchr("$+<=>^`|~", (int)c); }
+static bool ascii_symbol(uint32_t c) { return c < 128 && kAsciiFlags[c] == UC_SYMBOL; }
 
 static bool ascii_punct(uint32_t c) /* ASCII punctuation less the symbols: !-#%-*,-/:-;?-@[-]_{} */
 {
-  return c >= 33 && c < 127 && !ascii_letter(c) && !(c >= '0' && c <= '9') && !ascii_symbol(c);
+  return c < 128 && kAsciiFlags[c] == UC_PUNCT;
 }
 
 static bool is_n(uint32_t c) { return c < 128 ? c >= '0' && c <= '9' : category(c) == UC_NUMBER; }
@@ -163,13 +176,13 @@ static size_t pass(const uint32_t *cp, const size_t *in, size_t k, size_t *out,
   return m;
 }
 
-size_t pretok_split(const uint32_t *cp, size_t n, size_t *cuts)
+int64_t pretok_split(const uint32_t *cp, size_t n, size_t *cuts)
 {
   if (!n)
     return cuts[0] = 0, 0;
   size_t *tmp = malloc((n + 1) * sizeof *tmp);
   if (!tmp)
-    return 0;
+    return -1;
   size_t k = 1;
   cuts[0] = 0, cuts[1] = n;
   k = pass(cp, cuts, k, tmp, numbers);
@@ -177,7 +190,7 @@ size_t pretok_split(const uint32_t *cp, size_t n, size_t *cuts)
   k = pass(cp, cuts, k, tmp, words);
   memcpy(cuts, tmp, (k + 1) * sizeof *cuts);
   free(tmp);
-  return k;
+  return (int64_t)k;
 }
 
 uint32_t pretok_utf8(const unsigned char *s, size_t left, size_t *used)

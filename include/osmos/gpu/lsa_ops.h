@@ -91,6 +91,10 @@ bool lsa_index_paged_gpu(const float *src, uint32_t n, uint32_t row_stride, uint
 bool lsa_index_runs_gpu(const LsaIndexRun *runs, uint32_t n_runs, uint32_t row_stride, uint32_t kv_heads,
                         uint32_t group, uint32_t head_dim, const LsaDims *dims, const float *W, bool bf16,
                         void *stream);
+/* Fused K+Q index launch (saves 1 launch per layer vs separate K and Q calls; bit-exact with two lsa_index_runs_gpu calls) */
+bool lsa_index_kq_runs_gpu(const LsaIndexRun *k_runs, uint32_t n_k, uint32_t k_stride, const float *wk,
+                           const LsaIndexRun *q_runs, uint32_t n_q, uint32_t q_stride, uint32_t q_group,
+                           const float *wq, uint32_t kv_heads, uint32_t head_dim, const LsaDims *dims, void *stream);
 
 #ifdef __cplusplus
 }

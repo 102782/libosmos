@@ -18,7 +18,9 @@ bool recur_keys(const Json *o, const char *const *known, const char *file, const
 /* an integer key in lo .. hi; a finite number key */
 bool recur_jint(const Json *o, const char *key, int64_t lo, int64_t hi, int64_t *v, const char *file, char *err);
 bool recur_jnum(const Json *o, const char *key, double *v, const char *file, char *err);
-/* an array of ascending distinct layers within lo .. hi - 1, into on[] (its count *n) */
+/* an array of ascending distinct layers within lo .. hi - 1: into list[0..cap-1] (*n written), or marked in on[] */
+bool recur_jlayers_list(const Json *x, int lo, int hi, bool allow_empty, const char *what, int *list, int cap, int *n,
+                        const char *file, const char *key, char *err);
 bool recur_jlayers(const Json *x, int lo, int hi, bool *on, int *n, const char *file, const char *key, char *err);
 /* a safetensors file of the directory, opened and kept by the spec (closed with it): NULL, why in err */
 Gguf *recur_open_st(RecurSpec *s, const char *dir, const char *name, char *err);

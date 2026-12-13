@@ -1,4 +1,5 @@
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,12 +139,17 @@ static bool dspark_geometry(const Gguf *gg, const Q4xDflashTarget *t, int valid,
       !in(&m, "tokenizer.ggml.mask_token_id", 0, valid - 1, "not a token of the vocabulary", &g->mask_token) ||
       !meta_real(&m, SP("attention.layer_norm_rms_epsilon"), &g->eps) || !meta_real(&m, SP("rope.freq_base"), &g->rope_base))
     return false;
+  if (!(g->rope_base > 1.0f && isfinite(g->rope_base)) ||
+      !isfinite(1.0 / pow((double)g->rope_base, (double)(Q4X_DFLASH_HEAD_DIM - 2) / (double)Q4X_DFLASH_HEAD_DIM)))
+    return meta_fail(&m, SP("rope.freq_base"), "not > 1 or overflows rotary frequencies");
   if (!meta_flag_set(&m, SP("sample_from_anchor")))
     return meta_fail(&m, SP("sample_from_anchor"), "false or missing: this build drafts from the anchor alone");
   if (!meta_flag_set(&m, SP("has_confidence_head")))
     return meta_fail(&m, SP("has_confidence_head"), "false or missing: this build reads DSpark's confidence head");
   if (g->n_heads % g->n_kv_heads)
     return meta_fail(&m, SP("attention.head_count_kv"), "the heads not a multiple of it");
+  if ((uint64_t)g->n_heads * (uint64_t)g->head_dim > INT_MAX)
+    return meta_fail(&m, SP("attention.head_count"), "heads * head_dim out of range");
   const GgufTensor *w1 = gguf_tensor(gg, "markov_w1.weight");
   if (w1 && w1->n_dims == 2 && w1->dims[1] != (uint64_t)t->n_vocab)
     return osmos_fail(err, "%s: %s", "markov_w1.weight", "its markov head not the target's vocabulary");
@@ -171,6 +177,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
 {
   GgufMeta m = {gg, err, NULL, 0};
   int embd = 0, vocab = 0, target_layers = 0, kernel = 0;
+  if (t->n_embd < 1 || t->n_layers < 1 || t->n_vocab < 1)
+    return osmos_fail(err, "q4x_dflash_create: invalid target geometry");
   const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
   if (valid < 1 || valid > t->n_vocab)
     return osmos_fail(err, "q4x_dflash_create: target valid_vocab past n_vocab");
@@ -201,6 +209,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
     return false;
   if (g->n_heads % g->n_kv_heads)
     return meta_fail(&m, KEY("attention.head_count_kv"), "the heads not a multiple of it");
+  if ((uint64_t)g->n_heads * (uint64_t)g->head_dim > INT_MAX)
+    return meta_fail(&m, KEY("attention.head_count"), "heads * head_dim out of range");
   if (embd % g->conv_group)
     return meta_fail(&m, KEY("conv.group"), "does not divide the width");
   if (g->sel_rank % 32) /* (q4x_df_select's: its codebooks' rows Q8_0, 32 a block) */
@@ -252,6 +262,7 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 
 Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!g || !target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
   Q4xDflash *d = calloc(1, sizeof *d);
@@ -273,6 +284,9 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
       snprintf(name, sizeof name, "blk.%d.%s", l, lay[i].name);
       ok = (*(const GgufTensor **)((char *)&d->layer[l] + lay[i].field) = claim(g, taken, &d->geo, &lay[i], name, err));
     }
+  if (ok && !sp && (d->sel_pred->type != QTYPE_Q8_0 || d->sel_succ->type != QTYPE_Q8_0))
+    ok = osmos_fail(err, "%s: %s", d->sel_pred->type != QTYPE_Q8_0 ? "sel_pred.weight" : "sel_succ.weight",
+                    "not Q8_0 (DFlash2 selector codebooks require Q8_0)");
   if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
     ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
   if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM) /* its blocks' norms one launch each */

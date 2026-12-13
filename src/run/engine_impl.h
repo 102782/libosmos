@@ -17,15 +17,7 @@ static inline uint32_t osmos_step_tokens(const OsmosOptions *o, uint32_t family_
 /* convert an optional kv_bytes cap to kv_tokens (0 leaves *out unchanged); refuses caps smaller than one page */
 static inline bool osmos_kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, uint32_t *out, char err[OSMOS_ERR])
 {
-  if (!kv_bytes)
-    return true;
-  if (!page_bytes || kv_bytes < page_bytes)
-    return osmos_fail(err, "kv_bytes (%.2f MiB) smaller than one KV page (%.2f MiB)",
-                      (double)kv_bytes / (1024.0 * 1024.0), (double)page_bytes / (1024.0 * 1024.0));
-  const uint64_t pages = kv_bytes / page_bytes;
-  const uint64_t max_pages = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
-  *out = (uint32_t)((pages < max_pages ? pages : max_pages) * KV_PAGE_TOKENS);
-  return true;
+  return kv_tokens_from_bytes(kv_bytes, page_bytes, out, err);
 }
 
 /* the options a family takes (OsmosFamily's takes): one set past the family's refused by osmos_create, the option

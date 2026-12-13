@@ -15,15 +15,20 @@ typedef struct Lfm3ConvRun
 {
   const float *bcx; /* this run's slice: n_tok rows of 3 * dim */
   float *ring;      /* this sequence's state ring: slots x (taps - 1) x dim */
-  float *out;       /* this run's output: n_tok rows of dim */
+  float *out;       /* this run's output: n_tok rows of dim (may be NULL in _x16 when side != NULL) */
   uint32_t n_tok;
-  uint32_t cur; /* current ring slot (< slots) */
+  uint32_t cur;      /* current ring slot (< slots) */
+  uint32_t x16_row0; /* starting token row offset inside side->x16 (ignored when side == NULL) */
 } Lfm3ConvRun;
 
 bool lfm3_shortconv(const float *bcx, uint32_t n_tok, uint32_t dim, uint32_t taps, const float *w, float *ring,
                     uint32_t slots, uint32_t cur, float *out, void *stream);
 bool lfm3_shortconv_runs(const Lfm3ConvRun *runs, uint32_t n_runs, uint32_t dim, uint32_t taps, const float *w,
                          uint32_t slots, void *stream);
+/* lfm3_shortconv_runs emitting tiled f16 side->x16 directly (out may be NULL to skip dead F32 DRAM writes; 0-ULP
+   identical to lfm3_shortconv_runs + mm_x16) */
+bool lfm3_shortconv_runs_x16(const Lfm3ConvRun *runs, uint32_t n_runs, uint32_t dim, uint32_t taps, const float *w,
+                             uint32_t slots, const Q4xX16 *side, void *stream);
 bool lfm3_kv_turn(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim, const Q4xRope *from, const Q4xRope *to,
                   void *stream);
 bool lfm3_kv_turn_paged(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim, const Q4xRope *from,

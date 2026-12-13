@@ -2,6 +2,7 @@
    into the kernels' layouts), its gates folded a pass (base + pass[slot] + rem[slot], tanh by its form), uploaded
    through the module's ledger; the entry and the mixers run a launch of RECUR_BRIDGE_ROWS rows at a time
    (recur_v3_entry, recur_v3_mixer: a row's sums its own, so the launches' sizes change no bit) */
+#include <stdlib.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
@@ -10,13 +11,18 @@
 #include "osmos/recur/fold.h"
 #include "recur_gated.h"
 
-/* n floats of host memory onto the device, into *dev: bufs records dev itself (its teardown frees through it and
-   NULLs it), so dev is a field of memory that outlives the record - never a local */
-static bool up(GpuBufs *bufs, const float *host, uint64_t n, const float **dev)
+/* n floats of host memory onto the device, into *dev_ptr: bufs records dev_ptr itself (its teardown frees through it
+   and NULLs it), so dev_ptr is a field of memory that outlives the record - never a local */
+bool recur_upload_f32(GpuBufs *bufs, const float *host, uint64_t n, void *dev_ptr)
 {
   void *p = NULL;
-  return host && gpu_bufs_one(bufs, bufs->ledger, (void *)dev, n * sizeof(float)) && (p = (void *)*dev) &&
+  return host && gpu_bufs_one(bufs, bufs->ledger, dev_ptr, n * sizeof(float)) && (p = *(void **)dev_ptr) &&
          hipMemcpy(p, host, n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+}
+
+static bool up(GpuBufs *bufs, const float *host, uint64_t n, const float **dev)
+{
+  return recur_upload_f32(bufs, host, n, (void *)dev);
 }
 
 bool recur_gated_put(GpuBufs *bufs, const RecurSpec *s, int b, int T, RecurGated *out, char *err)
@@ -98,25 +104,38 @@ bool recur_v3_loras_put(GpuBufs *bufs, const RecurSpec *s, const RecurModel *m, 
   for (int i = 0; i < s->n_lora; i++)
   {
     const RecurLora *l = &s->lora[i];
-    for (int p = l->coda ? 0 : 1; p < (l->coda ? 1 : T); p++)
+    const int p0 = l->coda ? 0 : 1, p_end = l->coda ? 1 : T;
+    float *a_host = NULL, *b_host[RECUR_PASSES_MAX] = {0};
+    uint32_t in = 0, nout = 0, rank = 0;
+    float scale = 0.0f;
+    bool zero = false;
+    if (!recur_fold_lora_all(s, i, m, l->coda ? 0 : T, &a_host, b_host, &in, &nout, &rank, &scale, &zero, err))
+      return false;
+    if (zero)
     {
-      RecurLoraHost h;
-      bool zero = false;
-      if (!recur_fold_lora(s, i, m, l->coda ? 0 : T, p, &h, &zero, err))
-        return false;
-      if (zero)
-      {
-        ++*skipped;
-        continue;
-      }
-      RecurLoraDev *d = &out[l->layer][l->site][p]; /* (its a and b the record's: out outlives it) */
-      *d = (RecurLoraDev){NULL, NULL, h.in, h.out, h.rank, 1, h.scale};
-      const bool put = up(bufs, h.a, (uint64_t)h.in * h.rank, &d->a) && up(bufs, h.b, (uint64_t)h.rank * h.out, &d->b);
-      *widest = h.rank > *widest ? h.rank : *widest;
-      recur_lora_host_free(&h);
-      if (!put)
-        return osmos_fail(err, "recur: GPU memory refused (the LoRA on layer %d, %s)", l->layer, m->site[l->site].name);
+      *skipped += p_end - p0;
+      continue;
     }
+    /* A is pass-invariant: upload and register it once on pass p0, share the device pointer across passes p0 + 1 .. */
+    const float *shared_a = NULL;
+    bool put = true;
+    for (int p = p0; put && p < p_end; p++)
+    {
+      RecurLoraDev *d = &out[l->layer][l->site][p]; /* (its b and p0's a the record's: out outlives it) */
+      *d = (RecurLoraDev){shared_a, NULL, in, nout, rank, 1, scale};
+      if (p == p0)
+      {
+        put = up(bufs, a_host, (uint64_t)in * rank, &d->a);
+        shared_a = d->a;
+      }
+      put = put && up(bufs, b_host[p], (uint64_t)rank * nout, &d->b);
+    }
+    *widest = rank > *widest ? rank : *widest;
+    free(a_host);
+    for (int p = p0; p < p_end; p++)
+      free(b_host[p]);
+    if (!put)
+      return osmos_fail(err, "recur: GPU memory refused (the LoRA on layer %d, %s)", l->layer, m->site[l->site].name);
   }
   return true;
 }

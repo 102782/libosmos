@@ -1,5 +1,3 @@
-#include <hip/hip_runtime_api.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -164,20 +162,34 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return !e->df || lfm3_dflash_seed(e->f, s, from, to, err); /* no drafter: nothing to seed */
 }
 
-static int s_draft(void *p, void *s, int32_t y, float conf_min, float cum_min, int32_t *drafts, float *conf,
-                   char err[OSMOS_ERR])
+static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
+                       char err[OSMOS_ERR])
 {
   Eng *e = p;
-  return e->df ? lfm3_dflash_draft(e->f, s, y, e_block(e), conf_min, cum_min, drafts, conf, err) : 0;
+  if (!e->df)
+    return true;
+  OSMOS_SEED_BATCH(Lfm3Seq, LFM3_MAX_RUNS, lfm3_dflash_seed_all, e->f, seqs, from, to, n, err);
+  return true;
 }
 
-/* the drafter not yet batched: one sequence after another, each a pass (engine_draft_each) */
+static bool s_draft_ready(const void *s) { return lfm3_dflash_ready((const Lfm3Seq *)s); }
+
+/* the round's sequences in passes of LFM3_DRAFT_LANES (lfm3_dflash_draft_all: one drafter pass per chunk, each lane
+   bit-exact with drafting it alone) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  return engine_draft_each(p, s_draft, seqs, y, n, conf_min, cum_min, drafts, conf, counts,
-                           &((Eng *)p)->draft_passes, err);
+  Eng *e = p;
+  if (!e->df)
+  {
+    for (uint32_t i = 0; i < n; i++)
+      counts[i] = 0;
+    return true;
+  }
+  OSMOS_DRAFT_BATCH(Lfm3Seq, LFM3_DRAFT_LANES, lfm3_dflash_draft_all, e->f, e_block(e), seqs, y, n, conf_min, cum_min,
+                    drafts, conf, counts, &e->draft_passes, err);
+  return true;
 }
 
 const OsmosFamily osmos_lfm3 = {
@@ -192,7 +204,7 @@ const OsmosFamily osmos_lfm3 = {
     NULL, NULL,
     e_kv_full,
     s_pages,
-    NULL,
-    NULL,
+    s_seed_all,
+    s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

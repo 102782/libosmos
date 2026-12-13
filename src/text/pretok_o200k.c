@@ -10,6 +10,8 @@
 
 static uint8_t case_of(uint32_t c)
 {
+  if (c < 128)
+    return (c >= 'A' && c <= 'Z') ? UC_CASE_UPPER : (c >= 'a' && c <= 'z') ? UC_CASE_LOWER : 0;
   size_t lo = 0, hi = UC_CASE_RANGES;
   while (hi - lo > 1)
   {
@@ -92,4 +94,4 @@ static size_t match_o200k(PretokText t, size_t i)
   return pt_whitespace(t, i);
 }
 
-size_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts) { return pt_split(cp, n, cuts, match_o200k); }
+int64_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts) { return pt_split(cp, n, cuts, match_o200k); }

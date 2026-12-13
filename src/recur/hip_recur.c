@@ -231,7 +231,7 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
 bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b, Recur **out, char err[OSMOS_ERR])
 {
   *out = NULL;
-  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first)
+  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first && !o->prompt_split)
     return true;
   if (!o->path)
     return osmos_fail(err, "recur: passes or LoopCD options without an adapter");
@@ -298,7 +298,8 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
   const uint32_t sub = x->sub;
   bool ok = true;
   if ((v->in & RECUR_IN_ENTRY) && r->entry_at >= 0) /* alesha-v3's: the last pass's exit and the anchor */
-    ok = recur_gated_entry(&r->gated[r->entry_at], v->pass, r->anchor[sub], x->h, x->n, r->bscratch);
+    ok = recur_gated_entry(&r->gated[r->entry_at], v->pass, r->anchor[sub], x->h, x->n, r->bscratch) &&
+         (!r->aux || copy(x->aux, r->anchor_aux[sub], n * r->aux * F));
   else if ((v->in & RECUR_IN_ENTRY) && r->hist) /* Loop4-HC's: the depth attention over the anchor and the exits */
   {
     if (!recur_hist_entry(r->hist, r->anchor[sub], v->pass, x, err))
@@ -361,11 +362,6 @@ bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const Rec
   const RecurLoraDev *d = lora_of(r, v, site);
   return !d || !n ||
          recur_lora_add_cap(d, x->x, x->xs, x->x16, n, stream && r->mid2 ? r->mid2 : r->mid, r->mid_cap, y, ys, stream);
-}
-
-bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y, uint32_t ys)
-{
-  return recur_lora_at(r, v, site, x, n, y, ys, NULL);
 }
 
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }

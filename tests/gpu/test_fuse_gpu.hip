@@ -610,6 +610,15 @@ int main() {
   hc_mix_pre_rms(1, true, false);
   hc_mix_pre_rms(5, true, true);
   hc_mix_pre_rms(9, false, true);
+  {  // fail-closed boundary guards: half-NULL q8 args, zero-dim embed, null-h swiglu
+    float* p = nullptr;
+    CHECK(hipMalloc(&p, 256 * 4) == hipSuccess);
+    CHECK(!ops_rms_add_rms_q8(p, p, p, p, 1e-6f, 256, 1, p, (int8_t*) p, nullptr, nullptr));
+    CHECK(!ops_rms_add_rms_q8(p, p, p, p, 1e-6f, 256, 1, p, nullptr, p, nullptr));
+    CHECK(!ops_embed(0, p, 0, (const int32_t*) p, 1, 1, p, nullptr));
+    CHECK(!ops_swiglu(p, p, 256, 0.0f, nullptr, 1, nullptr, nullptr));
+    CHECK(hipFree(p) == hipSuccess);
+  }
   std::printf("[test_fuse_gpu] ok\n");
   return 0;
 }

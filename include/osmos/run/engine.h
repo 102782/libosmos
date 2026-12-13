@@ -180,8 +180,6 @@ bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
                       uint32_t n_spans, char err[OSMOS_ERR]);
-bool osmos_batch_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
-                       uint32_t n_spans, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
 bool osmos_whole(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);
@@ -198,7 +196,6 @@ typedef struct OsmosSampling
   uint32_t top_k;
 } OsmosSampling;
 bool osmos_sampled(const OsmosSampling *s);
-bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR]);
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR]);
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
@@ -215,7 +212,6 @@ uint32_t oseq_pages(const OsmosSeq *s);
 uint64_t oseq_state_bytes(const OsmosSeq *s);
 bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool oseq_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
-bool oseq_mark_is_state(const OsmosSeq *s);
 bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 uint64_t oseq_mark_bytes(const OsmosSeq *s);
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
@@ -296,7 +292,7 @@ osmos_greedy_except
   never), from its logits copied to the host - osmos-serve's pick where an end is not taken (the answer rule). false
   with why: a row not kept, a GPU call failed, every token excepted.
 
-osmos_sample, osmos_sample_except, osmos_sampled
+osmos_sample_batch, osmos_sample_except, osmos_sampled
   row's token drawn as s says (ops_sample: temperature, top-p, the inverse CDF at ops_draw_uniform(seed, position)) -
   position the drawn token's in its sequence, so a token's draw is its row's bits and (seed, position) alone: a drafted
   round's row and a plain step's at one position the same token. _except: the draw among the tokens not in

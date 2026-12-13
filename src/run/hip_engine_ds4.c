@@ -26,8 +26,7 @@ typedef struct Eng
   Forward *f;
   Drafter *d;      /* or NULL */
   uint64_t *picks; /* or NULL: held while the forward is */
-  Seq **seqs;      /* a batch's sequences, FORWARD_MAX_TOKENS of them */
-  uint32_t rows;   /* the forward's logit_rows: a decode step's most tokens (the facts' round_tokens) */
+  Seq **seqs;       /* a batch's sequences, FORWARD_MAX_TOKENS of them */
   uint32_t experts; /* a layer's routed experts (OsmosStats' keep_of) */
 } Eng;
 
@@ -88,7 +87,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   const size_t n_picks = (size_t)m->w->geo.n_layers * (size_t)m->w->geo.n_experts;
   if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
     return e_destroy(e), NULL;
-  e->rows = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used); /* m_open's round_tokens */
+  const uint32_t rows = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used); /* m_open's round_tokens */
   uint32_t kv_tokens = o->kv_tokens;
   if (o->kv_bytes)
   {
@@ -115,13 +114,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->fill_set,
                              o->fill,
                              0,
-                             e->rows,
+                             rows,
                              ledger,
                              true,
                              0,
                              NULL,
                              o->npu,
-                             o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_DS,
+                             o->npu_share == 0.0f ? OSMOS_NPU_SHARE_DS : o->npu_share,
                              o->drafter,
                              o->no_int8,
                              kv_tokens,
@@ -186,24 +185,22 @@ static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ER
   return drafter_seed(((Eng *)p)->d, s, from, to, err);
 }
 
+static bool ds4_draft_batch(Drafter *d, Seq *const *seqs, const int32_t *y, uint32_t k, uint32_t block, float conf_min,
+                            float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                            char err[OSMOS_ERR])
+{
+  (void)block;
+  return drafter_draft_all(d, seqs, y, k, conf_min, cum_min, drafts, conf, stride, counts, err);
+}
+
 /* the sequences' drafts in passes of DRAFTER_LANES (drafter_draft_all: the drafter once a pass for them all) */
 static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32_t n, float conf_min, float cum_min,
                         int32_t (*drafts)[OSMOS_MAX_BLOCK], float (*conf)[OSMOS_MAX_BLOCK], int *counts,
                         char err[OSMOS_ERR])
 {
-  _Static_assert(DRAFTER_BLOCK <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
   Eng *e = p;
-  Seq *s[DRAFTER_LANES];
-  for (uint32_t at = 0; at < n; at += DRAFTER_LANES)
-  {
-    const uint32_t k = n - at < DRAFTER_LANES ? n - at : DRAFTER_LANES;
-    for (uint32_t i = 0; i < k; i++)
-      s[i] = oseq_impl(seqs[at + i]);
-    if (!drafter_draft_all(e->d, s, y + at, k, conf_min, cum_min, drafts[at], conf[at], OSMOS_MAX_BLOCK, counts + at,
-                           err))
-      return false;
-    e->draft_passes++;
-  }
+  OSMOS_DRAFT_BATCH(Seq, DRAFTER_LANES, ds4_draft_batch, e->d, DRAFTER_BLOCK, seqs, y, n, conf_min, cum_min, drafts,
+                    conf, counts, &e->draft_passes, err);
   return true;
 }
 

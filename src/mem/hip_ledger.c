@@ -62,11 +62,15 @@ static uint64_t room_settled(uint64_t kept)
 
 OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
 {
+  size_t f = 0, t = 0;
+  const hipError_t e = hipMemGetInfo(&f, &t);
+  if (e != hipSuccess)
+    return osmos_hip(e, err, "the ledger (GPU memory info)"), NULL;
   OsmosLedger *l = calloc(1, sizeof *l);
   if (!l)
     return osmos_fail(err, "out of memory (the ledger)"), NULL;
   l->kept = ram_kept, l->read = true;
-  l->room = room_now(ram_kept);
+  l->room = fit_room((uint64_t)f, fit_ram_available(), ram_kept);
   return l;
 }
 

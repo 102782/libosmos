@@ -1,7 +1,9 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_parse_impl.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/err.h"
 
@@ -62,6 +64,8 @@ static bool special_in(const char *p, size_t n)
 
 bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
   const size_t ne = strlen(ICHAT_EOS), nm = strlen(ICHAT_MODEL);
   if (len < ne || memcmp(shape + len - ne, ICHAT_EOS, ne))
     return osmos_fail(err, "no end of turn");
@@ -123,11 +127,9 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
       else
       {
         json_puts(&calls, n_calls++ ? ", " : "");
-        json_puts(&calls, "{\"type\": \"function\", \"function\": {\"name\": ");
-        json_dump_string(&calls, text + name0, name_n);
         JsonBuf a = {0};
         json_dump(&a, args);
-        json_puts(&calls, ", \"arguments\": "), json_dump_string(&calls, a.p ? a.p : "", a.n), json_puts(&calls, "}}");
+        chat_emit_call(&calls, text + name0, name_n, a.p, a.n);
         calls.oom |= a.oom;
         free(a.p);
       }
@@ -136,11 +138,11 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
   }
   if (ok)
   {
-    json_puts(out, "{\"role\": \"assistant\", \"content\": "), json_dump_string(out, content.p ? content.p : "", content.n);
-    json_puts(out, ", \"reasoning_content\": ");
-    json_dump_string(out, reasoning.p ? reasoning.p : "", reasoning.n);
-    json_puts(out, ", \"tool_calls\": ["), json_put(out, calls.p ? calls.p : "", calls.n), json_puts(out, "]}");
-    ok = !(out->oom || reasoning.oom || content.oom || calls.oom) || osmos_fail(err, "out of memory");
+    JsonBuf arr = {0};
+    json_puts(&arr, "["), json_put(&arr, calls.p ? calls.p : "", calls.n), json_puts(&arr, "]");
+    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, arr.p, arr.n);
+    ok = !(out->oom || reasoning.oom || content.oom || calls.oom || arr.oom) || osmos_fail(err, "out of memory");
+    free(arr.p);
   }
   free(reasoning.p), free(content.p), free(calls.p);
   return ok;
@@ -169,8 +171,6 @@ void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
     json_put(kind == ICHAT_BLOCK_THINKING ? &reasoning : &content, text + at, n);
     at += n + (e ? strlen(ICHAT_END) : 0);
   }
-  json_puts(out, "{\"role\": \"assistant\", \"content\": "), json_dump_string(out, content.p ? content.p : "", content.n);
-  json_puts(out, ", \"reasoning_content\": "), json_dump_string(out, reasoning.p ? reasoning.p : "", reasoning.n);
-  json_puts(out, ", \"tool_calls\": []}");
+  chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, NULL, 0);
   free(reasoning.p), free(content.p);
 }

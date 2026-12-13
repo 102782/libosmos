@@ -2,6 +2,7 @@
 #define MM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define MM_TILE 16
@@ -25,13 +26,15 @@ bool mm_tokens(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_
    mm_tokens converting x. x16's buffer the caller's: n rows (whole tiles) of cols */
 bool mm_tokens_x16(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_t ys0, const void *w1, uint32_t rows1,
                    float *y1, uint32_t ys1, uint32_t cols, const void *x16, uint32_t n, void *stream);
+/* Fused dense gate + up + SwiGLU from tiled x16 directly into tiled xe16 (zero F32 ga/up DRAM traffic, 0-ULP exact
+   with mm_tokens_x16(wg, wu) + ops_swiglu_x16; xe16 must not alias x16) */
+bool mm_swiglu_x16_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_tokens_swiglu_x16(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const void *x16,
+                          uint32_t n, float lim, void *xe16, int32_t *overflow, void *stream);
 /* x's n rows (any n, to MM_X16_ROWS_MAX) to x16 whole - mm_x16 MM_MAX_TOKENS rows at a time into its slices, the same
    bytes: then any matrices on x by mm_tokens_x16, x converted once (each mm_tokens converts its own) */
 bool mm_x16_whole(const float *x, uint32_t xs, uint32_t n, uint32_t cols, void *x16, int32_t *overflow, void *stream);
 #define MM_X16_ROWS_MAX 65536 /* an x16's rows at most (a producer's: ops_rms_x16) - a family's step, past MM_MAX_TOKENS */
-bool mm_tokens_scaled(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_t ys0, float s0, const void *w1,
-                      uint32_t rows1, float *y1, uint32_t ys1, float s1, uint32_t cols, const float *x, uint32_t xs,
-                      uint32_t n, void *x16, int32_t *overflow, bool ready, void *stream);
 #define MM_BATCH_MAX 8     /* mm_batch's most matrices */
 #define MM_BATCH_TOKENS 64 /* its most tokens in one launch (past them, the gemm's counts: a launch a part) */
 typedef struct MmPart
@@ -43,6 +46,10 @@ typedef struct MmPart
   uint32_t ys;
 } MmPart;
 bool mm_batch(uint32_t type, uint32_t cols, const MmPart *parts, uint32_t count, uint32_t n, void *stream);
+/* mm_batch with per-part tiled f16 side outputs x16_out[0..count) (p[i].y may be NULL to skip F32 write);
+   supported for Q8_0, BF16, BF16R at n <= MM_BATCH_TOKENS (returns false otherwise so caller can fall back) */
+bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart *parts, void *const *x16_out, uint32_t count, uint32_t n,
+                  int32_t *overflow, void *stream);
 bool mm_run2(uint32_t type, const void *w0, uint32_t rows0, float *y0, uint32_t ys0, const void *w1, uint32_t rows1,
              float *y1, uint32_t ys1, uint32_t cols, const void *x16, uint32_t n, void *stream);
 #define MM_SILU_MAX_TOKENS 64 /* mm_run_silu's most tokens (past them, the gemm's counts) */
@@ -69,6 +76,12 @@ bool mm_group_swiglu(uint32_t type, const void *const *wg, const void *const *wu
                      uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff,
                      const int32_t *gidx, const float *scale, const uint32_t *yoff, float lim, void *xe16,
                      int32_t *overflow, void *stream);
+/* Inkling-2 fused gate + up + softcap SwiGLU (per-row sg/su scales, gcap/ucap) from compact x16 directly into xe16 */
+bool mm_group_swiglu_ink2_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_group_swiglu_ink2(uint32_t type, const void *const *wg, const void *const *wu, const int32_t *cnt,
+                          uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16,
+                          const uint32_t *xoff, const int32_t *gidx, const float *sg, const float *su,
+                          const uint32_t *yoff, float gcap, float ucap, void *xe16, int32_t *overflow, void *stream);
 /* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
 static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
                                  uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
@@ -80,8 +93,8 @@ static inline bool mm_group_runs(uint32_t type, const void *const *w, const int3
     const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
     for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
       z++;
-    ok = mm_group(type, w + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a, cols, y, yo + a, ys,
-                  stream);
+    ok = mm_group(type, w + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo ? xo + a : NULL, cols, y,
+                  yo + a, ys, stream);
   }
   return ok;
 }
@@ -135,6 +148,42 @@ static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *p
       ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
                            xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
+  return ok;
+}
+/* Inkling-2 fused gate + up + softcap SwiGLU over fixed tile runs (whole-build FP16 MoE) */
+static inline bool mm_group_tile_runs_swiglu_ink2(uint32_t type, const void *const *pg, const void *const *pu,
+                                                  const int32_t *cnt, const uint32_t *first, const uint32_t *count,
+                                                  uint32_t n_runs, uint32_t limit, uint32_t rows, uint32_t cols,
+                                                  const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                                  const float *sg, const float *su, const uint32_t *yo, float gcap,
+                                                  float ucap, void *xe16, int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_swiglu_ink2(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                                xo + at, gidx, sg, su, yo + at, gcap, ucap, xe16, overflow, stream);
+    }
+  return ok;
+}
+/* Inkling-2 fused gate + up + softcap SwiGLU over sorted h_cnt runs (streamed FP16 MoE) */
+static inline bool mm_group_runs_swiglu_ink2(uint32_t type, const void *const *wg, const void *const *wu,
+                                             const int32_t *h_cnt, const int32_t *cnt, uint32_t ne, uint32_t rows,
+                                             uint32_t cols, const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                             const float *sg, const float *su, const uint32_t *yo, float gcap,
+                                             float ucap, void *xe16, int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group_swiglu_ink2(type, wg + a, wu + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a,
+                              gidx, sg, su, yo + a, gcap, ucap, xe16, overflow, stream);
+  }
   return ok;
 }
 
@@ -238,9 +287,6 @@ mm_tokens
   wrote it beside x) - taken as it is when n is within one x16, the conversion skipped. both families' dispatch
   (fwd_mat, q4x_mat). false as its calls'.
 
-mm_tokens_scaled
-  mm_tokens with each matrix's sums times its scale (s0, s1) as they are stored - a per-tensor scale (NVFP4's) without
-  a pass of its own: the bits of mm_tokens then ops_scale (one F32 multiply of the same sum); 1 the plain store.
 mm_col_tiles
   the column tiles a block of `type` takes for n tokens (mm_run's, and mm_group's for its max_cnt): a slab decoded
   once for that many tiles' WMMAs - more tiles, more registers and fewer waves to hide the decode. so a group's

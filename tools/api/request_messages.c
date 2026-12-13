@@ -2,14 +2,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "request.h"
-#include "osmos/err.h"
 #include "api.h"
+#include "osmos/err.h"
+#include "request.h"
 
-/* the messages as Qwen's and Inkling's templates take them: `reasoning` as reasoning_content, a tool call's arguments
-   given as a JSON string parsed into the object the templates need (as llama.cpp's server does; Inkling's template
-   asks it: "canonicalize upstream"). constructed directly as an owned Json tree (no serialize+reparse round-trip),
-   strictly budgeted within API_TREE_MAX */
+/* messages canonicalized for non-DeepSeek templates (Qwen/Inkling/LFM3/Hy4/MiniCPM5): `reasoning` ->
+   `reasoning_content`, `developer` -> `system`, tool call JSON-string arguments parsed into objects within budget */
 
 static bool spend(size_t *rem, size_t n, bool *budget_hit)
 {
@@ -128,7 +126,6 @@ static bool blank(const Json *s)
   return true;
 }
 
-/* a call's arguments: an object, or a JSON string of one parsed (a blank string as an empty object {}) */
 static Json *clone_arguments(const Json *a, size_t *rem, bool *budget_hit, char *err)
 {
   if (a->type != JSON_STRING)
@@ -148,7 +145,6 @@ static Json *clone_arguments(const Json *a, size_t *rem, bool *budget_hit, char 
 
 typedef Json *(*Transform)(const Json *v, size_t *rem, bool *budget_hit, char *err);
 
-/* clone object o, replacing field `key` via fn */
 static Json *clone_object_key(const Json *o, const char *key, Transform fn, size_t *rem, bool *budget_hit, char *err)
 {
   Json *c = json_new_container(JSON_OBJECT, o->n, rem, budget_hit);
@@ -200,8 +196,70 @@ static Json *clone_calls(const Json *list, size_t *rem, bool *budget_hit, char *
   return arr;
 }
 
-/* a message cloned: role "developer" as "system", `reasoning` as reasoning_content (unless a non-null, non-empty
-   reasoning_content is given too), its calls' arguments objects */
+/* strip null media keys (image/image_url/video/video_url: null) serialized by typed OpenAI SDKs on non-media parts */
+static bool drop_null_media_key(const Json *o, size_t i)
+{
+  const Json *v = o->item[i];
+  if (!v || v->type != JSON_NULL)
+    return false;
+  const char *k = o->key[i];
+  const size_t kl = o->klen[i];
+  if (!json_eq(k, kl, "image") && !json_eq(k, kl, "image_url") && !json_eq(k, kl, "video") &&
+      !json_eq(k, kl, "video_url"))
+    return false;
+  const Json *t = json_get(o, "type");
+  return !(t && t->type == JSON_STRING &&
+           (json_eq(t->s, t->len, "image") || json_eq(t->s, t->len, "image_url") || json_eq(t->s, t->len, "video") ||
+            json_eq(t->s, t->len, "video_url")));
+}
+
+static Json *clone_content_part(const Json *p, size_t *rem, bool *budget_hit)
+{
+  if (!p || p->type != JSON_OBJECT)
+    return json_clone_within(p, rem, budget_hit);
+  size_t count = 0;
+  for (size_t i = 0; i < p->n; i++)
+    if (!drop_null_media_key(p, i))
+      count++;
+  if (count == p->n)
+    return json_clone_within(p, rem, budget_hit);
+  Json *c = json_new_container(JSON_OBJECT, count, rem, budget_hit);
+  if (!c)
+    return NULL;
+  for (size_t i = 0; i < p->n; i++)
+  {
+    if (drop_null_media_key(p, i))
+      continue;
+    const size_t at = c->n;
+    c->key[at] = json_dup_key(p->key[i], p->klen[i], rem, budget_hit);
+    c->klen[at] = p->klen[i];
+    if (!c->key[at])
+      return json_free(c), NULL;
+    c->item[at] = json_clone_within(p->item[i], rem, budget_hit);
+    if (!c->item[at])
+      return free(c->key[at]), c->key[at] = NULL, json_free(c), NULL;
+    c->n = at + 1;
+  }
+  return c;
+}
+
+static Json *clone_content(const Json *v, size_t *rem, bool *budget_hit)
+{
+  if (!v || v->type != JSON_ARRAY)
+    return json_clone_within(v, rem, budget_hit);
+  Json *arr = json_new_container(JSON_ARRAY, v->n, rem, budget_hit);
+  if (!arr)
+    return NULL;
+  for (size_t i = 0; i < v->n; i++)
+  {
+    arr->item[i] = clone_content_part(v->item[i], rem, budget_hit);
+    if (!arr->item[i])
+      return json_free(arr), NULL;
+    arr->n = i + 1;
+  }
+  return arr;
+}
+
 static Json *clone_message(const Json *m, size_t *rem, bool *budget_hit, char *err)
 {
   const Json *rc = json_get(m, "reasoning_content");
@@ -235,6 +293,8 @@ static Json *clone_message(const Json *m, size_t *rem, bool *budget_hit, char *e
       c->item[at] = json_new_string("system", 6, rem, budget_hit);
     else if (json_eq(m->key[i], m->klen[i], "tool_calls"))
       c->item[at] = clone_calls(m->item[i], rem, budget_hit, err);
+    else if (json_eq(m->key[i], m->klen[i], "content"))
+      c->item[at] = clone_content(m->item[i], rem, budget_hit);
     else
       c->item[at] = json_clone_within(m->item[i], rem, budget_hit);
     if (!c->item[at])
@@ -244,9 +304,9 @@ static Json *clone_message(const Json *m, size_t *rem, bool *budget_hit, char *e
   return c;
 }
 
-bool request_messages(const Json *msgs, Json **out, char err[OSMOS_ERR])
+bool request_messages(const Json *msgs, size_t budget, Json **out, char err[OSMOS_ERR])
 {
-  size_t rem = API_TREE_MAX;
+  size_t rem = budget ? budget : API_TREE_MAX;
   bool budget_hit = false;
   Json *arr = json_new_container(JSON_ARRAY, msgs->n, &rem, &budget_hit);
   if (!arr)

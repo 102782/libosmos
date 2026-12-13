@@ -1,85 +1,46 @@
-/* LFM3's geometry and weights (osmos/lfm3/forward.h): the metadata read through gguf_meta's checks, every tensor in
-   a role (its name, shape and type), none left over */
+/* LFM3's weights (osmos/lfm3/forward.h): every tensor in a role (name, shape, type, byte size), none left over */
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include "gguf_meta.h"
-#include "osmos/gpu/q4x_ops.h"
+#include "osmos/err.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/model/qtype.h"
-#include "osmos/err.h"
 
 #define ARCH "lfm3"
-#define DIM_MAX (1 << 24)
-#define CTX_MAX (1 << 30)
 #define UNROTATED 1e30f /* rope_freqs' factor on a pair the full layers leave unrotated (the zero tail) */
-_Static_assert(OSMOS_ERR == OSMOS_ERR && LFM3_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
-
-bool lfm3_geometry(const Gguf *model, Lfm3Geometry *g, char err[OSMOS_ERR])
-{
-  if (!model || !g)
-    return osmos_fail(err, "%s: no model or geometry", ARCH);
-  GgufMeta m = {model, err, NULL, 0};
-  memset(g, 0, sizeof *g);
-  int ctx = 0;
-  if (!meta_text_is(&m, "general.architecture", ARCH) ||
-      !meta_uint_in(&m, ARCH ".block_count", 1, LFM3_MAX_LAYERS, &g->n_layers))
-    return false;
-  const int L = g->n_layers;
-  int64_t kv[LFM3_MAX_LAYERS];
-  bool sliding[LFM3_MAX_LAYERS];
-  size_t n_kv = 0;
-  bool ok = meta_uint_in(&m, ARCH ".embedding_length", 1, DIM_MAX, &g->n_embd) &&
-            meta_uint_in(&m, ARCH ".feed_forward_length", 1, DIM_MAX, &g->n_ff) &&
-            meta_uint_in(&m, ARCH ".context_length", 1, CTX_MAX, &ctx) &&
-            meta_real(&m, ARCH ".attention.layer_norm_rms_epsilon", &g->rms_eps) &&
-            meta_uint_in(&m, ARCH ".attention.head_count", 1, DIM_MAX, &g->n_heads) &&
-            meta_uint_is(&m, ARCH ".attention.key_length", LFM3_HEAD_DIM) && (g->head_dim = LFM3_HEAD_DIM) &&
-            meta_uint_is(&m, ARCH ".attention.value_length", LFM3_HEAD_DIM) &&
-            meta_uint_is(&m, ARCH ".rope.dimension_count", LFM3_HEAD_DIM) &&
-            meta_real(&m, ARCH ".rope.freq_base", &g->rope_base) &&
-            meta_real(&m, ARCH ".rope.freq_base_swa", &g->rope_base_swa) &&
-            meta_uint_in(&m, ARCH ".attention.sliding_window", 1, CTX_MAX, &g->window) &&
-            meta_uint_in(&m, ARCH ".shortconv.l_cache", 1, DIM_MAX, &g->conv_taps) &&
-            (g->conv_taps <= Q4X_CONV_TAPS_MAX ||
-             meta_fail(&m, ARCH ".shortconv.l_cache", "more taps than the convolution's kernel (Q4X_CONV_TAPS_MAX)")) &&
-            meta_ints(&m, ARCH ".attention.head_count_kv", (size_t)L, (size_t)L, kv, &n_kv) &&
-            meta_flags(&m, ARCH ".attention.sliding_window_pattern", (size_t)L, sliding);
-  for (int l = 0; ok && l < L; l++)
-  {
-    if (kv[l] == 0)
-    {
-      ok = !sliding[l] || meta_fail(&m, ARCH ".attention.sliding_window_pattern", "a convolution layer's a window");
-      g->kind[l] = LFM3_CONV;
-      continue;
-    }
-    if (!g->n_kv_heads)
-      g->n_kv_heads = (int)kv[l];
-    ok = (kv[l] == g->n_kv_heads ||
-          meta_fail(&m, ARCH ".attention.head_count_kv", "the attention layers' key heads not one count")) &&
-         (g->n_heads % g->n_kv_heads == 0 || meta_fail(&m, ARCH ".attention.head_count_kv", "not a heads' divisor")) &&
-         (g->n_heads / g->n_kv_heads <= Q4X_GQA_MAX ||
-          meta_fail(&m, ARCH ".attention.head_count_kv", "more query heads a key head than the attention's tile"));
-    g->kind[l] = sliding[l] ? LFM3_SLIDING : LFM3_FULL;
-  }
-  ok = ok && (g->n_kv_heads || meta_fail(&m, ARCH ".attention.head_count_kv", "no attention layer"));
-  g->native_ctx = (uint32_t)ctx;
-  return ok;
-}
 
 typedef struct Find
 {
   const Gguf *g;
   char *err;
+  bool has_matrix_type;
   uint32_t matrix_type; /* the file's matrices' one type: the first matrix's */
   size_t found;         /* the tensors a role took: every one of the file's, at the end */
 } Find;
 
+static bool tensor_bytes_ok(const GgufTensor *x)
+{
+  const QTypeInfo *q = qtype_info(x->type);
+  if (!q || !q->values || (x->dims[0] % q->values) != 0)
+    return false;
+  const uint64_t blocks = x->dims[0] / q->values;
+  if (blocks > UINT64_MAX / q->bytes)
+    return false;
+  const uint64_t row_bytes = blocks * q->bytes;
+  const uint64_t rows = x->n_dims > 1 ? x->dims[1] : 1u;
+  if (rows > UINT64_MAX / row_bytes)
+    return false;
+  return x->bytes == rows * row_bytes;
+}
+
 /* a tensor by name, its ggml dims (cols first; d1 0: a vector) as asked; a matrix (matrix) the file's one matrix type
-   and one the matvec takes, else F32 */
+   and one the matvec takes (excluding NVFP4 which requires separate tensor scales), else F32 */
 static bool find(Find *f, const char *name, uint64_t d0, uint64_t d1, bool matrix, const GgufTensor **t)
 {
   if (!(*t = gguf_tensor(f->g, name)))
@@ -94,21 +55,49 @@ static bool find(Find *f, const char *name, uint64_t d0, uint64_t d1, bool matri
   }
   f->found++;
   if (!matrix)
-    return x->type == QTYPE_F32 || osmos_fail(f->err, "%s: %s", name, "not F32 (a norm, a convolution's taps, the rope's factors)");
+  {
+    if (x->type != QTYPE_F32)
+      return osmos_fail(f->err, "%s: %s", name, "not F32 (a norm, a convolution's taps, the rope's factors)");
+    return tensor_bytes_ok(x) || osmos_fail(f->err, "%s: byte size does not match shape/type", name);
+  }
+  if (x->type == QTYPE_NVFP4)
+    return osmos_fail(f->err, "%s: NVFP4 matrices require tensor scales (not supported by LFM3)", name);
   const QTypeInfo *q = qtype_info(x->type);
   if (!q || !(q->paths & QTYPE_MV))
     return osmos_fail(f->err, "%s: %s", name, "a type the matvec does not take");
-  if (!f->matrix_type)
-    f->matrix_type = x->type;
-  return x->type == f->matrix_type || osmos_fail(f->err, "%s: %s", name, "of another type than the file's other matrices");
+  if (!f->has_matrix_type)
+    f->has_matrix_type = true, f->matrix_type = x->type;
+  if (x->type != f->matrix_type)
+    return osmos_fail(f->err, "%s: %s", name, "of another type than the file's other matrices");
+  return tensor_bytes_ok(x) || osmos_fail(f->err, "%s: byte size does not match shape/type", name);
 }
 
-/* rope_freqs: the rotated pairs (a factor 1) first, then the unrotated (at least UNROTATED) */
+static bool pread_all(int fd, void *buf, size_t n, off_t off)
+{
+  uint8_t *p = buf;
+  size_t done = 0;
+  while (done < n)
+  {
+    const ssize_t r = pread(fd, p + done, n - done, off + (off_t)done);
+    if (r < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (r == 0)
+      return false;
+    done += (size_t)r;
+  }
+  return true;
+}
+
+/* rope_freqs: the rotated pairs (a factor 1) first, then the unrotated (finite and at least UNROTATED) */
 static bool rope_pairs(Find *f, const GgufTensor *t, int *pairs)
 {
   float v[LFM3_HEAD_DIM / 2];
   const int fd = open(f->g->paths[t->file], O_RDONLY);
-  const bool got = fd >= 0 && pread(fd, v, sizeof v, (off_t)t->offset) == (ssize_t)sizeof v;
+  const bool got = fd >= 0 && pread_all(fd, v, sizeof v, (off_t)t->offset);
   if (fd >= 0)
     close(fd);
   if (!got)
@@ -117,14 +106,15 @@ static bool rope_pairs(Find *f, const GgufTensor *t, int *pairs)
   while (p < LFM3_HEAD_DIM / 2 && v[p] == 1.0f)
     p++;
   for (int i = p; i < LFM3_HEAD_DIM / 2; i++)
-    if (!(v[i] >= UNROTATED))
-      return osmos_fail(f->err, "%s: %s", t->name, "a factor neither 1 (rotated) nor the zero tail's (unrotated)");
+    if (!isfinite(v[i]) || !(v[i] >= UNROTATED))
+      return osmos_fail(f->err, "%s: %s", t->name, "a factor neither 1 (rotated) nor finite unrotated (>= 1e30)");
   *pairs = p;
   return p > 0 || osmos_fail(f->err, "%s: %s", t->name, "no pair rotated");
 }
 
 Lfm3Weights *lfm3_weights_create(const Gguf *model, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!model)
     return osmos_fail(err, "%s: no model", ARCH), NULL;
   Lfm3Weights *w = calloc(1, sizeof *w);
@@ -132,16 +122,24 @@ Lfm3Weights *lfm3_weights_create(const Gguf *model, char err[OSMOS_ERR])
     return osmos_fail(err, "%s: %s", ARCH, "out of memory"), NULL;
   w->model = model;
   Lfm3Geometry *g = &w->geo;
-  Find f = {model, err, 0, 0};
+  Find f = {model, err, false, 0, 0};
   bool ok = lfm3_geometry(model, g, err);
   const uint64_t D = (uint64_t)g->n_embd, ff = (uint64_t)g->n_ff, hd = (uint64_t)g->head_dim;
   const uint64_t H = (uint64_t)g->n_heads, q = H * hd, kv = (uint64_t)g->n_kv_heads * hd;
-  const GgufTensor *e = ok ? gguf_tensor(model, "token_embd.weight") : NULL;
-  ok = ok && (e || osmos_fail(err, "%s: %s", "token_embd.weight", "not in the model")) && e->n_dims == 2 && e->dims[0] == D &&
-       (g->n_vocab = (int)e->dims[1]) > 0 && (e->type == QTYPE_BF16 || e->type == QTYPE_Q8_0 ||
-        osmos_fail(err, "%s: %s", e->name, "the tied head neither BF16 nor Q8_0"));
   if (ok)
-    w->embd = e, f.found++;
+  {
+    const GgufTensor *e = gguf_tensor(model, "token_embd.weight");
+    if (!e)
+      ok = osmos_fail(err, "token_embd.weight: not in the model");
+    else if (e->n_dims != 2 || e->dims[0] != D || e->dims[1] == 0 || e->dims[1] > INT_MAX)
+      ok = osmos_fail(err, "token_embd.weight: invalid shape (expected %llu x [1..INT_MAX])", (unsigned long long)D);
+    else if (e->type != QTYPE_BF16 && e->type != QTYPE_Q8_0)
+      ok = osmos_fail(err, "token_embd.weight: the tied head neither BF16 nor Q8_0");
+    else if (!tensor_bytes_ok(e))
+      ok = osmos_fail(err, "token_embd.weight: byte size does not match shape/type");
+    else
+      g->n_vocab = (int)e->dims[1], w->embd = e, f.found++;
+  }
   ok = ok && find(&f, "output_norm.weight", D, 0, false, &w->out_norm) &&
        find(&f, "rope_freqs.weight", hd / 2, 0, false, &w->rope_freqs) && rope_pairs(&f, w->rope_freqs, &g->rope_pairs);
   char n[96];

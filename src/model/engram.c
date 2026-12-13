@@ -58,7 +58,12 @@ static int64_t *list(const Gguf *g, const char *arch, const char *key, size_t n,
       return fail(err, "a hash list's value not an integer within int64"), NULL;
     }
   for (size_t i = n; minus_first && i-- > 0;)
-    v[i] -= v[i - i % per];
+  {
+    const int64_t base = v[i - i % per];
+    if (v[i] < base)
+      return free(v), fail(err, "ple.head_offsets: an offset before its layer's first"), NULL;
+    v[i] = (int64_t)((uint64_t)v[i] - (uint64_t)base);
+  }
   return v;
 }
 
@@ -102,7 +107,7 @@ static bool check(const Engram *e, const uint64_t *rows, char *err)
     for (int c = 0; c < e->cols; c++)
     {
       const int64_t p = e->primes[i * e->cols + c], o = e->off[i * e->cols + c];
-      if (p <= 0 || o < 0 || (uint64_t)o + (uint64_t)p > rows[i])
+      if (p <= 0 || o < 0 || (uint64_t)o > rows[i] || (uint64_t)p > rows[i] - (uint64_t)o)
         return fail(err, "a column's rows past its table");
     }
   }
@@ -137,6 +142,7 @@ static Engram *finish(Engram *e, bool ok, uint64_t covered, int32_t pad, const u
 
 Engram *engram_create_shape(const EngramShape *s, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!s || !s->model || !s->arch || !s->rows || s->n_layers <= 0 || s->ngram < 2 || s->heads <= 0)
     return fail(err, "no shape"), NULL;
   if (s->ngram > ENGRAM_MAX_NGRAM)
@@ -155,6 +161,7 @@ Engram *engram_create_shape(const EngramShape *s, char err[OSMOS_ERR])
 
 Engram *engram_create(const Weights *w, const int *fds, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!w || !fds)
     return fail(err, "no weights"), NULL;
   const Geometry *g = &w->geo;

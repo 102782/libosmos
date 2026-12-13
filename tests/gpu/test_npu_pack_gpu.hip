@@ -13,7 +13,7 @@
 #include <cstring>
 #include <vector>
 
-#include "mm.h"  // kernels/: mm::x16_at, the experts' f16 layout
+#include "x16.h"  // kernels/: mm::x16_at, the experts' f16 layout
 
 extern "C" {
 #include "osmos/gpu/npu_pack.h"

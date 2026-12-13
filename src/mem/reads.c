@@ -142,7 +142,7 @@ void reads_destroy(Reads *r)
 
 Fetcher reads_fetcher(Reads *r, int pool)
 {
-  return pool >= 0 && pool < READS_POOLS ? (Fetcher){fetch, &r->fors[pool], need} : (Fetcher){0};
+  return r && pool >= 0 && pool < READS_POOLS ? (Fetcher){fetch, &r->fors[pool], need} : (Fetcher){0};
 }
 
 bool reads_pump(Reads *r, Pool *const pools[READS_POOLS], bool wait, char err[OSMOS_ERR])
@@ -156,7 +156,7 @@ bool reads_pump(Reads *r, Pool *const pools[READS_POOLS], bool wait, char err[OS
   while (!atomic_load(&r->broken) && engine_pump(r->evt, 0))
     ;
   if (atomic_load(&r->broken))
-    return osmos_fail(err, "reads: a read's end could not be posted (no memory)"), false;
+    return osmos_fail(err, "reads: broken (event post failed or invalid pool/unit)"), false;
   return true;
 }
 

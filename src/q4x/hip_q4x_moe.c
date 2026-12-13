@@ -17,7 +17,6 @@
 #include "osmos/err.h"
 
 #define TY(t) ((t)->type)
-#define mat(f, t, rows, cols, x, xs, n, y, ys) q4x_mat(f, t, rows, cols, x, xs, n, y, ys, false)
 
 /* an expert tensor over the tables' runs, a launch each (mm_group: a part's slab decoded once for its 16 << r tokens) */
 static bool experts(const GgufTensor *t, const void **ptr, const int32_t *cnt, const Q4xBuf *b,
@@ -145,21 +144,7 @@ void q4x_forward_reading(Q4xForward *f, bool on)
     f->reading = on;
 }
 
-bool q4x_forward_int8(const Q4xForward *f)
-{
-  if (!f || f->no_int8 || !q8_enabled())
-    return false;
-  const Q4xGeometry *g = &f->w->geo;
-  if (g->n_embd % 32 != 0 || g->ff_exp % 32 != 0)
-    return false;
-  for (int l = 0; l < g->n_layers; l++)
-  {
-    const Q4xLayer *L = &f->w->layer[l];
-    if (TY(L->exp_gate) == TY(L->exp_up) && q8_takes(TY(L->exp_gate)) && q8_takes(TY(L->exp_down)))
-      return true;
-  }
-  return false;
-}
+bool q4x_forward_int8(const Q4xForward *f) { return f && f->q8_any && q8_enabled(); }
 
 bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
 {
@@ -198,8 +183,8 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      streamed the host's (host_q8: the membrane's addresses); each token's row
      rounded once, read by token; the activation unweighted (Qwen's weights at the sum), every row's output where sidx
      puts its pick. a prompt's on the matrix cores (f16, below): the two computed apart */
-  if (q8_decode_takes(n, f->max_tokens, f->reading) && (tab || streamed) && !f->no_int8 && TY(t[0]) == TY(t[1]) &&
-      q8_takes(TY(t[0])) && q8_takes(TY(t[2])) && D % 32 == 0 && ff % 32 == 0)
+  const bool layer_q8 = model_layer ? f->q8_ok[L - f->w->layer] : mtp_layer ? f->mtp_q8_ok : false;
+  if (f->step_q8 && layer_q8 && n && n <= f->max_tokens && !f->reading && e <= MV_MAX_GROUP)
   {
     const uint32_t chunk = q8_decode_chunk(n); /* an expert's picks in parts: int8 at any size */
     Q8Experts q8n = {.gate_type = TY(t[0]), .up_type = TY(t[1]), .down_type = TY(t[2]), .wg = b->q_wptr,
@@ -240,6 +225,17 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const bool npu = npu_res > 0;
   const bool wait_sh = f->moe_side;
   f->moe_side = false;
+  const bool fused_gu = !npu && n <= MM_MAX_TOKENS && TY(t[0]) == TY(t[1]) && mm_group_swiglu_ok(TY(t[0]), ff, D);
+  if (fused_gu)
+  {
+    const bool x16_ready = wait_sh || q4x_mm_takes(f, L->router, E, D, D, E);
+    return (x16_ready || mm_x16(b->mixed, D, n, D, b->x16, b->overflow, NULL)) &&
+           mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff,
+                                     D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, NULL) &&
+           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
+           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) &&
+           q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+  }
   /* At n == 1 with moe_side active, b->x16 already holds b->mixed's exact f16 bits (written by q4x_mix and read-only
      on s2), so all k experts read b->x16 at offset 0 directly without running mm_x16_rows */
   const bool reuse_x16 = n == 1 && wait_sh && !npu;
@@ -274,7 +270,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      both latency-bound at a few tokens, together nearer the memory's bandwidth. it reads b.mixed and b.x16 read-only
      and writes its swiglu f16 into b.x16b (sized to MM_SILU_MAX_TOKENS * max(hc_rank, sff)), so L->router on the main
      stream may also read b.x16 safely without a race */
-  const bool side_stream = n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
+  const bool side_stream = !f->sub_step && n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
   f->moe_side = false;
   if (side_stream && (hipEventRecord(f->e_in, NULL) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
@@ -288,16 +284,18 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const bool sh_down_mm = q4x_mm_takes(f, L->sh_down, D, sff, sff, D);
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
   const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);
+  const bool need_shg = !sh_down_mm || (!side_stream && n > MM_MAX_TOKENS) ||
+                        (f->recur && f->visit && recur_lora_on(f->recur, f->visit, Q4X_SITE_SH_DOWN));
   const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n,
                            n <= MM_MAX_TOKENS) &&
                   q4x_lora(f, Q4X_SITE_SH_GATE, b->mixed, D, n, b->shg, sff) &&
                   q4x_lora(f, Q4X_SITE_SH_UP, b->mixed, D, n, b->shu, sff) &&
-                  q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, b->shg, sw_side, f->st) &&
+                  q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, need_shg ? b->shg : NULL, sw_side, f->st) &&
                   (side_stream && sh_down_mm
                        ? mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st)
                        : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
                   q4x_lora(f, Q4X_SITE_SH_DOWN, b->shg, sff, n, b->sh, D) &&
-                  mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1);
+                  q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
   f->st = NULL;
   if (ok && side_stream)
   {
@@ -355,10 +353,8 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, hd = hc * D;
   bool ok = ple_table_rows(f, n) &&
          q4x_mat2(f, L->ple_key, hd, b->key, hd, L->ple_value, D, b->val, D, D, b->emb, D, n, false) &&
-         q4x_hc_norm(b->key, q4x_fv(f, L->ple_norm_key), n, hc, D, g->rms_eps, b->kn, NULL, NULL) &&
-         q4x_hc_norm(b->h, q4x_fv(f, L->ple_norm_query), n, hc, D, g->rms_eps, b->qn, NULL, NULL) &&
-         q4x_ple_gate(b->kn, b->qn, b->val, n, hc, D, b->pg, b->gated, NULL) &&
-         q4x_hc_norm(b->gated, q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, b->nrm, NULL, NULL);
+         q4x_ple_gate_norm(b->key, b->h, b->val, q4x_fv(f, L->ple_norm_key), q4x_fv(f, L->ple_norm_query),
+                           q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, NULL);
   Q4xConvRun cr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {

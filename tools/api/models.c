@@ -1,7 +1,6 @@
-/* GET /v1/models: the pack's one model - its id, what its weights are as stored (issue #88: a client tells a Q4 pack
-   from an FP8 one), once the engine is up its context, and with vision on the image input it takes (OpenRouter's
-   architecture.input_modalities, and osmos' caps: a client tells a server that reads pictures from one that
-   does not) */
+/* GET/HEAD /v1/models and GET/HEAD /v1/models/<id>: pack model metadata, quantization report, vision capabilities,
+   context length, KV pool, parallel lanes, and default sampling */
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,9 +8,6 @@
 #include "api.h"
 #include "osmos/model/gguf.h"
 
-/* the model's headers and the overlay's, read for the report, then let go: osmos-serve opens the model itself. a
-   report not read (a shard or the overlay missing, an overlay that does not fit) is said and its fields left out -
-   unknown, as before 0.22.1; the engine refuses such a model on its own */
 void api_models_read(Api *a, const char *model, const char *engram, const char *overlay)
 {
   char err[OSMOS_ERR] = "";
@@ -19,7 +15,6 @@ void api_models_read(Api *a, const char *model, const char *engram, const char *
   Gguf *m = (!engram[0] || e) ? gguf_create(model, err) : NULL;
   if (!m && e)
   {
-    /* with an external Engram table, a 2-shard model's table shard (-00002-of-00002) may be absent */
     char herr[OSMOS_ERR] = "";
     Gguf *h = gguf_header(model, herr);
     const GgufKv *sc = h ? gguf_kv(h, "split.count") : NULL;
@@ -36,63 +31,131 @@ void api_models_read(Api *a, const char *model, const char *engram, const char *
     fprintf(stderr, "osmos-api: no quantization report (GET /v1/models leaves it out): %s\n", err);
 }
 
-/* a part's bits a value as llama.cpp prints a model's BPW: two places */
-static void bpw(JsonBuf *b, const QuantPart *p)
+static void write_bpw(JsonBuf *b, const QuantPart *p)
 {
   char t[48];
   snprintf(t, sizeof t, "\"bpw\": %.2f", quant_bpw(p));
   json_puts(b, t);
 }
 
-void api_models(Api *a, Http *h)
+static void write_model_obj(Api *a, JsonBuf *b)
 {
-  JsonBuf b = {0};
-  char t[96];
+  char t[160];
   unsigned ctx = 0;
-  const bool ready = engine_ready(&a->engine, &ctx); /* listed while loading, said so - and the context once known */
-  json_puts(&b, "{\"object\": \"list\", \"data\": [{\"id\": ");
-  json_dump_string(&b, a->model, strlen(a->model));
+  const bool ready = engine_ready(&a->engine, &ctx);
+  const uint64_t kvt = engine_kv_tokens(&a->engine);
+  json_puts(b, "{\"id\": ");
+  json_dump_string(b, a->model, strlen(a->model));
   snprintf(t, sizeof t, ", \"object\": \"model\", \"created\": %lld, \"owned_by\": \"osmos\"", a->started);
-  json_puts(&b, t);
+  json_puts(b, t);
   if (a->has_quant)
-    json_puts(&b, ", \"quantization\": "), json_dump_string(&b, a->quant.weights.types, strlen(a->quant.weights.types));
+    json_puts(b, ", \"quantization\": "), json_dump_string(b, a->quant.weights.types, strlen(a->quant.weights.types));
   if (a->vision.on)
-    json_puts(&b, ", \"architecture\": {\"input_modalities\": [\"text\", \"image\"], "
-                  "\"output_modalities\": [\"text\"]}");
+    json_puts(b, ", \"architecture\": {\"input_modalities\": [\"text\", \"image\"], "
+                 "\"output_modalities\": [\"text\"]}");
   if (ready)
-    snprintf(t, sizeof t, ", \"context_length\": %u", ctx), json_puts(&b, t);
-  json_puts(&b, ready ? ", \"osmos\": {\"ready\": true, \"pack\": " : ", \"osmos\": {\"ready\": false, \"pack\": ");
-  json_dump_string(&b, a->pack, strlen(a->pack));
+    snprintf(t, sizeof t, ", \"context_length\": %u", ctx), json_puts(b, t);
+  json_puts(b, ready ? ", \"osmos\": {\"ready\": true, \"pack\": " : ", \"osmos\": {\"ready\": false, \"pack\": ");
+  json_dump_string(b, a->pack, strlen(a->pack));
   if (a->has_quant)
-    json_puts(&b, ", "), bpw(&b, &a->quant.weights);
+    json_puts(b, ", "), write_bpw(b, &a->quant.weights);
   if (a->has_quant && a->quant.has_file_type)
-    snprintf(t, sizeof t, ", \"file_type\": %u", a->quant.file_type), json_puts(&b, t);
+    snprintf(t, sizeof t, ", \"file_type\": %u", a->quant.file_type), json_puts(b, t);
   if (a->has_quant && a->quant.engram.values)
   {
-    json_puts(&b, ", \"engram\": {\"quantization\": ");
-    json_dump_string(&b, a->quant.engram.types, strlen(a->quant.engram.types));
-    json_puts(&b, ", "), bpw(&b, &a->quant.engram), json_puts(&b, "}");
+    json_puts(b, ", \"engram\": {\"quantization\": ");
+    json_dump_string(b, a->quant.engram.types, strlen(a->quant.engram.types));
+    json_puts(b, ", "), write_bpw(b, &a->quant.engram), json_puts(b, "}");
   }
-  if (a->recur[0]) /* the looped adapter it runs (osmos.json's recur) */
+  if (a->recur[0])
   {
-    json_puts(&b, ", \"recur\": {\"adapter\": "), json_dump_string(&b, a->recur, strlen(a->recur));
+    json_puts(b, ", \"recur\": {\"adapter\": "), json_dump_string(b, a->recur, strlen(a->recur));
     snprintf(t, sizeof t, ", \"passes\": %u, \"prompt_split\": %s}", a->recur_passes,
              a->recur_prompt_split ? "true" : "false");
-    json_puts(&b, t);
+    json_puts(b, t);
   }
   if (a->vision.on)
   {
     snprintf(t, sizeof t, ", \"vision\": {\"max_images\": %u, \"max_pixels\": %llu", a->vision.max_images,
              (unsigned long long)a->vision.max_pixels);
-    json_puts(&b, t);
+    json_puts(b, t);
     if (a->vision.tokens)
-      snprintf(t, sizeof t, ", \"tokens\": %u", a->vision.tokens), json_puts(&b, t);
-    json_puts(&b, "}");
+      snprintf(t, sizeof t, ", \"tokens\": %u", a->vision.tokens), json_puts(b, t);
+    json_puts(b, "}");
   }
-  json_puts(&b, "}}]}");
-  if (!b.oom)
-    http_send(h, 200, "application/json", b.p, b.n);
-  else
+  if (kvt)
+    snprintf(t, sizeof t, ", \"kv_tokens\": %" PRIu64, kvt), json_puts(b, t);
+  snprintf(t, sizeof t, ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u}}",
+           a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k);
+  json_puts(b, t);
+}
+
+static void finish_json(const Http *h, JsonBuf *b, bool head_only)
+{
+  if (b->oom)
     http_error(h, 500, "out of memory");
-  free(b.p);
+  else if (head_only)
+    http_send_head(h, 200, "application/json", b->n, NULL);
+  else
+    http_send(h, 200, "application/json", b->p, b->n);
+  free(b->p);
+}
+
+void api_models(Api *a, Http *h, bool head_only)
+{
+  JsonBuf b = {0};
+  json_puts(&b, "{\"object\": \"list\", \"data\": [");
+  write_model_obj(a, &b);
+  json_puts(&b, "]}");
+  finish_json(h, &b, head_only);
+}
+
+static int hex_val(int x)
+{
+  return x >= '0' && x <= '9' ? x - '0' : x >= 'a' && x <= 'f' ? x - 'a' + 10 : x >= 'A' && x <= 'F' ? x - 'A' + 10 : -1;
+}
+
+/* a path segment percent-decoded (%2F a '/', as a client encodes org/model); false: a malformed escape or a NUL */
+static bool url_decode(const char *in, char *out, size_t cap)
+{
+  size_t n = 0;
+  for (; *in; in++)
+  {
+    int c = (unsigned char)*in;
+    if (c == '%')
+    {
+      int v = 0;
+      for (int k = 1; k <= 2; k++)
+      {
+        const int d = hex_val((unsigned char)in[k]);
+        if (d < 0)
+          return false;
+        v = v * 16 + d;
+      }
+      if (!v)
+        return false;
+      c = v, in += 2;
+    }
+    if (n + 1 >= cap)
+      return false;
+    out[n++] = (char)c;
+  }
+  out[n] = 0;
+  return true;
+}
+
+void api_model_one(Api *a, Http *h, const char *raw_id, bool head_only)
+{
+  char id[512];
+  const bool decoded = url_decode(raw_id, id, sizeof id);
+  if (!decoded || strcmp(id, a->model) != 0)
+  {
+    char msg[320];
+    snprintf(msg, sizeof msg, "model '%.96s' not found (this server serves '%s')", decoded ? id : raw_id, a->model);
+    http_error_code(h, 404, msg, "model", "model_not_found");
+    return;
+  }
+  JsonBuf b = {0};
+  write_model_obj(a, &b);
+  finish_json(h, &b, head_only);
 }

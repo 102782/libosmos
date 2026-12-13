@@ -11,10 +11,10 @@
 
 static bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err)
 {
-  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first)
+  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first && !o->prompt_split)
     return true;
   if (!o->path)
-    return osmos_fail(err, "recur: passes or LoopCD options without an adapter");
+    return osmos_fail(err, "recur: passes, LoopCD, or prompt_split options without an adapter");
   if (o->passes < 1 || o->passes > RECUR_PASSES_MAX)
     return osmos_fail(err, "recur: passes %u (1 .. %d)", o->passes, RECUR_PASSES_MAX);
   if (!isfinite(o->cd))
@@ -117,4 +117,4 @@ bool fwd_lora(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void 
 
 uint64_t fwd_recur_identity(const Forward *f, uint64_t h) { return recur_identity(f->recur, h); }
 
-const char *forward_recur_line(const Forward *f) { return recur_line(f->recur); }
+const char *forward_recur_line(const Forward *f) { return f ? recur_line(f->recur) : ""; }

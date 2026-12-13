@@ -63,17 +63,44 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
       if (run) atomicAdd(&hist[last_b], run);
     }
     __syncthreads();
-    if (tid == 0) {  // the bin the need-th highest of the candidates falls in, from the top
-      uint32_t acc = 0;
-      for (int b = kBins - 1; b >= 0; b--) {
-        if (acc + hist[b] >= need) {
-          prefix |= (uint32_t) b << shift;
-          mask |= (uint32_t) (kBins - 1) << shift;
-          need -= acc;
-          bin_n = hist[b];
-          break;
+    // 8-wave parallel reverse inclusive scan over kBins (256) bins: finds the unique bin b from the top
+    // where acc < need <= acc + hist[b] without a 256-iteration serial thread-0 stall
+    {
+      constexpr uint32_t kHistWaves = kBins / kWave;
+      __shared__ uint32_t hw[kHistWaves];
+      const uint32_t hl = tid & (kWave - 1u), hwv = tid / kWave;
+      uint32_t c = 0, s_inc = 0;
+      if (tid < kBins) {
+        c = s_inc = hist[kBins - 1u - tid];
+#pragma unroll
+        for (uint32_t o = 1; o < kWave; o <<= 1) {
+          const uint32_t u = __shfl_up(s_inc, o, kWave);
+          if (hl >= o) s_inc += u;
         }
-        acc += hist[b];
+        if (hl == kWave - 1u) hw[hwv] = s_inc;
+      }
+      __syncthreads();
+      if (tid < kWave) {
+        uint32_t x = tid < kHistWaves ? hw[tid] : 0u;
+        const uint32_t own = x;
+#pragma unroll
+        for (uint32_t o = 1; o < kHistWaves; o <<= 1) {
+          const uint32_t u = __shfl_up(x, o, kWave);
+          if (tid >= o) x += u;
+        }
+        if (tid < kHistWaves) hw[tid] = x - own;
+      }
+      __syncthreads();
+      const uint32_t cur_need = need;
+      __syncthreads();
+      if (tid < kBins) {
+        const uint32_t inc = s_inc + hw[hwv], acc = inc - c;
+        if (acc < cur_need && inc >= cur_need) {
+          prefix |= (uint32_t) (kBins - 1u - tid) << shift;
+          mask |= (uint32_t) (kBins - 1u) << shift;
+          need = cur_need - acc;
+          bin_n = c;
+        }
       }
     }
     __syncthreads();
@@ -97,7 +124,8 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
   // totals carried: taken when higher, or equal with fewer than `need` equal before it, into slot (higher before) +
   // min(equal before, need)
   constexpr int kSelWaves = kSelectThreads / kWave;
-  __shared__ uint32_t w_hi[kSelWaves], w_eq[kSelWaves];
+  static_assert(kSelWaves == kWave, "wave-0 prefix scan assumes 32 waves");
+  __shared__ uint32_t w_hi[kSelWaves + 1], w_eq[kSelWaves + 1];
   const uint32_t lane = tid % kWave, wv = tid / kWave, below = (1u << lane) - 1u;
   uint32_t base_hi = 0, base_eq = 0;
   for (uint32_t base = 0; base < n; base += kSelectThreads) {
@@ -107,13 +135,23 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
     const uint32_t bh = (uint32_t) __ballot(hi_), be = (uint32_t) __ballot(eq_);
     if (lane == 0) w_hi[wv] = __popc(bh), w_eq[wv] = __popc(be);
     __syncthreads();
-    uint32_t ph = base_hi + __popc(bh & below), pe = base_eq + __popc(be & below), th = 0, te = 0;
-    for (uint32_t x = 0; x < (uint32_t) kSelWaves; x++) {
-      if (x < wv) ph += w_hi[x], pe += w_eq[x];
-      th += w_hi[x], te += w_eq[x];
+    if (wv == 0) {
+      const uint32_t sh = w_hi[lane], se = w_eq[lane];
+      uint32_t ph_inc = sh, pe_inc = se;
+#pragma unroll
+      for (int off = 1; off < kWave; off <<= 1) {
+        const uint32_t uh = __shfl_up(ph_inc, off, kWave), ue = __shfl_up(pe_inc, off, kWave);
+        if (lane >= (uint32_t) off) ph_inc += uh, pe_inc += ue;
+      }
+      w_hi[lane] = ph_inc - sh;
+      w_eq[lane] = pe_inc - se;
+      if (lane == kWave - 1) w_hi[kSelWaves] = ph_inc, w_eq[kSelWaves] = pe_inc;
     }
+    __syncthreads();
+    const uint32_t ph = base_hi + w_hi[wv] + __popc(bh & below);
+    const uint32_t pe = base_eq + w_eq[wv] + __popc(be & below);
     if (hi_ || (eq_ && pe < need)) emit(c, ph + (pe < need ? pe : need));
-    base_hi += th, base_eq += te;
+    base_hi += w_hi[kSelWaves], base_eq += w_eq[kSelWaves];
     __syncthreads();  // the waves' counts read before the next tile's
   }
   return k;

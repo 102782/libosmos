@@ -230,9 +230,12 @@ static const char *spans_bad(const Osmos *e, OsmosSeq *const *seqs, uint32_t n, 
       return "an image span over two sequences' tokens";
     if (!im || !im->data || !im->rows || im->embd != e->embd)
       return "an image's rows missing or not the model's embedding width";
-    const uint64_t grid = (uint64_t)im->t * im->h * im->w;
-    if ((grid && grid != im->rows) || (!grid && (im->t || im->h || im->w)))
-      return "an image's grid not its rows (t h w)";
+    if (im->t || im->h || im->w)
+    {
+      const uint64_t hw = (uint64_t)im->h * im->w;
+      if (!im->t || !hw || im->t > UINT64_MAX / hw || im->t * hw != im->rows)
+        return "an image's grid not its rows (t h w)";
+    }
     if ((uint64_t)s->from + s->n > im->rows)
       return "an image span's rows past its image's";
   }
@@ -288,12 +291,6 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
   return step_with(e, seqs, tokens, n, true, spans, n_spans, err);
 }
 
-bool osmos_batch_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
-                       uint32_t n_spans, char err[OSMOS_ERR])
-{
-  return step_with(e, seqs, tokens, n, false, spans, n_spans, err);
-}
-
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 
 bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e->impl) : !e->streams); }
@@ -343,6 +340,13 @@ bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err
   return !why || osmos_fail(err, "%s", why);
 }
 
+static bool sample_wait(const KeptView *k, hipStream_t st)
+{
+  if (k && k->settle)
+    return k->settle(k->settle_ctx);
+  return gpu_stream_drain(st);
+}
+
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
@@ -352,7 +356,7 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
   const float *dev = kept_row(&k, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
-  if (!gpu_stream_drain(k.stream) ||
+  if (!sample_wait(&k, (hipStream_t)k.stream) ||
       hipMemcpy(e->row, dev, (size_t)e->vocab * sizeof *e->row, hipMemcpyDeviceToHost) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's logits)");
   *id = answer_best(e->row, e->vocab, except, n);
@@ -360,13 +364,6 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
 }
 
 bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature) && s->temperature > 0; }
-
-static bool sample_wait(const KeptView *k, hipStream_t st)
-{
-  if (k && k->settle)
-    return k->settle(k->settle_ctx);
-  return gpu_stream_drain(st);
-}
 
 static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
                        const OsmosSampling *s, uint64_t pos0, int32_t *ids, char err[OSMOS_ERR])
@@ -391,22 +388,6 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
         return osmos_fail(err, "a sampled row with a NaN or +inf (or every token excepted)");
   }
   return true;
-}
-
-bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR])
-{
-  osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (s && (!isfinite(s->temperature) || s->temperature < 0))
-    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
-  if (!osmos_sampled(s))
-    return osmos_greedy(e, row, 1, id, err);
-  if (!e || !id)
-    return osmos_fail(err, "no engine");
-  const KeptView k = kept_of(e);
-  const float *dev = kept_row(&k, row);
-  if (!dev)
-    return osmos_fail(err, "the row's logits not kept");
-  return draw_batch(e, dev, 1, e->vocab, &k, s, position, id, err);
 }
 
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,

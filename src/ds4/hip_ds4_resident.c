@@ -1,29 +1,20 @@
-/* DeepSeek's forward, its weights made resident (ds4_impl.h): the host-to-device copies, the dense part (Q5_K repacked),
-   the experts' pool in their order, the attention's tables, Engram's rows, the gates and the guess's routers */
+/* DeepSeek's forward, its weights made resident (ds4_impl.h): host-to-device copies, dense weights (Q5_K repacked),
+   the experts' pool in their order, wo_a tables, and on-demand BF16 guess routers for streamed builds */
 #define _GNU_SOURCE /* O_DIRECT */
-#include <fcntl.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 #include <hip/hip_runtime_api.h>
-#include "osmos/model/tensor.h"
-#include "osmos/mem/ledger_hip.h"
-#include "osmos/run/fit.h"
-#include "ds4_impl.h"
-#include "osmos/mem/experts.h"
-#include "osmos/mem/arena.h"
-#include "osmos/mem/hip_slots.h"
-#include "osmos/gpu/kvfmt.h"
-#include "osmos/gpu/mv.h"
-#include "osmos/gpu/ops.h"
-#include "osmos/model/qtype.h"
-#include "osmos/model/rope.h"
-#include "osmos/err.h"
-#include "osmos/model/dspark.h"
 
-#define FWD_REPACK_STAGE (64u << 20) /* the Q5_K repack's chunk of a matrix, copied out (hip_ds4_make.c) */
-/* the fetcher's readers (DESIGN.md): more than the SSD's ceiling needs, a decode's miss sooner */
+#include "ds4_impl.h"
+#include "osmos/err.h"
+#include "osmos/gpu/ops.h"
+#include "osmos/mem/arena.h"
+#include "osmos/mem/experts.h"
+#include "osmos/mem/hip_slots.h"
+#include "osmos/mem/ledger_hip.h"
+#include "osmos/model/qtype.h"
+
+#define FWD_REPACK_STAGE (64u << 20)
 #define FWD_FETCH_THREADS 12
 #define TENSORS_A_LAYER (sizeof(LayerWeights) / sizeof(const GgufTensor *))
 _Static_assert(sizeof(LayerWeights) % sizeof(const GgufTensor *) == 0, "LayerWeights is its tensors and only them");
@@ -44,14 +35,12 @@ bool fwd_copy(void *dst, const void *src, uint64_t bytes)
   return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
 }
 
-
 void fwd_probe(const Forward *f, const char *step, int layer, int index, void *dev, uint64_t n, bool ints)
 {
   if (f->probe && hipDeviceSynchronize() == hipSuccess)
     f->probe(step, layer, index, dev, n, ints, f->probe_arg);
 }
 
-/* the pool's units read O_DIRECT: each part's file its direct twin (the resident set keeps the buffered ones) */
 static bool direct_units(Forward *f, PoolUnit *all)
 {
   for (uint32_t u = 0; u < f->n_expert_units; u++)
@@ -67,8 +56,6 @@ static bool direct_units(Forward *f, PoolUnit *all)
   return true;
 }
 
-/* a resident Q5_K matrix the matmuls read (all but the embedding's rows, which ops_embed reads a token at a time):
-   repacked at load (quant_repack_q5k), its unit the file's bytes and room after them for the larger layout */
 static bool repacks(const Weights *w, const GgufTensor *t, uint32_t *rows, uint32_t *cols)
 {
   if (t->type != QUANT_Q5_K || t == w->embed || t->n_dims < 2)
@@ -80,9 +67,6 @@ static bool repacks(const Weights *w, const GgufTensor *t, uint32_t *rows, uint3
   return r % MM_TILE == 0 && t->dims[0] % QUANT_Q5_K_VALUES == 0 && r <= UINT32_MAX;
 }
 
-/* each repacked matrix in place: its tiles from the last back, FWD_REPACK_STAGE bytes of them at a time copied out
-   and repacked into their places - a tile's repacked bytes start at or past its file bytes' start (180 >= 176 a
-   block), so a chunk's writes never reach the tiles before it, which are still to be read */
 static bool repack_all(Forward *f, const GgufTensor *const *t_res, size_t n_t)
 {
   bool any = false;
@@ -108,28 +92,26 @@ static bool repack_all(Forward *f, const GgufTensor *const *t_res, size_t n_t)
     for (uint64_t hi = tiles, lo; ok && hi > 0; hi = lo)
     {
       lo = hi > per ? hi - per : 0;
-      ok = hipMemcpy(stage, dev + lo * in, (hi - lo) * in, hipMemcpyDeviceToDevice) == hipSuccess &&
-           quant_repack_q5k(stage, (uint32_t)((hi - lo) * MM_TILE), cols, dev + lo * out, NULL) &&
-           hipDeviceSynchronize() == hipSuccess;
+      ok = hipMemcpyAsync(stage, dev + lo * in, (hi - lo) * in, hipMemcpyDeviceToDevice, NULL) == hipSuccess &&
+           quant_repack_q5k(stage, (uint32_t)((hi - lo) * MM_TILE), cols, dev + lo * out, NULL);
     }
     f->ttype[weights_tensor_index(f->w, t_res[i])] = QUANT_Q5_KR;
   }
+  if (ok)
+    ok = hipDeviceSynchronize() == hipSuccess;
+  else
+    (void)hipDeviceSynchronize();
   if (stage)
     ledger_free(f->ledger, stage);
   return ok;
 }
 
-/* a promotion's copy (membrane.h): on the forward's stream, after the kernels that read the stream's copy before */
 static bool copy_on_stream(void *dst, const void *src, uint64_t bytes, void *ctx)
 {
   (void)ctx;
   return ops_copy(dst, src, bytes, NULL);
 }
 
-/* the units: each layer's experts (the pool's, every one: the budget's read in first), then every other tensor the
-   layers use - all of them resident (resident.h). Engram's tables are read a row at a time and are not units */
-/* the dense weights resident (every tensor the layers use but the routed experts and the Engram's own), and every
-   expert's unit - the experts' plan after the rest of the build (experts): a budget's one meaning, the whole build's */
 bool fwd_dense(Forward *f, char *err)
 {
   const Weights *w = f->w;
@@ -156,14 +138,14 @@ bool fwd_dense(Forward *f, char *err)
     const GgufTensor *const *t = (const GgufTensor *const *)L;
     for (size_t i = 0; i < TENSORS_A_LAYER; i++)
       if (t[i] && t[i] != L->eg_embd && t[i] != L->exp_gate && t[i] != L->exp_up && t[i] != L->exp_down &&
-          t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate) /* the gate: its own buffer (gates) */
+          t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate)
         t_res[n_t++] = t[i];
   }
   for (size_t i = 0; i < n_t; i++)
   {
     uint32_t rows, cols;
     res[i] = (PoolUnit){.part = {{f->fds[t_res[i]->file], t_res[i]->offset, t_res[i]->bytes}}, .n_parts = 1};
-    if (repacks(w, t_res[i], &rows, &cols)) /* the room the repacked layout needs past the file's bytes */
+    if (repacks(w, t_res[i], &rows, &cols))
       res[i].part[1] = (PoolRange){-1, 0, QUANT_Q5_KR_BYTES(rows, cols) - t_res[i]->bytes}, res[i].n_parts = 2;
   }
   char perr[OSMOS_ERR] = "";
@@ -178,48 +160,95 @@ bool fwd_dense(Forward *f, char *err)
   }
   ok = ok && (repack_all(f, t_res, n_t) || osmos_fail(err, "the Q5_K matrices' repack failed"));
   free(res), free(t_res);
-  f->units = all; /* the CPU lane's parts, a promotion's copy, the experts' plan */
+  f->units = all;
   return ok;
 }
 
-/* what the forward has built so far (its records' bytes, the resident set's, the drafter's, a looped adapter's): the
-   plan's fixed part, counted - not a reading of the GPU's free memory (others' work moves that) */
 static uint64_t built(const Forward *f)
 {
   return f->bufs.bytes + resident_bytes(f->res) + fwd_drafter_bytes(f->drafter) + recur_device_bytes(f->recur);
 }
 
-/* the experts through the membrane (osmos/mem/experts.h): the shared plan, the whole build's budget - the experts'
-   room what the rest leaves (the build so far, the stream, the slack; budget 0 the least: a layer's) - their warm
-   start read at the first step (membrane_warm), not here: fit.h's builds */
+uint64_t fwd_guess_router_bytes(const Forward *f)
+{
+  if (f->no_guess)
+    return 0;
+  uint64_t total = 0;
+  for (int l = 1; l < f->n_layers; l++)
+  {
+    const GgufTensor *t = f->w->layer[l].router;
+    if (t->type == QTYPE_F32)
+      total += (t->bytes / sizeof(float)) * sizeof(uint16_t);
+  }
+  return total;
+}
+
+/* A3: convert already-resident F32 routers to BF16 (nearest, ties to even) for streamed builds only, zero disk reads */
+bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
+{
+  bool ok = true;
+  uint64_t max_bytes = 0;
+  for (int l = 1; !f->no_guess && l < f->n_layers; l++)
+    if (w->layer[l].router->type == QTYPE_F32 && w->layer[l].router->bytes > max_bytes)
+      max_bytes = w->layer[l].router->bytes;
+  if (!max_bytes)
+    return true;
+  float *x = malloc(max_bytes);
+  uint16_t *h = malloc((max_bytes / sizeof(float)) * sizeof(uint16_t));
+  ok = x && h;
+  for (int l = 1; ok && l < f->n_layers; l++)
+  {
+    const GgufTensor *t = w->layer[l].router;
+    if (t->type != QTYPE_F32)
+      continue;
+    const uint64_t n = t->bytes / sizeof(float);
+    ok = hipMemcpy(x, fwd_dev(f, t), t->bytes, hipMemcpyDeviceToHost) == hipSuccess;
+    for (uint64_t i = 0; ok && i < n; i++)
+    {
+      uint32_t u;
+      memcpy(&u, &x[i], 4);
+      h[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    ok = ok && fwd_alloc(&f->bufs, &f->guess_router[l], n * sizeof *h) && fwd_put(f->guess_router[l], h, n * sizeof *h);
+  }
+  free(x), free(h);
+  return ok || osmos_fail(err, "a router's copy for the guess could not be made");
+}
+
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
   uint32_t *order = experts_order((uint32_t)f->n_layers, E, picks, true);
   ExpertsPlan plan = {0};
-  const uint64_t fixed = built(f);
+  uint64_t fixed = built(f);
+  const uint64_t guess_b = fwd_guess_router_bytes(f);
   bool ok = (order || osmos_fail(err, "out of memory (the experts' order)")) &&
-            (!keep || fwd_keep(f, keep, picks, err)); /* (a pruned build's live ones: order's first) */
+            (!keep || fwd_keep(f, keep, picks, err));
   ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan (their units, or their order)"));
+  /* A3: whole-resident builds never guess -> skip guess_router (-146 MiB VRAM); streamed builds account & build it */
+  if (ok && plan.n_warm < plan.n_live && guess_b)
+  {
+    ok = fwd_guess_routers(f, f->w, err);
+    fixed = built(f);
+    ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
+                osmos_fail(err, "the experts' plan (their units, or their order)"));
+  }
   ok = ok && (direct_units(f, f->units) || osmos_fail(err, "out of memory (the pools' units)"));
   if (ok)
   {
     Experts ex;
-    f->pool_room = plan.room, plan.huge_pages = huge_pages;
+    plan.huge_pages = huge_pages;
     ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, order, &plan, ARENA_GRAIN, FWD_FETCH_THREADS,
                         copy_on_stream, NULL, f->ahead_limit, false, &ex, err);
     f->mem = ex.mem, f->hs = ex.slots, f->hs_stream = ex.stream;
   }
   free(order);
-  if (ok) /* (forward_budget: the whole build's bytes, as made - the fixed part and the experts' host slots) */
+  if (ok)
     f->budget = fixed + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
   return ok;
 }
 
-/* once membrane_warm has pinned every live expert in memory (e.g. a pruned keep build that fits), build a device
-   pointer table [layer][3][expert] (NULL for pruned experts), GPU pick counters, and a non-blocking side stream for
-   the shared expert so steps run zero-sync on the GPU. falls back quietly if tight memory refuses the ~430 KB table */
 bool fwd_whole_init(Forward *f)
 {
   if (f->whole_checked)
@@ -249,14 +278,12 @@ bool fwd_whole_init(Forward *f)
     if (f->s2)
       hipStreamDestroy(f->s2), f->s2 = NULL;
     free(f->picks_all), f->picks_all = NULL;
-    return true; /* fall back cleanly to the host-routed path */
+    return true;
   }
   f->whole = true;
   return true;
 }
 
-/* each layer's wo_a, a matrix a group (the GGUF's [in, out, groups]: group k's rows k * rows ..), and where each
-   group reads and writes: mm_group's tables, fixed for the forward's life */
 bool fwd_oa_tables(Forward *f, char *err)
 {
   const Geometry *g = f->g;
@@ -266,10 +293,10 @@ bool fwd_oa_tables(Forward *f, char *err)
   const void **tab = calloc((size_t)f->n_layers * G, sizeof *tab);
   uint32_t xo[FWD_MAX_GROUPS], yo[FWD_MAX_GROUPS];
   for (uint32_t k = 0; k < G; k++)
-    xo[k] = k * oin * MM_TILE, yo[k] = k * (uint32_t)g->o_lora; /* group k's first column, in the tiled x16 */
+    xo[k] = k * oin * MM_TILE, yo[k] = k * (uint32_t)g->o_lora;
   bool ok = tab && fwd_alloc(&f->bufs, &f->oa_tab, (uint64_t)f->n_layers * G * sizeof *tab) &&
-            fwd_alloc(&f->bufs, &f->oa_xoff, G * 4) && fwd_alloc(&f->bufs, &f->oa_yoff, G * 4) && fwd_put(f->oa_xoff, xo, G * 4) &&
-            fwd_put(f->oa_yoff, yo, G * 4);
+            fwd_alloc(&f->bufs, &f->oa_xoff, G * 4) && fwd_alloc(&f->bufs, &f->oa_yoff, G * 4) &&
+            fwd_put(f->oa_xoff, xo, G * 4) && fwd_put(f->oa_yoff, yo, G * 4);
   for (int l = 0; ok && l < f->n_layers; l++)
     for (uint32_t k = 0; k < G; k++)
       tab[(size_t)l * G + k] = fwd_dev(f, f->w->layer[l].out_a) + k * (fwd_bytes(f, f->w->layer[l].out_a) / G);
@@ -278,92 +305,6 @@ bool fwd_oa_tables(Forward *f, char *err)
   return ok || osmos_fail(err, "a GPU allocation refused (the wo_a tables)");
 }
 
-bool fwd_alloc(GpuBufs *b, void *p, uint64_t bytes)
-{
-  void **out = p;
-  (void)out;
-  return gpu_bufs_one(b, b->ledger, p, bytes); /* (zeroed and padded: osmos/gpu/bufs.h's policy, every family's) */
-}
-
+bool fwd_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool fwd_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 bool fwd_mapped(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_mapped(b, b->ledger, p, bytes); }
-
-size_t fwd_engram_layers(const Weights *w, int n_layers)
-{
-  size_t n = 0;
-  for (int l = 0; l < n_layers; l++)
-    n += w->geo.engram[l] != 0;
-  return n;
-}
-
-/* the file the Engram's rows are read from (its own descriptor: rowread's): ds1017's second file, or the model's own
-   shard that holds per_layer_token_embd (every layer's slice in it) */
-int fwd_engram_fd(const Forward *f, const Weights *w)
-{
-  if (!w->geo.engram_own)
-    return open(w->engram->paths[0], O_RDONLY);
-  for (int l = 0; l < w->geo.n_layers; l++)
-    if (w->geo.engram[l])
-      return dup(f->fds[w->layer[l].eg_embd->file]);
-  return -1;
-}
-
-
-/* each Engram layer's gate as ops_engram_gate reads it: F32 [hc][dim], q k. a llama.cpp GGUF's folded (engram_gate:
-   read as it is); ds1017's q and k (BF16) multiplied here - a product of two BF16 values exact in F32 (8-bit
-   significands, 16 bits of product): the kernel's own product before, the same bits */
-bool fwd_gates(Forward *f, const Weights *w, char *err)
-{
-  const uint64_t n = (uint64_t)w->geo.hc * (uint64_t)w->geo.n_embd;
-  float *g = malloc(n * sizeof *g);
-  uint16_t *q = malloc(n * sizeof *q), *k = malloc(n * sizeof *k);
-  bool ok = (g && q && k) || osmos_fail(err, "out of memory (the Engram's gates)");
-  for (int l = 0; ok && l < w->geo.n_layers; l++)
-  {
-    if (!w->geo.engram[l])
-      continue;
-    const LayerWeights *L = &w->layer[l];
-    if (w->geo.engram_own)
-      ok = tensor_read_fd(f->fds[(L->eg_gate)->file], L->eg_gate, g);
-    else if ((ok = tensor_read_fd(f->fds[(L->eg_q)->file], L->eg_q, q) && tensor_read_fd(f->fds[(L->eg_k)->file], L->eg_k, k)))
-      for (uint64_t i = 0; i < n; i++)
-      {
-        const uint32_t a = (uint32_t)q[i] << 16, b = (uint32_t)k[i] << 16;
-        float x, y;
-        memcpy(&x, &a, 4), memcpy(&y, &b, 4);
-        g[i] = x * y;
-      }
-    /* each cause its own (one message for all three read "could not be read" for a refused allocation) */
-    ok = (ok || osmos_fail(err, "the Engram's gates of layer %d could not be read", l)) &&
-         (fwd_alloc(&f->bufs, &f->eg_gate[l], n * sizeof *g) || osmos_fail(err, "GPU memory refused (the Engram's gates)")) &&
-         (fwd_put(f->eg_gate[l], g, n * sizeof *g) || osmos_fail(err, "a GPU copy failed (the Engram's gates)"));
-  }
-  free(g), free(q), free(k);
-  return ok;
-}
-
-/* an F32 router (llama.cpp's GGUFs) rounded to BF16 (nearest, ties to even) for the guess alone: the guess picks the
-   experts read ahead, which change no bit - half its bytes a layer. the routing itself reads the F32 */
-bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
-{
-  bool ok = true;
-  for (int l = 1; ok && !f->no_guess && l < f->n_layers; l++) /* no guess: no copy; layer 0 is never guessed */
-  {
-    const GgufTensor *t = w->layer[l].router;
-    if (t->type != QTYPE_F32)
-      continue;
-    const uint64_t n = t->bytes / sizeof(float);
-    float *x = malloc(t->bytes);
-    uint16_t *h = malloc(n * sizeof *h);
-    ok = x && h && tensor_read_fd(f->fds[(t)->file], t, x);
-    for (uint64_t i = 0; ok && i < n; i++)
-    {
-      uint32_t u;
-      memcpy(&u, &x[i], 4);
-      h[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-    }
-    ok = ok && fwd_alloc(&f->bufs, &f->guess_router[l], n * sizeof *h) && fwd_put(f->guess_router[l], h, n * sizeof *h);
-    free(x), free(h);
-  }
-  return ok || osmos_fail(err, "a router's copy for the guess could not be made");
-}

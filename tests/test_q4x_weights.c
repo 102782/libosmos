@@ -8,6 +8,7 @@
 
 #include "osmos/err.h"
 #include "osmos/model/gguf.h"
+#include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
 
 #define T_Q8_0 8
@@ -253,7 +254,13 @@ static void test_kv(void)
       {"qwen4exp.attention.indexer.head_count", "indexer heads past the score tile's 4", 8},
       {"qwen4exp.attention.head_count_kv", "query heads a key head past 16", 1},
       {"qwen4exp.ssm.conv_kernel", "a conv's taps past 8", 9},
+      {"qwen4exp.ssm.conv_kernel", "a conv's taps below 2", 1},
       {"qwen4exp.ple.conv_kernel", "the n-gram conv's taps past 8", 9},
+      {"qwen4exp.ple.conv_kernel", "the n-gram conv's taps below 2", 1},
+      {"qwen4exp.expert_count", "experts past kernel limit 1024", 1025},
+      {"qwen4exp.expert_used_count", "used experts past kernel limit 32", 33},
+      {"qwen4exp.ple.eos_token_id", "ple eos_token_id outside vocab", 248320},
+      {"qwen4exp.ple.image_token_id", "ple image_token_id outside vocab", 248320},
       {"qwen4exp.expert_feed_forward_length", "an expert's width not whole tiles", 648},
       {"qwen4exp.embedding_length_per_layer_input", "the n-gram heads not the hidden width", 161},
   };
@@ -264,6 +271,35 @@ static void test_kv(void)
     k->v.u = fixed[i].bad;
     refused(fixed[i].what, fixed[i].key + strlen("qwen4exp."));
     k->v.u = was;
+  }
+  /* H9: KV_PAGE_TOKENS % ix_ratio != 0 refused at load */
+  {
+    k = kv("qwen4exp.attention.compress_ratios");
+    int64_t saved[48];
+    for (int l = 0; l < 48; l++)
+      saved[l] = (l + 1) % 4 == 0 ? set_item(k, (size_t)l, 3) : 0;
+    refused("compress_ratio not dividing page size", "compress_ratios");
+    for (int l = 0; l < 48; l++)
+      if ((l + 1) % 4 == 0)
+        set_item(k, (size_t)l, saved[l]);
+  }
+  /* H9: token_embd dims[1] == 0 refused with non-empty err */
+  {
+    GgufTensor *emb = tensor("token_embd.weight");
+    const uint64_t d1 = emb->dims[1];
+    emb->dims[1] = 0;
+    refused("token_embd zero vocab sets err", "token_embd");
+    emb->dims[1] = d1;
+  }
+  /* H9: PLE cumulative head_offsets + rows > INT32_MAX refused */
+  {
+    GgufKv *ho = kv("qwen4exp.ple.head_offsets"), *hr = kv("qwen4exp.ple.head_vocab_sizes");
+    int64_t o_sav[16], r_sav[16];
+    for (size_t i = 0; i < 16; i++)
+      o_sav[i] = set_item(ho, i, (int64_t)i * 200000000LL), r_sav[i] = set_item(hr, i, 200000000LL);
+    refused("PLE cumulative row offset past INT32_MAX", "ple");
+    for (size_t i = 0; i < 16; i++)
+      set_item(ho, i, o_sav[i]), set_item(hr, i, r_sav[i]);
   }
   /* the rotation past the indexer's 128 (it rotates with the attention's): 160, its sections summing 80 */
   GgufKv *rd = kv("qwen4exp.rope.dimension_count"), *rs = kv("qwen4exp.rope.dimension_sections");
@@ -519,6 +555,8 @@ int main(void)
   osmos_clear(err);
   assert(!q4x_weights_create(NULL, NULL, err) && err[0]);
   q4x_weights_destroy(NULL);
+  /* H10: NULL safety on host geometry / recur helpers */
+  assert(!q4x_vision(NULL, NULL));
   snprintf(path, sizeof path, QWEN, getenv("HOME") ? getenv("HOME") : "");
   if (!(model = gguf_create(path, gerr)))
   {

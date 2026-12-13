@@ -1,6 +1,5 @@
 /* osmos/vision/vision.h: the encoder on the GPU - the projector's weights and the scratch made once, an image's
    forward on its own stream */
-#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
@@ -15,6 +14,7 @@
 #include "osmos/gpu/vit_ops.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/qtype.h"
+#include "osmos/model/tensor.h"
 #include "osmos/vision/image.h"
 #include "osmos/vision/mmproj.h"
 #include "osmos/vision/qwen3vl.h"
@@ -56,17 +56,7 @@ static bool read_at(const Gguf *g, int *fds, const GgufTensor *t, void *dst, cha
   const int fd = fds[t->file];
   if (fd < 0)
     return osmos_fail(err, "%s: its file not opened", t->name);
-  uint64_t got = 0;
-  while (got < t->bytes)
-  {
-    const ssize_t k = pread(fd, (uint8_t *)dst + got, (size_t)(t->bytes - got), (off_t)(t->offset + got));
-    if (k < 0 && errno == EINTR)
-      continue;
-    if (k <= 0)
-      break;
-    got += (uint64_t)k;
-  }
-  return got == t->bytes || osmos_fail(err, "%s: its file's read failed", t->name);
+  return tensor_read_fd(fd, t, dst) || osmos_fail(err, "%s: its file's read failed", t->name);
 }
 
 static bool device(OsmosVision *v, void *p, uint64_t bytes, const char *what, char *err)
@@ -183,13 +173,23 @@ static bool scratch(OsmosVision *v, char *err)
       {&v->vt16, head},      {&v->x16, (uint64_t)whole((uint32_t)n, VIT_TILE) * x16_cols * 2},
       {&v->x16_lo, (uint64_t)whole((uint32_t)n, VIT_TILE) * v->ffp * 2},
   };
-  v->pin_bytes = n * k * F + n * 4 * 4 + n * 4 * F + 2 * tables;
+  v->pin_bytes = n * k * F + n * 4 * 4 + n * 4 * F;
   const uint64_t out_pin = out + 4; /* rows + trailing 4-byte D2H overflow flag */
   v->pin_bytes = v->pin_bytes > out_pin ? v->pin_bytes : out_pin;
-  return (gpu_bufs_alloc(&v->bufs, v->ledger, want, sizeof want / sizeof *want) &&
-          gpu_bufs_host(&v->bufs, v->ledger, &v->pin, v->pin_bytes)) ||
-         osmos_fail(err, "the scratch for %u patches: GPU memory refused%s%s", v->max_n,
-                    ledger_why(v->ledger)[0] ? ": " : "", ledger_why(v->ledger));
+  if (!gpu_bufs_alloc(&v->bufs, v->ledger, want, sizeof want / sizeof *want) ||
+      !gpu_bufs_host(&v->bufs, v->ledger, &v->pin, v->pin_bytes))
+    return osmos_fail(err, "the scratch for %u patches: GPU memory refused%s%s", v->max_n,
+                      ledger_why(v->ledger)[0] ? ": " : "", ledger_why(v->ledger));
+  /* precompute static rotary tables up to max_pos once (row p is independent of image dimensions) */
+  float *rtmp = malloc(2 * tables);
+  if (!rtmp)
+    return osmos_fail(err, "the rotary tables: out of memory");
+  float *hsin = (float *)((uint8_t *)rtmp + tables);
+  qwen3vl_rope_tables(s->head_dim, MMPROJ_ROPE_THETA, v->max_pos, rtmp, hsin);
+  const bool rok = osmos_hip(hipMemcpy(v->cos_t, rtmp, tables, hipMemcpyHostToDevice), err, "the rotary") &&
+                   osmos_hip(hipMemcpy(v->sin_t, hsin, tables, hipMemcpyHostToDevice), err, "the rotary");
+  free(rtmp);
+  return rok;
 }
 
 OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -213,13 +213,14 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
   v->o = *o, v->s = m->s, v->ledger = ledger;
   const uint64_t per = (uint64_t)m->s.patch * m->s.patch, unit = per * m->s.merge * m->s.merge;
   v->ffp = whole(m->s.n_ff, SLAB);
-  v->max_n = (uint32_t)(o->max_pixels / unit * (unit / per));
+  const uint64_t max_n = o->max_pixels / unit * (unit / per);
   const uint32_t side = (uint32_t)(VISION_IMAGE_SIDE_MAX / m->s.patch);
-  v->max_pos = v->max_n < side ? v->max_n : side;
-  bool ok = v->max_n && v->max_n <= MM_X16_ROWS_MAX
+  bool ok = max_n && max_n <= MM_X16_ROWS_MAX
                 ? true
-                : osmos_fail(err, "vision: max_pixels %llu: %u patches, past %u", (unsigned long long)o->max_pixels,
-                             v->max_n, MM_X16_ROWS_MAX);
+                : osmos_fail(err, "vision: max_pixels %llu: %llu patches, past %u", (unsigned long long)o->max_pixels,
+                             (unsigned long long)max_n, MM_X16_ROWS_MAX);
+  v->max_n = ok ? (uint32_t)max_n : 0;
+  v->max_pos = v->max_n < side ? v->max_n : side;
   ok = ok && shapes(v, err) &&
        (hipStreamCreateWithFlags(&v->stream, hipStreamNonBlocking) == hipSuccess ||
         osmos_fail(err, "vision: its stream not made")) &&
@@ -326,34 +327,32 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
 bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t gh, uint32_t gw,
                                  const OsmosVisionTaps *taps, OsmosVisionEmbeds *out, char err[OSMOS_ERR])
 {
+  if (!v)
+    return osmos_fail(err, "vision: no encoder");
   const MmprojShape *s = &v->s;
-  const uint32_t n = gh * gw, mg = s->merge, e = s->n_embd, wide = mg * mg * e, quarter = s->head_dim / 4;
+  const uint32_t n = gh * gw, mg = s->merge, e = s->n_embd, wide = mg * mg * e;
   if (!patches || !out || !gh || !gw || gh % mg || gw % mg || (uint64_t)gh * gw > v->max_n ||
       gh > v->max_pos || gw > v->max_pos)
     return osmos_fail(err, "vision: a %ux%u patch grid (whole %u-blocks, %u patches / side %u at most)", gw, gh, mg,
                       v->max_n, v->max_pos);
-  const uint32_t m = n / (mg * mg), n_pos = gh > gw ? gh : gw;
-  const uint64_t k = 3ull * s->patch * s->patch, px = (uint64_t)n * k * F, tb = (uint64_t)n_pos * quarter * F;
+  const uint32_t m = n / (mg * mg);
+  const uint64_t k = 3ull * s->patch * s->patch, px = (uint64_t)n * k * F;
   float *rows = malloc((uint64_t)m * s->proj_dim * F);
   if (!rows)
     return osmos_fail(err, "vision: the rows' memory");
-  /* the inputs through the pinned buffer: the patches, the position taps, the rotary tables */
+  /* the inputs through the pinned buffer: the patches and the position taps (rotary tables are static on device) */
   uint8_t *p = v->pin;
-  float *ppx = (float *)p, *pwt = (float *)(p + px + (uint64_t)n * 16), *pcos = (float *)(p + px + (uint64_t)n * 32);
+  float *ppx = (float *)p, *pwt = (float *)(p + px + (uint64_t)n * 16);
   int32_t *ptaps = (int32_t *)(p + px);
   if (patches != ppx)
     memcpy(ppx, patches, px);
   qwen3vl_pos_taps(gh, gw, mg, s->pos_side, ptaps, pwt);
-  qwen3vl_rope_tables(s->head_dim, MMPROJ_ROPE_THETA, n_pos, pcos, (float *)((uint8_t *)pcos + tb));
   bool ok = osmos_hip(hipMemsetAsync(v->overflow, 0, 4, v->stream), err, "the overflow flag") &&
             osmos_hip(hipMemcpyAsync(v->px, ppx, px, hipMemcpyHostToDevice, v->stream), err, "the patches") &&
             osmos_hip(hipMemcpyAsync(v->taps, ptaps, (uint64_t)n * 16, hipMemcpyHostToDevice, v->stream), err,
                       "the position taps") &&
             osmos_hip(hipMemcpyAsync(v->wts, pwt, (uint64_t)n * 16, hipMemcpyHostToDevice, v->stream), err,
-                      "the position weights") &&
-            osmos_hip(hipMemcpyAsync(v->cos_t, pcos, tb, hipMemcpyHostToDevice, v->stream), err, "the rotary") &&
-            osmos_hip(hipMemcpyAsync(v->sin_t, (uint8_t *)pcos + tb, tb, hipMemcpyHostToDevice, v->stream), err,
-                      "the rotary");
+                      "the position weights");
   RUN(vit_patch_embed(v->px, n, (uint32_t)k, v->patch_w, v->patch_b, e, v->taps, v->wts, v->pos, v->h, v->stream),
       "patch embedding");
   ok = ok && tap(v, taps ? taps->embed : NULL, v->h, (uint64_t)n * e * F, err);

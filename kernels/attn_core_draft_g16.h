@@ -26,11 +26,13 @@ using attn_g16::kKeyLds;
 using attn_g16::kRowLds;
 using attn_g16::kStep;
 using attn_g16::kTile;
+#if !defined(__CUDACC__)
 using attn_g16::load_q16;
-using attn_g16::merge_partial16;
+using attn_g16::merge_wave16;
 using attn_g16::pv_accum16;
 using attn_g16::softmax_pack16;
 using attn_g16::store_partial16;
+#endif
 
 static_assert(kHead == Q4X_DF_HEAD, "DF16 HD=128 geometry");
 #ifndef DF16_CHUNK
@@ -42,16 +44,32 @@ constexpr uint32_t kGrpMax = 8;        // waves/block: covers DSpark B = 7 in on
 constexpr uint32_t kGrpBatch = 16;     // lane groups per launch
 constexpr uint32_t kMergeBatch = 64;   // merged query tokens per launch
 
+inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {
+  const uint64_t nc = (max_keys + kChunk - 1) / kChunk;
+  return nc * max_tokens * heads * (kHead + 2) * sizeof(float);
+}
+
+#if !defined(__CUDACC__)
 struct DfGrp {
   const float *q, *kb, *vb;
   const void *kr, *vr;
+  float* out;
+  void* x16;
+  int32_t* overflow;
   int32_t pos0, lo0, ctx_from;
-  uint32_t nq, nctx, nk, nc, chunk_base, pad;
+  uint32_t nq, nctx, nk, nc, chunk_base, x16_row0;
 };
 template <uint32_t N>
 struct DfGrpBatch {
   DfGrp g[N];
 };
+
+__device__ inline uint32_t pack_f16_pair(float a, float b) {
+  _Float16 h[2] = {(_Float16) a, (_Float16) b};
+  uint32_t w;
+  __builtin_memcpy(&w, h, sizeof w);
+  return w;
+}
 
 template <uint32_t N, bool F16>
 __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint32_t heads, uint32_t kv_heads,
@@ -76,62 +94,95 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
     first_vis = lo_q > gr.lo0 ? (uint32_t) (lo_q - gr.lo0) : 0u;
   }
 
-  // 256 threads cooperatively load 16 keys x 128 dims = 8 values/thread, coalesced along dim
-  const uint32_t tid = threadIdx.x, kr = tid >> 4, kd = (tid & 15u) * 8u;
-  const float *kb_h = gr.kb + kvh_off + kd, *vb_h = gr.vb + kvh_off + kd;
+  // K: coalesced along dim (kr = tid >> 4, kd = (tid & 15) * 8 -> 16-byte uint4 ks writes).
+  // V: transposed across keys (vr = tid & 15, vd = (tid >> 4) * 8 -> 100% 32-bank conflict-free paired ds_write_b32
+  // into vt; all 8 waves read the full 128 dims of keys 0..15 in L1).
+  const uint32_t tid = threadIdx.x;
+  const uint32_t kr = tid >> 4, kd = (tid & 15u) * 8u;
+  const uint32_t vr = tid & 15u, vd = (tid >> 4) * 8u;
+  const float *kb_h = gr.kb + kvh_off + kd, *vb_h = gr.vb + kvh_off + vd;
   uint32_t rpos = j0 < gr.nctx ? (uint32_t) (((uint64_t) (uint32_t) (gr.lo0 + (int32_t) j0)) % ring_rows) : 0u;
 
-  struct RawH8 {
-    _Float16 k[8], v[8];
+  struct RawU4 {
+    uint4 kw, vw;
   };
-  auto fetch = [&](RawH8& r, uint32_t kb, uint32_t rp0) {
-    const uint32_t j = kb + kr;
-    if (j >= j1) {
-#pragma unroll
-      for (int i = 0; i < 8; i++) r.k[i] = (_Float16) 0.0f, r.v[i] = (_Float16) 0.0f;
-    } else if (j < gr.nctx) {
+  auto fetch = [&](RawU4& r, uint32_t kb, uint32_t rp0) {
+    const uint32_t jk = kb + kr;
+    if (jk >= j1) {
+      r.kw = make_uint4(0u, 0u, 0u, 0u);
+    } else if (jk < gr.nctx) {
       uint32_t rp = rp0 + kr;
       if (rp >= ring_rows) rp -= ring_rows;
       const uint64_t off = (uint64_t) rp * row;
       if constexpr (F16) {
-        const _Float16 *kr16 = (const _Float16*) gr.kr + kvh_off + kd + off;
-        const _Float16 *vr16 = (const _Float16*) gr.vr + kvh_off + kd + off;
-        const uint4 kw = *(const uint4*) kr16;
-        const uint4 vw = *(const uint4*) vr16;
-        __builtin_memcpy(r.k, &kw, sizeof kw);
-        __builtin_memcpy(r.v, &vw, sizeof vw);
+        r.kw = *(const uint4*) ((const _Float16*) gr.kr + kvh_off + kd + off);
       } else {
-        const float *kr32 = (const float*) gr.kr + kvh_off + kd + off;
-        const float *vr32 = (const float*) gr.vr + kvh_off + kd + off;
+        const float* kr32 = (const float*) gr.kr + kvh_off + kd + off;
         const float4 k0 = *(const float4*) kr32, k1 = *(const float4*) (kr32 + 4);
-        const float4 v0 = *(const float4*) vr32, v1 = *(const float4*) (vr32 + 4);
-        r.k[0] = (_Float16) k0.x, r.k[1] = (_Float16) k0.y, r.k[2] = (_Float16) k0.z, r.k[3] = (_Float16) k0.w;
-        r.k[4] = (_Float16) k1.x, r.k[5] = (_Float16) k1.y, r.k[6] = (_Float16) k1.z, r.k[7] = (_Float16) k1.w;
-        r.v[0] = (_Float16) v0.x, r.v[1] = (_Float16) v0.y, r.v[2] = (_Float16) v0.z, r.v[3] = (_Float16) v0.w;
-        r.v[4] = (_Float16) v1.x, r.v[5] = (_Float16) v1.y, r.v[6] = (_Float16) v1.z, r.v[7] = (_Float16) v1.w;
+        r.kw = make_uint4(pack_f16_pair(k0.x, k0.y), pack_f16_pair(k0.z, k0.w), pack_f16_pair(k1.x, k1.y),
+                          pack_f16_pair(k1.z, k1.w));
       }
     } else {
-      const uint64_t off = (uint64_t) (j - gr.nctx) * row;
+      const uint64_t off = (uint64_t) (jk - gr.nctx) * row;
       const float4 k0 = *(const float4*) (kb_h + off), k1 = *(const float4*) (kb_h + off + 4);
+      r.kw = make_uint4(pack_f16_pair(k0.x, k0.y), pack_f16_pair(k0.z, k0.w), pack_f16_pair(k1.x, k1.y),
+                        pack_f16_pair(k1.z, k1.w));
+    }
+    const uint32_t jv = kb + vr;
+    if (jv >= j1) {
+      r.vw = make_uint4(0u, 0u, 0u, 0u);
+    } else if (jv < gr.nctx) {
+      uint32_t rp = rp0 + vr;
+      if (rp >= ring_rows) rp -= ring_rows;
+      const uint64_t off = (uint64_t) rp * row;
+      if constexpr (F16) {
+        r.vw = *(const uint4*) ((const _Float16*) gr.vr + kvh_off + vd + off);
+      } else {
+        const float* vr32 = (const float*) gr.vr + kvh_off + vd + off;
+        const float4 v0 = *(const float4*) vr32, v1 = *(const float4*) (vr32 + 4);
+        r.vw = make_uint4(pack_f16_pair(v0.x, v0.y), pack_f16_pair(v0.z, v0.w), pack_f16_pair(v1.x, v1.y),
+                          pack_f16_pair(v1.z, v1.w));
+      }
+    } else {
+      const uint64_t off = (uint64_t) (jv - gr.nctx) * row;
       const float4 v0 = *(const float4*) (vb_h + off), v1 = *(const float4*) (vb_h + off + 4);
-      r.k[0] = (_Float16) k0.x, r.k[1] = (_Float16) k0.y, r.k[2] = (_Float16) k0.z, r.k[3] = (_Float16) k0.w;
-      r.k[4] = (_Float16) k1.x, r.k[5] = (_Float16) k1.y, r.k[6] = (_Float16) k1.z, r.k[7] = (_Float16) k1.w;
-      r.v[0] = (_Float16) v0.x, r.v[1] = (_Float16) v0.y, r.v[2] = (_Float16) v0.z, r.v[3] = (_Float16) v0.w;
-      r.v[4] = (_Float16) v1.x, r.v[5] = (_Float16) v1.y, r.v[6] = (_Float16) v1.z, r.v[7] = (_Float16) v1.w;
+      r.vw = make_uint4(pack_f16_pair(v0.x, v0.y), pack_f16_pair(v0.z, v0.w), pack_f16_pair(v1.x, v1.y),
+                        pack_f16_pair(v1.z, v1.w));
     }
   };
 
   float m = -INFINITY, l = 0.0f;
   f8 o[kCols] = {};
-  RawH8 raw;
+  RawU4 raw;
   fetch(raw, j0, rpos);
+  uint32_t* vtu32 = (uint32_t*) vt;
+  constexpr uint32_t kStride32 = kKeyLds / 2u;
+  const uint32_t vr_pair = vr >> 1;
+  const bool vr_odd = (vr & 1u) != 0u;
+  const uint32_t hf_xor = hf << 1;
   for (uint32_t kb = j0; kb < j1; kb += kStep) {
     __syncthreads();
-    uint4 kw;
-    __builtin_memcpy(&kw, raw.k, sizeof kw);
-    *(uint4*) (ks + kr * kRowLds + kd) = kw;
-#pragma unroll
-    for (int i = 0; i < 8; i++) vt[(kd + i) * kKeyLds + kr] = raw.v[i];
+    *(uint4*) (ks + kr * kRowLds + kd) = raw.kw;
+    {
+      const uint32_t v0w = raw.vw.x, v1w = raw.vw.y, v2w = raw.vw.z, v3w = raw.vw.w;
+      const uint32_t s0 = vr_odd ? v0w : v2w, s1 = vr_odd ? v1w : v3w;
+      const uint32_t p0 = osmos_xor1_u32(s0), p1 = osmos_xor1_u32(s1);
+      const uint32_t e0 = vr_odd ? p0 : v0w, o0 = vr_odd ? v2w : p0;
+      const uint32_t e1 = vr_odd ? p1 : v1w, o1 = vr_odd ? v3w : p1;
+      uint32_t q0 = (e0 & 0xffffu) | (o0 << 16);
+      uint32_t q1 = (e0 >> 16) | (o0 & 0xffff0000u);
+      uint32_t q2 = (e1 & 0xffffu) | (o1 << 16);
+      uint32_t q3 = (e1 >> 16) | (o1 & 0xffff0000u);
+      if (hf) {
+        uint32_t t = q0; q0 = q2; q2 = t;
+        t = q1; q1 = q3; q3 = t;
+      }
+      const uint32_t db = vd + (vr_odd ? 4u : 0u);
+      vtu32[(db + (0u ^ hf_xor)) * kStride32 + vr_pair] = q0;
+      vtu32[(db + (1u ^ hf_xor)) * kStride32 + vr_pair] = q1;
+      vtu32[(db + (2u ^ hf_xor)) * kStride32 + vr_pair] = q2;
+      vtu32[(db + (3u ^ hf_xor)) * kStride32 + vr_pair] = q3;
+    }
     __syncthreads();
     if (kb + kStep < j1) {
       rpos += kStep;
@@ -150,6 +201,27 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
     }
   }
   if (wave >= gr.nq) return;
+  // Single-chunk fast path: write final normalized output directly (0-ULP identical to merge_wave16(nc==1))
+  if (gr.nc == 1u) {
+    const float lo = osmos_other_half(l);
+    const float lv = hf ? lo : l;
+    const uint32_t oh = kvh * kTile + hrow;
+    float* out_t = gr.out ? gr.out + (uint64_t) wave * heads * kHead : nullptr;
+    const Q4xX16 side = {gr.x16, gr.overflow, heads * kHead, gr.x16_row0 + wave};
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+      const uint32_t dbase = (uint32_t) c * kTile + hf;
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const uint32_t dim = dbase + (uint32_t) j * 2u;
+        const uint32_t hi = oh * kHead + dim;
+        const float val = lv > 0.0f ? o[c][j] / lv : 0.0f;
+        if (out_t) out_t[hi] = val;
+        if (gr.x16) x16_side_rc(side, 0u, hi, val);
+      }
+    }
+    return;
+  }
   store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, m, l, o);
 }
 
@@ -164,32 +236,30 @@ struct DfMergeBatch {
   DfMergeItem t[N];
 };
 
+// Zero-LDS, zero-barrier 1-wave/dim merge (256 blocks/token -> full GPU saturation); nc == 0 denotes x16 pad row.
 template <uint32_t N>
-__global__ __launch_bounds__(256) void fa_df16_merge_kernel(DfMergeBatch<N> b, const float* ml, const float* po,
-                                                            uint32_t heads, uint32_t kv_heads) {
-  const uint32_t kvh = blockIdx.x >> 3, d0 = (blockIdx.x & 7u) * kTile, ti = blockIdx.y;
-  const uint32_t tid = threadIdx.x, di = tid >> 4, hrow = tid & 15u;
+__global__ __launch_bounds__(32) void fa_df16_merge_kernel(DfMergeBatch<N> b, const float* ml, const float* po,
+                                                           uint32_t heads, uint32_t kv_heads) {
+  const uint32_t kvh = blockIdx.x >> 7, dim = blockIdx.x & 127u, ti = blockIdx.y;
+  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
   const DfMergeItem& it = b.t[ti];
-  const uint32_t oh = kvh * kTile + di, od = d0 + hrow;
-  const uint64_t hi = (uint64_t) oh * kHead + od;
-  if (!it.out) {
-    if (it.x16) {
+  const uint32_t oh = kvh * kTile + hrow;
+  const uint32_t hi = oh * kHead + dim;
+  if (it.nc == 0u) {
+    if (!hf && it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
-      x16_side(side, hi, 0.0f);
+      x16_side_rc(side, 0u, hi, 0.0f);
     }
     return;
   }
-  const float merged = merge_partial16(ml, po, kv_heads, kvh, d0, di, hrow, it.chunk_base, it.nc);
-  it.out[hi] = merged;
-  if (it.x16) {
-    const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
-    x16_side(side, hi, merged);
+  const float val = merge_wave16(ml, po, kv_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
+  if (!hf) {
+    if (it.out) it.out[hi] = val;
+    if (it.x16) {
+      const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+      x16_side_rc(side, 0u, hi, val);
+    }
   }
-}
-
-inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {
-  const uint64_t nc = (max_keys + kChunk - 1) / kChunk;
-  return nc * max_tokens * heads * (kHead + 2) * sizeof(float);
 }
 
 template <uint32_t N, bool F16>
@@ -207,17 +277,38 @@ inline bool launch_merges(const DfMergeItem* items, uint32_t n, const float* ml,
                           uint32_t kv_heads, hipStream_t stream) {
   DfMergeBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_df16_merge_kernel<N><<<dim3(kv_heads * (kHead / kTile), n), 256, 0, stream>>>(b, ml, po, heads, kv_heads);
+  fa_df16_merge_kernel<N><<<dim3(kv_heads * kHead, n), 32, 0, stream>>>(b, ml, po, heads, kv_heads);
   return ok();
 }
 
 inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_steps, float* scratch,
                      uint64_t scratch_avail, hipStream_t stream) {
-  if (!scratch || d.dk != kHead || d.heads / d.kv_heads != kTile || !d.slots || !d.window) return false;
+  if (!scratch || d.dk != kHead || !d.kv_heads || d.heads % d.kv_heads || d.heads / d.kv_heads != kTile || !d.slots ||
+      !d.window)
+    return false;
   const bool f16 = d.k_rows == ATTN_ROWS_F16;
   const uint64_t qs = (uint64_t) d.heads * kHead;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
-  const float scale = d.scaling > 0.0f ? d.scaling : 1.0f / sqrtf((float) kHead);
+  const float scale = d.scaling;
+  for (uint32_t s = 0; s < n_steps; s++) {
+    const AttnStep& stp = steps[s];
+    if (stp.pos0 > (uint32_t) INT32_MAX || (uint64_t) stp.pos0 + stp.n_tok > (uint64_t) INT32_MAX ||
+        stp.keys.key0 > (uint32_t) INT32_MAX)
+      return false;
+    const int32_t pos0 = (int32_t) stp.pos0, ctx_from = (int32_t) stp.keys.key0;
+    if (ctx_from < 0 || ctx_from > pos0 || (uint64_t) (pos0 - ctx_from) > (uint64_t) d.slots || stp.n_tok > d.window)
+      return false;
+    for (uint32_t q0 = 0; q0 < stp.n_tok; q0 += kGrpMax) {
+      const uint32_t nq = stp.n_tok - q0 < kGrpMax ? stp.n_tok - q0 : kGrpMax;
+      const int32_t qp0 = pos0 + (int32_t) q0;
+      const int32_t lo0 = ctx_from > qp0 - (int32_t) d.window + 1 ? ctx_from : qp0 - (int32_t) d.window + 1;
+      const uint32_t nctx = pos0 > lo0 ? (uint32_t) (pos0 - lo0) : 0u;
+      const uint32_t nk = nctx + stp.n_tok;
+      const uint32_t nc = (uint32_t) (((uint64_t) nk + kChunk - 1u) / kChunk);
+      if (nc > launches::kMaxGridY) return false;
+      if (nc > 1u && (uint64_t) nq * nc > cap_chunks) return false;
+    }
+  }
 
   DfGrp grps[kGrpBatch];
   DfMergeItem merges[kMergeBatch];
@@ -225,10 +316,10 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   uint64_t used_chunks = 0;
 
   auto flush = [&]() -> bool {
-    if (!n_mrg) return true;
+    if (!n_grp && !n_mrg) return true;
     float* ml = scratch;
     float* po = scratch + used_chunks * d.heads * 2;
-    bool rp = true;  // a batch of x16 pad rows alone (their merges write zeros): no parts to launch
+    bool rp = true;
     if (n_grp && f16)
       rp = n_grp <= 8
                ? launch_parts<8, true>(grps, n_grp, max_nc, d.heads, d.kv_heads, d.slots, d.window, scale, ml, po,
@@ -242,8 +333,10 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
                : launch_parts<kGrpBatch, false>(grps, n_grp, max_nc, d.heads, d.kv_heads, d.slots, d.window, scale, ml,
                                                 po, stream);
     if (!rp) return false;
-    const bool rm = n_mrg <= 8 ? launch_merges<8>(merges, n_mrg, ml, po, d.heads, d.kv_heads, stream)
-                               : launch_merges<kMergeBatch>(merges, n_mrg, ml, po, d.heads, d.kv_heads, stream);
+    bool rm = true;
+    if (n_mrg)
+      rm = n_mrg <= 8 ? launch_merges<8>(merges, n_mrg, ml, po, d.heads, d.kv_heads, stream)
+                      : launch_merges<kMergeBatch>(merges, n_mrg, ml, po, d.heads, d.kv_heads, stream);
     n_grp = n_mrg = max_nc = 0;
     used_chunks = 0;
     return rm;
@@ -256,9 +349,10 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     const AttnStep& stp = steps[s];
     const AttnKeys& k = stp.keys;
     const int32_t pos0 = (int32_t) stp.pos0, ctx_from = (int32_t) k.key0;
-    if (ctx_from < 0 || ctx_from > pos0 || ctx_from < pos0 - (int32_t) d.slots || stp.n_tok > d.window) return false;
     if (stp.x16) {
+      if (pad_x16 && (pad_x16 != stp.x16 || pad_ovf != stp.overflow)) return false;
       pad_x16 = stp.x16, pad_ovf = stp.overflow;
+      if ((uint64_t) stp.x16_row0 + stp.n_tok > (uint64_t) UINT32_MAX - kTile) return false;
       if (stp.x16_row0 + stp.n_tok > max_x16_end) max_x16_end = stp.x16_row0 + stp.n_tok;
     }
     for (uint32_t q0 = 0; q0 < stp.n_tok; q0 += kGrpMax) {
@@ -267,19 +361,38 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       const int32_t lo0 = ctx_from > qp0 - (int32_t) d.window + 1 ? ctx_from : qp0 - (int32_t) d.window + 1;
       const uint32_t nctx = pos0 > lo0 ? (uint32_t) (pos0 - lo0) : 0u;
       const uint32_t nk = nctx + stp.n_tok;
-      const uint32_t nc = (nk + kChunk - 1) / kChunk;
-      const uint64_t need = (uint64_t) nq * nc;
-      if (need > cap_chunks) return false;
-      if (n_mrg && (used_chunks + need > cap_chunks || n_grp == kGrpBatch || n_mrg + nq > kMergeBatch)) {
+      const uint32_t nc = (uint32_t) (((uint64_t) nk + kChunk - 1u) / kChunk);
+      const bool fused1 = nc == 1u;
+      const uint64_t need = fused1 ? 0ull : (uint64_t) nq * nc;
+      if ((n_grp || n_mrg) &&
+          (used_chunks + need > cap_chunks || n_grp == kGrpBatch || (!fused1 && n_mrg + nq > kMergeBatch))) {
         if (!flush()) return false;
       }
       const uint32_t cb0 = (uint32_t) used_chunks;
       used_chunks += need;
-      grps[n_grp++] = {stp.q + q0 * qs, k.own_k, k.own_v, k.k, k.v, qp0, lo0, ctx_from, nq, nctx, nk, nc, cb0, 0u};
+      grps[n_grp++] = {stp.q + (uint64_t) q0 * qs,
+                       k.own_k,
+                       k.own_v,
+                       k.k,
+                       k.v,
+                       fused1 && stp.out ? stp.out + (uint64_t) q0 * qs : nullptr,
+                       fused1 ? stp.x16 : nullptr,
+                       fused1 ? stp.overflow : nullptr,
+                       qp0,
+                       lo0,
+                       ctx_from,
+                       nq,
+                       nctx,
+                       nk,
+                       nc,
+                       cb0,
+                       stp.x16 ? stp.x16_row0 + q0 : 0u};
       if (nc > max_nc) max_nc = nc;
-      for (uint32_t j = 0; j < nq; j++)
-        merges[n_mrg++] = {stp.out + (q0 + j) * qs, stp.x16, stp.overflow, cb0 + j * nc, nc,
-                           stp.x16 ? stp.x16_row0 + q0 + j : 0u, 0u};
+      if (!fused1) {
+        for (uint32_t j = 0; j < nq; j++)
+          merges[n_mrg++] = {stp.out ? stp.out + (uint64_t) (q0 + j) * qs : nullptr, stp.x16, stp.overflow,
+                             cb0 + j * nc, nc, stp.x16 ? stp.x16_row0 + q0 + j : 0u, 0u};
+      }
     }
   }
   if (pad_x16 && (max_x16_end % kTile)) {
@@ -293,5 +406,8 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   }
   return flush();
 }
+#else
+inline bool run_many(const AttnCoreDesc&, const AttnStep*, uint32_t, float*, uint64_t, hipStream_t) { return false; }
+#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_df16

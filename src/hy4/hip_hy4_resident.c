@@ -1,40 +1,34 @@
-/* Hy4's forward, its weights made resident (hy4_impl.h): the dense tensors on the device, the routed experts the
-   membrane's pool, the joined matrices, the rope tables, Engram's reader */
-#define _GNU_SOURCE
-#include <unistd.h>
-#include <fcntl.h>
+/* Hy4's forward, its weights made resident (hy4_impl.h): dense tensors, routed experts, joints, rope tables, Engram */
+#include <hip/hip_runtime_api.h>
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <hip/hip_runtime_api.h>
-#include "osmos/model/tensor.h"
-#include "osmos/gpu/hy4_ops.h"
-#include "osmos/gpu/route.h"
-#include "osmos/gpu/mm.h"
-#include "osmos/gpu/mv.h"
-#include "osmos/gpu/ops.h"
-#include "osmos/gpu/quant.h"
-#include "osmos/gpu/bufs.h"
-#include "osmos/gpu/upload.h"
-#include "osmos/mem/arena.h"
-#include "osmos/mem/host_slots.h"
-#include "osmos/model/expert_units.h"
-#include "osmos/model/fnv.h"
-#include "osmos/model/qtype.h"
+
 #include "hy4_impl.h"
 #include "osmos/err.h"
-#include "osmos/err_hip.h"
+#include "osmos/gpu/bufs.h"
+#include "osmos/gpu/quant.h"
+#include "osmos/gpu/upload.h"
+#include "osmos/model/expert_units.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
-
 
 #define READ_PIECE (64ull << 20)
 
 bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
-void hy4_forward_tap(Hy4Forward *f, hy4_tap_fn fn, void *arg) { f->tap = fn, f->tap_arg = arg; }
-void hy4_forward_probe(Hy4Forward *f, OsmosProbe fn, void *arg) { f->probe = fn, f->probe_arg = arg; }
+void hy4_forward_tap(Hy4Forward *f, hy4_tap_fn fn, void *arg)
+{
+  if (f)
+    f->tap = fn, f->tap_arg = arg;
+}
+
+void hy4_forward_probe(Hy4Forward *f, OsmosProbe fn, void *arg)
+{
+  if (f)
+    f->probe = fn, f->probe_arg = arg;
+}
 
 bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints)
 {
@@ -45,14 +39,14 @@ bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n,
   f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
   return true;
 }
+
 static bool resident(const Hy4Weights *w, const GgufTensor *t)
 {
   if (t == w->engram_table)
     return false;
-  return !(strncmp(t->name, "blk.", 4) == 0 && atoi(t->name + 4) >= w->geo.n_layers); /* the drafter's: not ours */
+  return !hy4_is_nextn_tensor(t->name, w->geo.n_layers, w->geo.n_nextn);
 }
 
-/* a MoE layer's routed experts: the membrane's (hy4_experts()), not the upload's */
 static bool routed_expert(const Hy4Weights *w, const GgufTensor *t)
 {
   for (int l = w->geo.n_dense; l < w->geo.n_layers; l++)
@@ -68,15 +62,13 @@ static bool not_resident(const GgufTensor *t, void *arg)
   return !resident(w, t) || routed_expert(w, t) || (f->skip_output && t == w->output);
 }
 
-/* the routed experts behind the membrane: the MoE layers' units (expert_units), the warm set an expert of every layer
-   at a time, sized to the budget (experts_plan: 0 every one), read in (experts_create); every one resident: their
-   addresses' device table for the decode's GPU tables (route_tok) */
+/* Routed experts behind the membrane; budget == 0 requests the minimum (one layer's experts) per forward.h */
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
 {
   const Hy4Weights *w = f->w;
   const uint32_t E = (uint32_t)w->geo.n_experts, D0 = (uint32_t)w->geo.n_dense, ML = (uint32_t)w->geo.n_layers - D0;
   if (!ML)
-    return true;
+    return f->whole = true, true;
   ExpertTensors t[HY4_MAX_LAYERS];
   for (uint32_t l = 0; l < ML; l++)
   {
@@ -93,9 +85,8 @@ bool hy4_upload(Hy4Forward *f, char *err)
   return gpu_upload_table(f->ledger, f->w->model, READ_PIECE, not_resident, f, &f->dev, err);
 }
 
-/* a joint of members (NULL ones skipped; rows each, cols alike): grouped by type in the members' order, each type's
-   two or more concatenated into one buffer (the tensors' device pointers then into it) */
-static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t *rows, int k, Hy4Joint *j)
+static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t *rows, int k, Hy4Joint *j,
+                       uint32_t *n_joints)
 {
   const Gguf *g = f->w->model;
   memset(j, 0, sizeof *j);
@@ -113,7 +104,7 @@ static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t
         j->off[b] = j->total + sum, sum += rows[b], grp[count++] = m[b];
     const void *w = hy4_dev(f, m[a]);
     if (count > 1 && !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count,
-                                            &f->joints[f->n_joints++])))
+                                            &f->joints[(*n_joints)++])))
       return false;
     uint32_t n_mem = 0;
     uint8_t mem[HY4_JOINT_MAX] = {0};
@@ -133,28 +124,33 @@ static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t
   return true;
 }
 
-/* every layer's joints: the attention input's (q_a, kv_a, gate, the indexer's k and weights) and the FFN input's
-   (the router, the routed latent's down and the shared expert's gate and up; the dense layer's gate and up) */
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
 {
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t ql = (uint32_t)g->q_lora, row = (uint32_t)(g->kv_lora + g->rope_dim), vd = (uint32_t)g->v_dim;
+  const uint32_t qk = (uint32_t)(g->nope_dim + g->rope_dim);
   const uint32_t ID = (uint32_t)g->ix_dim, IH = (uint32_t)g->ix_heads, E = (uint32_t)g->n_experts;
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)(g->ff_exp * g->n_shexp), ff = (uint32_t)g->n_ff;
-  if (!(f->joints = calloc(2 * (size_t)g->n_layers * HY4_JOINT_MAX, sizeof *f->joints)))
+  if (!(f->joints = calloc(3 * (size_t)g->n_layers * HY4_JOINT_MAX, sizeof *f->joints)))
     return false;
+  uint32_t n_joints = 0;
   for (int l = 0; l < g->n_layers; l++)
   {
     const Hy4Layer *L = &f->w->layer[l];
     const bool sw = g->sliding[l];
+    const uint32_t H = (uint32_t)g->n_heads[l];
     const GgufTensor *a[5] = {L->q_a, L->kv_a, L->gate, sw ? NULL : L->ix_k, sw ? NULL : L->ix_proj};
-    const uint32_t ar[5] = {ql, row, (uint32_t)g->n_heads[l] * vd, ID, IH};
+    const uint32_t ar[5] = {ql, row, H * vd, ID, IH};
+    const GgufTensor *qb[2] = {L->q_b, L->ix_q_b};
+    const uint32_t qbr[2] = {H * qk, IH * ID};
     const GgufTensor *d[4] = {L->router, L->routed_down, L->sh_gate, L->sh_up};
     const uint32_t dr[4] = {E, lat, sh, sh};
     const GgufTensor *dd[2] = {L->ffn_gate, L->ffn_up};
     const uint32_t ddr[2] = {ff, ff};
-    if (!joint_make(f, a, ar, 5, &f->j_attn[l]) ||
-        !(l < g->n_dense ? joint_make(f, dd, ddr, 2, &f->j_ffn[l]) : joint_make(f, d, dr, 4, &f->j_ffn[l])))
+    if (!joint_make(f, a, ar, 5, &f->j_attn[l], &n_joints) ||
+        (!sw && !joint_make(f, qb, qbr, 2, &f->j_qb[l], &n_joints)) ||
+        !(l < g->n_dense ? joint_make(f, dd, ddr, 2, &f->j_ffn[l], &n_joints)
+                         : joint_make(f, d, dr, 4, &f->j_ffn[l], &n_joints)))
       return false;
     *most = f->j_attn[l].total > *most ? f->j_attn[l].total : *most;
     *most = f->j_ffn[l].total > *most ? f->j_ffn[l].total : *most;
@@ -162,33 +158,35 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
   return true;
 }
 
-/* a matrix the kernels read as F32 (iHC's mixes: Q4_K_M's F32, copied; SPARK-4Bit's Q8_0, decoded); the source tensor
-   slot is freed once converted so it does not stay resident alongside the F32 copy */
-bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out)
+/* Adopt already-F32 iHC mixes directly (zero D2D copy / sync); dequantize quantized mixes asynchronously on f->st */
+bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_sync)
 {
+  if (t->type == QTYPE_F32)
+  {
+    *out = (float *)hy4_dev(f, t);
+    return *out != NULL;
+  }
   const uint64_t n = t->dims[0] * t->dims[1];
   if (!hy4_alloc(&f->bufs, out, n * F))
     return false;
-  const bool ok = t->type == QTYPE_F32
-                      ? hipMemcpy(*out, hy4_dev(f, t), n * F, hipMemcpyDeviceToDevice) == hipSuccess
-                      : quant_dequant(t->type, hy4_dev(f, t), n, *out, NULL) && hipDeviceSynchronize() == hipSuccess;
-  if (ok)
-  {
-    const size_t idx = (size_t)(t - f->w->model->tensors);
-    if (f->dev[idx] && (!f->in_joint || !f->in_joint[idx]))
-      ledger_free(f->ledger, f->dev[idx]), f->dev[idx] = NULL;
-  }
-  return ok;
+  if (!quant_dequant(t->type, hy4_dev(f, t), n, *out, f->st))
+    return false;
+  *needs_sync = true;
+  return true;
 }
 
-/* a rope's frequencies: 1 / base^(2i / dim), as the reference computes them (F32) */
 bool hy4_freqs(Hy4Forward *f, float base, uint32_t dim, float **out)
 {
   float h[256];
-  if (dim / 2 > 256) /* (before the writes: a file's rope_dim past 512 writes past h) */
+  if (!dim || (dim & 1u) || dim / 2 > 256 || !(base > 0.0f) || !isfinite(base))
     return false;
   for (uint32_t i = 0; i < dim / 2; i++)
-    h[i] = 1.0f / powf(base, (float)(2 * i) / (float)dim);
+  {
+    const float p = powf(base, (float)(2 * i) / (float)dim);
+    h[i] = p > 0.0f ? 1.0f / p : INFINITY;
+    if (!isfinite(h[i]))
+      return false;
+  }
   return hy4_alloc(&f->bufs, out, dim / 2 * F) && hipMemcpy(*out, h, dim / 2 * F, hipMemcpyHostToDevice) == hipSuccess;
 }
 
@@ -212,14 +210,21 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
     f->eg_first[e] = (uint64_t)v;
   }
   const GgufTensor *t = w->engram_table;
-  f->eg_fd = fds[t->file];
+  const int fd = fds[t->file];
+  if (fd < 0 || !t->dims[1] || (t->bytes % t->dims[1]) != 0)
+    return osmos_fail(err, "hy4: invalid Engram table descriptor or row stride");
   f->eg_row_bytes = t->bytes / t->dims[1];
-  const uint64_t one = (uint64_t)f->max_tokens * cols;
-  const uint64_t rows = one * g->n_engram;
+  if (f->eg_row_bytes > UINT32_MAX)
+    return osmos_fail(err, "hy4: Engram row bytes overflow uint32");
+  const uint64_t one = (uint64_t)f->max_tokens * (uint64_t)cols;
+  const uint64_t rows = one * (uint64_t)g->n_engram;
   const bool ok = (f->eg_read = rowread_create(HY4_ROW_THREADS)) && (f->eg_off = malloc(rows * 8)) &&
-                  hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes) &&
-                  hy4_alloc(&f->bufs, &f->eg_raw, one * f->eg_row_bytes) &&
-                  hy4_alloc(&f->bufs, &f->eg_rows, one * g->engram_dim * F);
-  f->eg_rs = (RowStream){f->eg_read, f->eg_fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
-  return ok || osmos_fail(err, "out of memory (the Engram rows' buffers)");
+                  hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes);
+  f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
+  if (!ok)
+  {
+    const char *why = ledger_why(f->ledger);
+    return osmos_fail(err, "%s", why ? why : "out of memory (the Engram rows' buffers)");
+  }
+  return true;
 }

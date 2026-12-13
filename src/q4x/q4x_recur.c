@@ -13,10 +13,16 @@ static bool repeatable(const void *fam, int start, int end, char err[OSMOS_ERR])
 
 void q4x_recur_model(const Q4xGeometry *g, Q4xRecurModel *out)
 {
+  if (!out)
+    return;
   memset(out, 0, sizeof *out);
-  const uint32_t D = (uint32_t)g->n_embd, KD = (uint32_t)(g->ssm_groups * g->ssm_state), VD = (uint32_t)g->ssm_inner;
+  if (!g)
+    return;
+  const uint32_t D = (uint32_t)g->n_embd;
+  const uint32_t KD = (uint32_t)((uint64_t)g->ssm_groups * (uint64_t)g->ssm_state), VD = (uint32_t)g->ssm_inner;
   const uint32_t KH = (uint32_t)g->ssm_groups, VH = (uint32_t)g->ssm_v_heads, W = VH ? VD / VH : 0;
-  const uint32_t Q = (uint32_t)(g->n_heads * g->head_dim), KV = (uint32_t)(g->n_kv_heads * g->head_dim);
+  const uint32_t Q = (uint32_t)((uint64_t)g->n_heads * (uint64_t)g->head_dim);
+  const uint32_t KV = (uint32_t)((uint64_t)g->n_kv_heads * (uint64_t)g->head_dim);
   const uint32_t FF = (uint32_t)g->ff_shexp, E = (uint32_t)g->n_experts;
   const uint8_t LIN = RECUR_KIND_RECURRENT, ATT = RECUR_KIND_ATTENTION;
   RecurSite *s = out->site;

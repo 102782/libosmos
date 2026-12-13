@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,18 +195,10 @@ static bool calls(JsonBuf *b, const Json *list, Span text, char *err)
     json_put(b, name->s, name->len), json_puts(b, ">\n");
     const Json *args = json_get(tc, "arguments");
     if (args && args->type == JSON_OBJECT)
-      for (size_t i = 0; i < args->n; i++)
-      {
-        if (!qchat_name_ok(args->key[i], args->klen[i]))
-          return osmos_fail(err, "a tool call's argument name holds a newline or '<' (the format's own markup)");
-        json_puts(b, "<parameter="), json_put(b, args->key[i], args->klen[i]), json_puts(b, ">\n");
-        const Json *v = args->item[i];
-        if (v->type == JSON_STRING)
-          json_put(b, v->s, v->len);
-        else
-          json_dump(b, v);
-        json_puts(b, "\n</parameter>\n");
-      }
+    {
+      if (!qchat_emit_params(b, args, err))
+        return false;
+    }
     else if (args && args->type == JSON_STRING && qchat_trim((Span){args->s, args->len}).n)
     {
       osmos_fail(err, "Tool call arguments for function \"%s\" were passed as a JSON string. Parse them "
@@ -274,7 +267,8 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
   }
   const char *line;
   size_t last;
-  bool ok = effort_line(mode, effort, &line, err);
+  bool ok = !sys.oom || osmos_fail(err, "out of memory");
+  ok = ok && effort_line(mode, effort, &line, err);
   if (ok)
     header(b, tools, (Span){sys.p ? sys.p : "", sys.n}, line);
   free(sys.p);
@@ -295,6 +289,8 @@ bool qchat_render(const Json *messages, const Json *tools, ChatMode mode, const 
 bool qchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, const char *effort,
                        bool preserve, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!out)
+    return osmos_fail(err, "no output");
   if (!branch || branch->type != JSON_ARRAY || !messages || messages->type != JSON_ARRAY || branch->n != messages->n)
     return osmos_fail(err, "a branch's messages not the messages' count");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)

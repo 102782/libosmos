@@ -178,7 +178,7 @@ static uint8_t *room(Pool *p, const Slot *s, Reach r)
     return dev;
   if (p->bytes + s->size <= p->budget && (dev = p->slots.alloc(s->size, p->slots.ctx)))
     return p->bytes += s->size, dev;
-  if (p->n_spare && p->bytes - p->spare_bytes + s->size <= p->budget)
+  if (p->n_spare && p->bytes + s->size > p->budget && p->bytes - p->spare_bytes + s->size <= p->budget)
   {
     while (p->n_spare && p->bytes + s->size > p->budget)
       drop_spare(p);
@@ -198,10 +198,7 @@ static uint8_t *room(Pool *p, const Slot *s, Reach r)
       continue;
     }
     Slot *v = furthest(p, r, 0); /* one exists: kept() counted every unit that cannot go */
-    uint8_t *freed = unpin(p, v);
-    if (v->size == s->size)
-      return freed;
-    release_memory(p, freed, v->size);
+    release_memory(p, unpin(p, v), v->size);
   }
   for (;;) /* the allocator refusing with the budget's room made (its memory in pieces: an arena's): more room made, the
               spares then the units furthest, until it fits or nothing more can go */
@@ -250,6 +247,8 @@ static PoolRange part_read(const PoolRange *r, uint64_t align, uint64_t *head, u
 
 uint64_t pool_unit_bytes(const PoolUnit *u, uint64_t read_align)
 {
+  if (!u)
+    return 0;
   uint64_t b = 0, head, mem;
   for (int k = 0; k < u->n_parts && k < POOL_PARTS; k++)
     part_read(&u->part[k], read_align, &head, &mem), b += mem;
@@ -275,7 +274,18 @@ static bool check_unit(Slot *s, size_t i, uint64_t align, FdSize *cache, size_t 
       return false;
     }
     uint64_t head, mem;
+    const uint64_t a = align > POOL_ALIGN ? align : POOL_ALIGN;
+    if (r->bytes > UINT64_MAX - a - align)
+    {
+      osmos_fail(err, "unit %zu part %d: size overflow", i, k);
+      return false;
+    }
     const PoolRange rd = part_read(r, align, &head, &mem);
+    if (mem > UINT64_MAX - s->size)
+    {
+      osmos_fail(err, "unit %zu: size overflow", i);
+      return false;
+    }
     /* an aligned range may pass its file's end (a part that ends the file, the file not whole alignments): the part
        itself lies within it (checked above), and the readers end such a read at the end (fetchq.h) */
     s->read[k] = rd;
@@ -290,6 +300,8 @@ Pool *pool_create(const PoolUnit *units, size_t n_units, uint64_t budget, Slots 
                   uint64_t read_align, pool_event_fn on_event, void *event_arg, char err[OSMOS_ERR])
 {
   osmos_clear(err);
+  if ((n_units && (!units || !fetcher.fetch)) || !slots.alloc || !slots.free)
+    return osmos_fail(err, "pool: missing units, allocator or fetcher"), NULL;
   if (read_align & (read_align - 1))
     return osmos_fail(err, "a read alignment of %llu: not a power of two", (unsigned long long)read_align), NULL;
   Pool *p = calloc(1, sizeof *p);

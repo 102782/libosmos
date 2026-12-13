@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <time.h>
 
 #include <hip/hip_runtime_api.h>
@@ -5,15 +6,38 @@
 #include "osmos/run/gpu.h"
 
 /* a sleeping wait: polled for its first 50 us (a short wait - an LSA window's copy back - woken no later than the
-   runtime's blocking sync woke it), then a backoff from 50 us doubling to 1 ms (test_sleep_gpu: ~1-3% of a core on a
-   300 ms wait, a wake at most 1 ms late) */
+   runtime's blocking sync woke it), then a backoff from 50 us doubling to 250 us (test_sleep_gpu: ~1% of a core on a
+   300 ms wait, a wake at most 250 us late) */
 #define GPU_WAIT_SPIN_NS 50000L
 #define GPU_WAIT_MIN_NS 50000L
-#define GPU_WAIT_MAX_NS 1000000L
+#define GPU_WAIT_MAX_NS 250000L
 
 bool gpu_sleep_on_waits(void) { return hipSetDeviceFlags(hipDeviceScheduleBlockingSync) == hipSuccess; }
 
 bool gpu_alive(void) { return hipDeviceSynchronize() == hipSuccess; }
+
+bool gpu_identity(char *out, size_t cap)
+{
+  if (!out || !cap)
+    return false;
+  out[0] = '\0';
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess)
+    return false;
+#ifdef __HIP_PLATFORM_AMD__
+  hipDeviceProp_t p;
+  if (hipGetDeviceProperties(&p, dev) == hipSuccess)
+  {
+    const int w = snprintf(out, cap, "%s|%s|%llu", p.name, p.gcnArchName, (unsigned long long)p.totalGlobalMem);
+    return w > 0 && (size_t)w < cap;
+  }
+#endif
+  size_t free_b = 0, total_b = 0;
+  if (hipMemGetInfo(&free_b, &total_b) != hipSuccess)
+    return false;
+  const int w = snprintf(out, cap, "dev%d|%llu", dev, (unsigned long long)total_b);
+  return w > 0 && (size_t)w < cap;
+}
 
 void *gpu_event_create(void)
 {

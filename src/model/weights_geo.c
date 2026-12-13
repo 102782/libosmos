@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,8 +34,8 @@ static bool clamps(GgufMeta *m, const char *key, int n_layers, float *out)
   if (kv->item != GGUF_FLOAT32 || kv->n < (uint64_t)n_layers)
     return meta_fail(m, key, "not a float a layer");
   for (int i = 0; i < n_layers; i++)
-    if (!((out[i] = ((const float *)kv->v.items)[i]) > 0))
-      return meta_fail(m, key, "not positive");
+    if (!isfinite(out[i] = ((const float *)kv->v.items)[i]) || !(out[i] > 0))
+      return meta_fail(m, key, "not finite and positive");
   return true;
 }
 
@@ -84,8 +85,12 @@ static bool engram(GgufMeta *m, const Gguf *file, Geometry *g)
       !meta_uint_in(m, ARCH ".engram_compressed_vocab_size", 1, DIM_MAX, &g->engram_vocab))
     return false;
   for (int l = 0, i = 0; l < g->n_layers; l++)
-    if (g->engram[l] && (g->engram_rows[l] = (uint64_t)rows[i++]) == 0)
-      return meta_fail(m, ARCH ".engram.num_embeddings", "an empty table");
+    if (g->engram[l])
+    {
+      if (rows[i] <= 0)
+        return meta_fail(m, ARCH ".engram.num_embeddings", "an empty table");
+      g->engram_rows[l] = (uint64_t)rows[i++];
+    }
   g->engram_cols = (g->engram_max_ngram - 1) * g->engram_heads;
   const GgufKv *src = meta_find(m, ARCH ".engram.source", GGUF_STRING);
   const GgufKv *theirs = gguf_kv(file, ARCH ".engram.source");
@@ -123,7 +128,17 @@ static bool ple_engram(GgufMeta *m, const Gguf *file, Geometry *g)
   }
   g->engram_cols = (g->engram_max_ngram - 1) * g->engram_heads;
   g->engram_own = true;
+  if (n_eg > SIZE_MAX / (size_t)g->engram_cols)
+    return meta_fail(m, ARCH ".ple.head_offsets", "of a length this model does not have");
   const size_t n = n_eg * (size_t)g->engram_cols;
+  const GgufKv *k_off = meta_find(m, ARCH ".ple.head_offsets", GGUF_ARRAY);
+  const GgufKv *k_sz = k_off ? meta_find(m, ARCH ".ple.head_vocab_sizes", GGUF_ARRAY) : NULL;
+  if (!k_off || !k_sz)
+    return false;
+  if (k_off->n != n)
+    return meta_fail(m, ARCH ".ple.head_offsets", "of a length this model does not have");
+  if (k_sz->n != n)
+    return meta_fail(m, ARCH ".ple.head_vocab_sizes", "of a length this model does not have");
   int64_t *off = malloc(n * sizeof *off), *size = malloc(n * sizeof *size);
   size_t n_off = 0, n_size = 0;
   bool ok = off && size && meta_ints(m, ARCH ".ple.head_offsets", n, n, off, &n_off) &&
@@ -135,15 +150,17 @@ static bool ple_engram(GgufMeta *m, const Gguf *file, Geometry *g)
   {
     if (size[i] <= 0)
       ok = meta_fail(m, ARCH ".ple.head_vocab_sizes", "an empty column");
-    else if ((uint64_t)off[i] != at)
+    else if (off[i] < 0 || (uint64_t)off[i] != at)
       ok = meta_fail(m, ARCH ".ple.head_offsets", "a column not right after the one before");
+    else if ((uint64_t)size[i] > UINT64_MAX - at)
+      ok = meta_fail(m, ARCH ".ple.head_vocab_sizes", "column offsets overflow");
     else
       at += (uint64_t)size[i];
   }
   for (size_t i = 0; ok && i < n_eg; i++)
   {
     const size_t c0 = i * (size_t)g->engram_cols, c1 = c0 + (size_t)g->engram_cols - 1;
-    g->engram_rows[ids[i]] = (uint64_t)(off[c1] + size[c1] - off[c0]);
+    g->engram_rows[ids[i]] = (uint64_t)off[c1] + (uint64_t)size[c1] - (uint64_t)off[c0];
   }
   free(off);
   free(size);

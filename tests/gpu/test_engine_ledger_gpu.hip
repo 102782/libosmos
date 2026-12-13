@@ -81,6 +81,8 @@ static const Pack kPacks[] = {
      nullptr, false, false, "/osmos-recur-adapters/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", true},
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
+    {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr,
+     "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", false},
 };
 
 static std::string home(const char* p) {

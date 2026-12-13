@@ -205,6 +205,38 @@ int main() {
   index_check(dir, 256, LsaDims{64, 256, 0, 0}, 6, "Qwen's (past its rotary prefix)");
   index_check(dir, 128, LsaDims{32, 64, 96, 128}, 4, "LFM3's (its zero tail)");
   { const LsaDims over{0, 256, 0, 0}; float* p = nullptr; CHECK(!lsa_index_gpu(p, 1, 1024, 4, 1, 256, &over, p, true, p, nullptr)); }
+  {  // NaN bucket score must never outrank finite scores in radix top-P selection
+    const uint32_t nb = 20, cap = nb * LSA_BUCKETS;  // 1280 buckets > LSA_TOP_P (1024)
+    const uint32_t p = nb * LSA_WINDOW + LSA_WINDOW + 16;
+    std::vector<float> iq(LSA_DIM, 0.0f), cent(cap * LSA_DIM, 0.0f);
+    std::vector<int32_t> mem(cap * LSA_CAP, -1);
+    iq[0] = 1.0f;
+    cent[0 * LSA_DIM + 0] = NAN;  // bucket 0: NaN score (must sink below finite buckets)
+    for (uint32_t b = 1; b < cap; b++) cent[b * LSA_DIM + 0] = 1.0f;
+    for (uint32_t b = 0; b < cap; b++) mem[b * LSA_CAP] = (int32_t) (LSA_SINK + b);
+    float *diq = nullptr, *dcent = nullptr;
+    int32_t* dmem = nullptr;
+    uint32_t *dlist = nullptr, *dcount = nullptr;
+    CHECK(hipMalloc(&diq, LSA_DIM * 4) == hipSuccess && hipMalloc(&dcent, cap * LSA_DIM * 4) == hipSuccess &&
+          hipMalloc(&dmem, cap * LSA_CAP * 4) == hipSuccess && hipMalloc(&dlist, LSA_READ_MAX * 4) == hipSuccess &&
+          hipMalloc(&dcount, 4) == hipSuccess);
+    CHECK(hipMemcpy(diq, iq.data(), LSA_DIM * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dcent, cent.data(), cap * LSA_DIM * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dmem, mem.data(), cap * LSA_CAP * 4, hipMemcpyHostToDevice) == hipSuccess);
+    LsaScratch* sc = lsa_scratch_create(nullptr, cap);
+    CHECK(sc);
+    const LsaReadRun run = {diq, dcent, dmem, p, nb, dlist, dcount, nullptr};
+    CHECK(lsa_read_runs_gpu(&run, 1, lsa_scratch_keys(sc), 1, cap, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    uint32_t cnt = 0;
+    std::vector<uint32_t> got(LSA_READ_MAX);
+    CHECK(hipMemcpy(&cnt, dcount, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(got.data(), dlist, cnt * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(cnt > 0 && got[0] != (uint32_t) LSA_SINK);  // bucket 0's member (LSA_SINK) must not be picked first
+    lsa_scratch_destroy(sc);
+    CHECK(hipFree(diq) == hipSuccess && hipFree(dcent) == hipSuccess && hipFree(dmem) == hipSuccess &&
+          hipFree(dlist) == hipSuccess && hipFree(dcount) == hipSuccess);
+    std::printf("  NaN sorting guard: finite buckets beat NaN bucket in radix top-P\n");
+  }
   if (dir)
     cases(dir);
   else

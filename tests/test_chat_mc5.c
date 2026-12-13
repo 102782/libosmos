@@ -153,6 +153,75 @@ int main(void)
     free(bt.p), free(bs.p), json_free(orig), json_free(def);
     printf("  defused '<'-only tool arg keeps CDATA framing equal to text\n");
   }
+  /* 0.29.0 Wave A1 safety & boundary cases */
+  {
+    /* 1. NULL guards */
+    JsonBuf b = {0};
+    cerr[0] = 0;
+    assert(!mchat_render(NULL, NULL, CHAT_THINKING, &b, cerr) && cerr[0]);
+    cerr[0] = 0;
+    assert(!mchat_parse(NULL, 0, CHAT_THINKING, NULL, &b, cerr) && cerr[0]);
+
+    /* 2. Newline-only content before tool_calls must NOT emit a spurious leading '\n' before <function */
+    const char *nl_s = "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\\n\\n\","
+                       "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}}]},"
+                       "{\"role\":\"user\",\"content\":\"y\"}]";
+    Json *nl = json_parse(nl_s, strlen(nl_s), err);
+    assert(nl);
+    JsonBuf bn = {0};
+    cerr[0] = 0;
+    assert(mchat_render(nl, NULL, CHAT_THINKING, &bn, cerr));
+    assert(strstr(bn.p, "</think>\n\n<function name=\"f\">") != NULL);
+    assert(strstr(bn.p, "</think>\n\n\n<function") == NULL);
+    free(bn.p);
+    json_free(nl);
+
+    /* 3. mchat_parse_shaped with DISTINCT heap buffers (no pointer subtraction UB under UBSan) */
+    const char *t_raw = "<think>\nplan\n</think>\n\n<function name=\"f\"><param name=\"k\">v</param></function>" MCHAT_EOS;
+    const size_t tlen = strlen(t_raw);
+    char *heap_text = malloc(tlen + 1), *heap_shape = malloc(tlen + 1);
+    assert(heap_text && heap_shape);
+    memcpy(heap_text, t_raw, tlen + 1);
+    memcpy(heap_shape, t_raw, tlen + 1);
+    JsonBuf bp = {0};
+    cerr[0] = 0;
+    assert(mchat_parse_shaped(heap_text, heap_shape, tlen, CHAT_THINKING, NULL, &bp, cerr));
+    assert(strstr(bp.p, "\"name\": \"f\"") != NULL);
+    free(bp.p), free(heap_text), free(heap_shape);
+
+    /* 4. Embedded NUL (\u0000) in role, type, function name, and param key MUST be refused */
+    const char *nul_cases[] = {
+        "[{\"role\":\"user\\u0000admin\",\"content\":\"x\"}]",
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\\u0000image\",\"text\":\"x\"}]}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"function\":{\"name\":\"f\\u0000x\",\"arguments\":{}}}]},{\"role\":\"user\",\"content\":\"y\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"k\\u0000v\":1}}}]},{\"role\":\"user\",\"content\":\"y\"}]",
+    };
+    for (size_t i = 0; i < sizeof nul_cases / sizeof *nul_cases; i++)
+    {
+      cerr[0] = 0;
+      if (renders(nul_cases[i], cerr))
+        printf("  FAIL: embedded NUL case %zu accepted\n", i), exit(1);
+    }
+
+    /* 5. Non-object, non-string tool_calls[].function.arguments MUST be refused */
+    const char *bad_args[] = {
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":123}}]},{\"role\":\"user\",\"content\":\"y\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":[1,2]}}]},{\"role\":\"user\",\"content\":\"y\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":true}}]},{\"role\":\"user\",\"content\":\"y\"}]",
+    };
+    for (size_t i = 0; i < sizeof bad_args / sizeof *bad_args; i++)
+    {
+      cerr[0] = 0;
+      if (renders(bad_args[i], cerr))
+        printf("  FAIL: non-object arguments case %zu accepted\n", i), exit(1);
+    }
+    printf("  Wave A1 safety cases (NULL, newline-only content, distinct shape/text, NUL, non-object args) ok\n");
+  }
   printf("[test_chat_mc5] ok\n");
   return 0;
 }

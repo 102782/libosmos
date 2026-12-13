@@ -3,6 +3,7 @@
    general.architecture */
 #pragma once
 
+#include "osmos/text/chat_hy4.h"
 #include "request.h"
 
 #define DIALECT_REFUSED_MAX 17 /* the most refused texts a dialect names (DeepSeek's five, Qwen's three, Inkling's ten,
@@ -24,9 +25,9 @@ typedef struct Dialect
   const char *calls_open; /* a tool calls block's start, as the parse cuts the content there */
   bool trims;             /* its parse trims the reasoning and the content: their streams start past whitespace */
   const char *const *refused; /* special tokens' text its parse refuses in a completion: never streamed */
-  bool (*read)(const Json *body, Request *r, char err[OSMOS_ERR]);
-  bool (*render)(const Request *r, JsonBuf *out, char err[OSMOS_ERR]);
-  bool (*parse)(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
+  bool (*read)(const struct Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+  bool (*render)(const struct Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR]);
+  bool (*parse)(const struct Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
                 char err[OSMOS_ERR]); /* markers read from shape (the said special tokens' text defused) */
   /* the template drops this prompt's latest reasoning when a user message follows (a point kept before it: mark=) */
   bool (*drops)(const Request *r);
@@ -38,24 +39,31 @@ typedef struct Dialect
   long (*header)(const char *p, size_t n, DialectField *field);
   const char *block_end;
   void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
-  bool preserves; /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this (a reader
-                     that takes the pack's: Request.preserve_default) */
-  bool has_format; /* true when the template supports response_format (DeepSeek only; others refuse non-text once in
-                      request_read) */
-  const char *image_pad; /* its image placeholder token's text (an image part its template renders: one, osmos-api
-                            repeats it to the image's rows), or NULL: no images */
+  bool preserves;  /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
+  bool has_format; /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */
+  const char *image_pad; /* its image placeholder token's text, or NULL: no images */
+  const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */
 } Dialect;
 
-/* the dialect of a model family, or NULL (one naming more than DIALECT_REFUSED_MAX refused texts too) - pre the model's
-   pre-tokenizer (tokenizer.ggml.pre, or NULL: Qwen4's against Qwen3.8's), tmpl its chat template
-   (tokenizer.chat_template, or NULL): Hy4-flash's special tokens and efforts are its template's */
+/* caller-owned storage for template-derived dialects (Hy4-flash): eliminates process-global mutable dialect state */
+typedef struct DialectStore
+{
+  Dialect custom;
+  HchatTokens hy4_t;
+  const char *hy4_refused[HCHAT_REFUSED + 1];
+} DialectStore;
+
+/* resolve the dialect for (arch, pre, tmpl), populating store if template-derived (Hy4-flash); NULL if unsupported
+   or if the dialect exceeds DIALECT_REFUSED_MAX */
+const Dialect *dialect_resolve(const char *arch, const char *pre, const char *tmpl, DialectStore *store);
+/* convenience wrapper for static (non-Hy4) dialects (returns NULL for hy_v4_flash without a DialectStore) */
 const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl);
 
-/* request_ds.c, request_qwen.c: a request's messages, tools and effort as the family's template takes them */
-bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_lfm3(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_hy4(const Json *body, Request *r, char err[OSMOS_ERR]);
-bool request_mc5(const Json *body, Request *r, char err[OSMOS_ERR]);
+/* family request readers (request_ds.c, request_family.c) */
+bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_ink2(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_lfm3(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);

@@ -31,6 +31,21 @@ bool route_tok_scored_picks(const float *logits, const float *bias, uint32_t n_t
                             float scale, OpsScore score, uint32_t chunk, const void *const *tab, int32_t *idx,
                             float *wtok, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
                             const void **wptr, int32_t *fault, uint32_t *picks, void *stream);
+/* route_tok_scored_picks with optional parallel q8_round(x -> xq, xqd) on blocks >= 1 when x != NULL;
+   idx/wtok may be NULL when n_tok * k <= ROUTE_MAX_EXPERTS */
+bool route_tok_scored_q8(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                         float scale, OpsScore score, uint32_t chunk, const void *const *tab, int32_t *idx,
+                         float *wtok, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
+                         const void **wptr, int32_t *fault, uint32_t *picks, const float *x, uint32_t x_cols,
+                         int8_t *xq, float *xqd, void *stream);
+/* Inkling-2 fused sigmoid router + route_tok + expert scales + picks + parallel q8_round(x) in one launch:
+   block 0 scores logits+bias, builds tables, writes sg/su/a and picks[e] += count (0 atomics); blocks >= 1 round x
+   into (xq, xqd) in parallel when x != NULL. idx/wtok may be NULL when n_tok * k <= ROUTE_MAX_EXPERTS */
+bool route_tok_scored_ink2(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                           float route_scale, uint32_t chunk, const void *const *tab, const float *scale_tab,
+                           int32_t *idx, float *wtok, int32_t *gidx, int32_t *sidx, float *sg, float *su, float *a,
+                           int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault, uint32_t *picks,
+                           const float *x, uint32_t x_cols, int8_t *xq, float *xqd, void *stream);
 
 #endif
 

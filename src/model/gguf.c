@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -66,6 +67,19 @@ uint64_t gguf_bytes(uint32_t type, uint64_t values)
   if (blocks > UINT64_MAX / t->bytes)
     return 0;
   return blocks * t->bytes;
+}
+
+static int cmp_offset(const void *a, const void *b, void *arg)
+{
+  const GgufTensor *t = arg;
+  const uint64_t oa = t[*(const size_t *)a].offset, ob = t[*(const size_t *)b].offset;
+  return (oa > ob) - (oa < ob);
+}
+
+static int cmp_name(const void *a, const void *b, void *arg)
+{
+  const GgufTensor *t = arg;
+  return strcmp(t[*(const size_t *)a].name, t[*(const size_t *)b].name);
 }
 
 /* one file's header into g: its kv (kept for the first file only) and its tensors (appended) */
@@ -157,17 +171,29 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
     x->file = file;
   }
   const uint64_t data = (r->pos + align - 1) / align * align;
+  const size_t count_f = g->n_tensors - first;
+  size_t *ord = count_f ? malloc(count_f * sizeof *ord) : NULL;
+  if (count_f && !ord)
+    return gguf_fail(r, "out of memory");
+  for (size_t i = 0; i < count_f; i++)
+    ord[i] = first + i;
+  if (count_f > 1)
+    qsort_r(ord, count_f, sizeof *ord, cmp_offset, g->tensors);
   /* a 43 (MXFP8) whose bytes run past its room - the next tensor's offset, else the file's end - and whose values fit
      it a byte each is upstream's F8_E4M3 (qtype.h; MXFP8's 33 bytes a 32 values are always more) */
-  for (size_t i = first; i < g->n_tensors && data <= r->size; i++)
+  for (size_t k = 0; k < count_f && data <= r->size; k++)
   {
-    GgufTensor *x = &g->tensors[i];
+    GgufTensor *x = &g->tensors[ord[k]];
     if (x->type != QTYPE_MXFP8)
       continue;
     uint64_t room = x->offset <= r->size - data ? r->size - data - x->offset : 0;
-    for (size_t j = first; j < g->n_tensors; j++)
-      if (g->tensors[j].offset > x->offset && g->tensors[j].offset - x->offset < room)
-        room = g->tensors[j].offset - x->offset;
+    for (size_t m = k + 1; m < count_f; m++)
+      if (g->tensors[ord[m]].offset > x->offset)
+      {
+        if (g->tensors[ord[m]].offset - x->offset < room)
+          room = g->tensors[ord[m]].offset - x->offset;
+        break;
+      }
     const uint64_t f8 = gguf_bytes(QTYPE_F8_E4M3, x->bytes / QTYPE_MXFP8_BYTES * QTYPE_MXFP8_VALUES);
     if (x->bytes > room && f8 && f8 <= room)
       x->type = QTYPE_F8_E4M3, x->bytes = f8;
@@ -177,6 +203,7 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
     GgufTensor *x = &g->tensors[i];
     if (x->offset > r->size || data > r->size - x->offset || x->bytes > r->size - data - x->offset)
     {
+      free(ord);
       r->pos = data;
       return gguf_fail(r, "a tensor's bytes leave the file");
     }
@@ -184,13 +211,16 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
   }
   /* no two tensors' bytes overlap (a type read as more bytes than the file gives it runs into the next: upstream's
      43, F8_E4M3, taken for unsloth's MXFP8) */
-  for (size_t i = first; i < g->n_tensors; i++)
-    for (size_t j = i + 1; j < g->n_tensors; j++)
+  for (size_t k = 1; k < count_f; k++)
+  {
+    const GgufTensor *a = &g->tensors[ord[k - 1]], *b = &g->tensors[ord[k]];
+    if (b->offset < a->offset + a->bytes)
     {
-      const GgufTensor *a = &g->tensors[i], *b = &g->tensors[j];
-      if (a->offset < b->offset + b->bytes && b->offset < a->offset + a->bytes)
-        return gguf_fail(r, "two tensors' bytes overlap");
+      free(ord);
+      return gguf_fail(r, "two tensors' bytes overlap");
     }
+  }
+  free(ord);
   return true;
 }
 
@@ -233,18 +263,26 @@ static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
     return osmos_fail(err, "no model path"), NULL;
   Gguf *g = calloc(1, sizeof *g);
   if (!g)
-    return NULL;
+    return osmos_fail(err, "out of memory"), NULL;
   uint64_t count = 0, no = 0;
   g->paths = calloc(1, sizeof *g->paths);
   g->sizes = calloc(1, sizeof *g->sizes);
   if (!g->paths || !g->sizes || !(g->paths[0] = strdup(path)))
   {
+    osmos_fail(err, "out of memory");
     gguf_destroy(g);
     return NULL;
   }
   g->n_files = 1;
   if (!open_file(g, 0, path, err, &count, &no))
   {
+    gguf_destroy(g);
+    return NULL;
+  }
+  if (no > 0 && (count <= 1 || no >= count))
+  {
+    Reader r = {NULL, path, 0, 0, err};
+    gguf_fail(&r, "split.no past split.count (not a first shard)");
     gguf_destroy(g);
     return NULL;
   }
@@ -265,6 +303,7 @@ static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
       g->sizes = sizes;
     if (!paths || !sizes)
     {
+      osmos_fail(err, "out of memory");
       gguf_destroy(g);
       return NULL;
     }
@@ -293,15 +332,30 @@ static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
       }
     }
   }
-  for (size_t i = 0; i < g->n_tensors; i++)
-    for (size_t j = i + 1; j < g->n_tensors; j++)
-      if (strcmp(g->tensors[i].name, g->tensors[j].name) == 0)
+  if (g->n_tensors > 1)
+  {
+    size_t *ord = malloc(g->n_tensors * sizeof *ord);
+    if (!ord)
+    {
+      osmos_fail(err, "out of memory");
+      gguf_destroy(g);
+      return NULL;
+    }
+    for (size_t i = 0; i < g->n_tensors; i++)
+      ord[i] = i;
+    qsort_r(ord, g->n_tensors, sizeof *ord, cmp_name, g->tensors);
+    for (size_t k = 1; k < g->n_tensors; k++)
+      if (strcmp(g->tensors[ord[k - 1]].name, g->tensors[ord[k]].name) == 0)
       {
+        const size_t j = ord[k] > ord[k - 1] ? ord[k] : ord[k - 1];
         Reader r = {NULL, g->paths[g->tensors[j].file], 0, 0, err};
         gguf_fail(&r, "a tensor name twice");
+        free(ord);
         gguf_destroy(g);
         return NULL;
       }
+    free(ord);
+  }
   return g;
 }
 

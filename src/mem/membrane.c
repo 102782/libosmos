@@ -138,6 +138,8 @@ static int warm_disk_cmp(const void *a, const void *b, void *ctx)
 
 bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
 {
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
   const size_t n = m->n_warm;
@@ -178,7 +180,7 @@ static void end_holds(Membrane *m)
     if (m->passing && m->held_in[k] == m->pool) /* a prompt's hit in the membrane: its order kept */
       pool_pass(m->pool, m->held[k]);
     else
-      pool_release(m->held_in[k], m->held[k], m->visits - 1 + (uint64_t)m->n_layers);
+      pool_release(m->held_in[k], m->held[k], (m->visits ? m->visits - 1 : 0) + (uint64_t)m->n_layers);
     m->is_held[m->held[k]] = false;
   }
   m->n_held = 0;
@@ -187,6 +189,8 @@ static void end_holds(Membrane *m)
 
 void membrane_end(Membrane *m)
 {
+  if (!m)
+    return;
   char perr[OSMOS_ERR] = "";
   while (m->n_pend)
   {
@@ -214,6 +218,8 @@ void membrane_end(Membrane *m)
 
 bool membrane_visit(Membrane *m, uint32_t layer, bool passing, char err[OSMOS_ERR])
 {
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
   if (layer >= m->n_layers)
@@ -289,6 +295,8 @@ static bool refuse_dead(uint32_t unit, char *err)
 
 bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
 {
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
   if (unit >= m->n_units)
@@ -323,6 +331,8 @@ bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS
 
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR])
 {
+  if (!m || !dev)
+    return osmos_fail(err, "the membrane: no handle");
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
   if (unit >= m->n_units)
@@ -385,6 +395,8 @@ bool membrane_begin(Membrane *m, uint32_t unit)
 
 void membrane_settle(Membrane *m)
 {
+  if (!m)
+    return;
   uint32_t keep = 0;
   for (uint32_t k = 0; k < m->n_pend; k++)
   {
@@ -398,6 +410,10 @@ void membrane_settle(Membrane *m)
   m->n_pend = keep;
 }
 
-uint64_t membrane_clock(const Membrane *m) { return m->visits; }
+uint64_t membrane_clock(const Membrane *m) { return m ? m->visits : 0; }
 
-void membrane_stats(const Membrane *m, MembraneStats *s) { *s = m->stats; }
+void membrane_stats(const Membrane *m, MembraneStats *s)
+{
+  if (m && s)
+    *s = m->stats;
+}

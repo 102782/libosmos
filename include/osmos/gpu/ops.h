@@ -34,6 +34,10 @@ bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w
 /* ops_rms_add_rms, writing beside xn the int8 blocks q8_round(xn) would make (lane.h's contract, dim % 32 == 0) */
 bool ops_rms_add_rms_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                         uint32_t rows, float *xn, int8_t *xq, float *xqd, void *stream);
+/* ops_rms_add_rms writing BOTH tiled f16 (x16) and int8 blocks (xq/xqd) in one launch (0-ULP exact with both) */
+bool ops_rms_add_rms_x16_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                            uint32_t rows, float *xn, void *x16, int32_t *overflow, int8_t *xq, float *xqd,
+                            void *stream);
 bool ops_rms_x16(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
                  uint32_t y_stride, void *x16, int32_t *overflow, void *stream);
 /* Inkling's loop control then a norm in one launch: row t's values out = x - tanh(forget) x + tanh(gain) m
@@ -104,6 +108,10 @@ typedef struct OpsKvFinishRun
 bool ops_kv_finish_runs(const OpsKvFinishRun *runs, uint32_t n_runs, uint32_t head_dim, const float *w, float eps,
                         uint32_t rope_dim, const float *freqs, uint32_t slots, uint32_t q_heads, void *stream);
 bool ops_fp4_round(float *x, uint64_t n, uint32_t block, bool e4m3_scale, void *packed, uint32_t dim, void *stream);
+bool ops_rms_rope_fp4(const float *x, uint32_t dim, const float *w, float eps, uint32_t rope_dim, const float *freqs,
+                      const int32_t *pos, uint32_t block, bool e4m3_scale, uint32_t n_tok, void *packed, void *stream);
+bool ops_rope_fp4(float *x, uint32_t heads, uint32_t head_dim, uint32_t rope_dim, const float *freqs,
+                  const int32_t *pos, uint32_t n_tok, void *stream);
 bool ops_kv_pack(uint32_t fmt, const float *src, uint64_t rows, uint32_t dim, void *dst, void *stream);
 bool ops_kv_unpack(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, float *dst, void *stream);
 bool ops_kv_unpack_paged(uint32_t fmt, const void *src, uint64_t rows, uint32_t dim, const int32_t *block_table,
@@ -184,6 +192,9 @@ bool ops_index_score_rows_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_
 bool ops_cand_list(const uint32_t *bits, uint32_t words, uint32_t n_tok, uint32_t *list, uint32_t list_stride,
                    uint32_t *n_list, void *stream);
 uint64_t ops_select_scratch(uint32_t n_tok, uint32_t k);
+bool ops_select_chunked(uint32_t n_tok, uint32_t max_items, uint32_t k);
+bool ops_iota_sel(const int32_t *pos, uint32_t ratio, uint32_t n_tok, int32_t *sel, uint32_t sel_stride, int32_t *n_sel,
+                  void *stream);
 bool ops_topk(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t k, const uint32_t *keep,
               uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t *sel, uint32_t sel_stride, int32_t *n_sel,
               void *scratch, uint64_t scratch_bytes, void *stream);
@@ -216,18 +227,31 @@ bool ops_swiglu_lane(const float *g, const float *u, uint32_t n, float lim, cons
 bool ops_gather_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
 bool ops_gather_sum(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                     void *stream);
+bool ops_gather_sum_x16(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
+                        void *x16, int32_t *overflow, void *stream);
 bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                         const float *add, void *stream);
 bool ops_gather_sum_add_asc(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                             const float *add, void *stream);
+/* Fused ops_gather_sum_add + residual add into h + optional strided tap write + optional next RMSNorm (+ optional x16):
+   exact same per-element summation and RMS reduction order (0-ULP identical), eliminating f->y DRAM round-trip and
+   separate tap D2D copies */
+bool ops_gather_sum_add_rms_x16(float *h, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
+                                const float *add, const float *w_next, float eps, float *xn, void *x16,
+                                int32_t *overflow, float *tap_dst, uint32_t tap_stride, void *stream);
 bool ops_scale(float *x, uint64_t n, float s, void *stream);
 bool ops_softcap(float *x, uint64_t n, float cap, void *stream);
 bool ops_add(float *y, const float *a, uint64_t n, void *stream);
 bool ops_add_strided(float *y, uint32_t y_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
                      void *stream);
 bool ops_copy(void *dst, const void *src, uint64_t bytes, void *stream);
+#define OPS_DRAFT_CAT_MAX 32
+bool ops_draft_cat(float *cat, const float *xc, uint32_t xc_stride, uint32_t d, const uint16_t *mk_embed, uint32_t rank,
+                   const int32_t *prev, uint32_t lanes, void *stream);
 uint64_t ops_argmax_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);
+bool ops_argmax_add(const float *x, uint32_t x_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
+                    int32_t *out, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);
 uint64_t ops_sample_scratch(uint32_t rows);
 bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t *out,

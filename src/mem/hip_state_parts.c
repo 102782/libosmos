@@ -113,6 +113,8 @@ const char *state_pos_check(int64_t pos, uint32_t max_ctx)
 
 const char *state_tokens_check(const int32_t *t, int64_t n, uint32_t vocab)
 {
+  if (n < 0 || (n && !t))
+    return "a state whose last tokens are outside the vocabulary";
   for (int64_t i = 0; i < n; i++)
     if (t[i] < 0 || (uint32_t)t[i] >= vocab)
       return "a state whose last tokens are outside the vocabulary";
@@ -141,9 +143,11 @@ static const char *move_host(const StatePart *p, int n, uint8_t *host, bool to_h
     for (uint64_t done = 0, pg = 0; done < p[i].bytes; pg++)
     {
       const int32_t phys = p[i].pages[pg];
+      if (phys < 0)
+        return fail;
       const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
       uint8_t *dev = (uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes;
-      if (phys < 0 || (to_host ? hipMemcpy(host, dev, m, kind) : hipMemcpy(dev, host, m, kind)) != hipSuccess)
+      if ((to_host ? hipMemcpy(host, dev, m, kind) : hipMemcpy(dev, host, m, kind)) != hipSuccess)
         return fail;
       host += m, done += m;
     }

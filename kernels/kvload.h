@@ -18,11 +18,25 @@ struct Raw {
 };
 
 __device__ inline Raw fetch4(uint32_t fmt, const uint8_t* row, uint32_t dim, uint32_t d) {
-  if (fmt == KV_FP8) return Raw{*(const uint32_t*) (row + d), row[dim + d / KV_FP8_BLOCK], 0, 0};
-  if (fmt == KV_FP4_E4M3) return Raw{*(const uint16_t*) (row + d / 2), row[dim / 2 + d / KV_FP4_E4M3_BLOCK], 0, 0};
-  if (fmt == KV_FP4_POW2) return Raw{*(const uint16_t*) (row + d / 2), row[dim / 2 + d / KV_FP4_POW2_BLOCK], 0, 0};
-  const uint4 v = *(const uint4*) ((const float*) row + d);
-  return Raw{v.x, v.y, v.z, v.w};
+  if (fmt == KV_FP8) {
+    uint32_t a;
+    if (((uintptr_t) row & 3u) == 0u) a = *(const uint32_t*) (row + d);
+    else __builtin_memcpy(&a, row + d, 4);
+    return Raw{a, row[dim + d / KV_FP8_BLOCK], 0, 0};
+  }
+  if (fmt == KV_FP4_E4M3 || fmt == KV_FP4_POW2) {
+    uint16_t a;
+    if (((uintptr_t) row & 1u) == 0u) a = *(const uint16_t*) (row + d / 2);
+    else __builtin_memcpy(&a, row + d / 2, 2);
+    const uint32_t blk = fmt == KV_FP4_E4M3 ? KV_FP4_E4M3_BLOCK : KV_FP4_POW2_BLOCK;
+    return Raw{a, row[dim / 2 + d / blk], 0, 0};
+  }
+  if (fmt == KV_F32) {
+    const uint4 v = *(const uint4*) ((const float*) row + d);
+    return Raw{v.x, v.y, v.z, v.w};
+  }
+  const uint32_t nan_bits = 0x7FC00000u;
+  return Raw{nan_bits, nan_bits, nan_bits, nan_bits};
 }
 
 __device__ inline f4 decode4(uint32_t fmt, const Raw& r) {
@@ -37,7 +51,10 @@ __device__ inline f4 decode4(uint32_t fmt, const Raw& r) {
     return f4{e2m1_value(r.a & 0xF) * s, e2m1_value((r.a >> 4) & 0xF) * s, e2m1_value((r.a >> 8) & 0xF) * s,
               e2m1_value(r.a >> 12) * s};
   }
-  return f4{__uint_as_float(r.a), __uint_as_float(r.b), __uint_as_float(r.c), __uint_as_float(r.d)};
+  if (fmt == KV_F32)
+    return f4{__uint_as_float(r.a), __uint_as_float(r.b), __uint_as_float(r.c), __uint_as_float(r.d)};
+  const float nan_v = __builtin_nanf("");
+  return f4{nan_v, nan_v, nan_v, nan_v};
 }
 
 // values d .. d + 3 (d a multiple of 4) of a row of dim in format fmt at row, at once

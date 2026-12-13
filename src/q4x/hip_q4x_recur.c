@@ -13,7 +13,11 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
   const Q4xGeometry *g = &f->w->geo;
   f->n_slots = g->n_layers, f->core_start = 0, f->core = 0;
   if (!o->path && !o->passes)
+  {
+    if (!(o->cd == 0.0f) || o->cd_first || o->prompt_split)
+      return osmos_fail(err, "recur: LoopCD or Prompt-Split options set without an adapter (--recur)");
     return true;
+  }
   if (o->path && o->passes > 1 && f->n_taps)
     return osmos_fail(err, "recur: no DFlash2 drafter (its taps a layer's one visit; a looped core visits it T times)");
   Q4xRecurModel qm;
@@ -29,7 +33,7 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
   return true;
 }
 
-const char *q4x_forward_recur_line(const Q4xForward *f) { return recur_line(f->recur); }
+const char *q4x_forward_recur_line(const Q4xForward *f) { return f ? recur_line(f->recur) : ""; }
 
 void q4x_recur_destroy(Q4xForward *f)
 {

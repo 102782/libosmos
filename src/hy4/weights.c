@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +27,7 @@ typedef enum Dim
 } Dim;
 
 /* which layers have a role */
-typedef enum When { ALL, SLIDING, SPARSE, DENSE, MOE, ENGRAM } When;
+typedef enum When { ALL, SPARSE, DENSE, MOE, ENGRAM } When;
 
 typedef struct Role
 {
@@ -65,8 +66,8 @@ static const Role roles[] = {
   {"attn_q_b.weight", LAY(q_b), ALL, MAT, 0, {D_QLORA, D_Q}},
   {"attn_kv_a_mqa.weight", LAY(kv_a), ALL, MAT, 0, {D_EMBD, D_KV_A}},
   {"attn_kv_a_norm.weight", LAY(kv_a_norm), ALL, RAW, F32, {D_KVLORA}},
-  {"attn_k_b.weight", LAY(k_b), ALL, MAT, 0, {D_NOPE, D_KVLORA, D_HEADS}},
-  {"attn_v_b.weight", LAY(v_b), ALL, MAT, 0, {D_KVLORA, D_VDIM, D_HEADS}},
+  {"attn_k_b.weight", LAY(k_b), ALL, RAW, TY(Q8_0), {D_NOPE, D_KVLORA, D_HEADS}},
+  {"attn_v_b.weight", LAY(v_b), ALL, RAW, TY(Q8_0), {D_KVLORA, D_VDIM, D_HEADS}},
   {"attn_gate.weight", LAY(gate), ALL, MAT, 0, {D_EMBD, D_V}},
   {"attn_output.weight", LAY(out), ALL, MAT, 0, {D_V, D_EMBD}},
   {"attn_sinks.weight", LAY(sinks), ALL, RAW, F32, {D_HEADS}},
@@ -75,8 +76,8 @@ static const Role roles[] = {
   {"indexer.attn_k.weight", LAY(ix_k), SPARSE, MAT, 0, {D_EMBD, D_IXD}},
   {"indexer.k_norm.weight", LAY(ix_k_norm), SPARSE, RAW, F32, {D_IXD}},
   {"indexer.proj.weight", LAY(ix_proj), SPARSE, MAT, 0, {D_EMBD, D_IXH}},
-  {"indexer_compressor_value.weight", LAY(ix_pool_value), SPARSE, MAT, 0, {D_IXD, D_IXD}},
-  {"indexer_compressor_gate.weight", LAY(ix_pool_gate), SPARSE, MAT, 0, {D_IXD, D_IXD}},
+  {"indexer_compressor_value.weight", LAY(ix_pool_value), SPARSE, RAW, TY(Q8_0), {D_IXD, D_IXD}},
+  {"indexer_compressor_gate.weight", LAY(ix_pool_gate), SPARSE, RAW, TY(Q8_0), {D_IXD, D_IXD}},
   {"indexer_compressor_ape.weight", LAY(ix_pool_ape), SPARSE, RAW, F32, {D_IXD, D_POOL}},
   {"indexer_compressor_norm.weight", LAY(ix_pool_norm), SPARSE, RAW, F32, {D_IXD}},
   {"ffn_norm.weight", LAY(ffn_norm), ALL, RAW, F32, {D_EMBD}},
@@ -161,7 +162,6 @@ static bool applies(const Hy4Geometry *g, When w, int l)
   switch (w)
   {
   case ALL: return true;
-  case SLIDING: return g->sliding[l];
   case SPARSE: return !g->sliding[l];
   case DENSE: return l < g->n_dense;
   case MOE: return l >= g->n_dense;
@@ -209,27 +209,60 @@ static bool engram_spans(const Gguf *model, const Hy4Geometry *g, uint64_t *rows
   *table = 0;
   for (int e = 0; e < g->n_engram; e++)
   {
-    int64_t end = off[e * cols];
+    const uint64_t base = (uint64_t)off[e * cols];
+    uint64_t end = base;
     for (int k = 0; k < cols; k++)
-      end = off[e * cols + k] + size[e * cols + k] > end ? off[e * cols + k] + size[e * cols + k] : end;
-    rows[e] = (uint64_t)(end - off[e * cols]);
-    *table = (uint64_t)end > *table ? (uint64_t)end : *table;
+    {
+      const int64_t o = off[e * cols + k], sz = size[e * cols + k];
+      if (sz <= 0)
+        return osmos_fail(err, "%s: %s", "hy_v4_flash.ple.head_vocab_sizes", "a head vocab size not positive");
+      if ((uint64_t)o < base)
+        return osmos_fail(err, "%s: %s", "hy_v4_flash.ple.head_offsets", "a head offset before its layer's first");
+      if (o > INT64_MAX - sz)
+        return osmos_fail(err, "%s: %s", "hy_v4_flash.ple.head_offsets", "offset plus size overflows");
+      const uint64_t hi = (uint64_t)o + (uint64_t)sz;
+      if (hi > end)
+        end = hi;
+    }
+    rows[e] = end - base;
+    if (rows[e] == 0)
+      return osmos_fail(err, "%s: %s", "hy_v4_flash.ple.head_vocab_sizes", "an Engram layer with no rows");
+    if (end > *table)
+      *table = end;
   }
-  return true;
+  return *table > 0 || osmos_fail(err, "%s: %s", "hy_v4_flash.ple.head_vocab_sizes", "empty Engram table");
 }
 
-/* blk.N. with N a nextn layer's (the drafter's) */
+/* strict parser for blk.<digits>. with layer in [n_layers, n_layers + n_nextn) */
+bool hy4_is_nextn_tensor(const char *name, int n_layers, int n_nextn)
+{
+  if (!name || strncmp(name, "blk.", 4) != 0)
+    return false;
+  const char *p = name + 4;
+  if (*p < '0' || *p > '9')
+    return false;
+  int l = 0;
+  while (*p >= '0' && *p <= '9')
+  {
+    if (l > (INT_MAX - 9) / 10)
+      return false;
+    l = l * 10 + (*p - '0');
+    p++;
+  }
+  return *p == '.' && l >= n_layers && l < n_layers + n_nextn;
+}
+
 static bool drafter_tensor(const char *name, const void *arg)
 {
   const Hy4Geometry *g = arg;
-  int l;
-  return sscanf(name, "blk.%d.", &l) == 1 && l >= g->n_layers && l < g->n_layers + g->n_nextn;
+  return hy4_is_nextn_tensor(name, g->n_layers, g->n_nextn);
 }
 
 void hy4_weights_destroy(Hy4Weights *w) { free(w); }
 
 Hy4Weights *hy4_weights_create(const Gguf *model, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!model)
     return osmos_fail(err, "%s: %s", "hy4_weights_create", "no model"), NULL;
   Hy4Weights *w = calloc(1, sizeof *w);
@@ -282,6 +315,7 @@ static uint64_t covered_length(const GgufKv *map)
 
 bool hy4_engram_shape(const Hy4Weights *w, EngramShape *s, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!w || !s)
     return osmos_fail(err, "%s: %s", "hy4_engram_shape", "no weights");
   const Hy4Geometry *g = &w->geo;
@@ -292,8 +326,8 @@ bool hy4_engram_shape(const Hy4Weights *w, EngramShape *s, char err[OSMOS_ERR])
   int64_t compressed = 0, v;
   for (uint64_t i = 0; i < covered; i++)
   {
-    if (!gguf_int(map, i, &v) || v < 0)
-      return osmos_fail(err, "%s: %s", "hy_v4_flash.engram.token_map", "an entry not a non-negative integer");
+    if (!gguf_int(map, i, &v) || v < 0 || v > INT32_MAX)
+      return osmos_fail(err, "%s: %s", "hy_v4_flash.engram.token_map", "an entry out of range");
     compressed = v + 1 > compressed ? v + 1 : compressed;
   }
   *s = (EngramShape){w->model, "hy_v4_flash", g->n_engram, g->engram_ngram, g->engram_heads, map->n, covered,

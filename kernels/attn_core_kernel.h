@@ -5,7 +5,7 @@
 
 #include "block.h"
 #include "launch.h"
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/attn_core.h"
@@ -58,7 +58,7 @@ __device__ inline float fa_row_sum(float v) {
 // prompt's kernel and a split decode's fold the same units in the same order with this, so the same bits
 __device__ inline void fa_fold_coef(float& gm, float& gl, float m, float l, float& a, float& b) {
   const float M = fmaxf(gm, m);
-  a = expf(gm - M), b = m == -INFINITY ? 0.0f : expf(m - M);
+  a = gm == -INFINITY ? 0.0f : expf(gm - M), b = m == -INFINITY ? 0.0f : expf(m - M);
   gl = gl * a + l * b, gm = M;
 }
 
@@ -81,13 +81,14 @@ __device__ inline Kv8Raw kv8_raw(const uint8_t* rec, uint32_t d) {
 // multiply's one rounding is the F32 product's to f16: the same bits, two values a packed multiply)
 typedef _Float16 fa_h2 __attribute__((ext_vector_type(2)));
 __device__ inline fa_h8 kv8_vals(const Kv8Raw& r) {
-  const fa_h2 s2 = {r.s, r.s};
-  const int8_t* q = (const int8_t*) &r.q;
+  uint16_t sb;
+  __builtin_memcpy(&sb, &r.s, sizeof sb);
+  const uint32_t d2 = osmos_f16_splat(sb);
+  uint32_t w[4];
+  osmos_q8_dequant4_u32(r.q.x, d2, w[0], w[1]);
+  osmos_q8_dequant4_u32(r.q.y, d2, w[2], w[3]);
   fa_h8 out;
-  for (int e = 0; e < 8; e += 2) {
-    const fa_h2 p = fa_h2{(_Float16) q[e], (_Float16) q[e + 1]} * s2;
-    out[e] = p[0], out[e + 1] = p[1];
-  }
+  __builtin_memcpy(&out, w, sizeof out);
   return out;
 }
 
@@ -107,13 +108,18 @@ __device__ inline Kv5Raw kv5_raw(const uint8_t* rec, uint32_t d) {
   return {*(const uint32_t*) (rec + d / 2), rec[H / 2 + d / 8],
           *(const _Float16*) (rec + H / 2 + H / 8 + d / ATTN_KV8_BLOCK * 2)};
 }
-__device__ inline fa_h8 kv5_vals(const Kv5Raw& r) {  // (kv8_vals' f16 product: q - 16 exact in f16 too)
+__device__ inline fa_h8 kv5_vals(const Kv5Raw& r) {  // (kv8_vals' f16 product: 0x6400|q = 1024+q in f16, -1040 = q-16)
   const fa_h2 s2 = {r.s, r.s};
+  const fa_h2 bias = {(_Float16) (-1040.0f), (_Float16) (-1040.0f)};
   fa_h8 out;
+#pragma unroll
   for (int e = 0; e < 8; e += 2) {
-    const int q0 = (int) ((r.nib >> (4 * e) & 15u) | (r.hi >> e & 1u) << 4),
-              q1 = (int) ((r.nib >> (4 * e + 4) & 15u) | (r.hi >> (e + 1) & 1u) << 4);
-    const fa_h2 p = fa_h2{(_Float16) (q0 - 16), (_Float16) (q1 - 16)} * s2;
+    const uint32_t q0 = (r.nib >> (4 * e) & 15u) | ((r.hi >> e & 1u) << 4);
+    const uint32_t q1 = (r.nib >> (4 * e + 4) & 15u) | ((r.hi >> (e + 1) & 1u) << 4);
+    const uint32_t packed = (0x6400u | q0) | ((0x6400u | q1) << 16);
+    fa_h2 h;
+    __builtin_memcpy(&h, &packed, sizeof h);
+    const fa_h2 p = (h + bias) * s2;
     out[e] = p[0], out[e + 1] = p[1];
   }
   return out;
@@ -424,6 +430,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
           fa_fold_coef(fgm, fgl, m[j], l[j], ca, cb);
           osmos_wave_barrier();
           if (col == 0) gm(j) = fgm, gl(j) = fgl;
+          osmos_wave_barrier();
           const uint32_t t = rtok(2 * j + half);
           for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
             if (t < n_tok) out[out_at(t, nt)] = out[out_at(t, nt)] * ca + o[nt][j] * cb;

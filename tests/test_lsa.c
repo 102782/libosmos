@@ -157,9 +157,103 @@ static void one_case(const char *dir, const char *name)
   free(c), free(m), free(mine_r), free(a), free(bb), free(b), free(W);
 }
 
+static void safety(void)
+{
+  /* 1. NULL & zero-input guards */
+  float out_idx[LSA_DIM] = {0}, cent[LSA_BUCKETS * LSA_DIM] = {0}, iq[LSA_DIM] = {0};
+  int32_t mem[LSA_BUCKETS * LSA_CAP] = {0};
+  uint32_t read[LSA_READ_MAX] = {0};
+  lsa_index(NULL, LSA_IN, NULL, true, out_idx);
+  lsa_index(iq, 0, iq, false, out_idx);
+  lsa_index(iq, 1, iq, false, NULL);
+  assert(!lsa_block(NULL, 0, cent, mem));
+  assert(!lsa_block(cent, 0, NULL, mem));
+  assert(!lsa_block(cent, 0, cent, NULL));
+  assert(lsa_read(NULL, 10, cent, mem, 1, read) == 0);
+  assert(lsa_read(iq, 10, cent, mem, 1, NULL) == 0);
+  assert(lsa_read(iq, 1000, NULL, mem, 1, read) == 0);
+  assert(lsa_read(iq, 1000, cent, NULL, 1, read) == 0);
+
+  /* 2. bf16() must preserve sNaN as NaN (not turn low-payload sNaN into +Inf!) */
+  {
+    const uint32_t snan_bits = 0x7F800001u;
+    float x_snan, w_one[LSA_DIM];
+    memcpy(&x_snan, &snan_bits, 4);
+    for (int d = 0; d < LSA_DIM; d++)
+      w_one[d] = 1.0f;
+    float o[LSA_DIM];
+    lsa_index(&x_snan, 1, w_one, true, o);
+    assert(isnan(o[0]));
+  }
+
+  /* 3. lsa_block() must refuse NaN inputs (fmax(NaN, 0) must not silently mask NaN) and block overflow */
+  {
+    float *ik = calloc((size_t)LSA_WINDOW * LSA_DIM, sizeof(float));
+    assert(ik);
+    for (int t = 0; t < LSA_WINDOW; t++)
+      ik[t * LSA_DIM] = 1.0f;
+    /* block index overflow: block * LSA_WINDOW + LSA_WINDOW - 1 > INT32_MAX */
+    assert(!lsa_block(ik, ((uint32_t)INT32_MAX / LSA_WINDOW) + 1u, cent, mem));
+    /* NaN key */
+    ik[0] = NAN;
+    assert(!lsa_block(ik, 0, cent, mem));
+    free(ik);
+  }
+
+  /* 4. lsa_read() p == UINT32_MAX wrap & blocks * LSA_BUCKETS overflow */
+  {
+    assert(lsa_read(iq, UINT32_MAX, cent, mem, 0, read) == 0);
+    /* blocks = 1u<<26 wraps blocks * 64 == 0 in 32-bit, hiding closed block 0 at p = LSA_WINDOW + 10! */
+    float c1[LSA_BUCKETS * LSA_DIM] = {0};
+    int32_t m1[LSA_BUCKETS * LSA_CAP];
+    for (int i = 0; i < LSA_BUCKETS * LSA_CAP; i++)
+      m1[i] = -1;
+    m1[0] = LSA_SINK; /* pos 4: outside window [11..522], only picked if block 0 is visible */
+    c1[0] = 1.0f;
+    iq[0] = 1.0f;
+    const uint32_t n = lsa_read(iq, LSA_WINDOW + 10, c1, m1, 1u << 26, read);
+    bool saw_sink = false;
+    for (uint32_t i = 0; i < n; i++)
+      if (read[i] == LSA_SINK)
+        saw_sink = true;
+    assert(saw_sink);
+  }
+
+  /* 5. lsa_read() with NaN centroid scores: NaN must sink below all finite scores (matching GPU ordered(NaN)==0) */
+  {
+    float c2[LSA_BUCKETS * LSA_DIM];
+    int32_t m2[LSA_BUCKETS * LSA_CAP];
+    memset(c2, 0, sizeof c2);
+    for (int i = 0; i < LSA_BUCKETS * LSA_CAP; i++)
+      m2[i] = -1;
+    iq[0] = 1.0f;
+    for (int b = 0; b < LSA_BUCKETS; b++)
+    {
+      c2[b * LSA_DIM] = (b % 3 == 0) ? NAN : (b == 5 ? -100.0f : (float)b);
+      m2[b * LSA_CAP] = LSA_SINK + b;
+    }
+    const uint32_t n = lsa_read(iq, LSA_WINDOW + 100, c2, m2, 1, read);
+    assert(n > 0);
+    /* First picked key (before window/sinks) must be highest finite bucket (62 -> pos LSA_SINK+62), NOT a NaN bucket */
+    assert(read[0] == (uint32_t)(LSA_SINK + 62));
+    /* Finite negative bucket 5 (-100.0) must precede NaN bucket 0 */
+    int pos5 = -1, pos0 = -1;
+    for (uint32_t i = 0; i < n; i++)
+    {
+      if (read[i] == (uint32_t)(LSA_SINK + 5))
+        pos5 = (int)i;
+      if (read[i] == (uint32_t)(LSA_SINK + 0))
+        pos0 = (int)i;
+    }
+    assert(pos5 >= 0 && pos0 >= 0 && pos5 < pos0);
+  }
+  printf("  lsa host safety (NULL, sNaN, Ward NaN, overflow, NaN score order) ok\n");
+}
+
 int main(void)
 {
   printf("[test_lsa] start\n");
+  safety();
   synthetic();
   const char *dir = getenv("OSMOS_LSA_CASES");
   DIR *d = dir ? opendir(dir) : NULL;

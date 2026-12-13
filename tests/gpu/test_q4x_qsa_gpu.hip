@@ -129,12 +129,64 @@ static void picks(const Ref& q, const Ref& kpool, int32_t* sel, int32_t* npick) 
   for (uint32_t t = 0; t < kTok; t++)
     if (visible(t) > kBlocks) CHECK(std::memcmp(&s2[(size_t) t * kBlocks], &s[(size_t) t * kBlocks], kBlocks * 4) == 0);
   std::printf("  picked in pieces: the bits of one call\n");
+  // batched multi-run q4x_ix_pick_runs (hits ix_score_small_runs_kernel & batched pick): 0-ULP match vs single-call
+  {
+    const uint32_t pos_b[3] = {2052, 2500, 2996}, len_b[3] = {1, 4, 4};
+    Q4xIxPickRun rr[3];
+    for (int i = 0; i < 3; i++)
+      rr[i] = {dq + (size_t) pos_b[i] * kIxH * kIx, dk, ps + (size_t) pos_b[i] * kBlocks, pn + pos_b[i],
+               len_b[i], (int32_t) pos_b[i], nullptr, 0};
+    CHECK(hipMemset(ps, 0xff, (size_t) kTok * kBlocks * 4) == hipSuccess &&
+          hipMemset(pn, 0xff, kTok * 4) == hipSuccess);
+    CHECK(q4x_ix_pick_runs(rr, 3, kIxH, kR, kBlocks, scr, sf, nullptr));
+    const std::vector<int32_t> sb = ints_of(ps, (size_t) kTok * kBlocks), nb = ints_of(pn, kTok);
+    for (int i = 0; i < 3; i++)
+      for (uint32_t t = pos_b[i]; t < pos_b[i] + len_b[i]; t++)
+        CHECK(nb[t] == np[t] && std::memcmp(&sb[(size_t) t * kBlocks], &s[(size_t) t * kBlocks], kBlocks * 4) == 0);
+    std::printf("  batched q4x_ix_pick_runs (3 runs, small tile): the bits of one call\n");
+  }
   // every score tied (a zero query: each block's 0): the lowest blocks
   CHECK(hipMemset(dq, 0, q.v.size() * 4) == hipSuccess);
   CHECK(q4x_ix_pick(dq, dk, kTok, kIxH, 0, kR, kBlocks, scr, sf, ps, pn, nullptr));
   const std::vector<int32_t> tied = ints_of(ps + (size_t) (kTok - 1) * kBlocks, kBlocks);
   for (uint32_t i = 0; i < kBlocks; i++) CHECK(tied[i] == (int32_t) i);
   std::printf("  every score tied: blocks 0 .. %u, the lowest\n", kBlocks - 1);
+  // Larger nv exercising M=8 (nv=1500), M=16 (nv=3000), and fallback select_core (nv=4200): bit-exact vs exact sort
+  for (uint32_t nv : {1500u, 3000u, 4200u}) {
+    constexpr uint32_t nt = 36u, kb = 512u;
+    const int32_t p0 = (int32_t) (nv * kR - nt);
+    std::vector<float> sq((size_t) nt * kIxH * kIx), sp((size_t) nv * kIx);
+    for (size_t i = 0; i < sq.size(); i++) sq[i] = (float) ((int) ((i * 37u + 13u) % 97u) - 48) * 0.02f;
+    for (size_t i = 0; i < sp.size(); i++) sp[i] = (float) ((int) ((i * 53u + 7u) % 89u) - 44) * 0.02f;
+    float *dsq = dev_from(sq), *dsp = dev_from(sp);
+    const uint64_t lsf = q4x_ix_scratch(nv * kR, kR);
+    float* lscr = dev_alloc<float>(lsf);
+    int32_t *lsel = dev_alloc<int32_t>((size_t) nt * kb), *lnp = dev_alloc<int32_t>(nt);
+    CHECK(q4x_ix_pick(dsq, dsp, nt, kIxH, p0, kR, kb, lscr, lsf, lsel, lnp, nullptr));
+    const std::vector<int32_t> gs = ints_of(lsel, (size_t) nt * kb), gnp = ints_of(lnp, nt);
+    // verify last token (visible == nv) against exact F32 score sort (same order as ix_score_blocked_kernel)
+    const uint32_t t = nt - 1u;
+    CHECK(gnp[t] == (int32_t) kb);
+    const float sc_f = 1.0f / std::sqrt((float) kIx);
+    std::vector<float> scv(nv);
+    for (uint32_t j = 0; j < nv; j++) {
+      float sum = 0.0f;
+      for (uint32_t h = 0; h < kIxH; h++) {
+        float dot = 0.0f;
+        for (uint32_t d = 0; d < kIx; d++) dot = dot + sq[((size_t) t * kIxH + h) * kIx + d] * sp[(size_t) j * kIx + d];
+        sum = sum + std::max(dot, 0.0f) * sc_f;
+      }
+      scv[j] = sum;
+    }
+    std::vector<int32_t> ord(nv);
+    std::iota(ord.begin(), ord.end(), 0);
+    std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) { return scv[a] > scv[b]; });
+    ord.resize(kb);
+    std::sort(ord.begin(), ord.end());
+    CHECK(std::memcmp(&gs[(size_t) t * kb], ord.data(), kb * 4) == 0);
+    for (void* p : {(void*) dsq, (void*) dsp, (void*) lscr, (void*) lsel, (void*) lnp}) CHECK(hipFree(p) == hipSuccess);
+  }
+  std::printf("  ix_pick_reg M=8 (nv=1500), M=16 (nv=3000), fallback (nv=4200): bit-exact vs exact sort\n");
 }
 
 // a token's key positions: its picked blocks' in order, then its tail (every block visible: 0 .. t)

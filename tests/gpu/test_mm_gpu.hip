@@ -800,6 +800,104 @@ static void group_swiglu_case() {
                   (void*) xe_ref, (void*) xe_got, (void*) ovf0, (void*) ovf1, (void*) dcnt, (void*) dgidx,
                   (void*) dhidx, (void*) dxo, (void*) dyo, (void*) dwg, (void*) dwu})
     CHECK(hipFree(p) == hipSuccess);
+  // Multi-type mm_group_swiglu (SL=128 FP8_128 & IQ3_XXS, SL=64 IQ4_XS, SL=32 Q4_K & Q5_K) + mm_gemm(Q4_K, IQ4_XS)
+  {
+    CHECK(mm_gemm(12u, 128u, 2048u, 128u) && mm_gemm(23u, 128u, 2048u, 128u));
+    struct SwCase { uint32_t type, bval, bsz, rows, cols; const char* name; };
+    const SwCase sw_cases[] = {
+        {60u, 128u, 132u, 128u, 512u, "FP8_128_short"},
+        {60u, 128u, 132u, 128u, 2048u, "FP8_128"},
+        {23u, 256u, 136u, 128u, 2048u, "IQ4_XS"},
+        {18u, 256u, 98u, 128u, 2048u, "IQ3_XXS"},
+        {12u, 256u, 144u, 128u, 2048u, "Q4_K"},
+        {13u, 256u, 176u, 128u, 2048u, "Q5_K"},
+    };
+    constexpr uint32_t snmat = 2u, snx = 64u, smax_nt = 96u;
+    for (const SwCase& sc : sw_cases) {
+      CHECK(mm_group_swiglu_ok(sc.type, sc.rows, sc.cols));
+      const uint64_t sbpr = (uint64_t) (sc.cols / sc.bval) * sc.bsz, smat = (uint64_t) sc.rows * sbpr;
+      std::vector<uint8_t> swh(2u * snmat * smat);
+      for (size_t i = 0; i < swh.size(); i++) swh[i] = (uint8_t) (i * 41u + 7u);
+      for (uint64_t m = 0; m < 2u * snmat; m++)
+        for (uint64_t r = 0; r < sc.rows; r++)
+          for (uint64_t b = 0; b < sc.cols / sc.bval; b++) {
+            uint8_t* p = swh.data() + m * smat + r * sbpr + b * sc.bsz;
+            uint16_t h = (uint16_t) (((r + b + m) & 1u ? 0x8000u : 0u) | (0x1800u + ((r * 11u + b * 5u + m) & 0x03FFu)));
+            if (sc.type == 60u) {
+              const float fsc = ((r + b + m) % 2 ? -1.0f : 1.0f) * (0.002f + 0.004f * (float) ((r * 7 + b) % 9));
+              std::memcpy(p, &fsc, 4);
+              for (uint32_t j = 4; j < sc.bsz; j++)
+                if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+            } else if (sc.type == 12u || sc.type == 13u) {
+              std::memcpy(p, &h, 2);
+              std::memcpy(p + 2, &h, 2);
+            } else {
+              std::memcpy(p, &h, 2);
+            }
+          }
+      std::vector<float> sxh((size_t) snx * sc.cols);
+      for (float& v : sxh) v = uniform() * 0.25f;
+      const uint32_t smax_slots = snmat * ((smax_nt + MM_TILE - 1u) / MM_TILE * MM_TILE);
+      uint8_t* swd = nullptr;
+      float *sxd = nullptr, *seg = nullptr, *seu = nullptr;
+      void *sx16 = nullptr, *sxe_in = nullptr, *sxe_ref = nullptr, *sxe_got = nullptr;
+      int32_t *sov0 = nullptr, *sov1 = nullptr, *sdcnt = nullptr, *sdgidx = nullptr, *sdhidx = nullptr;
+      uint32_t *sdxo = nullptr, *sdyo = nullptr;
+      const void **sdwg = nullptr, **sdwu = nullptr;
+      CHECK(hipMalloc(&swd, swh.size()) == hipSuccess && hipMemcpy(swd, swh.data(), swh.size(), hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&sxd, sxh.size() * 4) == hipSuccess && hipMemcpy(sxd, sxh.data(), sxh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&sx16, (size_t) snx * sc.cols * 2) == hipSuccess && hipMalloc(&sxe_in, (size_t) smax_slots * sc.cols * 2) == hipSuccess);
+      CHECK(hipMalloc(&seg, (size_t) snmat * smax_nt * sc.rows * 4) == hipSuccess && hipMalloc(&seu, (size_t) snmat * smax_nt * sc.rows * 4) == hipSuccess);
+      CHECK(hipMalloc(&sxe_ref, (size_t) smax_slots * sc.rows * 2) == hipSuccess && hipMalloc(&sxe_got, (size_t) smax_slots * sc.rows * 2) == hipSuccess);
+      CHECK(hipMalloc(&sov0, 4) == hipSuccess && hipMalloc(&sov1, 4) == hipSuccess);
+      CHECK(hipMalloc(&sdwg, snmat * sizeof(void*)) == hipSuccess && hipMalloc(&sdwu, snmat * sizeof(void*)) == hipSuccess);
+      CHECK(hipMalloc(&sdcnt, snmat * 4) == hipSuccess && hipMalloc(&sdxo, snmat * 4) == hipSuccess && hipMalloc(&sdyo, snmat * 4) == hipSuccess);
+      CHECK(hipMalloc(&sdgidx, smax_slots * 4) == hipSuccess && hipMalloc(&sdhidx, smax_slots * 4) == hipSuccess);
+      std::vector<const void*> shwg(snmat), shwu(snmat);
+      for (uint32_t m = 0; m < snmat; m++) shwg[m] = swd + m * smat, shwu[m] = swd + (snmat + m) * smat;
+      CHECK(hipMemcpy(sdwg, shwg.data(), snmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(sdwu, shwu.data(), snmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemset(sov0, 0, 4) == hipSuccess && mm_x16_whole(sxd, sc.cols, snx, sc.cols, sx16, sov0, nullptr));
+      for (uint32_t nt : {7u, 48u, 96u}) {
+        const uint32_t nt16 = (nt + MM_TILE - 1u) / MM_TILE * MM_TILE, slots = snmat * nt16;
+        std::vector<int32_t> hcnt(snmat, (int32_t) nt), hgidx(slots, -1), hhidx(slots, -1);
+        std::vector<uint32_t> hxo(snmat), hyo(snmat);
+        uint32_t p = 0;
+        for (uint32_t m = 0; m < snmat; m++) {
+          const uint32_t c = m == 1u ? nt - 1u : nt;
+          hcnt[m] = (int32_t) c, hxo[m] = m * nt16 * sc.cols, hyo[m] = p * sc.rows;
+          for (uint32_t t = 0; t < c; t++) hgidx[m * nt16 + t] = (int32_t) ((m * 13u + t * 5u) % snx), hhidx[m * nt16 + t] = (int32_t) (p + t);
+          p += c;
+        }
+        CHECK(hipMemcpy(sdcnt, hcnt.data(), snmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(sdxo, hxo.data(), snmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(sdyo, hyo.data(), snmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(sdgidx, hgidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(sdhidx, hhidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemset(sov0, 0, 4) == hipSuccess && hipMemset(sov1, 0, 4) == hipSuccess &&
+              hipMemset(sxe_ref, 0xA5, (size_t) slots * sc.rows * 2) == hipSuccess &&
+              hipMemset(sxe_got, 0x5A, (size_t) slots * sc.rows * 2) == hipSuccess);
+        CHECK(mm_x16_rows(sxd, sc.cols, sdgidx, slots, sc.cols, sxe_in, sov0, nullptr) &&
+              mm_group(sc.type, sdwg, sdcnt, snmat, nt, sc.rows, sc.cols, sxe_in, sdxo, sc.cols, seg, sdyo, sc.rows, nullptr) &&
+              mm_group(sc.type, sdwu, sdcnt, snmat, nt, sc.rows, sc.cols, sxe_in, sdxo, sc.cols, seu, sdyo, sc.rows, nullptr) &&
+              ops_swiglu_x16_rows(seg, seu, sc.rows, INFINITY, nullptr, sdhidx, slots, sxe_ref, sov0, nullptr));
+        CHECK(mm_group_swiglu(sc.type, sdwg, sdwu, sdcnt, snmat, nt, sc.rows, sc.cols, sx16, sdxo, sdgidx, nullptr, sdyo,
+                              INFINITY, sxe_got, sov1, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        int32_t f0 = -1, f1 = -1;
+        CHECK(hipMemcpy(&f0, sov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(&f1, sov1, 4, hipMemcpyDeviceToHost) == hipSuccess && f0 == 0 && f1 == 0);
+        std::vector<uint16_t> r16((size_t) slots * sc.rows), g16((size_t) slots * sc.rows);
+        CHECK(hipMemcpy(r16.data(), sxe_ref, r16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(g16.data(), sxe_got, g16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess && r16 == g16);
+      }
+      for (void* p : {(void*) swd, (void*) sxd, (void*) seg, (void*) seu, (void*) sx16, (void*) sxe_in,
+                      (void*) sxe_ref, (void*) sxe_got, (void*) sov0, (void*) sov1, (void*) sdcnt, (void*) sdgidx,
+                      (void*) sdhidx, (void*) sdxo, (void*) sdyo, (void*) sdwg, (void*) sdwu})
+        CHECK(hipFree(p) == hipSuccess);
+      std::printf("  mm_group_swiglu %s %ux%u: bit-exact at 7/48/96 tokens\n", sc.name, sc.rows, sc.cols);
+    }
+  }
   std::printf("  mm_group_swiglu Q8_0 %ux%u: bit-exact (including pad rows & overflow) at 1..160 tokens\n", rows, cols);
 }
 
@@ -880,6 +978,7 @@ int main() {
   {
     struct KCase { uint32_t type, bval, bsz, rows, cols; bool eq_tok; const char* name; };
     const KCase cases[] = {
+        {12u, 256u, 144u, 128u, 2048u, true, "Q4_K"},
         {13u, 256u, 176u, 128u, 512u, true, "Q5_K"},
         {13u, 256u, 176u, 128u, 2048u, true, "Q5_K"},
         {14u, 256u, 210u, 128u, 512u, false, "Q6_K"},
@@ -904,7 +1003,7 @@ int main() {
               if ((h & 0x7C00u) == 0x7C00u) h &= 0xFBFFu;
               std::memcpy(q, &h, 2);
             };
-            if (kc.type == 13u) { clean(p); clean(p + 2); }
+            if (kc.type == 12u || kc.type == 13u) { clean(p); clean(p + 2); }
             else if (kc.type == 14u) clean(p + 208);
             else if (kc.type == 60u) {
               const float sc = ((r + b) % 2 ? -1.0f : 1.0f) * (0.002f + 0.01f * (float) ((r * 7 + b) % 13));

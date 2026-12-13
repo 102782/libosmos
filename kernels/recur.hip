@@ -387,16 +387,42 @@ __global__ void lowrank_add_kernel(const float* mid, const float* b, uint32_t ra
 // a row's rms(anchor), rms(s), rms(s / rms(s)): the reference's _rms, sqrt(mean(x^2) + eps)
 __global__ __launch_bounds__(kThreads) void entry_rms_kernel(const float* anchor, const float* s, uint32_t d,
                                                              float* scal) {
+  constexpr uint32_t kRecurRegs = 24;  // caches x up to d == 6144 in registers
   __shared__ float lds[kThreads];
   const float *a = anchor + (uint64_t) blockIdx.x * d, *x = s + (uint64_t) blockIdx.x * d;
   float sa = 0.0f, ss = 0.0f;
-  for (uint32_t i = threadIdx.x; i < d; i += kThreads) sa = fmaf(a[i], a[i], sa), ss = fmaf(x[i], x[i], ss);
+  float xv[kRecurRegs];
+  const bool cached = d <= kRecurRegs * kThreads;
+  if (cached) {
+#pragma unroll
+    for (uint32_t j = 0; j < kRecurRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float av = a[i], xi = x[i];
+        xv[j] = xi;
+        sa = fmaf(av, av, sa), ss = fmaf(xi, xi, ss);
+      }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < d; i += kThreads) sa = fmaf(a[i], a[i], sa), ss = fmaf(x[i], x[i], ss);
+  }
   sa = block_sum<kThreads>(sa, lds), ss = block_sum<kThreads>(ss, lds);
   const float ra = sqrtf(sa / (float) d + RECUR_EPS), rs = sqrtf(ss / (float) d + RECUR_EPS);
   float sn = 0.0f;
-  for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
-    const float v = x[i] / rs;
-    sn = fmaf(v, v, sn);
+  if (cached) {
+#pragma unroll
+    for (uint32_t j = 0; j < kRecurRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float v = xv[j] / rs;
+        sn = fmaf(v, v, sn);
+      }
+    }
+  } else {
+    for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
+      const float v = x[i] / rs;
+      sn = fmaf(v, v, sn);
+    }
   }
   sn = block_sum<kThreads>(sn, lds);
   if (threadIdx.x == 0) {
@@ -526,12 +552,33 @@ __global__ __launch_bounds__(kThreads) void entry_out_tiled_kernel(const float* 
   }
 }
 
-// pushed = fin + omega (fin - ref), out = pushed rms(fin) / rms(pushed): a block a row
+// pushed = fin + omega (fin - ref), out = pushed rms(fin) / rms(pushed): a block a row (register-cached <= 6144)
 __global__ __launch_bounds__(kThreads) void cd_kernel(const float* fin, const float* ref, float omega, uint32_t d,
                                                       float* out) {
+  constexpr uint32_t kCdRegs = 24;
   __shared__ float lds[kThreads];
   const uint64_t r0 = (uint64_t) blockIdx.x * d;
   float sf = 0.0f, sp = 0.0f;
+  if (d <= kCdRegs * kThreads) {
+    float pv[kCdRegs];
+#pragma unroll
+    for (uint32_t j = 0; j < kCdRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) {
+        const float m = fin[r0 + i], p = m + omega * (m - ref[r0 + i]);
+        pv[j] = p;
+        sf = fmaf(m, m, sf), sp = fmaf(p, p, sp);
+      }
+    }
+    sf = block_sum<kThreads>(sf, lds), sp = block_sum<kThreads>(sp, lds);
+    const float k = sqrtf(sf / (float) d + RECUR_EPS) / sqrtf(sp / (float) d + RECUR_EPS);
+#pragma unroll
+    for (uint32_t j = 0; j < kCdRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kThreads;
+      if (i < d) out[r0 + i] = pv[j] * k;
+    }
+    return;
+  }
   for (uint32_t i = threadIdx.x; i < d; i += kThreads) {
     const float m = fin[r0 + i], p = m + omega * (m - ref[r0 + i]);
     sf = fmaf(m, m, sf), sp = fmaf(p, p, sp);
@@ -547,7 +594,7 @@ __global__ __launch_bounds__(kThreads) void cd_kernel(const float* fin, const fl
 bool rank_ok(uint32_t r) { return r && r <= RECUR_RANK_MAX && !(r & (r - 1)); }
 
 template <class X>
-void launch_split_decode(X x, const RecurLoraDev* l, uint32_t n, float* mid, float* y, uint32_t ys, void* stream) {
+bool launch_split_decode(X x, const RecurLoraDev* l, uint32_t n, float* mid, float* y, uint32_t ys, void* stream) {
   const uint32_t parts = kThreads / l->rank;
   // target >= 16 threads/block (64-byte coalesced lines of A for rank=16 -> 16*n*groups blocks across CUs)
   uint32_t pb = l->rank >= 16u ? 1u : 16u / l->rank;
@@ -555,6 +602,7 @@ void launch_split_decode(X x, const RecurLoraDev* l, uint32_t n, float* mid, flo
   const uint32_t split = parts / pb, mb = pb * l->rank;
   lowrank_mid_split_kernel<X><<<dim3(split, n, l->groups), mb, 0, st(stream)>>>(x, l->a, l->in, l->rank, l->groups, pb,
                                                                                 mid);
+  if (!ok()) return false;
   const bool narrow_add = l->out < 8192u;
   const uint32_t ab = narrow_add ? 64u : kThreads;
   const dim3 ag((l->out + ab - 1u) / ab, l->groups);
@@ -580,6 +628,7 @@ void launch_split_decode(X x, const RecurLoraDev* l, uint32_t n, float* mid, flo
       lowrank_add_split_kernel<4, kThreads><<<ag, kThreads, 0, st(stream)>>>(mid, l->b, l->rank, l->out, l->groups, n,
                                                                              l->scale, y, ys);
   }
+  return ok();
 }
 
 }  // namespace
@@ -599,10 +648,8 @@ extern "C" bool recur_lora_add_cap(const RecurLoraDev* l, const float* x, uint32
   const uint32_t parts = kThreads / l->rank;
   if (n <= 4u && parts >= 2u && mid_cap >= (uint64_t) n * l->groups * kThreads) {
     if (x)
-      launch_split_decode(RowsF32{x, xs, l->in}, l, n, mid, y, ys, stream);
-    else
-      launch_split_decode(RowsX16{(const _Float16*) x16, xts, l->in}, l, n, mid, y, ys, stream);
-    return ok();
+      return launch_split_decode(RowsF32{x, xs, l->in}, l, n, mid, y, ys, stream);
+    return launch_split_decode(RowsX16{(const _Float16*) x16, xts, l->in}, l, n, mid, y, ys, stream);
   }
 
   if (n >= 8u && l->rank == 16u) {
@@ -621,6 +668,7 @@ extern "C" bool recur_lora_add_cap(const RecurLoraDev* l, const float* x, uint32
       lowrank_mid_kernel<<<rows, kThreads, 0, st(stream)>>>(RowsX16{(const _Float16*) x16, xts, l->in}, l->a, l->in,
                                                             l->rank, l->groups, mid);
   }
+  if (!ok()) return false;
 
   if (n >= 8u) {
     lowrank_add_tiled_kernel<8><<<dim3(grid(l->out), (n + 7u) / 8u, l->groups), kThreads, 0, st(stream)>>>(
@@ -653,6 +701,7 @@ extern "C" bool recur_entry_r5a(const float* anchor, const float* s, const float
   const uint32_t rows = (uint32_t) rows64;
   float *scal = scratch, *mid = scratch + (uint64_t) rows * kEntryScalars;
   entry_rms_kernel<<<rows, kThreads, 0, st(stream)>>>(anchor, s, d, scal);
+  if (!ok()) return false;
   if (rank == 128u) {
     if (rows <= 16u)
       entry_mid_tiled128_kernel<1, 16><<<dim3(8u, rows), 32, 0, st(stream)>>>(s, anchor, scal, a, d, rows, mid);
@@ -666,6 +715,7 @@ extern "C" bool recur_entry_r5a(const float* anchor, const float* s, const float
     lowrank_mid_kernel<<<dim3(rows, 1), kThreads, 0, st(stream)>>>(EntryPair{s, anchor, scal, d}, a, 2 * d, rank, 1,
                                                                    mid);
   }
+  if (!ok()) return false;
   if (n >= 4u)
     entry_out_tiled_kernel<8><<<dim3(grid(d), (n + 7u) / 8u, hc), kThreads, 0, st(stream)>>>(
         anchor, s, gs, gm, b, scal, mid, hc, d, rank, n, out);

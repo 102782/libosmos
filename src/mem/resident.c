@@ -50,10 +50,13 @@ static bool check(const PoolUnit *u, size_t i, uint64_t *size, FdSize *cache, si
   {
     const PoolRange *p = &u->part[k];
     uint64_t fsz = 0;
-    if (p->bytes == 0 || (p->fd < 0 && p->offset != 0) ||
+    if (p->bytes == 0 || p->bytes > UINT64_MAX - (POOL_ALIGN - 1) || (p->fd < 0 && p->offset != 0) ||
         (p->fd >= 0 && (!fd_size(p->fd, cache, n_cache, cap, &fsz) || p->offset >= fsz || p->bytes > fsz - p->offset)))
-      return osmos_fail(err, "unit %zu part %d: 0 bytes, or past its file", i, k), false;
-    *size += up(p->bytes);
+      return osmos_fail(err, "unit %zu part %d: 0 bytes, overflow, or past its file", i, k), false;
+    const uint64_t b = up(p->bytes);
+    if (b > UINT64_MAX - *size)
+      return osmos_fail(err, "unit %zu: size overflow", i), false;
+    *size += b;
   }
   return true;
 }
@@ -99,6 +102,8 @@ static bool lay_out(Resident *r, char *err)
 Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR])
 {
   osmos_clear(err);
+  if ((n_units && !units) || !slots.alloc || !slots.free)
+    return osmos_fail(err, "resident: missing units or allocator"), NULL;
   Resident *r = calloc(1, sizeof *r);
   if (!r)
     return osmos_fail(err, "out of memory"), NULL;
@@ -166,7 +171,7 @@ void resident_destroy(Resident *r)
 
 bool resident_dev(const Resident *r, size_t unit, const void *dev[POOL_PARTS])
 {
-  if (!r || unit >= r->n)
+  if (!r || !dev || unit >= r->n)
     return false;
   for (int k = 0; k < r->u[unit].n_parts; k++)
     dev[k] = r->dev[unit] + r->off[unit][k];

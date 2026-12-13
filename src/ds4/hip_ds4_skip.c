@@ -39,7 +39,7 @@ void fwd_plan(Forward *f)
   for (uint32_t i = 0; i < f->n; i++)
   {
     Seq *s = f->bs[i];
-    const int64_t p = f->pin->pos[i], end = s->prompt_end;
+    const int64_t p = f->pos_h[i], end = s->prompt_end;
     const bool keep = f->dec < 0 || !end || p + f->reach >= end;
     f->want[i] = !end || p + 1 >= end;
     if (keep)
@@ -61,35 +61,54 @@ bool fwd_compact(Forward *f, char *err)
   if (!nk) /* the whole step before the reach: done at dec */
     return true;
   Scratch *b = &f->b;
+  /* B1: write compacted positions/oa_cnt into disjoint pinned slots so begin()'s async DMA is never clobbered */
   for (uint32_t k = 0; k < nk; k++)
   {
     const int32_t i = f->row[k]; /* i >= k: in order, nothing read is overwritten first */
-    f->pin->keep[k] = i, f->bs[k] = f->bs[i], f->pin->pos[k] = f->pin->pos[i], f->want[k] = f->want[i];
+    f->pin->keep[k] = i, f->bs[k] = f->bs[i], f->pin->pos_comp[k] = f->pos_h[i], f->want[k] = f->want[i];
   }
-  for (int k = 0; k < f->g->o_groups; k++)
-    f->pin->oa_cnt[k] = (int32_t)nk;
-  f->at = f->pin->pos[0];
-  const bool ok = fwd_put_async(b->keep, f->pin->keep, (uint64_t)nk * 4) &&
-                  fwd_put_async(b->pos, f->pin->pos, (uint64_t)nk * 4) &&
-                  fwd_put_async(b->oa_cnt, f->pin->oa_cnt, (uint64_t)f->g->o_groups * 4) &&
-                  ops_gather_rows(b->mid, b->h, b->keep, nk, hc * D, NULL) &&
-                  fwd_copy(b->h, b->mid, (uint64_t)nk * hc * D * sizeof(float)) &&
-                  ops_gather_rows(b->a_pre, b->f_pre, b->keep, nk, hc, NULL) &&
-                  fwd_copy(b->f_pre, b->a_pre, (uint64_t)nk * hc * sizeof(float)) &&
-                  /* the selected rows dec chose, which the layers after reuse (CSA2's Reuse): copies, the bits */
-                  ops_gather_rows(b->score, (const float *)b->sel, b->keep, nk, OPS_MAX_SELECT, NULL) &&
-                  fwd_copy(b->sel, b->score, (uint64_t)nk * OPS_MAX_SELECT * 4) &&
-                  ops_gather_rows((float *)b->rpos, (const float *)b->n_sel, b->keep, nk, 1, NULL) &&
-                  fwd_copy(b->n_sel, b->rpos, (uint64_t)nk * 4) &&
-                  /* the candidate blocks' bits (built at dec's index layer, read by the index layers after): the
-                     kept tokens' rows, the bits copied */
-                  (!f->sub[f->cur].cand_on ||
-                   (ops_gather_rows(b->score, (const float *)b->cand, b->keep, nk, f->cand_words, NULL) &&
-                    fwd_copy(b->cand, b->score, (uint64_t)nk * f->cand_words * 4)));
+  f->pos_h = f->pin->pos_comp;
+  Sub *sub = &f->sub[f->cur];
+  const bool send_oa = sub->oa_cnt_val != nk;
+  if (send_oa)
+  {
+    for (int k = 0; k < f->g->o_groups; k++)
+      f->pin->oa_cnt_comp[k] = (int32_t)nk;
+    sub->oa_cnt_val = nk;
+  }
+  f->at = f->pos_h[0];
+  f->clist_sub = -1;
+  /* fast-path non-overlapping contiguous tail: direct D2D copy halves DRAM traffic and skips 5 gather kernels */
+  const uint32_t r0 = (uint32_t)f->row[0];
+  const bool contig = (uint32_t)f->row[nk - 1] - r0 + 1 == nk && r0 >= nk;
+  bool ok = fwd_put_async(b->pos, f->pin->pos_comp, (uint64_t)nk * 4) &&
+            (!send_oa || fwd_put_async(b->oa_cnt, f->pin->oa_cnt_comp, (uint64_t)f->g->o_groups * 4));
+  if (ok && contig)
+    ok = fwd_copy(b->h, b->h + (uint64_t)r0 * hc * D, (uint64_t)nk * hc * D * sizeof(float)) &&
+         fwd_copy(b->f_pre, b->f_pre + (uint64_t)r0 * hc, (uint64_t)nk * hc * sizeof(float)) &&
+         fwd_copy(b->sel, b->sel + (uint64_t)r0 * OPS_MAX_SELECT, (uint64_t)nk * OPS_MAX_SELECT * 4) &&
+         fwd_copy(b->n_sel, b->n_sel + r0, (uint64_t)nk * 4) &&
+         (!sub->cand_on || fwd_copy(b->cand, b->cand + (uint64_t)r0 * f->cand_words, (uint64_t)nk * f->cand_words * 4));
+  else if (ok)
+    ok = fwd_put_async(b->keep, f->pin->keep, (uint64_t)nk * 4) &&
+         ops_gather_rows(b->mid, b->h, b->keep, nk, hc * D, NULL) &&
+         fwd_copy(b->h, b->mid, (uint64_t)nk * hc * D * sizeof(float)) &&
+         ops_gather_rows(b->a_pre, b->f_pre, b->keep, nk, hc, NULL) &&
+         fwd_copy(b->f_pre, b->a_pre, (uint64_t)nk * hc * sizeof(float)) &&
+         /* the selected rows dec chose, which the layers after reuse (CSA2's Reuse): copies, the bits */
+         ops_gather_rows(b->score, (const float *)b->sel, b->keep, nk, OPS_MAX_SELECT, NULL) &&
+         fwd_copy(b->sel, b->score, (uint64_t)nk * OPS_MAX_SELECT * 4) &&
+         ops_gather_rows((float *)b->rpos, (const float *)b->n_sel, b->keep, nk, 1, NULL) &&
+         fwd_copy(b->n_sel, b->rpos, (uint64_t)nk * 4) &&
+         /* the candidate blocks' bits (built at dec's index layer, read by the index layers after): the
+            kept tokens' rows, the bits copied */
+         (!sub->cand_on ||
+          (ops_gather_rows(b->score, (const float *)b->cand, b->keep, nk, f->cand_words, NULL) &&
+           fwd_copy(b->cand, b->score, (uint64_t)nk * f->cand_words * 4)));
+  if (!ok)
+    sub->oa_cnt_val = 0;
   return ok || osmos_fail(err, "a GPU call failed (the decoder's compaction)");
 }
-
-static const float *fv(const Forward *f, const GgufTensor *t) { return (const float *)fwd_dev(f, t); }
 
 /* the head for the wanted tokens - each run of them whose step rows follow one another one product, into their
    rows - then the streams back at their rows (a token not kept: its row unspecified) */
@@ -112,29 +131,32 @@ bool fwd_head(Forward *f, char *err)
     const uint32_t first = f->cur * FWD_MAX_BATCH; /* the sub-batch's first row of the batch */
     memset(f->slot, 0xff, f->step_n * sizeof *f->slot); /* (the head's rows this sub-batch's alone: b.vocab its) */
     bool any = false;
-    for (uint32_t k = 0; k < n && !any; k++)
-      any = f->want[k] && (uint32_t)f->row[k] >= base;
-    if (any)
-      ok = ops_hc_pre_rms(b->h, b->f_pre, hc, D, fv(f, f->w->output_norm), g->rms_eps, n, b->x, NULL);
-    for (uint32_t k = 0; ok && any && k < n;)
+    const bool ready = !f->probe && mm_known(fwd_type(f, f->w->output));
+    for (uint32_t k = 0; ok && k < n;)
     {
       if (!f->want[k] || (uint32_t)f->row[k] < base)
       {
         k++;
         continue;
       }
+      any = true;
       uint32_t e = k + 1;
       while (e < n && f->want[e] && f->row[e] == f->row[e - 1] + 1)
         e++;
       for (uint32_t r = k; r < e; r++) /* the rows computed: kept, at their slots */
         f->slot[first + (uint32_t)f->row[r]] = (int32_t)((uint32_t)f->row[r] - base);
-      ok = fwd_mat(f, f->w->output, fwd_dev(f, f->w->output), V, D, b->x + (uint64_t)k * D, D, e - k,
-                   b->vocab + (uint64_t)((uint32_t)f->row[k] - base) * V, V);
+      const uint32_t m = e - k;
+      ok = (ready ? ops_hc_pre_rms_x16(b->h + (uint64_t)k * hc * D, b->f_pre + (uint64_t)k * hc, hc, D,
+                                       fwd_f32(f, f->w->output_norm), g->rms_eps, m, b->x, b->x16, f->ovf_dev, NULL)
+                  : ops_hc_pre_rms(b->h + (uint64_t)k * hc * D, b->f_pre + (uint64_t)k * hc, hc, D,
+                                   fwd_f32(f, f->w->output_norm), g->rms_eps, m, b->x, NULL)) &&
+           fwd_mat_ready(f, f->w->output, fwd_dev(f, f->w->output), V, D, b->x, D, m,
+                         b->vocab + (uint64_t)((uint32_t)f->row[k] - base) * V, V, ready);
       k = e;
     }
     if (!ok)
       return osmos_fail(err, "a GPU call failed (the head)");
-    fwd_probe(f, "logits", -1, f->pin->pos[0], b->vocab, (uint64_t)(f->n_all - base) * V, false);
+    fwd_probe(f, "logits", -1, f->pos_h[0], b->vocab, (uint64_t)(f->n_all - base) * V, false);
     f->vocab_rows = any ? f->n_all - base : 0;
   }
   if (n == f->n_all)

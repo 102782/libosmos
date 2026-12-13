@@ -1,31 +1,14 @@
 #!/usr/bin/env python3
-"""tools/serve/throughput_bench.py - total throughput at 1, 2, 4 and 8 streams on osmos-serve --parallel N, the same
-seeded work at every count: stream i's prompts and answers its own whatever the count, so its answers must hash the
-same at each (lanes batched never change a lane's tokens) - and drafted the same as plain.
+"""tools/serve/throughput_bench.py - multi-stream throughput and SSD slot reuse scaling on osmos-serve --parallel N.
 
-    python tools/serve/throughput_bench.py --model <first shard> [--dspark <drafter>] [--picks <file>] \\
-        --prompts <the pack's token files> [--streams 1,2,4,8] [--modes drafted,plain] [--json out.json]
-
-each stream two conversations, four turns of 2,000-4,000 new tokens (seeded), answers up to --answer tokens, greedy:
-
-  A1   a fresh conversation: its prompt read whole
-  A2   A continued in place (its lane holds it)
-  --   every stream waits here: each lane idle, holding its A
-  B1   a second conversation: its lane's A set aside to the slot folder (--slot-ram-gb 0: straight to the SSD)
-  --   every stream waits here: each lane holding a B
-  A3   A taken back from the slot folder (no lane holds it), B set aside
-
-no time between turns (a stream's next sent when its answer ends): the engine kept busy. per count: answer tokens
-over the wall; decode tok/s (answer tokens over the time any stream was decoding; and over the time none read a
-prompt beside it - the scaling's) and each stream's own; new prompt
-tokens over the time any was reading; first token by how its turn was served (fresh / in place / from the SSD).
-exit 0: every turn answered, every stream's hashes the same at every count and mode (and --against's, if given).
+    python3 tools/serve/throughput_bench.py (--config <pack dir|osmos.json> | --model <first shard>) \\
+        [--dspark <drafter|inline>] [--picks <file>] --prompts <token dir> \\
+        [--streams 1,2,4,8] [--modes drafted,plain] [--json out.json] [--against base.json]
 """
 import argparse
 import json
 import os
 import random
-import shutil
 import statistics
 import sys
 import tempfile
@@ -33,23 +16,30 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent_bench import Text, pct  # noqa: E402
-from drive import Multi, hash_tokens, read_ids  # noqa: E402
-from session_bench import gpu_mib  # noqa: E402
+from agent_bench import Text  # noqa: E402
+from drive import (  # noqa: E402
+    Multi,
+    default_slot_parent,
+    gpu_mib,
+    hash_tokens,
+    install_signal_cleanup,
+    load_pack_config,
+    pack_serve_args,
+    pct,
+    read_ids,
+)
 
 TURNS = (("A", "A1"), ("A", "A2"), ("B", "B1"), ("A", "A3"))
-WAIT_BEFORE = {"B1": 0, "A3": 1}  # the barriers: before B1 every lane holds its A; before A3, its B
+WAIT_BEFORE = {"B1": 0, "A3": 1}
 SERVED = {"A1": "fresh", "A2": "in place", "B1": "fresh", "A3": "from the SSD"}
 
 
 def workload(seed, i, lo, hi):
-    """stream i's turns' new tokens: seeded by the stream alone, so the same at every count"""
     rng = random.Random(f"{seed}.{i}")
     return [rng.randint(lo, hi) for _ in TURNS]
 
 
 def union(spans):
-    """the time covered by (start, end) spans, overlaps once"""
     total, end = 0.0, None
     for s, e in sorted(spans):
         if end is None or s > end:
@@ -72,8 +62,7 @@ def merged(spans):
 
 
 def clean_decode(ts):
-    """answer tokens over the time some stream decodes and none reads a prompt (another's prompt read in the same
-    rounds slows a decode: the plain union mixes the two), each turn's tokens spread evenly over its decode span"""
+    """Exact token count over intervals where >=1 stream decodes and 0 streams read a prompt."""
     reads, win = merged([t["read"] for t in ts]), []
     for s, e in merged([t["decode"] for t in ts]):
         cur = s
@@ -85,65 +74,90 @@ def clean_decode(ts):
             cur = max(cur, re_)
         if cur < e:
             win.append((cur, e))
-    dur, tok = sum(e - s for s, e in win), 0.0
+    dur = sum(e - s for s, e in win)
+    if dur <= 0.0:
+        return 0.0
+    tok = 0
     for t in ts:
-        s0, e0 = t["decode"]
-        if e0 > s0:
-            tok += t["tokens"] * sum(max(0.0, min(e, e0) - max(s, s0)) for s, e in win) / (e0 - s0)
-    return tok / dur if dur else 0.0
+        # exclude prefill-produced first token times[0]; count decode tokens actually emitted inside win
+        for tm in t["times"][1:]:
+            if any(s <= tm <= e for s, e in win):
+                tok += 1
+    return tok / dur
 
 
 def run(exe, args, n, plans, text, spec, answer):
-    eng = Multi(exe, args)
-    notes = [x for x in eng.notes if "budget" in x or "sizing" in x]
-    send_mu = threading.Lock()
-    start = threading.Barrier(n + 1)
-    waits = [threading.Barrier(n), threading.Barrier(n)]
-    turns, errors, rid_next = [], [], [0]
+    turns, errors = [], []
+    turns_mu = threading.Lock()
+    with Multi(exe, args) as eng:
+        notes = [x for x in eng.notes if "budget" in x or "sizing" in x]
+        rid_mu = threading.Lock()
+        rid_next = [0]
+        t0 = [0.0]
 
-    def stream(i):
-        hist = {"A": [], "B": []}
+        def mark_t0():
+            t0[0] = time.monotonic()
+
+        start = threading.Barrier(n + 1, action=mark_t0)
+        waits = [threading.Barrier(n), threading.Barrier(n)]
+
+        # Pre-compute turn-0 prompts and send deterministically 0..n-1 before threads wait
+        hist = [{"A": [], "B": []} for _ in range(n)]
+        a1_prompts = [text.take(f"{i}.A1", plans[i][0]) for i in range(n)]
+
+        def stream(i):
+            start.wait()
+            try:
+                for idx, ((conv, label), new) in enumerate(zip(TURNS, plans[i])):
+                    if idx == 0:
+                        rid = i + 1
+                        prompt = a1_prompts[i]
+                        ts = t0[0]
+                    else:
+                        if label in WAIT_BEFORE:
+                            waits[WAIT_BEFORE[label]].wait()
+                        prompt = hist[i][conv] + text.take(f"{i}.{label}", new)
+                        with rid_mu:
+                            rid = rid_next[0] = rid_next[0] + 1
+                        ts = eng.send(rid, prompt, answer, spec=spec)
+                    r = eng.wait(rid)
+                    if "err" in r or not r["tokens"]:
+                        raise RuntimeError(f"stream {i} {label}: {r.get('err', 'no tokens')}")
+                    times = list(r["times"])
+                    rec = {
+                        "stream": i, "turn": label, "new": new, "prompt": len(prompt),
+                        "reused": r.get("reused", 0), "via": r["pp"][0][7] if r["pp"] and len(r["pp"][0]) > 7 else "?",
+                        "first": times[0] - ts, "read": (ts, times[0]), "decode": (times[0], times[-1]),
+                        "times": times, "tokens": len(r["tokens"]), "hash": f"{hash_tokens(r['tokens']):016x}",
+                        "drafted": r.get("drafted", 0), "accepted": r.get("accepted", 0),
+                    }
+                    with turns_mu:
+                        turns.append(rec)
+                    hist[i][conv] = prompt + r["tokens"]
+            except threading.BrokenBarrierError:
+                pass
+            except Exception as e:  # noqa: BLE001
+                with turns_mu:
+                    errors.append(str(e))
+                for w in waits:
+                    w.abort()
+
+        rid_next[0] = n
+        threads = [threading.Thread(target=stream, args=(i,)) for i in range(n)]
+        for th in threads:
+            th.start()
+        mem0 = gpu_mib()
+        t0[0] = eng.send_many([(i + 1, a1_prompts[i], answer, spec) for i in range(n)])
         start.wait()
-        try:
-            for (conv, label), new in zip(TURNS, plans[i]):
-                if label in WAIT_BEFORE:
-                    waits[WAIT_BEFORE[label]].wait()
-                prompt = hist[conv] + text.take(f"{i}.{label}", new)
-                with send_mu:
-                    rid = rid_next[0] = rid_next[0] + 1
-                    ts = time.monotonic()
-                    eng.send(rid, prompt, answer, spec=spec)
-                r = eng.wait(rid)
-                if "err" in r or not r["tokens"]:
-                    raise RuntimeError(f"stream {i} {label}: {r.get('err', 'no tokens')}")
-                with eng.cv:
-                    times = [t for t, kind, rr in eng.log if kind == "T" and rr == rid]
-                turns.append({"stream": i, "turn": label, "new": new, "prompt": len(prompt), "reused": r["reused"],
-                              "via": r["pp"][0][7] if r["pp"] else "?", "first": times[0] - ts,
-                              "read": (ts, times[0]), "decode": (times[0], times[-1]), "tokens": len(r["tokens"]),
-                              "hash": f"{hash_tokens(r['tokens']):016x}",
-                              "drafted": int(r["done"][8]), "accepted": int(r["done"][7])})
-                hist[conv] = prompt + r["tokens"]
-        except threading.BrokenBarrierError:
-            pass  # (another stream's failure: its error reported)
-        except Exception as e:  # noqa: BLE001 - every failure a stream's error, the others released
-            errors.append(str(e))
-            for w in waits:
-                w.abort()
-
-    threads = [threading.Thread(target=stream, args=(i,)) for i in range(n)]
-    for th in threads:
-        th.start()
-    mem0 = gpu_mib()
-    start.wait()
-    t0 = time.monotonic()
-    for th in threads:
-        th.join()
-    wall = time.monotonic() - t0
-    mem1 = gpu_mib()
-    eng.quit()
-    return {"streams": n, "wall": wall, "turns": sorted(turns, key=lambda t: (t["stream"], t["turn"])),
-            "errors": errors, "mem": (mem0, mem1), "notes": notes}
+        for th in threads:
+            th.join()
+        wall = max(0.0, time.monotonic() - t0[0])
+        mem1 = gpu_mib()
+    return {
+        "streams": n, "wall": wall,
+        "turns": sorted(turns, key=lambda t: (t["stream"], t["turn"])),
+        "errors": errors, "mem": (mem0, mem1), "notes": notes,
+    }
 
 
 def summarize(res):
@@ -151,68 +165,99 @@ def summarize(res):
     answers = sum(t["tokens"] for t in ts)
     dec = union([t["decode"] for t in ts])
     rd = union([t["read"] for t in ts])
-    own = [t["tokens"] / (t["decode"][1] - t["decode"][0]) for t in ts if t["decode"][1] > t["decode"][0]]
+    own = [(t["tokens"] - 1) / (t["decode"][1] - t["decode"][0])
+           for t in ts if t["tokens"] > 1 and t["decode"][1] > t["decode"][0]]
     firsts = {}
     for t in ts:
         firsts.setdefault(SERVED[t["turn"]], []).append(t["first"])
     drafted, accepted = sum(t["drafted"] for t in ts), sum(t["accepted"] for t in ts)
-    return {"answers": answers, "overall": answers / res["wall"], "decode": answers / dec if dec else 0.0,
-            "clean": clean_decode(ts),
-            "own": statistics.median(own) if own else 0.0, "read": sum(t["new"] for t in ts) / rd if rd else 0.0,
-            "firsts": {k: pct(v, 50) for k, v in firsts.items()},
-            "via": {k: sum(1 for t in ts if t["via"] == k) for k in sorted({t["via"] for t in ts})},
-            "accept": accepted / drafted if drafted else None}
+    return {
+        "answers": answers,
+        "overall": answers / res["wall"] if res["wall"] > 0 else 0.0,
+        "decode": answers / dec if dec else 0.0,
+        "clean": clean_decode(ts),
+        "own": statistics.median(own) if own else 0.0,
+        "read": sum(t["new"] for t in ts) / rd if rd else 0.0,
+        "firsts": {k: pct(v, 50) for k, v in firsts.items()},
+        "via": {k: sum(1 for t in ts if t["via"] == k) for k in sorted({t["via"] for t in ts})},
+        "accept": accepted / drafted if drafted else None,
+    }
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True)
+    install_signal_cleanup()
+    ap = argparse.ArgumentParser(description="Multi-stream throughput & SSD slot-reuse scaling benchmark.")
+    ap.add_argument("--config", help="pack dir or osmos.json")
+    ap.add_argument("--model", help="first GGUF shard (required without --config)")
     ap.add_argument("--engram", help="external Engram table GGUF")
     ap.add_argument("--stream-ngram", action="store_true", help="stream Engram table from SSD")
     ap.add_argument("--picks")
-    ap.add_argument("--dspark", help="the drafter (none: plain alone - a pack without one, osmos1.7b)")
+    ap.add_argument("--dspark", "--drafter", dest="dspark", help="drafter path or 'inline'")
     ap.add_argument("--exe", default="bin/osmos-serve")
     ap.add_argument("--budget", default="auto")
     ap.add_argument("--max-tokens", default="4096")
-    ap.add_argument("--ctx", type=int, default=32768, help="each lane's context (a stream's A: ~17K at the most)")
+    ap.add_argument("--ctx", type=int, default=32768, help="each lane's context")
     ap.add_argument("--streams", default="1,2,4,8")
-    ap.add_argument("--modes", default="drafted,plain")
+    ap.add_argument("--modes", help="drafted,plain (default: drafted,plain with drafter else plain)")
     ap.add_argument("--answer", type=int, default=384, help="an answer's most tokens")
     ap.add_argument("--new", default="2000,4000", help="a turn's new tokens: lo,hi")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
-    ap.add_argument("--slot-parent", default=os.path.expanduser("~/bench"), help="the slot folder's parent (SSD)")
-    ap.add_argument("--osmos-flag", action="append", default=[], help="a flag more for osmos-serve (--no-guess)")
+    ap.add_argument("--slot-parent", default=None, help="parent dir for temp slot folder (default: ~/bench if present, else tempdir)")
+    ap.add_argument("--osmos-flag", action="append", default=[], help="extra flag for osmos-serve")
     ap.add_argument("--json", help="every turn's record written here")
-    ap.add_argument("--against", help="an earlier --json: every stream's hashes must match its")
+    ap.add_argument("--against", help="an earlier --json: verify every stream hash matches")
     a = ap.parse_args()
+
+    cfg = {}
+    if a.config:
+        cfg, _ = load_pack_config(a.config)
+    if a.model:
+        cfg["model"] = a.model
+    if a.engram:
+        cfg["engram"] = a.engram
+    if a.stream_ngram:
+        cfg["stream_ngram"] = True
+    if a.dspark:
+        cfg["drafter"] = a.dspark
+    if a.picks:
+        cfg["picks"] = a.picks
+    if not cfg.get("model"):
+        ap.error("--model or --config is required")
+    has_drafter = bool(cfg.get("drafter"))
+
     counts = [int(x) for x in a.streams.split(",")]
-    modes = [m for m in a.modes.split(",") if m == "plain" or a.dspark]
+    modes = a.modes.split(",") if a.modes else (["drafted", "plain"] if has_drafter else ["plain"])
+    bad = [m for m in modes if m not in ("plain", "drafted")]
+    if bad or not modes:
+        print(f"--modes: plain and/or drafted, not {a.modes!r}", file=sys.stderr)
+        return 2
+    if "drafted" in modes and not has_drafter:
+        print("--modes drafted needs --dspark / --drafter (or a pack config with drafter)", file=sys.stderr)
+        return 2
+    slot_parent = default_slot_parent(a.slot_parent)
+    if not os.path.isdir(slot_parent):
+        print(f"--slot-parent {slot_parent!r} is not an existing directory", file=sys.stderr)
+        return 2
+
     lo, hi = (int(x) for x in a.new.split(","))
-    text = Text(read_ids(f"{a.prompts}/calib16k.txt") + read_ids(f"{a.prompts}/p8192.txt"))
+    text = Text(read_ids(os.path.join(a.prompts, "calib16k.txt")) + read_ids(os.path.join(a.prompts, "p8192.txt")))
     plans = [workload(a.seed, i, lo, hi) for i in range(max(counts))]
     print(f"streams {a.streams}, modes {','.join(modes)}: each stream {len(TURNS)} turns of {lo}-{hi} new tokens "
           f"(seed {a.seed}), answers up to {a.answer}; budget {a.budget}, {a.ctx}-token lanes", flush=True)
     runs, ok = [], True
     for mode in modes:
         for n in counts:
-            slots = tempfile.mkdtemp(prefix="osmos-tput-slots-", dir=a.slot_parent)
-            args = (["--model", a.model] + (["--engram", a.engram] if a.engram else [])
-                    + (["--stream-ngram"] if a.stream_ngram else [])
-                    + (["--dspark", a.dspark] if a.dspark and mode == "drafted" else [])
-                    + (["--picks", a.picks] if a.picks else [])
-                    + ["--budget", a.budget, "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
-                       "--parallel", str(n), "--slot-dir", slots, "--slot-ram-gb", "0"] + a.osmos_flag)
-            try:
+            with tempfile.TemporaryDirectory(prefix="osmos-tput-slots-", dir=slot_parent) as slots:
+                args = (pack_serve_args(cfg, include_drafter=(mode == "drafted"))
+                        + ["--budget", a.budget, "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
+                           "--parallel", str(n), "--slot-dir", slots, "--slot-ram-gb", "0"] + a.osmos_flag)
                 res = run(a.exe, args, n, plans, text, 1 if mode == "drafted" else 0, a.answer)
-            finally:
-                shutil.rmtree(slots, ignore_errors=True)
             res["mode"] = mode
             s = res["summary"] = summarize(res)
             runs.append(res)
             print(f"\n{mode}, {n} stream{'s' if n > 1 else ''}: wall {res['wall']:.1f} s; {len(res['turns'])} of "
-                  f"{n * len(TURNS)} turns; VRAM + GTT {res['mem'][0]} -> {res['mem'][1]} MiB (the driver's counters: not "
-                  f"the experts' registered host memory - the budget line is theirs)", flush=True)
+                  f"{n * len(TURNS)} turns; VRAM + GTT {res['mem'][0]} -> {res['mem'][1]} MiB", flush=True)
             for x in res["notes"]:
                 print(f"  {x}")
             for e in res["errors"]:
@@ -223,7 +268,7 @@ def main():
                   + (f"; drafts accepted {100 * s['accept']:.0f}%" if s["accept"] is not None else ""))
             print("  first token p50: " + ", ".join(f"{k} {v:.2f} s" for k, v in s["firsts"].items())
                   + "; served: " + ", ".join(f"{k} {v}" for k, v in s["via"].items()), flush=True)
-    # every stream's answers: the same at every count and mode
+
     seen, diff = {}, []
     for res in runs:
         for t in res["turns"]:
@@ -232,10 +277,17 @@ def main():
                 h, m, c = seen[key]
                 diff.append(f"stream {key}: {t['hash']} at {res['mode']} x{res['streams']}, {h} at {m} x{c}")
     if a.against:
-        old = json.load(open(a.against))
-        for key, h in old["hashes"].items():
-            if key in seen and seen[key][0] != h:
-                diff.append(f"stream {key}: {seen[key][0]}, {h} in {a.against}")
+        with open(a.against, encoding="utf-8") as f:
+            old = json.load(f).get("hashes", {})
+        for key in sorted(set(seen) | set(old)):
+            if key not in old:
+                diff.append(f"stream {key}: missing in {a.against}")
+            elif key not in seen:
+                diff.append(f"stream {key}: missing in current run")
+            elif seen[key][0] != old[key]:
+                diff.append(f"stream {key}: {seen[key][0]}, {old[key]} in {a.against}")
+    if not seen:
+        diff.append("no turn answered: nothing was checked")
     for d in diff:
         print(f"  DIFFERENT {d}")
     print(f"\nanswers: {len(seen)} stream turns, "
@@ -247,9 +299,12 @@ def main():
         print(f"  {mode:8s} " + "  ".join(
             f"{r['streams']}: {r['summary']['clean']:6.1f} ({r['summary']['clean'] / base if base else 0:.2f}x)"
             for r in runs if r["mode"] == mode))
-    if a.json:
-        json.dump({"hashes": {k: v[0] for k, v in seen.items()},
-                   "runs": [{k: v for k, v in r.items() if k != "notes"} for r in runs]}, open(a.json, "w"), indent=1)
+    if a.json and seen:
+        strip = lambda t: {k: v for k, v in t.items() if k != "times"}
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump({"hashes": {k: v[0] for k, v in seen.items()},
+                       "runs": [{**{k: v for k, v in r.items() if k not in ("notes", "turns")},
+                                 "turns": [strip(t) for t in r["turns"]]} for r in runs]}, f, indent=1)
     ok &= not diff
     print("\nevery turn answered, every answer the same" if ok else "\na turn failed or an answer differed (above)")
     return 0 if ok else 1

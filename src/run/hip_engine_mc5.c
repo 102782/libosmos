@@ -6,7 +6,6 @@
 #include "osmos/mc5/forward.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/model/gguf.h"
-#include "osmos/run/fit.h"
 
 /* OpenBMB's MiniCPM5 (minicpm5_moe) behind the engine: the dense weights resident, the routed experts through the
    membrane (every one resident at the packs' sizes), mc5's sequence - its pages its whole state. a batch is a
@@ -132,6 +131,8 @@ static uint32_t e_block(const void *p)
 static bool e_whole(const void *p) { return mc5_forward_whole(fwd(p)); }
 static bool e_kv_full(const void *p) { return mc5_forward_kv_full(fwd(p)); }
 
+static bool s_draft_ready(const void *s) { return mc5_seq_draft_ready((const Mc5Seq *)s); }
+
 OSMOS_SEQ_WRAPPERS(mc5_seq_, mc5_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
@@ -177,6 +178,6 @@ const OsmosFamily osmos_mc5 = {
     true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,
-    s_seed_all,   NULL,
+    s_seed_all,   s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

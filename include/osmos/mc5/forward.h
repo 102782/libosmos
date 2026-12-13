@@ -88,6 +88,7 @@ void mc5_forward_tap(Mc5Forward *f, mc5_tap_fn fn, void *arg);
 void mc5_forward_probe(Mc5Forward *f, OsmosProbe fn, void *arg);
 
 bool mc5_seq_prompt(Mc5Seq *s, uint32_t end);
+bool mc5_seq_draft_ready(const Mc5Seq *s);
 uint32_t mc5_seq_reach(const Mc5Seq *s);
 bool mc5_seq_rollback(Mc5Seq *s, uint32_t n);
 void mc5_seq_fail(Mc5Seq *s);

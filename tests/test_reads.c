@@ -76,7 +76,7 @@ static void test_refusals(int fd)
   assert(!reads_create(8, 0, err) && !reads_create(8, 65, err));
   reads_destroy(NULL);
   assert(!reads_pump(NULL, NULL, false, err));
-  assert(!reads_fetcher(NULL, -1).fetch && !reads_fetcher(NULL, READS_POOLS).fetch);
+  assert(!reads_fetcher(NULL, -1).fetch && !reads_fetcher(NULL, 0).fetch && !reads_fetcher(NULL, READS_POOLS).fetch);
   (void)fd;
   printf("  refusals: no units, 0 or 65 readers\n");
 }

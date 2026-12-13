@@ -101,9 +101,7 @@ void *arena_alloc(Arena *a, uint64_t bytes)
     if (f->n < n)
       continue;
     const Ext blk = {f->at, n};
-    if (!grow(&a->given)) /* the bookkeeping first: nothing changed if it cannot grow */
-      return NULL;
-    if (!insert(&a->given, find(&a->given, blk.at), blk))
+    if (!insert(&a->given, find(&a->given, blk.at), blk)) /* the bookkeeping first: nothing changed if it cannot grow */
       return NULL;
     if (f->n == n)
       erase(&a->free, i);

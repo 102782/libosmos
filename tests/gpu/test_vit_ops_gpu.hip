@@ -11,7 +11,7 @@
 #include <cstring>
 #include <vector>
 
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/mm.h"

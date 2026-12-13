@@ -14,6 +14,13 @@ static void mark(void *ctx, uint64_t r0, uint64_t r1)
     __atomic_fetch_add(&seen[r], 1, __ATOMIC_RELAXED);
 }
 
+static void nested_mark(void *ctx, uint64_t r0, uint64_t r1)
+{
+  unsigned char *seen = ctx;
+  /* nested call from inside a worker must run inline without deadlocking */
+  cpu_par_rows(r1 - r0, 1, mark, seen + r0);
+}
+
 int main(void)
 {
   printf("[test_par] start\n");
@@ -29,6 +36,14 @@ int main(void)
         assert(seen[r] == 1);
       free(seen);
     }
+  {
+    unsigned char *seen = calloc(1024, 1);
+    assert(seen);
+    cpu_par_rows(1024, 32, nested_mark, seen);
+    for (uint64_t r = 0; r < 1024; r++)
+      assert(seen[r] == 1);
+    free(seen);
+  }
   printf("[test_par] ok\n");
   return 0;
 }

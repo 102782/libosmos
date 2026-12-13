@@ -83,23 +83,17 @@ static bool rank_key(const Json *o, const char *key, int64_t *v, const char *fil
 /* the mixer_layers list: ascending core layers, into mixer_on[] */
 static bool mixer_list(const Json *x, V3Cfg *c, const char *file, char *err)
 {
-  if (x->type != JSON_ARRAY)
-    return osmos_fail(err, "%s: mixer_layers: an array of core layers", file);
-  int last = -1;
-  for (size_t i = 0; i < x->n; i++)
-  {
-    const Json *e = x->item[i];
-    const int l = e->type == JSON_INT && strlen(e->s) < 10 ? (int)atoll(e->s) : -1;
-    if (l < c->core_start || l >= c->core_end || l <= last)
-      return osmos_fail(err, "%s: mixer_layers: core layers ascending, each in %d .. %d", file, c->core_start,
-                        c->core_end - 1);
-    c->mixer_on[l - c->core_start] = true, last = l;
-  }
+  int list[RECUR_CORE_MAX], n = 0;
+  if (!recur_jlayers_list(x, c->core_start, c->core_end, true, "core layers", list, RECUR_CORE_MAX, &n, file,
+                          "mixer_layers", err))
+    return false;
+  for (int i = 0; i < n; i++)
+    c->mixer_on[list[i] - c->core_start] = true;
   c->mixers_given = true;
   return true;
 }
 
-bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *file, V3Cfg *c, char *err)
+static bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *file, V3Cfg *c, char *err)
 {
   const Json *lc = json_get(root, "loop_config");
   if (lc && lc->type != JSON_OBJECT)

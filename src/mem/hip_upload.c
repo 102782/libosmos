@@ -35,6 +35,8 @@ static const char *read_tensor_fd(OsmosLedger *l, int fd, const GgufTensor *t, v
     if (!why && hipMemcpy((uint8_t *)*dev + at, pin, n, hipMemcpyHostToDevice) != hipSuccess)
       why = "the copy to GPU memory failed";
   }
+  if (!why && t->bytes)
+    (void)posix_fadvise(fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_DONTNEED);
   return why;
 }
 
@@ -53,12 +55,16 @@ bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_
 {
   void *pin = NULL;
   int *fds = g->n_files > 0 ? malloc((size_t)g->n_files * sizeof *fds) : NULL;
+  hipError_t pin_e = hipSuccess;
   if (!(*dev = calloc(g->n_tensors ? g->n_tensors : 1, sizeof **dev)) || (g->n_files > 0 && !fds) ||
-      ledger_host_malloc(l, &pin, piece, 0) != hipSuccess)
+      (pin_e = ledger_host_malloc(l, &pin, piece, 0)) != hipSuccess)
   {
     free(fds);
     if (err)
-      osmos_fail(err, "out of memory (the weights' table, or a pinned piece)");
+    {
+      const char *why = pin_e == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : NULL;
+      osmos_fail(err, "out of memory (the weights' table, or a pinned piece%s%s)", why ? ": " : "", why ? why : "");
+    }
     return false;
   }
   for (int f = 0; f < g->n_files; f++)
@@ -106,8 +112,13 @@ void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev,
   uint64_t bytes = 0;
   for (int i = 0; i < k; i++)
     bytes += t[i]->bytes;
-  if (!gpu_bufs_one(bufs, l, slot_out, bytes))
-    return NULL;
+  /* skip zeroing the multi-GB payload overwritten immediately below; zero only the trailing GPU_BUFS_PAD */
+  const uint64_t total = bytes + GPU_BUFS_PAD;
+  if (ledger_malloc(l, slot_out, total) != hipSuccess)
+    return *slot_out = NULL, NULL;
+  if (hipMemset((uint8_t *)*slot_out + bytes, 0, GPU_BUFS_PAD) != hipSuccess ||
+      !gpu_bufs_adopt(bufs, l, slot_out, total))
+    return ledger_free(l, *slot_out), *slot_out = NULL, NULL;
   uint8_t *buf = *slot_out;
   uint64_t at = 0;
   for (int i = 0; i < k; i++)
@@ -135,7 +146,8 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
     ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
          q4x_kv_put(tmp, NULL, m, D, (uint8_t *)q + (uint64_t)r * rb, NULL, NULL);
   }
-  ok = ok && hipDeviceSynchronize() == hipSuccess;
+  if (hipDeviceSynchronize() != hipSuccess)
+    ok = false;
   if (tmp)
     ledger_free(l, tmp);
   if (!ok && q)

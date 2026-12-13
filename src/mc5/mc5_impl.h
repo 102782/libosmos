@@ -1,33 +1,35 @@
-/* the mc5 forward's and sequence's insides (hip_mc5_make.c: the forward made; hip_mc5_step.c: its step;
-   hip_mc5_layer.c: a layer's blocks; hip_mc5_moe.c: its MoE; hip_mc5_seq.c: a sequence) */
+/* the mc5 forward's and sequence's insides (hip_mc5_make.c: the forward made; hip_mc5_bufs.c: phase-aliased buffers &
+   KV pool; hip_mc5_mat.c: matmul/joint/probe helpers; hip_mc5_step.c: its step; hip_mc5_layer.c: a layer's blocks;
+   hip_mc5_moe.c: its MoE; hip_mc5_seq.c: a sequence; hip_mc5_draft_make.c / hip_mc5_draft.c: DSpark) */
 #pragma once
 #include <hip/hip_runtime_api.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 
+#include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
-#include "osmos/dflash/dflash_core.h"
-#include "osmos/q4x/dflash.h"
 #include "osmos/mc5/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/q4x/dflash.h"
 #include "osmos/run/gpu.h"
 
 #define F sizeof(float)
 #define MC5_EXPERT_READERS 12
-#define MC5_PARTS 12 /* MC5_PROFILE's parts (hip_mc5_make.c names them) */
-#define MC5_JOINT_MAX 4 /* a joint's members at most (q, gate, k, v) */
+#define MC5_PARTS 11 /* MC5_PROFILE=2 part buckets (hip_mc5_make.c names them) */
+#define MC5_JOINT_MAX 2 /* shared-expert gate+up joint when non-WMMA */
+#define MC5_X16_ROWS_MAX 4096u /* cap x16 row slab to prevent blowup on huge max_tokens */
 /* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
    side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
 #define MC5_ATT_X16_DECODE 32
 
-/* matrices on one input, for a decode: each type's members one matrix (their rows concatenated at load: a row's sums
-   its own, the same bits) and one launch (mv_joint), each member's output its own buffer */
+/* matrices on one input, for a non-WMMA shared expert on decode: each type's members concatenated into one matrix */
 typedef struct Mc5Joint
 {
   uint32_t n_runs;
@@ -45,20 +47,21 @@ struct Mc5Forward
   OsmosLedger *ledger; /* borrowed (Mc5Options'): every allocation of the forward, its sequences and its drafter */
   const Mc5Weights *w;
   uint32_t max_tokens, max_ctx, logit_rows;
-  void **dev;     /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
-  Mc5Joint j_attn[MC5_MAX_LAYERS], j_ffn[MC5_MAX_LAYERS]; /* q, gate, k, v; the shared (or dense) gate and up -
-                                                           j_attn's runs unread since 0.25.2 (mm_batch / mat_pair
-                                                           take its members), its buffer their layout still */
-  void **joints;  /* their concatenated buffers (the record's), n_joints of them */
+  uint64_t identity; /* cached FNV64 over explicit geometry fields + model files */
+  void **dev;        /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
+  Mc5Joint j_ffn[MC5_MAX_LAYERS]; /* non-WMMA MoE shared-expert gate+up joints (empty when WMMA takes them) */
+  void **joints;                  /* their concatenated buffers (the record's), n_joints of them */
   uint32_t n_joints;
   bool *in_joint; /* a tensor's device bytes inside a joint (not freed alone) */
   Q4xRope rope;   /* the whole head's, base the file's, plain to the native context */
   void *st;       /* the step's stream */
+  bool st_busy;   /* true while async GPU work (dspark_seed) may still be in flight on f->st */
   void *s2;       /* decode shared-expert side stream (non-blocking), overlapped with routed experts */
   hipEvent_t e_sh_in, e_sh_out;
   void *wait_ev;  /* spin-wait on a decode, a blocking sleep on a read (osmos/run/gpu.h) */
   AttnCore *attn; /* GQA over the paged Q8_0 rows, the value gate: spans on reads, dec16 chunks on decodes */
   float *attn_scratch;
+  uint64_t attn_scratch_bytes;
   /* the paged KV: every layer's K and V slabs over one pool's pages */
   KvPool *kv_pool;
   uint64_t kv_bytes;
@@ -72,58 +75,70 @@ struct Mc5Forward
   const void **exp_tab, **h_tab;
   const void *(*h_ex)[POOL_PARTS];
   uint64_t fixed_bytes, pinned_bytes;
-  /* a read's routing on the host (moe_route) and the MoE tables' staging */
+  /* streamed-MoE host/pinned routing tables (allocated ONLY when !f->whole via mc5_stream_bufs_make) */
   uint32_t *h_estart, *h_by, *h_run;
   int32_t *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
   uint64_t *rkey;
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin, *moe_dev;
-  uint64_t moe_cap;
+  uint64_t moe_cap, moe_dev_cap;
   int32_t *pin_idx;
   float *pin_w;
-  /* the read math's f16 inputs (the widest matrix input, x16_rows rows), the experts' gathered slots, f16's
-     overflow and the router's fault (one buffer: fault = overflow + 1), read with one copy */
-  void *x16, *xe16;
+  /* persistent activation & control buffers */
+  void *x16;
   uint32_t x16_rows;
-  int32_t *overflow, *fault, *pin_flags;
+  int32_t *overflow, *fault, *pin_flags; /* coherent mapped: pin_flags host, overflow device alias, fault = overflow + 1 */
   OverflowFlag ovf;
-  /* a step's buffers (max_tokens rows) */
-  int32_t *tok, *pin_tok;
-  float *h, *xn, *y, *q, *gate, *k, *v, *qr, *kr, *att;
-  float *ga, *up, *act, *logit_r, *wtok, *xg, *eg_g, *eg_u, *eg_h, *eg_y, *wsel, *sh;
-  int8_t *xq, *hq; /* a decode's int8 experts: rows rounded, codes and block scales */
-  float *xqd, *hqd;
-  int32_t *idx, *gidx, *sidx, *cnt, *xrow;
-  void **wptr;
-  float *hk, *xf, *logits, *pin_logits; /* the kept rows' residuals, final norm, logits */
-  int32_t *slot, *ids;
+  int32_t *tok, *pin_tok; /* coherent mapped: pin_tok host, tok device alias */
+  float *h, *xn;
+  int8_t *xq; /* persistent across residual -> decode_experts */
+  float *xqd;
+  float *logits, *pin_logits; /* kept rows' logits (device + lazy pinned host for mc5_step) */
+  int32_t *slot, *ids, *pin_ids;
   void *argmax;
   uint32_t rows;
+  /* single phase-aliased device scratch arena (Attn / Dense / MoE / Head / borrowed DfBuf) */
+  uint8_t *scratch;
+  uint64_t scratch_bytes;
+  /* carved phase-aliased pointers into f->scratch */
+  float *y; /* offset 0: output of attention / dense / moe, consumed by residual before next phase */
+  float *q, *gate, *k, *v, *att; /* Phase A (attention; in-place RoPE on q, no qr/kr) */
+  float *ga, *up, *act;          /* Phase B (dense FFN) */
+  float *sh, *ga_sh, *up_sh, *act_sh, *logit_r, *wtok, *wsel; /* Phase C common */
+  float *eg_y, *xg, *eg_g_rd, *eg_u_rd; /* Phase C eg_y slab (aliases xg on !q8 decode, eg_g_rd/eg_u_rd on !fused_gu read) */
+  void *xe16;                           /* Phase C1 (prefill routed experts) */
+  float *eg_g, *eg_u, *eg_h;            /* Phase C2 (decode routed experts; eg_h == eg_g in-place) */
+  int8_t *hq;                           /* Phase C2 (decode q8 experts; aliases eg_u) */
+  float *hqd;
+  int32_t *idx, *gidx, *sidx, *cnt, *xrow;
+  void **wptr;
+  float *hk, *xf; /* Phase D (head) */
   mc5_tap_fn tap;
   void *tap_arg;
-  /* DSpark (Mc5Options' dspark), or none: its tensors on the device (its file's table), its taps' rows of every step
-     ([token][n_taps][n_embd]), a layer's place among them (-1 none), the core's buffers, a sequence's ring rows */
+  /* DSpark (Mc5Options' dspark), or none */
   const Q4xDflash *df;
   void **df_dev;
   uint32_t *df_type; /* each drafter tensor's type as held (Mc5Options' dspark_q8: its matrices' Q8_0) */
+  bool *df_in_joint; /* drafter tensor's bytes inside a joint in f->bufs (not freed alone in gpu_free_table) */
+  void *df_kv_joint[Q4X_DFLASH_MAX_LAYERS]; /* contiguous (k, v) joint buffers recorded in f->bufs */
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
   uint32_t df_ring, df_window;
   uint64_t df_bytes; /* actual device bytes of the drafter's tensors (BF16 or Q8_0) */
-  int32_t *df_overflow, *df_pin_overflow;
+  int32_t *df_overflow, *df_pin_overflow; /* coherent mapped */
   OverflowFlag df_ovf;
   uint64_t steps; /* the steps run: a sequence's taps its last step's (Mc5Seq.step_id) */
   DfBuf d;
   OsmosProbe probe;
   void *probe_arg;
-  /* MC5_PROFILE=2 (Hy4's HY4_PROFILE's way): a decode step's parts, each timed to a stream sync (the syncs' own cost
-     in them), summed - printed at destroy */
+  /* MC5_PROFILE=1: zero-sync wall summary (preserves side=true); MC5_PROFILE=2: per-part sync breakdown (decode + read + DSpark) */
   struct
   {
     int on;
     bool read;
-    uint64_t steps;
-    double part_s[MC5_PARTS];
+    uint64_t dec_steps, read_steps, seed_calls, draft_calls;
+    double dec_wall_s, read_wall_s, seed_wall_s, draft_wall_s;
+    double dec_part_s[MC5_PARTS], read_part_s[MC5_PARTS];
   } pf;
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made; freed from it */
 };
@@ -152,33 +167,45 @@ typedef struct Mc5Run
   uint32_t off, len;
 } Mc5Run;
 
+/* hip_mc5_bufs.c */
 bool mc5_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes);
-/* y = W x for n tokens, a decode's and a read's alike: the matrix cores where mm takes the type and shape (x's f16
-   already in f->x16 when ready), else the matvec */
+bool mc5_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes);
+AttnCoreDesc mc5_attn_desc(const Mc5Forward *f);
+bool mc5_kv_make(Mc5Forward *f, uint32_t kv_tokens, char *err);
+bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scratch, char *err);
+bool mc5_stream_bufs_make(Mc5Forward *f, char *err);
+
+/* hip_mc5_mat.c */
+bool mc5_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols);
+bool mc5_attn_x16(const Mc5Forward *f, int l);
+bool mc5_attn_all_mm(const Mc5Forward *f, int l);
+bool mc5_ffn_x16(const Mc5Forward *f, int l);
+bool mc5_dense_all_mm(const Mc5Forward *f, int l);
 bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y);
 bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
                    float *y, bool ready);
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready);
-bool mc5_attn_x16(const Mc5Forward *f, int l);
-bool mc5_ffn_x16(const Mc5Forward *f, int l);
-bool mc5_moe_q8(const Mc5Forward *f, int l);
-/* a named step to the probe, the stream waited for: true without one */
-bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
-/* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the
-   next layer's attention norm (or none past the last) into xn after */
-bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read);
-/* the MoE layer's router, routed experts and shared expert on xn, their sum into y */
-bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read);
-uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
-uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
-bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
-/* every layer's joints made (hip_mc5_layer.c); a joint's launches over n tokens of x, member m's output into dsts[m] */
+bool mc5_mat_pair_on(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1,
+                     uint32_t rows1, float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready, void *st);
 bool mc5_joints_make(Mc5Forward *f);
 bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st);
-/* the drafter made (hip_mc5_draft.c): its taps checked against these layers, its file uploaded, its buffers */
-bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err);
+bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
+
+/* hip_mc5_layer.c & hip_mc5_moe.c */
+bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool *tap_done);
+bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
+             float *tap_dst, uint32_t tap_stride, bool *post_done);
+bool mc5_moe_q8(const Mc5Forward *f, int l);
+uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
+uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
+
+/* hip_mc5_make.c & hip_mc5_draft_make.c */
+bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
+bool mc5_df_validate(Mc5Forward *f, const Q4xDflash *df, uint32_t window, Q4xDflashGeometry *gw_out,
+                     uint64_t *scratch_out, char *err);
+bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, bool q8, char *err);
 
 static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
 {
@@ -186,21 +213,21 @@ static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
 }
 static inline const float *mc5_fv(const Mc5Forward *f, const GgufTensor *t) { return (const float *)mc5_dev(f, t); }
 
-#include <time.h>
 static inline double mc5_now(void)
 {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
 }
-/* MC5_PROFILE=2, a decode's step: the part just queued, to a sync, into its sum (the GPU's event times read 0 on this
-   box: its timestamps unread, rocprofv3's too) */
+
+/* MC5_PROFILE=2: time the part just queued to a stream sync (both decode and prefill read steps) */
 static inline bool mc5_part(Mc5Forward *f, int k, double *t)
 {
-  if (f->pf.on < 2 || f->pf.read)
+  if (f->pf.on < 2)
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
   const double now = mc5_now();
-  f->pf.part_s[k] += now - *t, *t = now;
+  (f->pf.read ? f->pf.read_part_s : f->pf.dec_part_s)[k] += now - *t;
+  *t = now;
   return ok;
 }

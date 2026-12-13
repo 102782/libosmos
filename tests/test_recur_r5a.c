@@ -537,6 +537,23 @@ int main(void)
     assert(ok_ix);
     recur_spec_close(ok_ix);
   }
+  { /* B10: compressed non-ix_source layer l > start before first ix_source in core must be refused */
+    Geometry gix2 = small_geo();
+    gix2.n_layers = 9;
+    gix2.compress[4] = 0, gix2.kv_from[4] = -1;
+    gix2.compress[5] = 1, gix2.kv_from[5] = 3, gix2.ix_source[5] = false;
+    gix2.compress[6] = 1, gix2.kv_from[6] = 3, gix2.ix_source[6] = true;
+    gix2.compress[7] = 1, gix2.kv_from[7] = 3;
+    gix2.compress[8] = 1, gix2.kv_from[8] = 3;
+    Ds4RecurModel dm;
+    ds4_recur_model(&gix2, -1, &dm);
+    osmos_clear(err);
+    assert(!dm.m.repeatable(&dm, 4, 7, err) && strstr(err, "indexer"));
+    printf("    %-42s -> %s\n", "core compressed layer before ix_source", strstr(err, ": ") ? strstr(err, ": ") + 2 : err);
+    gix2.ix_source[5] = true; /* first compressed layer in core is now ix_source: accepted */
+    osmos_clear(err);
+    assert(dm.m.repeatable(&dm, 4, 7, err));
+  }
   printf("  the format rules:\n");
   char path[1024];
   pathf(path, sizeof path, "%s/nothing", root);

@@ -8,31 +8,6 @@
 
 /* the template's render (osmos/text/chat_ink2.h), its branches in its order; its refusals its own words */
 
-/* Python's truth of a value: null, false, 0, "", [] and {} false (NULL: an absent key's Undefined, false too) */
-static bool truthy(const Json *j)
-{
-  if (!j)
-    return false;
-  switch (j->type)
-  {
-  case JSON_NULL:
-  case JSON_FALSE:
-    return false;
-  case JSON_TRUE:
-    return true;
-  case JSON_INT:
-    return strcmp(j->s, "0") != 0;
-  case JSON_FLOAT:
-    return j->f != 0;
-  case JSON_STRING:
-    return j->len > 0;
-  case JSON_ARRAY:
-  case JSON_OBJECT:
-    return j->n > 0;
-  }
-  return false;
-}
-
 static bool is_str(const Json *j) { return j && j->type == JSON_STRING; }
 static bool is_obj(const Json *j) { return j && j->type == JSON_OBJECT; }
 static bool str_is(const Json *j, const char *s) { return is_str(j) && !strcmp(j->s, s); }
@@ -122,8 +97,8 @@ static bool tools_block(const Json *tools, JsonBuf *out, char *err)
       break;
     const Json *d = json_get(fn, "description"), *p = json_get(fn, "parameters"), *t = json_get(tool, "type");
     spec->type = JSON_OBJECT, spec->n = 4, spec->key = (char **)keys, spec->klen = klen;
-    spec->item[0] = (Json *)(truthy(d) ? d : &empty_str), spec->item[1] = (Json *)name;
-    spec->item[2] = (Json *)(truthy(p) ? p : &empty_obj), spec->item[3] = (Json *)(truthy(t) ? t : &function);
+    spec->item[0] = (Json *)(json_truthy(d) ? d : &empty_str), spec->item[1] = (Json *)name;
+    spec->item[2] = (Json *)(json_truthy(p) ? p : &empty_obj), spec->item[3] = (Json *)(json_truthy(t) ? t : &function);
     specs->item[specs->n++] = spec;
   }
   if (ok)
@@ -148,7 +123,7 @@ static bool result_names(const Json *messages, const Json *id, JsonBuf *head, ch
   for (size_t i = 0; i < messages->n; i++)
   {
     const Json *prev = messages->item[i], *calls = json_get(prev, "tool_calls");
-    if (!str_is(json_get(prev, "role"), "assistant") || !truthy(calls))
+    if (!str_is(json_get(prev, "role"), "assistant") || !json_truthy(calls))
       continue;
     if (calls->type != JSON_ARRAY)
       return osmos_fail(err, "tool_calls: an array");
@@ -227,7 +202,7 @@ static bool calls_blocks(const Json *msg, const Json *calls, JsonBuf *out, char 
     const Json *name = is_obj(fn) ? json_get(fn, "name") : NULL;
     if (!is_str(name))
       return osmos_fail(err, "tool call function name must be a string");
-    if (truthy(mname) && (!is_str(mname) || mname->len != name->len || memcmp(mname->s, name->s, name->len)))
+    if (json_truthy(mname) && (!is_str(mname) || mname->len != name->len || memcmp(mname->s, name->s, name->len)))
     {
       osmos_fail(err, "assistant name %.*s does not match its tool call %.*s",
                is_str(mname) ? (int)mname->len : 0, is_str(mname) ? mname->s : "", (int)name->len, name->s);
@@ -235,7 +210,7 @@ static bool calls_blocks(const Json *msg, const Json *calls, JsonBuf *out, char 
     }
     const Json *args = json_get(fn, "arguments");
     static const Json none = {.type = JSON_OBJECT};
-    if (!truthy(args))
+    if (!json_truthy(args))
       args = &none;
     if (is_str(args))
       return osmos_fail(err, "tool call arguments must be a parsed object, not a JSON string; canonicalize upstream");
@@ -289,26 +264,26 @@ static bool message(const Json *messages, const Json *msg, const char *role, Jso
   const bool assistant = !strcmp(role, "assistant");
   const Json *name = json_get(msg, "name"), *id = json_get(msg, "tool_call_id");
   bool ok = true;
-  if (!strcmp(role, "tool") && truthy(name))
+  if (!strcmp(role, "tool") && json_truthy(name))
     ok = is_str(name) ? (put_str(&head, name), true) : osmos_fail(err, "a tool message's name: a string");
-  else if (!strcmp(role, "tool") && truthy(id))
+  else if (!strcmp(role, "tool") && json_truthy(id))
     ok = result_names(messages, id, &head, err);
-  else if (assistant && truthy(name))
+  else if (assistant && json_truthy(name))
     ok = is_str(name) ? (put_str(&head, name), true) : osmos_fail(err, "an assistant's name: a string");
   const Json *reasoning = json_get(msg, "reasoning_content"), *content = json_get(msg, "content");
   const Json *calls = json_get(msg, "tool_calls");
-  if (ok && assistant && truthy(reasoning))
+  if (ok && assistant && json_truthy(reasoning))
   {
     if (is_str(reasoning))
       block(out, &head, ICHAT_THINKING, reasoning->s, reasoning->len);
     else
       ok = osmos_fail(err, "reasoning_content: a string");
   }
-  if (ok && is_str(content) && (truthy(content) || !(assistant && (truthy(calls) || truthy(reasoning)))))
+  if (ok && is_str(content) && (json_truthy(content) || !(assistant && (json_truthy(calls) || json_truthy(reasoning)))))
     block(out, &head, ICHAT_TEXT, content->s, content->len);
-  else if (ok && !is_str(content) && truthy(content))
+  else if (ok && !is_str(content) && json_truthy(content))
     ok = parts(content, role, &head, out, err);
-  if (ok && assistant && truthy(calls))
+  if (ok && assistant && json_truthy(calls))
     ok = calls_blocks(msg, calls, out, err);
   if (ok && assistant)
     json_puts(out, ICHAT_EOS);
@@ -318,9 +293,11 @@ static bool message(const Json *messages, const Json *msg, const char *role, Jso
 
 bool ichat_render(const Json *messages, const Json *tools, const Json *effort, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (!out)
+    return osmos_fail(err, "no output");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)
     return osmos_fail(err, "Cannot apply chat template to an empty conversation. Provide at least one message.");
-  if (tools && truthy(tools) && !tools_block(tools, out, err))
+  if (tools && json_truthy(tools) && !tools_block(tools, out, err))
     return false;
   bool effort_done = false;
   for (size_t i = 0; i < messages->n; i++)

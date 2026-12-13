@@ -3,6 +3,7 @@
    belongs, within its range - a float finite; anything else refused, saying which */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -106,6 +107,32 @@ int main(void)
       g.img[k].im.rows = keyless[i].rows[k];
     why[0] = 0;
     assert(!gen_keys(&g, why, sizeof why) && why[0]);
+  }
+  /* 0.29.0 (S1, S9): exact-length prefix check (no OOB read past line+3), duplicate keys, strict float, IMG rid, >512B rid */
+  {
+    gen_free(&g);
+    char *short_buf = malloc(4);
+    assert(short_buf);
+    memcpy(short_buf, "GEN", 4);
+    assert(!gen_parse(short_buf, &g, why, sizeof why) && why[0]);
+    free(short_buf);
+    assert(!parses("FOO 4 1", &g, why));
+    assert(!parses("GEN 4 spec=0 spec=1 1", &g, why));
+    assert(!parses("GEN 4 rid=5 rid=6 1", &g, why) && g.has_rid && g.rid == 5);
+    assert(!parses("GEN 4 rid=5 rid=bad 1", &g, why) && g.has_rid && g.rid == 5);
+    assert(!parses("GEN 4 temp=0.5 temp=0.7 1", &g, why));
+    assert(!parses("GEN 4 temp=0x1p0 1", &g, why));
+    assert(!parses("GEN 4 temp=+0.5 1", &g, why));
+    assert(!parses("GEN 4 temp=-0.0 1", &g, why));
+    assert(!parses("GEN 4 1 rid=14", &g, why) && g.has_rid && g.rid == 14);
+    static const char img_rid[] = "IMG rid=29 0123456789abcdef /tmp/pic.png\0junk";
+    assert(gen_line_rid(img_rid, sizeof img_rid - 1, &rid) && rid == 29);
+    char long_gen[2048] = "GEN 4 img=";
+    for (int i = 0; i < 30; i++)
+      snprintf(long_gen + strlen(long_gen), sizeof long_gen - strlen(long_gen), "%s%d:0123456789abcdef", i ? "," : "", i);
+    snprintf(long_gen + strlen(long_gen), sizeof long_gen - strlen(long_gen), " rid=77 1,2,3");
+    assert(strlen(long_gen) > 512);
+    assert(gen_line_rid(long_gen, strlen(long_gen), &rid) && rid == 77);
   }
   gen_free(&g);
   printf("  img=: images' rows and hashes read, their rows keyed by image and row; %zu malformed and %zu misplaced "

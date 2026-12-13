@@ -11,17 +11,33 @@
 
 #define IM_START "<|im_start|>"
 
-const char *const lchat_refused[] = {IM_START, LCHAT_EOS, LCHAT_BOS, NULL};
+const char *const lchat_refused[] = {IM_START, LCHAT_EOS, LCHAT_BOS, "<|endoftext|>", NULL};
 
-static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
-static const char *role_of(const Json *m) { return json_str(m, "role"); }
+static bool is_jstr(const Json *v, const char *lit)
+{
+  const size_t n = strlen(lit);
+  return v && v->type == JSON_STRING && v->len == n && !memcmp(v->s, lit, n);
+}
+
+static bool role_ok(const Json *v)
+{
+  if (!v || v->type != JSON_STRING || !v->len)
+    return false;
+  for (size_t i = 0; i < v->len; i++)
+  {
+    const unsigned char c = (unsigned char)v->s[i];
+    if (c < 0x20u || c == '<' || c == '>')
+      return false;
+  }
+  return true;
+}
 
 /* parse_content: a string as is; a list's strings and text parts' text, in order (another mapping its JSON); a
    mapping a text part's text or its JSON; null nothing; anything else its JSON. an image or a video refused */
 static bool media(const Json *it)
 {
-  const char *type = json_str(it, "type");
-  return is(type, "image") || is(type, "video") || is(type, "image_url") || json_get(it, "image") ||
+  const Json *type = json_get(it, "type");
+  return is_jstr(type, "image") || is_jstr(type, "video") || is_jstr(type, "image_url") || json_get(it, "image") ||
          json_get(it, "image_url") || json_get(it, "video");
 }
 
@@ -29,16 +45,22 @@ static bool part(JsonBuf *b, const Json *it, char *err)
 {
   if (it->type == JSON_STRING)
     return json_put(b, it->s, it->len), true;
-  if (it->type == JSON_OBJECT && media(it))
-    return osmos_fail(err, "an image or a video: osmos reads text only (no vision placeholder rendered)");
-  if (it->type == JSON_OBJECT && is(json_str(it, "type"), "text"))
+  if (it->type == JSON_OBJECT)
   {
-    const Json *t = json_get(it, "text");
-    if (t && t->type == JSON_STRING)
-      json_put(b, t->s, t->len);
-    else if (t && t->type != JSON_NULL)
-      return osmos_fail(err, "a text part's text: a string is needed");
-    return true;
+    const Json *type = json_get(it, "type");
+    if (type && type->type == JSON_STRING && memchr(type->s, '\0', type->len))
+      return osmos_fail(err, "a content part's type holds a NUL byte");
+    if (media(it))
+      return osmos_fail(err, "an image or a video: osmos reads text only (no vision placeholder rendered)");
+    if (is_jstr(type, "text"))
+    {
+      const Json *t = json_get(it, "text");
+      if (t && t->type == JSON_STRING)
+        json_put(b, t->s, t->len);
+      else if (t && t->type != JSON_NULL)
+        return osmos_fail(err, "a text part's text: a string is needed");
+      return true;
+    }
   }
   return json_dump(b, it), true;
 }
@@ -70,21 +92,17 @@ static void tool_json(JsonBuf *b, const Json *fn)
   json_puts(b, "}");
 }
 
-static bool truthy(const Json *v)
-{
-  return v && v->type != JSON_NULL && v->type != JSON_FALSE &&
-         !(v->type == JSON_STRING && !v->len) && !((v->type == JSON_ARRAY || v->type == JSON_OBJECT) && !v->n);
-}
-
 static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *first, char *err)
 {
   JsonBuf sys = {0};
   bool ok = true;
   *first = 0;
-  if (ms->n && is(role_of(ms->item[0]), "system"))
+  if (ms->n && is_jstr(json_get(ms->item[0], "role"), "system"))
   {
+    if (json_get(ms->item[0], "additional_tools"))
+      return osmos_fail(err, "additional_tools: not served (the template's tool-search forms)");
     const Json *c = json_get(ms->item[0], "content");
-    if (truthy(c))
+    if (json_truthy(c))
       ok = content(&sys, c, err);
     *first = 1;
   }
@@ -99,7 +117,7 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *f
       break;
     }
     const Json *d1 = json_get(fn, "defer_loading"), *d2 = json_get(t, "defer_loading");
-    if (truthy(d1) || truthy(d2))
+    if (json_truthy(d1) || json_truthy(d2))
       continue; /* a deferred tool: the template's tool search lists it, not this turn */
     if (!lines++)
       json_puts(&sys, sys.n ? "\n\n<tools>\n" : "<tools>\n");
@@ -109,6 +127,8 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *f
   }
   if (ok && lines)
     json_puts(&sys, "\n</tools>");
+  if (ok && sys.oom)
+    ok = osmos_fail(err, "out of memory");
   if (ok && sys.n)
     json_puts(b, IM_START "system\n"), json_put(b, sys.p, sys.n), json_puts(b, LCHAT_EOS "\n");
   free(sys.p);
@@ -133,6 +153,8 @@ static bool calls(JsonBuf *b, const Json *list, char *err)
         return osmos_fail(err, "Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with "
                          "json.loads() before applying the chat template");
     }
+    else if (args && args->type != JSON_OBJECT && args->type != JSON_NULL)
+      return osmos_fail(err, "Tool call arguments must be a mapping");
     json_puts(b, k ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function="), json_put(b, name->s, name->len);
     json_puts(b, ">\n");
     if (args && args->type == JSON_OBJECT)
@@ -167,16 +189,18 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool keep, char
 {
   JsonBuf c = {0}, bc = {0};
   const Json *cv = json_get(m, "content"), *bcv = json_get(bm, "content");
-  bool ok = !truthy(cv) || content(&c, cv, err);
-  if (ok && bm != m && truthy(bcv))
+  bool ok = !json_truthy(cv) || content(&c, cv, err);
+  if (ok && bm != m && json_truthy(bcv))
     ok = content(&bc, bcv, err);
+  if (ok && (c.oom || bc.oom))
+    ok = osmos_fail(err, "out of memory");
   const Span text = {c.p ? c.p : "", c.n};
   const Span btext = bm != m ? (Span){bc.p ? bc.p : "", bc.n} : text;
   const Json *th = thinking_of(m);
   if (ok && th && keep)
   {
     json_puts(b, "<think>");
-    if (truthy(th))
+    if (json_truthy(th))
     {
       if (th->type == JSON_STRING)
         json_put(b, th->s, th->len);
@@ -210,8 +234,13 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool keep, char
   else if (ok)
     json_put(b, text.p, text.n);
   const Json *tc = json_get(m, "tool_calls");
-  if (ok && tc && tc->type == JSON_ARRAY && tc->n)
-    ok = calls(b, tc, err);
+  if (ok && tc && tc->type != JSON_NULL)
+  {
+    if (tc->type != JSON_ARRAY)
+      ok = osmos_fail(err, "tool_calls: a list of tool calls is needed");
+    else if (tc->n)
+      ok = calls(b, tc, err);
+  }
   free(c.p), free(bc.p);
   return ok;
 }
@@ -231,8 +260,14 @@ static bool tool_items(JsonBuf *b, const Json *c, size_t *count, char *err)
   for (size_t i = 0; i < n; i++)
   {
     const Json *it = c->type == JSON_ARRAY ? c->item[i] : c;
-    if (it->type == JSON_OBJECT && (is(json_str(it, "type"), "tool_reference") || json_get(it, "result")))
-      return osmos_fail(err, "a tool reference or a tool search's result: not served (the template's tool-search forms)");
+    if (it->type == JSON_OBJECT)
+    {
+      const Json *type = json_get(it, "type");
+      if (type && type->type == JSON_STRING && memchr(type->s, '\0', type->len))
+        return osmos_fail(err, "a tool result item's type holds a NUL byte");
+      if (is_jstr(type, "tool_reference") || json_get(it, "result"))
+        return osmos_fail(err, "a tool reference or a tool search's result: not served (the template's tool-search forms)");
+    }
     json_puts(b, (*count)++ ? "\n" : "");
     if (!part(b, it, err))
       return false;
@@ -243,7 +278,7 @@ static bool tool_items(JsonBuf *b, const Json *c, size_t *count, char *err)
 static bool same_call(const Json *a, const Json *b)
 {
   const Json *x = json_get(a, "tool_call_id"), *y = json_get(b, "tool_call_id");
-  return truthy(x) && truthy(y) && x->type == JSON_STRING && y->type == JSON_STRING && x->len == y->len &&
+  return json_truthy(x) && json_truthy(y) && x->type == JSON_STRING && y->type == JSON_STRING && x->len == y->len &&
          !memcmp(x->s, y->s, x->len);
 }
 
@@ -256,18 +291,19 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
     return false;
   long last_user = -1;
   for (size_t i = first; i < ms->n; i++)
-    if (is(role_of(ms->item[i]), "user"))
+    if (is_jstr(json_get(ms->item[i], "role"), "user"))
       last_user = (long)(i - first);
   JsonBuf pending = {0};
   size_t pend = 0;
+  bool merged = false;
   bool ok = true;
   for (size_t i = first; ok && i < ms->n; i++)
   {
     const Json *m = ms->item[i], *bm = br ? br->item[i] : m;
-    const char *role = role_of(m);
-    if (!role)
+    const Json *rv = json_get(m, "role");
+    if (!role_ok(rv))
     {
-      ok = osmos_fail(err, "a message without a role");
+      ok = osmos_fail(err, "a message's role: a non-empty string without control characters or '<'/'>'");
       break;
     }
     if (json_get(m, "additional_tools"))
@@ -275,30 +311,35 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
       ok = osmos_fail(err, "additional_tools: not served (the template's tool-search forms)");
       break;
     }
-    const bool tool = is(role, "tool");
-    if (tool && i + 1 < ms->n && is(role_of(ms->item[i + 1]), "tool") && same_call(m, ms->item[i + 1]))
+    const bool tool = is_jstr(rv, "tool");
+    const Json *next_m = i + 1 < ms->n ? ms->item[i + 1] : NULL;
+    const Json *next_bm = i + 1 < ms->n ? (br ? br->item[i + 1] : next_m) : NULL;
+    if (tool && next_m && is_jstr(json_get(next_m, "role"), "tool") && same_call(bm, next_bm))
     {
+      merged = true;
       ok = tool_items(&pending, json_get(m, "content"), &pend, err);
+      if (ok && pending.oom)
+        ok = osmos_fail(err, "out of memory");
       continue;
     }
-    json_puts(b, IM_START), json_puts(b, role), json_puts(b, "\n");
-    if (is(role, "assistant"))
+    json_puts(b, IM_START), json_put(b, rv->s, rv->len), json_puts(b, "\n");
+    if (is_jstr(rv, "assistant"))
       ok = assistant(b, m, bm, preserve || (long)(i - first) > last_user, err);
     else if (tool)
     {
       const Json *c = json_get(m, "content"), *bc = json_get(bm, "content");
-      if (!pend && bc && bc->type == JSON_STRING && memmem(bc->s, bc->len, "<tool_response>", 15) &&
+      if (!merged && bc && bc->type == JSON_STRING && memmem(bc->s, bc->len, "<tool_response>", 15) &&
           c && c->type == JSON_STRING)
         json_put(b, c->s, c->len); /* a result already wrapped: as it is */
       else
       {
         JsonBuf body = {0};
-        if (pend)
-          json_put(&body, pending.p, pending.n);
-        if (pend && c && c->type == JSON_STRING)
+        if (merged)
+        {
+          if (pending.n)
+            json_put(&body, pending.p, pending.n);
           ok = tool_items(&body, c, &pend, err);
-        else if (pend)
-          ok = tool_items(&body, c, &pend, err);
+        }
         else if (c && c->type == JSON_ARRAY)
         {
           size_t k = 0;
@@ -306,15 +347,18 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
         }
         else
           ok = !c || c->type == JSON_NULL || content(&body, c, err);
-        json_puts(b, "<tool_response>\n"), json_put(b, body.p ? body.p : "", body.n), json_puts(b, "\n</tool_response>");
+        if (ok && body.oom)
+          ok = osmos_fail(err, "out of memory");
+        if (ok)
+          json_puts(b, "<tool_response>\n"), json_put(b, body.p ? body.p : "", body.n), json_puts(b, "\n</tool_response>");
         free(body.p);
-        pending.n = 0, pend = 0;
+        pending.n = 0, pend = 0, merged = false;
       }
     }
     else
     {
       const Json *c = json_get(m, "content");
-      ok = !truthy(c) || content(b, c, err);
+      ok = !json_truthy(c) || content(b, c, err);
     }
     json_puts(b, LCHAT_EOS "\n");
   }
@@ -327,6 +371,9 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
 bool lchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, bool preserve,
                        JsonBuf *out, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (!out)
+    return osmos_fail(err, "no output");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)
     return osmos_fail(err, "No messages provided.");
   if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
@@ -352,9 +399,13 @@ bool lchat_render(const Json *messages, const Json *tools, ChatMode mode, bool p
 bool lchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR])
 {
-  if (!text || !shape)
-    return osmos_fail(err, "no completion");
-  const size_t en = strlen(LCHAT_EOS), body = len >= en ? len - en : len;
+  osmos_clear(err);
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
+  const size_t en = strlen(LCHAT_EOS);
+  if (len < en || memcmp(shape + len - en, LCHAT_EOS, en))
+    return osmos_fail(err, "%s", "no end of turn (" LCHAT_EOS ")");
+  const size_t body = len - en;
   for (int i = 0; lchat_refused[i]; i++)
     if (memmem(shape, body, lchat_refused[i], strlen(lchat_refused[i])))
       return osmos_fail(err, "a special token in the completion's text");

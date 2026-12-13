@@ -166,6 +166,7 @@ __global__ __launch_bounds__(kT) void attn_kernel(HistArgs a) {
 // out = (base + g1 (s - base)) + g2 (delta (rms(base) / rms(delta))); a prompt row's out its base. grid (hc, n)
 __global__ __launch_bounds__(kT) void combine_kernel(RecurHistDev h, const float* base, const float* s,
                                                      const float* delta, const int32_t* prompt, float* out) {
+  constexpr uint32_t kCombRegs = 24;
   __shared__ float lds[kT];
   const uint32_t c = blockIdx.x, t = blockIdx.y;
   const uint64_t at = (uint64_t) t * h.hc * h.d + (uint64_t) c * h.d;
@@ -175,11 +176,32 @@ __global__ __launch_bounds__(kT) void combine_kernel(RecurHistDev h, const float
       for (uint32_t i = threadIdx.x; i < h.d; i += kT) out[at + i] = b[i];
     return;
   }
+  const float *g1 = h.g1 + (uint64_t) c * h.d, *g2 = h.g2 + (uint64_t) c * h.d;
+  if (h.d <= kCombRegs * kT) {
+    float bv[kCombRegs], dv[kCombRegs];
+    float sb = 0.0f, sd = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kCombRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < h.d) {
+        const float xb = b[i], xd = dl[i];
+        bv[j] = xb, dv[j] = xd;
+        sb = fmaf(xb, xb, sb), sd = fmaf(xd, xd, sd);
+      }
+    }
+    sb = block_sum<kT>(sb, lds), sd = block_sum<kT>(sd, lds);
+    const float kd = recur_rms(sb, h.d) / recur_rms(sd, h.d);
+#pragma unroll
+    for (uint32_t j = 0; j < kCombRegs; j++) {
+      const uint32_t i = threadIdx.x + j * kT;
+      if (i < h.d) out[at + i] = bv[j] + g1[i] * (sv[i] - bv[j]) + g2[i] * (dv[j] * kd);
+    }
+    return;
+  }
   float sb = 0.0f, sd = 0.0f;
   for (uint32_t i = threadIdx.x; i < h.d; i += kT) sb = fmaf(b[i], b[i], sb), sd = fmaf(dl[i], dl[i], sd);
   sb = block_sum<kT>(sb, lds), sd = block_sum<kT>(sd, lds);
   const float kd = recur_rms(sb, h.d) / recur_rms(sd, h.d);
-  const float *g1 = h.g1 + (uint64_t) c * h.d, *g2 = h.g2 + (uint64_t) c * h.d;
   for (uint32_t i = threadIdx.x; i < h.d; i += kT) {
     const float bv = b[i];
     out[at + i] = bv + g1[i] * (sv[i] - bv) + g2[i] * (dl[i] * kd);
@@ -196,6 +218,7 @@ constexpr uint32_t kScal = 2 * kK; // a row-stream's scales: (m_j, u_j) for each
 
 // stats[(t hc + c) kScal + 2 j]: m_j, then u_j. grid (hc, n)
 __global__ __launch_bounds__(kT) void stats_kernel(HistArgs a, float* stats) {
+  constexpr uint32_t kStatRegs = 32;  // caches up to 32 values/thread across K candidates (e.g. d=2048, K<=4)
   __shared__ float lds[kK * kT];
   __shared__ float m[kK];
   const uint32_t c = blockIdx.x, t = blockIdx.y, K = a.K, d = a.h.d;
@@ -206,11 +229,27 @@ __global__ __launch_bounds__(kT) void stats_kernel(HistArgs a, float* stats) {
   float ss[kK];
 #pragma unroll
   for (uint32_t j = 0; j < kK; j++) ss[j] = 0.0f;
+  const uint32_t steps = (d + kT - 1u) / kT;
+  const bool cached = steps * K <= kStatRegs;
+  float reg[kStatRegs];
+  if (cached) {
+    for (uint32_t s = 0; s < steps; s++) {
+      const uint32_t i = threadIdx.x + s * kT;
+      if (i < d) {
+        for (uint32_t j = 0; j < K; j++) {
+          const float v = raw[j][i];
+          reg[s * K + j] = v;
+          ss[j] = fmaf(v, v, ss[j]);
+        }
+      }
+    }
+  } else {
 #pragma unroll 4
-  for (uint32_t i = threadIdx.x; i < d; i += kT)
+    for (uint32_t i = threadIdx.x; i < d; i += kT)
 #pragma unroll
-    for (uint32_t j = 0; j < kK; j++)
-      if (j < K) ss[j] = fmaf(raw[j][i], raw[j][i], ss[j]);
+      for (uint32_t j = 0; j < kK; j++)
+        if (j < K) ss[j] = fmaf(raw[j][i], raw[j][i], ss[j]);
+  }
   tree_sums<kK>(ss, lds);
   if (threadIdx.x < K) {
     const uint32_t j = threadIdx.x;
@@ -219,14 +258,26 @@ __global__ __launch_bounds__(kT) void stats_kernel(HistArgs a, float* stats) {
   __syncthreads();
 #pragma unroll
   for (uint32_t j = 0; j < kK; j++) ss[j] = 0.0f;
-#pragma unroll 4
-  for (uint32_t i = threadIdx.x; i < d; i += kT)
-#pragma unroll
-    for (uint32_t j = 0; j < kK; j++)
-      if (j < K) {
-        const float v = raw[j][i] * m[j];
-        ss[j] = fmaf(v, v, ss[j]);
+  if (cached) {
+    for (uint32_t s = 0; s < steps; s++) {
+      const uint32_t i = threadIdx.x + s * kT;
+      if (i < d) {
+        for (uint32_t j = 0; j < K; j++) {
+          const float v = reg[s * K + j] * m[j];
+          ss[j] = fmaf(v, v, ss[j]);
+        }
       }
+    }
+  } else {
+#pragma unroll 4
+    for (uint32_t i = threadIdx.x; i < d; i += kT)
+#pragma unroll
+      for (uint32_t j = 0; j < kK; j++)
+        if (j < K) {
+          const float v = raw[j][i] * m[j];
+          ss[j] = fmaf(v, v, ss[j]);
+        }
+  }
   tree_sums<kK>(ss, lds);
   if (threadIdx.x < K) {
     float* o = stats + ((uint64_t) t * a.h.hc + c) * kScal + 2 * threadIdx.x;
@@ -352,34 +403,63 @@ __global__ __launch_bounds__(kT) void mix_kernel(HistArgs a, const float* stats,
 #pragma unroll
   for (uint32_t j = 0; j < kK; j++) raw[j] = (j < K ? (j ? a.prev[j - 1] : a.base) : a.base) + at;
   float* so = a.s + at;
+  float* xo = a.xin + (uint64_t) t * a.in + (uint64_t) c * d;
+  const float* w1 = a.h.norm1 + (uint64_t) c * d;
+  const float* w2 = a.h.norm2 ? a.h.norm2 + (uint64_t) c * d : nullptr;
+  const float u0 = w2 ? st[1] : 0.0f;
+  constexpr uint32_t kMixRegs = 24;
   float ss = 0.0f;
+  if (d <= kMixRegs * kT) {
+    float sv[kMixRegs];
+#pragma unroll
+    for (uint32_t s = 0; s < kMixRegs; s++) {
+      const uint32_t i = threadIdx.x + s * kT;
+      if (i < d) {
+        const float r0 = raw[0][i];
+        if (w2) xo[D + i] = r0 * u0 * w2[i];
+        float v = fmaf(alpha[0], r0 * m[0], 0.0f);
+#pragma unroll
+        for (uint32_t j = 1; j < kK; j++)
+          if (j < K) v = fmaf(alpha[j], raw[j][i] * m[j], v);
+        so[i] = v;
+        sv[s] = v;
+        ss = fmaf(v, v, ss);
+      }
+    }
+    const float inv = 1.0f / recur_rms(block_sum<kT>(ss, lds), d);
+#pragma unroll
+    for (uint32_t s = 0; s < kMixRegs; s++) {
+      const uint32_t i = threadIdx.x + s * kT;
+      if (i < d) xo[i] = sv[s] * inv * w1[i];
+    }
+    return;
+  }
 #pragma unroll 4
   for (uint32_t i = threadIdx.x; i < d; i += kT) {
-    float v = 0.0f;
+    const float r0 = raw[0][i];
+    if (w2) xo[D + i] = r0 * u0 * w2[i];
+    float v = fmaf(alpha[0], r0 * m[0], 0.0f);
 #pragma unroll
-    for (uint32_t j = 0; j < kK; j++)
+    for (uint32_t j = 1; j < kK; j++)
       if (j < K) v = fmaf(alpha[j], raw[j][i] * m[j], v);
     so[i] = v;
     ss = fmaf(v, v, ss);
   }
   const float inv = 1.0f / recur_rms(block_sum<kT>(ss, lds), d);
-  float* xo = a.xin + (uint64_t) t * a.in + (uint64_t) c * d;
-  const float* w1 = a.h.norm1 + (uint64_t) c * d;
   for (uint32_t i = threadIdx.x; i < d; i += kT) xo[i] = so[i] * inv * w1[i];
-  if (a.h.norm2) {
-    const float *w2 = a.h.norm2 + (uint64_t) c * d, u0 = st[1];
-    for (uint32_t i = threadIdx.x; i < d; i += kT) xo[D + i] = raw[0][i] * u0 * w2[i];
-  }
 }
 
-bool fast_ok(const RecurHistDev* h, uint32_t K, uint32_t in) {
-  return h->d % kT == 0 && (K + 1) * kQ <= h->d && (uint64_t) h->hc * kScal <= (uint64_t) recur::chunks(in) * h->rank &&
+bool fast_ok(const RecurHistDev* h, uint32_t K, uint32_t in, uint32_t n) {
+  const uint32_t tiles = (n + 31) / 32;
+  return h->hc <= launches::kMaxGridY && (uint64_t) (K + 1) * tiles <= launches::kMaxGridY && h->d % kT == 0 &&
+         (K + 1) * kQ <= h->d && (uint64_t) h->hc * kScal <= (uint64_t) recur::chunks(in) * h->rank &&
          !((uintptr_t) h->q_proj & 15) && !((uintptr_t) h->k_proj & 15);
 }
 
-void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) {
+bool attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) {
   const uint32_t hc = a.h.hc, n = a.n, K = a.K;
   stats_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts);
+  if (!ok()) return false;
   if (n <= 4)  // (a decode row's projections read whole rows: fewer, wider blocks are the faster ones here)
     qk_kernel<64, 4><<<dim3(1, hc, K + 1), kT, 0, stream>>>(a, sc.parts, sc.delta, 1);
   else if (n <= 8)
@@ -390,7 +470,9 @@ void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) 
     const uint32_t tiles = (n + 31) / 32;
     qk_kernel<64, 32><<<dim3(1, hc, (K + 1) * tiles), kT, 0, stream>>>(a, sc.parts, sc.delta, tiles);
   }
+  if (!ok()) return false;
   mix_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts, sc.delta);
+  return ok();
 }
 
 }  // namespace
@@ -398,8 +480,8 @@ void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) 
 extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float* const* prev, uint32_t K, uint32_t n,
                            const int32_t* prompt, float* scratch, float* out, void* stream) {
   if (!h || !h->q_proj || !h->k_proj || !h->q_hor || !h->bias || !h->norm1 || !h->a || !h->b || !h->g1 || !h->g2 ||
-      !h->hc || !h->d || !recur::rank_ok(h->rank) || !base || !K || K > kK || (K > 1 && !prev) || !n ||
-      n > launches::kMaxGridY || !scratch || !out)
+      !h->hc || !h->d || (uint64_t) h->hc * h->d > UINT32_MAX / 2 || !recur::rank_ok(h->rank) || !base || !K ||
+      K > kK || (K > 1 && !prev) || !n || n > launches::kMaxGridY || !scratch || !out)
     return false;
   HistArgs a = {};
   a.h = *h, a.base = base, a.K = K, a.n = n;
@@ -411,11 +493,13 @@ extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float
   a.in = h->norm2 ? 2 * D : D;
   const recur::Scratch sc = recur::carve(scratch, n, h->hc, h->d, a.in, h->rank);
   a.s = sc.s, a.xin = sc.xin;
-  if (fast_ok(h, K, a.in))
-    attn_fast(a, sc, st(stream));
-  else
+  if (fast_ok(h, K, a.in, n)) {
+    if (!attn_fast(a, sc, st(stream))) return false;
+  } else {
     attn_kernel<<<dim3(h->hc, (n + kTile - 1) / kTile), kT, 0, st(stream)>>>(a);
-  recur::lowrank(sc.xin, a.in, h->a, h->b, h->rank, D, n, sc, st(stream));
+    if (!ok()) return false;
+  }
+  if (!recur::lowrank(sc.xin, a.in, h->a, h->b, h->rank, D, n, sc, st(stream))) return false;
   combine_kernel<<<dim3(h->hc, n), kT, 0, st(stream)>>>(*h, base, sc.s, sc.delta, prompt, out);
   return ok();
 }

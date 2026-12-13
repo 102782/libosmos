@@ -65,8 +65,11 @@ struct Keys {
     return j > floor ? (uint32_t) j : (uint32_t) floor;
   }
   __device__ uint32_t count(uint32_t t, uint32_t& nw) const {
-    nw = (uint32_t) pos[t] - j0(t) + 1;
-    return nw + (ckv ? (uint32_t) n_sel[t] : 0);
+    const int32_t p = pos[t];
+    const uint32_t j = j0(t);
+    nw = p >= (int32_t) j ? (uint32_t) (p - (int32_t) j + 1) : 0u;
+    const int32_t ns = ckv ? n_sel[t] : 0;
+    return nw + (ns > 0 ? (uint32_t) ns : 0u);
   }
   // key k's row and its format. F (every key F32): a row hd floats, computed - choosing between the two row sizes
   // per key makes the compiler read the chosen one from the arguments at every load
@@ -312,8 +315,9 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
                                 const float* sink, float scale, uint32_t heads, uint32_t head_dim, uint32_t n_tok,
                                 float* scores, float* o, void* stream, const int32_t* ckv_pages = nullptr,
                                 uint32_t ckv_page_shift = 0) {
-  if (!window || window > OPS_MAX_WINDOW || slots < window || sel_cap > OPS_MAX_SELECT || max_sel > sel_cap ||
-      !heads || heads % kHeads || !head_dim || head_dim % kVdims || head_dim % kStep || !n_tok || !scores ||
+  if (!q || !ring || !pos || !sink || !o || !std::isfinite(scale) || !(scale > 0.0f) || !window ||
+      window > OPS_MAX_WINDOW || slots < window || sel_cap > OPS_MAX_SELECT || max_sel > sel_cap || !heads ||
+      heads % kHeads || !head_dim || head_dim % kVdims || head_dim % kStep || !n_tok || !scores ||
       (ckv && (!sel || !n_sel)) || floor < 0 || ckv_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) ckv_fmt) ||
       (ring_fmt != KV_FP8 && ring_fmt != KV_F32) || head_dim % kv_block((KvFmt) ring_fmt))
     return false;

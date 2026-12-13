@@ -78,6 +78,22 @@ static bool source(void* ctx, void* p, uint64_t n) {
   return true;
 }
 
+static void noop_probe(const char* step, int layer, int head, void* dev, uint64_t n, bool ints, void* arg) {
+  (void) step; (void) layer; (void) head; (void) dev; (void) n; (void) ints;
+  (*(uint32_t*) arg)++;
+}
+
+static void mutate_head_probe(const char* step, int layer, int head, void* dev, uint64_t n, bool ints, void* arg) {
+  (void) layer; (void) head; (void) ints;
+  if (std::strcmp(step, "head_x") == 0 && n > 0) {
+    float v = 0.0f;
+    CHECK(hipMemcpy(&v, dev, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    v += 2.0f;
+    CHECK(hipMemcpy(dev, &v, 4, hipMemcpyHostToDevice) == hipSuccess);
+    (*(uint32_t*) arg)++;
+  }
+}
+
 // the next token's logits of a sequence after `toks` (a decode's step, its one row kept), into out
 static void decode(Mc5Forward* f, Mc5Seq* s, const int32_t* toks, uint32_t n, std::vector<float>& out, uint32_t V) {
   char err[OSMOS_ERR] = "";
@@ -209,10 +225,12 @@ int main() {
   {
     const uint32_t P = T / 4 > 8 ? T / 4 : 8;
     osmos_clear(err);
-    Mc5Seq *a1 = mc5_seq_create(f, err), *b1 = mc5_seq_create(f, err), *a2 = mc5_seq_create(f, err);
-    CHECK(a1 && b1 && a2);
-    std::vector<float> alone, x, y;
-    decode(f, a2, ids.data(), P, alone, V);  // a's prompt alone
+    Mc5Seq *a1 = mc5_seq_create(f, err), *b1 = mc5_seq_create(f, err), *a2 = mc5_seq_create(f, err),
+           *b2 = mc5_seq_create(f, err);
+    CHECK(a1 && b1 && a2 && b2);
+    std::vector<float> alone, alone_b, x, xb, y;
+    decode(f, a2, ids.data(), P, alone, V);          // a's prompt alone
+    decode(f, b2, ids.data() + 7, P, alone_b, V);    // b's prompt alone
     std::vector<int32_t> both(ids.begin(), ids.begin() + P);
     both.insert(both.end(), ids.begin() + 7, ids.begin() + 7 + P);
     CHECK(mc5_seq_prompt(a1, P) && mc5_seq_prompt(b1, P));
@@ -220,9 +238,14 @@ int main() {
     const uint32_t lens[2] = {P, P};
     CHECK(mc5_step_runs(f, pair, lens, 2, both.data(), err));
     x.resize(V);
+    xb.resize(V);
     CHECK(hipMemcpy(x.data(), mc5_row_logits(f, P - 1), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(xb.data(), mc5_row_logits(f, 2 * P - 1), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(std::memcmp(x.data(), alone.data(), V * 4) == 0);
-    std::printf("  two sequences in one step: each row its own step's, bit for bit\n");
+    CHECK(std::memcmp(xb.data(), alone_b.data(), V * 4) == 0);
+    int32_t gid[1] = {-1};
+    CHECK(mc5_greedy(f, 2 * P - 1, 1, gid, err) && (uint32_t) gid[0] == argmax(alone_b.data(), V));
+    std::printf("  two sequences in one step: both lanes' rows their own step's, bit for bit (+ greedy ok)\n");
 
     // a rollback: 4 more tokens, 3 dropped and run again - the same bits
     decode(f, a2, ids.data() + P, 4, x, V);
@@ -244,18 +267,56 @@ int main() {
     CHECK(!mc5_seq_load_from(c, saved.b.size(), source, &saved, err) && mc5_seq_position(c) == 0);
     std::printf("  a state saved and loaded: its next step the same bits; damaged, refused (%s)\n", err);
 
-    // a mark: the position alone - back to it, the tokens again the same bits
+    // a mark: the position alone - back to it, the tokens again the same bits; corruption & forward-mark refused
     Mc5Seq* m = mc5_seq_create(f, err);
     std::vector<float> z;
     decode(f, m, ids.data(), P, z, V);
     std::vector<uint8_t> mark(mc5_seq_mark_bytes(m));
+    CHECK(mark.size() == 32);
     CHECK(mc5_seq_mark_save(m, mark.data(), mark.size(), err));
     decode(f, m, ids.data() + 1, 8, z, V);
+    std::vector<uint8_t> mark_hi(mc5_seq_mark_bytes(m));
+    CHECK(mc5_seq_mark_save(m, mark_hi.data(), mark_hi.size(), err));
+    std::vector<uint8_t> mark_bad = mark;
+    mark_bad[mark_bad.size() - 1] ^= 0x55;
+    CHECK(!mc5_seq_mark_load(m, mark_bad.data(), mark_bad.size(), err));
     CHECK(mc5_seq_mark_load(m, mark.data(), mark.size(), err) && mc5_seq_position(m) == (int32_t) P);
+    CHECK(!mc5_seq_mark_load(m, mark_hi.data(), mark_hi.size(), err));  // forward mark refused
     decode(f, m, ids.data() + P, 4, y, V);
     CHECK(std::memcmp(x.data(), y.data(), V * 4) == 0);
-    std::printf("  a mark loaded past 8 other tokens: the tokens again the same bits\n");
-    for (Mc5Seq* q : {a1, b1, a2, c, m}) mc5_seq_destroy(q);
+    std::printf("  a mark loaded past 8 other tokens: same bits; damaged & forward marks refused\n");
+
+    // broken sequence refusal, draft_ready, prompt_end refusal in mc5_step, and reset recovery
+    mc5_seq_fail(m);
+    CHECK(!mc5_seq_draft_ready(m));
+    CHECK(!mc5_seq_mark_save(m, mark.data(), mark.size(), err));
+    CHECK(!mc5_seq_mark_load(m, mark.data(), mark.size(), err));
+    Mc5Seq* const m1[1] = {m};
+    const uint32_t ml1[1] = {1};
+    CHECK(!mc5_step_runs(f, m1, ml1, 1, ids.data(), err));
+    CHECK(mc5_seq_reset(m, err) && mc5_seq_position(m) == 0 && mc5_seq_draft_ready(m));
+    CHECK(mc5_seq_prompt(m, P + 4));
+    CHECK(!mc5_step(f, m, ids.data(), P, 4, err));  // C5: requested rows suppressed by prompt_end
+    CHECK(mc5_seq_reset(m, err));
+    decode(f, m, ids.data(), P, z, V);
+    CHECK(std::memcmp(z.data(), alone.data(), V * 4) == 0);
+    std::printf("  broken seq refusal, prompt_end refusal, and reset recovery ok\n");
+
+    // probe read-only 0-ULP invariance (decode + read) and write-through contract (head_x mutation)
+    uint32_t seen_cnt = 0;
+    mc5_forward_probe(f, noop_probe, &seen_cnt);
+    CHECK(mc5_seq_reset(m, err));
+    decode(f, m, ids.data(), P, z, V);
+    CHECK(seen_cnt > 0 && std::memcmp(z.data(), alone.data(), V * 4) == 0);
+    uint32_t mut_cnt = 0;
+    mc5_forward_probe(f, mutate_head_probe, &mut_cnt);
+    CHECK(mc5_seq_reset(m, err));
+    decode(f, m, ids.data(), P, y, V);
+    mc5_forward_probe(f, nullptr, nullptr);
+    CHECK(mut_cnt == 1 && std::memcmp(y.data(), alone.data(), V * 4) != 0);
+    std::printf("  probe read-only 0-ULP invariance (%u hooks) & write-through mutation ok\n", seen_cnt);
+
+    for (Mc5Seq* q : {a1, b1, a2, b2, c, m}) mc5_seq_destroy(q);
   }
 
   mc5_seq_destroy(s);

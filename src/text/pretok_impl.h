@@ -18,7 +18,6 @@ typedef struct PretokText
 static inline bool pt_in(PretokText t, size_t i) { return i < t.n; }
 static inline bool pt_is(PretokText t, size_t i, uint16_t c) { return pt_in(t, i) && (pretok_flags(t.cp[i]) & c); }
 static inline bool pt_letter(PretokText t, size_t i) { return pt_is(t, i, UC_LETTER); }
-static inline bool pt_mark(PretokText t, size_t i) { return pt_is(t, i, UC_MARK); }
 static inline bool pt_number(PretokText t, size_t i) { return pt_is(t, i, UC_NUMBER); }
 static inline bool pt_space(PretokText t, size_t i) { return pt_in(t, i) && pretok_space(t.cp[i]); }
 static inline bool pt_nl(PretokText t, size_t i) { return pt_in(t, i) && (t.cp[i] == '\r' || t.cp[i] == '\n'); }
@@ -85,12 +84,12 @@ static inline size_t pt_match_cl100k(PretokText t, size_t i, bool with_marks, si
   return pt_whitespace(t, i);
 }
 
-static inline size_t pt_split(const uint32_t *cp, size_t n, size_t *cuts, size_t (*fn)(PretokText, size_t))
+static inline int64_t pt_split(const uint32_t *cp, size_t n, size_t *cuts, size_t (*fn)(PretokText, size_t))
 {
   const PretokText t = {cp, n};
   size_t k = 0;
   cuts[0] = 0;
   for (size_t i = 0; i < n; i = cuts[k])
     cuts[++k] = fn(t, i);
-  return k;
+  return (int64_t)k;
 }

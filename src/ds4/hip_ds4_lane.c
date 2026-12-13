@@ -31,14 +31,30 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
 {
   if (cpu_threads < 0 || cpu_threads > CPU_LANE_THREADS_MAX)
     return osmos_fail(err, "the lane: a count of CPU threads it does not take");
-  const uint64_t D = f->g->n_embd;
-  if ((!fwd_mapped(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
-       hipHostGetDevicePointer(&f->lane_dev, f->lane_up, 0) != hipSuccess ||
-       !fwd_alloc(&f->bufs, &f->lane_x, LANE_ROWS * D * sizeof(float)) ||
-       !fwd_alloc(&f->bufs, &f->lane_w, LANE_ROWS * sizeof(float)) || !fwd_alloc(&f->bufs, &f->lane_q, LANE_ROWS * D) ||
-       !fwd_alloc(&f->bufs, &f->lane_qd, LANE_ROWS * (D / LANE_Q8_VALUES) * sizeof(float)) ||
-       !fwd_alloc(&f->bufs, &f->lane_xq, LANE_PAIRS * D) ||
-       !fwd_alloc(&f->bufs, &f->lane_xqd, LANE_PAIRS * (D / LANE_Q8_VALUES) * sizeof(float))))
+  const Geometry *g = f->g;
+  const uint64_t D = (uint64_t)g->n_embd, FF = (uint64_t)g->expert_ff;
+  const uint64_t S = (uint64_t)f->max_tokens, K = (uint64_t)g->n_used, E = (uint64_t)g->n_experts;
+  /* A6: small steps have picks < E and <= S*K, and tokens <= min(S, (E-1)/K) */
+  uint64_t pairs = S * K < E ? S * K : E;
+  if (!pairs)
+    pairs = 1;
+  if (pairs > LANE_PAIRS)
+    pairs = LANE_PAIRS;
+  const uint64_t rows = pairs + MV_MAX_TOKENS;
+  uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
+  if (!toks)
+    toks = 1;
+  f->lane_pairs = (uint32_t)pairs, f->lane_rows = (uint32_t)rows;
+  /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run */
+  const bool want_q8 = (!f->no_int8 || cpu_threads > 0) && D % LANE_Q8_VALUES == 0 && FF % LANE_Q8_VALUES == 0;
+  if (!fwd_mapped(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
+      hipHostGetDevicePointer(&f->lane_dev, f->lane_up, 0) != hipSuccess ||
+      !fwd_alloc(&f->bufs, &f->lane_x, rows * D * sizeof(float)) ||
+      !fwd_alloc(&f->bufs, &f->lane_w, rows * sizeof(float)) ||
+      (want_q8 && (!fwd_alloc(&f->bufs, &f->lane_q, rows * FF) ||
+                   !fwd_alloc(&f->bufs, &f->lane_qd, rows * (FF / LANE_Q8_VALUES) * sizeof(float)) ||
+                   !fwd_alloc(&f->bufs, &f->lane_xq, toks * D) ||
+                   !fwd_alloc(&f->bufs, &f->lane_xqd, toks * (D / LANE_Q8_VALUES) * sizeof(float)))))
     return osmos_fail(err, "memory refused (the lane's tables)");
   if (cpu_threads && !fwd_cpu_create(f, cpu_threads, cpu_cores, err))
     return false;
@@ -48,11 +64,14 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
 
 bool fwd_lane_q8(const Forward *f, int l)
 {
+  const Geometry *g = f->g;
+  if (g->n_embd % LANE_Q8_VALUES != 0 || g->expert_ff % LANE_Q8_VALUES != 0)
+    return false;
   const LayerWeights *L = &f->w->layer[l];
-  const uint32_t g = L->exp_gate->type, u = L->exp_up->type, d = L->exp_down->type;
+  const uint32_t gt = L->exp_gate->type, ut = L->exp_up->type, dt = L->exp_down->type;
   if (f->lane_threads)
-    return lane_q8_types(g, u, d);
-  return !f->no_int8 && q8_enabled() && q8_takes(g) && q8_takes(u) && q8_takes(d);
+    return lane_q8_types(gt, ut, dt);
+  return f->use_q8 && q8_takes(gt) && q8_takes(ut) && q8_takes(dt);
 }
 
 void forward_lane_mode(Forward *f, bool on)
@@ -132,7 +151,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, cha
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, E = g->n_experts, K = g->n_used, n = f->n;
-  if (picks > LANE_PAIRS)
+  if (picks > f->lane_pairs)
     return osmos_fail(err, "a small step of more pairs than the lane's tables");
   LaneTabs *t = (LaneTabs *)f->lane_up;
   int32_t rows[LANE_PAIRS][2];
@@ -164,7 +183,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, cha
       const void *part[POOL_PARTS];
       if (!fwd_cpu_parts(f, u, part))
         return osmos_fail(err, "an expert's file not one the CPU lane mapped");
-      f->cpu_e[nc] = (CpuLaneExpert){part[0], part[1], part[2], r, 1}, f->cpu_unit[nc++] = u;
+      f->cpu_e[nc++] = (CpuLaneExpert){part[0], part[1], part[2], r, 1};
       t->cpu_row[n_cpu++] = (int32_t)r;
       continue;
     }

@@ -21,8 +21,12 @@ static bool refused(Forward *f, char *err, const char *why)
 bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
 {
   const Geometry *g = f->g;
-  const uint64_t D = g->n_embd;
-  if (!(f->cpu = cpu_lane_create(threads, cores, LANE_PAIRS, (uint32_t)D, (uint32_t)g->expert_ff)))
+  const uint64_t D = (uint64_t)g->n_embd, S = (uint64_t)f->max_tokens, K = (uint64_t)g->n_used;
+  const uint64_t E = (uint64_t)g->n_experts, pairs = f->lane_pairs, rows = f->lane_rows;
+  uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
+  if (!toks)
+    toks = 1;
+  if (!(f->cpu = cpu_lane_create(threads, cores, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))
     return refused(f, err, "the CPU lane's pool (its threads, a core it cannot be pinned to, or a CPU without AVX-512 VNNI)");
   for (int i = 0; i < f->w->n_files; i++)
   {
@@ -34,10 +38,10 @@ bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
     f->map[i] = m, f->map_len[i] = (uint64_t)st.st_size;
   }
   const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent; /* the GPU reads what the CPU wrote, uncached */
-  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, LANE_PAIRS * D * sizeof(float), 0) != hipSuccess ||
-      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, LANE_PAIRS * sizeof(float), 0) != hipSuccess ||
-      !(f->cpu_x = malloc(LANE_PAIRS * D * sizeof(float))) || !(f->cpu_w = malloc(LANE_PAIRS * sizeof(float))) ||
-      ledger_host_malloc(f->ledger, (void **)&f->cpu_y, LANE_ROWS * D * sizeof(float), mapped) != hipSuccess ||
+  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, toks * D * sizeof(float), 0) != hipSuccess ||
+      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, pairs * sizeof(float), 0) != hipSuccess ||
+      !(f->cpu_x = malloc(pairs * D * sizeof(float))) || !(f->cpu_w = malloc(pairs * sizeof(float))) ||
+      ledger_host_malloc(f->ledger, (void **)&f->cpu_y, rows * D * sizeof(float), mapped) != hipSuccess ||
       ledger_host_malloc(f->ledger, (void **)&f->cpu_seq, sizeof(uint32_t), mapped) != hipSuccess ||
       hipHostGetDevicePointer((void **)&f->cpu_y_dev, f->cpu_y, 0) != hipSuccess ||
       hipHostGetDevicePointer((void **)&f->cpu_seq_dev, f->cpu_seq, 0) != hipSuccess ||
@@ -81,11 +85,15 @@ bool fwd_cpu_parts(const Forward *f, uint32_t unit, const void *part[POOL_PARTS]
     int i = 0;
     while (i < f->w->n_files && f->fds[i] != u->part[p].fd && f->dfds[i] != u->part[p].fd)
       i++;
-    if (i == f->w->n_files || !f->map[i])
+    if (i == f->w->n_files || !f->map[i] || u->part[p].offset > f->map_len[i] ||
+        u->part[p].bytes > f->map_len[i] - u->part[p].offset)
       return false;
     part[p] = f->map[i] + u->part[p].offset;
     /* its pages asked for now, all at once: the workers' first touches find them read, or reading */
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), at = (uintptr_t)part[p] & ~(page - 1);
+    static uintptr_t page = 0;
+    if (!page)
+      page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t at = (uintptr_t)part[p] & ~(page - 1);
     (void)madvise((void *)at, (uintptr_t)part[p] + u->part[p].bytes - at, MADV_WILLNEED);
   }
   return true;

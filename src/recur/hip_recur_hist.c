@@ -9,6 +9,8 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/recur_bridge_ops.h"
 #include "osmos/recur/fold.h"
+#include "osmos/run/gpu.h"
+#include "recur_gated.h"
 #include "recur_hist.h"
 
 enum { W_NORM1, W_NORM2, W_A, W_B, W_Q, W_K, W_PARTS };  /* a bridge's weights, every pass's */
@@ -27,7 +29,9 @@ struct RecurHist
   float **hist;    /* [sub]: taps x (T - 1) blocks of rows x hc d, tap i's pass j the block i (T - 1) + j */
   float *scratch;  /* recur_bridge_scratch of chunk rows */
   int32_t *flags;  /* [rows]: a sub-batch's prompt flags, when some rows are a prompt's and some not */
-  int32_t *staged; /* the host's copy of them, and the rows' flags they were made from */
+  int32_t *staged; /* pinned copy of them (owned by bufs), and the rows' flags they were made from */
+  void *flags_ev;  /* guards staged reuse across async H2D uploads */
+  bool flags_pending;
   uint8_t *seen;
   uint32_t seen_n; /* 0: none on the GPU */
 };
@@ -36,18 +40,15 @@ typedef enum Rows { ROWS_NONE, ROWS_SOME, ROWS_ALL } Rows; /* how many of a sub-
 
 static bool upload(GpuBufs *bufs, float **dev, const float *host, uint64_t n, char *err)
 {
-  if (!gpu_bufs_one(bufs, bufs->ledger, dev, n * sizeof(float)))
-    return osmos_fail(err, "recur: GPU memory refused (the depth-attention bridges)");
-  return hipMemcpy(*dev, host, n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess ||
-         osmos_fail(err, "recur: a depth-attention bridge could not be copied to the GPU");
+  return recur_upload_f32(bufs, host, n, dev) ||
+         osmos_fail(err, "recur: GPU memory refused or copy failed (the depth-attention bridges)");
 }
 
 static bool put_bridge(RecurHist *h, const RecurSpec *s, int bi, GpuBufs *bufs, char *err)
 {
   const RecurBridge *b = &s->bridge[bi];
   const uint64_t D = (uint64_t)h->hc * h->d, R = b->rank;
-  if (!R || R > RECUR_THREADS || (R & (R - 1)) || b->in != (b->kind == RECUR_ENTRY_HIST ? 2 : 1) * D ||
-      s->query != RECUR_QUERY)
+  if (!recur_rank_ok(R) || b->in != (b->kind == RECUR_ENTRY_HIST ? 2 : 1) * D || s->query != RECUR_QUERY)
     return osmos_fail(err, "recur: depth-attention bridge %d: rank %u, input %u, query %u - not the kernels' shapes",
                       bi, b->rank, b->in, s->query);
   RecurBridgeHost w;
@@ -112,12 +113,14 @@ bool recur_hist_make(const RecurSpec *s, uint32_t T, bool prompt_split, const Re
   if (prompt_split && h->exit_tap < 0)
     return osmos_fail(err, "recur: Prompt-Split with no history of the passes' exits");
   const uint64_t D = (uint64_t)h->hc * h->d, block = (uint64_t)h->rows * D * sizeof(float);
-  if (!(h->hist = calloc(h->subs, sizeof *h->hist)) || !(h->staged = calloc(h->rows, sizeof *h->staged)) ||
-      !(h->seen = calloc(h->rows, 1)))
+  if (!(h->hist = calloc(h->subs, sizeof *h->hist)) || (prompt_split && !(h->seen = calloc(h->rows, 1))))
     return osmos_fail(err, "out of memory");
   bool ok = gpu_bufs_one(bufs, bufs->ledger, &h->scratch,
                          recur_bridge_scratch(h->chunk, h->hc, h->d, widest, rank) * sizeof(float)) &&
-            (!prompt_split || gpu_bufs_one(bufs, bufs->ledger, &h->flags, (uint64_t)h->rows * sizeof(int32_t)));
+            (!prompt_split ||
+             (gpu_bufs_one(bufs, bufs->ledger, &h->flags, (uint64_t)h->rows * sizeof(int32_t)) &&
+              gpu_bufs_host(bufs, bufs->ledger, &h->staged, (uint64_t)h->rows * sizeof(int32_t)) &&
+              (h->flags_ev = gpu_event_create()) != NULL));
   for (uint32_t k = 0; ok && k < h->subs; k++)
     ok = gpu_bufs_one(bufs, bufs->ledger, &h->hist[k], block * (uint64_t)h->n_taps * (T - 1));
   return ok || osmos_fail(err, "recur: GPU memory refused (the depth-attention history)");
@@ -127,7 +130,8 @@ void recur_hist_destroy(RecurHist *h)
 {
   if (!h)
     return;
-  free(h->hist), free(h->staged), free(h->seen);
+  gpu_event_destroy(h->flags_ev);
+  free(h->hist), free(h->seen);
   free(h);
 }
 
@@ -149,9 +153,17 @@ static Rows rows_of(RecurHist *h, const RecurRows *x, bool *ok)
     return on ? ROWS_ALL : ROWS_NONE;
   if (h->seen_n != x->n || memcmp(h->seen, x->prompt_row, x->n))
   {
+    if (h->flags_pending)
+    {
+      if (!gpu_event_wait(h->flags_ev, false))
+        return *ok = false, ROWS_SOME;
+      h->flags_pending = false;
+    }
     for (uint32_t t = 0; t < x->n; t++)
       h->staged[t] = x->prompt_row[t] != 0;
-    *ok = hipMemcpy(h->flags, h->staged, x->n * sizeof *h->staged, hipMemcpyHostToDevice) == hipSuccess;
+    *ok = hipMemcpyAsync(h->flags, h->staged, x->n * sizeof *h->staged, hipMemcpyHostToDevice, NULL) == hipSuccess &&
+          hipEventRecord((hipEvent_t)h->flags_ev, NULL) == hipSuccess;
+    h->flags_pending = *ok;
     memcpy(h->seen, x->prompt_row, x->n), h->seen_n = *ok ? x->n : 0;
   }
   return ROWS_SOME;

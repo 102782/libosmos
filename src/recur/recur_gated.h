@@ -20,6 +20,9 @@ typedef struct RecurGated
   const float *norm1, *norm2, *a, *b, *g1[RECUR_PASSES_MAX], *g2[RECUR_PASSES_MAX];
 } RecurGated;
 
+/* allocate n floats on the device via bufs into *dev_ptr (a field outliving bufs) and copy host -> device */
+bool recur_upload_f32(GpuBufs *bufs, const float *host, uint64_t n, void *dev_ptr);
+
 /* bridge b of s folded (osmos/recur/fold.h) and uploaded through bufs (its ledger's) for T passes */
 bool recur_gated_put(GpuBufs *bufs, const RecurSpec *s, int b, int T, RecurGated *out, char *err);
 /* the scratch floats a launch of RECUR_BRIDGE_ROWS rows of s's widest gated bridge takes */

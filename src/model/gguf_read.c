@@ -10,7 +10,7 @@ bool gguf_fail(Reader *r, const char *what)
   return osmos_fail(r->err, "%s: offset %" PRIu64 ": %s", r->path, r->pos, what);
 }
 
-bool gguf_take(Reader *r, void *dst, uint64_t n)
+static bool gguf_take(Reader *r, void *dst, uint64_t n)
 {
   if (n > r->size - r->pos)
     return gguf_fail(r, "past the end of the file");

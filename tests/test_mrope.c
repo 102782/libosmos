@@ -131,6 +131,10 @@ static void refusals(const Case *c)
   assert(mrope_run(&ring, 0, 0, c->n, sp, 2, out));            /* the same span twice: out of order */
   sp[0].n = c->n;
   assert(mrope_run(&ring, 0, 0, c->n, sp, 1, out));            /* past the run */
+  sp[0] = (MropeSpan){10, 1, 0, {1, 1, 1}};
+  assert(mrope_run(&ring, 0, 0, 4, sp, 1, out));               /* at past n: must not underflow n - at */
+  sp[0] = (MropeSpan){0, 1, 0, {1u << 22, 1u << 21, 1u << 21}}; /* t*h*w wraps uint64 to 0: refused, not flat */
+  assert(mrope_run(&ring, 0, 0, 1, sp, 1, out));
   sp[0] = *im, sp[0].from = 1;
   assert(mrope_run(&ring, 0, 0, c->n, sp, 1, out));            /* its rows past its grid's */
   sp[0] = (MropeSpan){0, 1, 1, im->grid};

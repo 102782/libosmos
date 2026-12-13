@@ -1,4 +1,5 @@
 #include <cstdlib>
+#include <type_traits>
 // mv_run (include/osmos/gpu/mv.h): the kernel is mv.h's, its shape picked here
 #include "mv.h"
 
@@ -70,139 +71,115 @@ constexpr int pick_q8_wide(uint32_t n_tok) {
   return (n_tok + 19) / 20 < (n_tok + 15) / 16 ? 20 : 16;
 }
 
-constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
+constexpr uint64_t kQ8Wide = 4u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
 
 // the device's CUs (0: not read)
 static uint32_t cus() {
-  static int n = -1;
-  if (n < 0 && hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, 0) != hipSuccess) n = 0;
-  return (uint32_t) n;
+  static const uint32_t n = [] {
+    int dev = 0, c = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&c, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || c < 0)
+      return 0u;
+    return (uint32_t) c;
+  }();
+  return n;
+}
+
+struct SingleOut {
+  float* y;
+  uint32_t ys;
+};
+
+template <quant::Type T, int NT, int R, int U, int W = mv::kWavesPerBlock>
+bool call_nt(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const SingleOut& o,
+             hipStream_t s) {
+  return mv::launch<T, NT, R, U, W>(w, rows, cols, x, xs, o.y, o.ys, s);
+}
+
+template <quant::Type T, int NT, int R, int U, int W = mv::kWavesPerBlock>
+bool call_nt(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const mv::JointOut& o,
+             hipStream_t s) {
+  return mv::joint_launch<T, NT, R, U, W>(w, rows, cols, x, xs, o, s);
+}
+
+template <quant::Type T, int R, int NW>
+bool call_wide(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+               const SingleOut& o, hipStream_t s) {
+  return mv::wide_launch<T, R, NW>(w, rows, cols, x, xs, n_tok, o.y, o.ys, s);
+}
+
+template <quant::Type T, int R, int NW>
+bool call_wide(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+               const mv::JointOut& o, hipStream_t s) {
+  return mv::wide_joint_launch<T, R, NW>(w, rows, cols, x, xs, n_tok, o, s);
 }
 
 // an F32 matrix too short for a block of 8 waves on every CU (Inkling's sink, 48 x 6144, 6 blocks on 40 CUs): a wave
 // a block, its waves over the CUs - each row's sums rows_of's whatever its block, so the same bits
-template <quant::Type T, int NT>
-bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys,
-            hipStream_t s) {
+template <quant::Type T, int NT, typename Out>
+bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const Out& out, hipStream_t s) {
   constexpr Tune k = tune(T, NT);
   if constexpr (T == quant::kF32)
-    if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r) return mv::launch<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, y, ys, s);
+    if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r) return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
   // osmos1.7b v-r15's BF16 2,048-column rows, one token: 8 chunks in flight a lane - the row's whole share at once
   // (16.3 -> 15.0 ms a token's matrices, DESIGN.md "0.17.1"); by its columns alone (Mini's BF16 none of them). the
   // same bits (a lane's chunks summed in the same order)
   if constexpr (T == quant::kBF16 && NT == 1)
-    if (cols == 2048) return mv::launch<T, NT, 1, 8>(w, rows, cols, x, xs, y, ys, s);
+    if (cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
   // a large Q8_0 matrix, one token: 8 chunks in flight on wide rows (cols >= 4096, rows < cols: attn_out, ffn_down ->
-  // 162 -> 210 GB/s on gfx1151), else 4 chunks in flight (under kQ8Wide: 1). the same bits
+  // 162 -> 210 GB/s on gfx1151) and on 2048-col rows (whole row in flight at once), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
-      if (cols >= 4096 && rows < cols) return mv::launch<T, NT, 1, 8>(w, rows, cols, x, xs, y, ys, s);
-      return mv::launch<T, NT, 1, 4>(w, rows, cols, x, xs, y, ys, s);
+      if ((cols >= 4096 && rows < cols) || cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     }
-  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for rows <= 16384),
-  // tune's past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
+  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for >= 8M, rows <= 16384),
+  // tune's {2, 1} past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
-        if constexpr (NT <= 4) return mv::launch<T, NT, 1, 2>(w, rows, cols, x, xs, y, ys, s);
+        if constexpr (NT <= 4) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
         if constexpr (NT == 8)
-          if (rows <= 16384) return mv::launch<T, NT, 1, 2>(w, rows, cols, x, xs, y, ys, s);
-      } else if constexpr (NT <= 4) return mv::launch<T, NT, 4, 1>(w, rows, cols, x, xs, y, ys, s);
-      else if constexpr (NT == 5) return mv::launch<T, NT, 1, 1>(w, rows, cols, x, xs, y, ys, s);
-      else if constexpr (NT == 6) return mv::launch<T, NT, 2, 2>(w, rows, cols, x, xs, y, ys, s);
+          if ((uint64_t) rows * cols >= (8u << 20) && rows <= 16384) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+      } else if constexpr (NT <= 4) return call_nt<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
+      else if constexpr (NT == 5) return call_nt<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
+      else if constexpr (NT == 6) return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     }
-  return mv::launch<T, NT, k.r, k.u>(w, rows, cols, x, xs, y, ys, s);
+  return call_nt<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
 }
 
-template <quant::Type T>
-bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
-               uint32_t ys, hipStream_t s) {
+template <quant::Type T, typename Out>
+bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+               const Out& out, hipStream_t s) {
+  if (!w || !x || !rows || !cols || !n_tok || (uintptr_t) x % 16) return false;
+  if constexpr (std::is_same_v<Out, SingleOut>)
+    if (!out.y || (n_tok > 1 && out.ys < rows)) return false;
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
-  if ((n_tok > 1 && (xs < cols || ys < rows)) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
+  if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
-    if constexpr (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16)
-      if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    if constexpr (T == quant::kF32)
-      return mv::wide_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16))
+      if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
+    if constexpr (T == quant::kF32) return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
     if constexpr (T == quant::kQ8_0) {
       switch (pick_q8_wide(n_tok)) {
-        case 24: return mv::wide_launch<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-        case 20: return mv::wide_launch<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-        case 16: return mv::wide_launch<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-        default: return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+        case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20: return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16: return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        default: return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       }
     }
-    if (use_wide16(n_tok)) return mv::wide_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    if (use_wide16(n_tok)) return call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
   }
   switch (n_tok) {
-    case 1: return launch<T, 1>(w, rows, cols, x, xs, y, ys, s);
-    case 2: return launch<T, 2>(w, rows, cols, x, xs, y, ys, s);
-    case 3: return launch<T, 3>(w, rows, cols, x, xs, y, ys, s);
-    case 4: return launch<T, 4>(w, rows, cols, x, xs, y, ys, s);
-    case 5: return launch<T, 5>(w, rows, cols, x, xs, y, ys, s);
-    case 6: return launch<T, 6>(w, rows, cols, x, xs, y, ys, s);
-    case 7: return launch<T, 7>(w, rows, cols, x, xs, y, ys, s);
-    case 8: return launch<T, 8>(w, rows, cols, x, xs, y, ys, s);
-    default: return false;
-  }
-}
-
-template <quant::Type T, int NT>
-bool launch_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const mv::JointOut& out,
-                  hipStream_t s) {
-  constexpr Tune k = tune(T, NT);
-  if constexpr (T == quant::kF32)
-    if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r)
-      return mv::joint_launch<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
-  if constexpr (T == quant::kBF16 && NT == 1)
-    if (cols == 2048) return mv::joint_launch<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
-  if constexpr (T == quant::kQ8_0 && NT == 1)
-    if ((uint64_t) rows * cols >= kQ8Wide) {
-      if (cols >= 4096 && rows < cols) return mv::joint_launch<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
-      return mv::joint_launch<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
-    }
-  if constexpr (T == quant::kQ8_0 && NT > 1)
-    if ((uint64_t) rows * cols >= kQ8Wide) {
-      if (rows >= cols) {
-        if constexpr (NT <= 4) return mv::joint_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
-        if constexpr (NT == 8)
-          if (rows <= 16384) return mv::joint_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
-      } else if constexpr (NT <= 4) return mv::joint_launch<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
-      else if constexpr (NT == 5) return mv::joint_launch<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
-      else if constexpr (NT == 6) return mv::joint_launch<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
-    }
-  return mv::joint_launch<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
-}
-
-template <quant::Type T>
-bool by_tokens_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
-                     const mv::JointOut& out, hipStream_t s) {
-  if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
-  if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
-  if (n_tok > MV_MAX_TOKENS) {
-    if constexpr (T == quant::kF32)
-      return mv::wide_joint_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
-    if constexpr (T == quant::kQ8_0) {
-      switch (pick_q8_wide(n_tok)) {
-        case 24: return mv::wide_joint_launch<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
-        case 20: return mv::wide_joint_launch<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
-        case 16: return mv::wide_joint_launch<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
-        default: return mv::wide_joint_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
-      }
-    }
-    if (use_wide16(n_tok)) return mv::wide_joint_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
-    return mv::wide_joint_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
-  }
-  switch (n_tok) {
-    case 1: return launch_joint<T, 1>(w, rows, cols, x, xs, out, s);
-    case 2: return launch_joint<T, 2>(w, rows, cols, x, xs, out, s);
-    case 3: return launch_joint<T, 3>(w, rows, cols, x, xs, out, s);
-    case 4: return launch_joint<T, 4>(w, rows, cols, x, xs, out, s);
-    case 5: return launch_joint<T, 5>(w, rows, cols, x, xs, out, s);
-    case 6: return launch_joint<T, 6>(w, rows, cols, x, xs, out, s);
-    case 7: return launch_joint<T, 7>(w, rows, cols, x, xs, out, s);
-    case 8: return launch_joint<T, 8>(w, rows, cols, x, xs, out, s);
+    case 1: return launch<T, 1>(w, rows, cols, x, xs, out, s);
+    case 2: return launch<T, 2>(w, rows, cols, x, xs, out, s);
+    case 3: return launch<T, 3>(w, rows, cols, x, xs, out, s);
+    case 4: return launch<T, 4>(w, rows, cols, x, xs, out, s);
+    case 5: return launch<T, 5>(w, rows, cols, x, xs, out, s);
+    case 6: return launch<T, 6>(w, rows, cols, x, xs, out, s);
+    case 7: return launch<T, 7>(w, rows, cols, x, xs, out, s);
+    case 8: return launch<T, 8>(w, rows, cols, x, xs, out, s);
     default: return false;
   }
 }
@@ -215,7 +192,9 @@ static_assert(mv::kJointMax == MV_JOINT_MAX, "JointOut capacity matches MV_JOINT
 template <quant::Type T>
 bool group(const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x, uint32_t x_mat,
            uint32_t x_div, float* y, hipStream_t s) {
-  if (cols % quant::Block<T>::values || cols % quant::kChunk || x_mat % quant::kChunk || !x_div) return false;
+  if (!w || !x || !y || !rows || !cols || (uintptr_t) x % 16 || cols % quant::Block<T>::values ||
+      cols % quant::kChunk || x_mat % quant::kChunk || !x_div)
+    return false;
   constexpr Tune k = tune(T, 1);
   return mv::group_launch<T, k.r, k.u>(w, n, rows, cols, x, x_mat, x_div, y, s);
 }
@@ -278,7 +257,9 @@ bool group_tok_nt(const void* const* w, const int32_t* cnt, const int32_t* xrow,
 template <quant::Type T>
 bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n, uint32_t max_cnt,
                uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys, hipStream_t s) {
-  if (cols % quant::Block<T>::values || cols % quant::kChunk || xs < cols || xs % quant::kChunk) return false;
+  if (!w || !cnt || !xrow || !x || !y || !rows || !cols || (uintptr_t) x % 16 || cols % quant::Block<T>::values ||
+      cols % quant::kChunk || xs < cols || xs % quant::kChunk || ys < rows)
+    return false;
   if (max_cnt == 1) return group_tok_nt<T, 1, false>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
   if (max_cnt > MV_MAX_TOKENS) return false;
   bool ok = true;
@@ -289,67 +270,37 @@ bool group_tok(const void* const* w, const int32_t* cnt, const int32_t* xrow, ui
   return ok;
 }
 
+#define MV_QUANT_TYPES(F)                                                                                   \
+  F(kQ8_0) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ1_M) F(kIQ1_S) F(kIQ2_S) F(kMXFP4) F(kMXFP8) F(kFP8_128) F(kIQ4_NL) \
+  F(kQ4_0) F(kIQ3_XXS) F(kIQ3_S) F(kQ3_K) F(kQ2_K) F(kIQ4_XS) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ5_1) F(kQ2_0) \
+  F(kNVFP4)
+
+#define MV_JOINT_TYPES(F) \
+  F(kF32) F(kBF16) F(kQ8_0) F(kQ6_K) F(kQ5_K) F(kQ4_K) F(kQ4_0) F(kQ3_K) F(kQ5_1) F(kMXFP8) F(kFP8_128) F(kIQ4_NL)
+
 extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n,
                              uint32_t max_cnt, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, float* y,
                              uint32_t ys, void* stream) {
-  if (!n || n > MV_MAX_GROUP || !rows || !max_cnt || max_cnt > MV_MAX_TOKENS) return false;
+  if (!w || !cnt || !xrow || !x || !y || !n || n > MV_MAX_GROUP || !rows || !cols || !max_cnt ||
+      max_cnt > MV_MAX_TOKENS)
+    return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
-    case quant::kQ8_0: return group_tok<quant::kQ8_0>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ2_XXS: return group_tok<quant::kIQ2_XXS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ2_XS: return group_tok<quant::kIQ2_XS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ1_M: return group_tok<quant::kIQ1_M>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ1_S: return group_tok<quant::kIQ1_S>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ2_S: return group_tok<quant::kIQ2_S>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kMXFP4: return group_tok<quant::kMXFP4>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kMXFP8: return group_tok<quant::kMXFP8>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kFP8_128: return group_tok<quant::kFP8_128>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ4_NL: return group_tok<quant::kIQ4_NL>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ4_0: return group_tok<quant::kQ4_0>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ3_XXS: return group_tok<quant::kIQ3_XXS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ3_S: return group_tok<quant::kIQ3_S>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ3_K: return group_tok<quant::kQ3_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ2_K: return group_tok<quant::kQ2_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kIQ4_XS: return group_tok<quant::kIQ4_XS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ4_K: return group_tok<quant::kQ4_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ5_K: return group_tok<quant::kQ5_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ6_K: return group_tok<quant::kQ6_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ5_1: return group_tok<quant::kQ5_1>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kQ2_0: return group_tok<quant::kQ2_0>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
-    case quant::kNVFP4: return group_tok<quant::kNVFP4>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
+#define CASE(T) case quant::T: return group_tok<quant::T>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
+    MV_QUANT_TYPES(CASE)
+#undef CASE
     default: return false;
   }
 }
 
 extern "C" bool mv_group(uint32_t type, const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const float* x,
                          uint32_t x_mat, uint32_t x_div, float* y, void* stream) {
-  if (!n || n > MV_MAX_GROUP || !rows) return false;
+  if (!w || !x || !y || !n || n > MV_MAX_GROUP || !rows || !cols) return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
-    case quant::kF32: return group<quant::kF32>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ8_0: return group<quant::kQ8_0>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ5_K: return group<quant::kQ5_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ6_K: return group<quant::kQ6_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ2_XXS: return group<quant::kIQ2_XXS>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ2_XS: return group<quant::kIQ2_XS>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ4_NL: return group<quant::kIQ4_NL>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ4_0: return group<quant::kQ4_0>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ1_M: return group<quant::kIQ1_M>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ1_S: return group<quant::kIQ1_S>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ2_S: return group<quant::kIQ2_S>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kBF16: return group<quant::kBF16>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kMXFP4: return group<quant::kMXFP4>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kMXFP8: return group<quant::kMXFP8>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kFP8_128: return group<quant::kFP8_128>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ3_XXS: return group<quant::kIQ3_XXS>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ3_S: return group<quant::kIQ3_S>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ3_K: return group<quant::kQ3_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ2_K: return group<quant::kQ2_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kIQ4_XS: return group<quant::kIQ4_XS>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ4_K: return group<quant::kQ4_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ5_1: return group<quant::kQ5_1>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kQ2_0: return group<quant::kQ2_0>(w, n, rows, cols, x, x_mat, x_div, y, s);
-    case quant::kNVFP4: return group<quant::kNVFP4>(w, n, rows, cols, x, x_mat, x_div, y, s);
+#define CASE(T) case quant::T: return group<quant::T>(w, n, rows, cols, x, x_mat, x_div, y, s);
+    CASE(kF32) CASE(kBF16) MV_QUANT_TYPES(CASE)
+#undef CASE
     default: return false;
   }
 }
@@ -362,33 +313,13 @@ extern "C" bool mv_run(uint32_t type, const void* w, uint32_t rows, uint32_t col
 
 extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
                            uint32_t n_tok, float* y, uint32_t ys, void* stream) {
+  if (!w || !x || !y || !rows || !cols || !n_tok) return false;
+  const SingleOut out{y, ys};
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
-    case quant::kF32: return by_tokens<quant::kF32>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ8_0: return by_tokens<quant::kQ8_0>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ5_K: return by_tokens<quant::kQ5_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ5_KR: return by_tokens<quant::kQ5_KR>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ6_K: return by_tokens<quant::kQ6_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ2_XXS: return by_tokens<quant::kIQ2_XXS>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ2_XS: return by_tokens<quant::kIQ2_XS>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ4_NL: return by_tokens<quant::kIQ4_NL>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ4_0: return by_tokens<quant::kQ4_0>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ1_M: return by_tokens<quant::kIQ1_M>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ1_S: return by_tokens<quant::kIQ1_S>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ2_S: return by_tokens<quant::kIQ2_S>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kBF16: return by_tokens<quant::kBF16>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kMXFP4: return by_tokens<quant::kMXFP4>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kMXFP8: return by_tokens<quant::kMXFP8>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kFP8_128: return by_tokens<quant::kFP8_128>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ3_XXS: return by_tokens<quant::kIQ3_XXS>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ3_S: return by_tokens<quant::kIQ3_S>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ3_K: return by_tokens<quant::kQ3_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ2_K: return by_tokens<quant::kQ2_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kIQ4_XS: return by_tokens<quant::kIQ4_XS>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ4_K: return by_tokens<quant::kQ4_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ5_1: return by_tokens<quant::kQ5_1>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kQ2_0: return by_tokens<quant::kQ2_0>(w, rows, cols, x, xs, n_tok, y, ys, s);
-    case quant::kNVFP4: return by_tokens<quant::kNVFP4>(w, rows, cols, x, xs, n_tok, y, ys, s);
+#define CASE(T) case quant::T: return by_tokens<quant::T>(w, rows, cols, x, xs, n_tok, out, s);
+    CASE(kF32) CASE(kBF16) CASE(kQ5_KR) MV_QUANT_TYPES(CASE)
+#undef CASE
     default: return false;
   }
 }
@@ -410,18 +341,9 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
   const uint32_t rows = (uint32_t) total;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
-    case quant::kF32: return by_tokens_joint<quant::kF32>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kBF16: return by_tokens_joint<quant::kBF16>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ8_0: return by_tokens_joint<quant::kQ8_0>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ6_K: return by_tokens_joint<quant::kQ6_K>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ5_K: return by_tokens_joint<quant::kQ5_K>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ4_K: return by_tokens_joint<quant::kQ4_K>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ4_0: return by_tokens_joint<quant::kQ4_0>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ3_K: return by_tokens_joint<quant::kQ3_K>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kQ5_1: return by_tokens_joint<quant::kQ5_1>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kMXFP8: return by_tokens_joint<quant::kMXFP8>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kFP8_128: return by_tokens_joint<quant::kFP8_128>(w, rows, cols, x, xs, n_tok, jo, s);
-    case quant::kIQ4_NL: return by_tokens_joint<quant::kIQ4_NL>(w, rows, cols, x, xs, n_tok, jo, s);
+#define CASE(T) case quant::T: return by_tokens<quant::T>(w, rows, cols, x, xs, n_tok, jo, s);
+    MV_JOINT_TYPES(CASE)
+#undef CASE
     default: break;
   }
   const QTypeInfo* qi = qtype_info(type);

@@ -131,6 +131,7 @@ bench: $(BENCH)
 # libosmos.a, as above)
 SERVE := $(BIN_DIR)/osmos-serve
 SERVE_OBJS := $(patsubst tools/serve/%.c,$(OBJ_DIR)/tools/serve/%.o,$(wildcard tools/serve/*.c))
+SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/serve/build.o $(OBJ_DIR)/tools/serve/vision.o,$(SERVE_OBJS))
 $(OBJ_DIR)/tools/serve/%.o: tools/serve/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
@@ -138,6 +139,9 @@ $(SERVE): $(SERVE_OBJS) $(LIB) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	$(HIPCC) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 serve: $(SERVE)
+
+$(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIB) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -Wl,--wrap=engine_create -o $@
 
 # osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
 VISION := $(BIN_DIR)/osmos-vision
@@ -152,6 +156,7 @@ vision: $(VISION)
 # osmos-api (tools/api): the engine as an OpenAI-compatible server - osmos-serve its child; host C only
 API := $(BIN_DIR)/osmos-api
 API_OBJS := $(patsubst tools/api/%.c,$(OBJ_DIR)/tools/api/%.o,$(wildcard tools/api/*.c))
+API_LIB_OBJS := $(filter-out $(OBJ_DIR)/tools/api/main.o,$(API_OBJS))
 $(OBJ_DIR)/tools/api/%.o: tools/api/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Isrc/text -c $< -o $@
@@ -159,6 +164,9 @@ $(API): $(API_OBJS) $(LIB)
 	@mkdir -p $(dir $@)
 	$(CC) $(API_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 api: $(API)
+
+$(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_api_safety.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
 # osmos-api against a fake engine (tests/api: the protocol's, scripted)
 api-test: $(API)

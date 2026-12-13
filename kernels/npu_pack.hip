@@ -4,7 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include "launch.h"
-#include "mm.h"
+#include "x16.h"
 
 extern "C" {
 #include "osmos/gpu/npu_pack.h"
@@ -19,10 +19,51 @@ using launches::st;
 
 constexpr uint32_t kPiece = 64 * 128 * 9 / 8; // a 64 x 128 piece's bytes
 
-// x's value (row, column): f32 rows, or mm's tiled f16 activations (mm::x16_at - the experts' x16, as WMMA reads it)
-__device__ inline float at(const float* x, int32_t row, uint32_t c, uint32_t K) { return x[(uint64_t) row * K + c]; }
-__device__ inline float at(const _Float16* x, int32_t row, uint32_t c, uint32_t K) {
-  return (float) x[mm::x16_at((uint32_t) row, c, K)];
+// load 8 contiguous values from row of x at column kb*8 (128-bit coalesced vector loads when 16-byte aligned)
+__device__ inline void load8(const float* x, int32_t row, uint32_t c0, uint32_t K, float (&v)[8]) {
+  if (((uintptr_t) x & 15u) == 0) {
+    const float4* xp = (const float4*) (x + (uint64_t) row * K + c0);
+    const float4 a = xp[0], b = xp[1];
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
+    v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = x[(uint64_t) row * K + c0 + j];
+  }
+}
+__device__ inline void load8(const _Float16* x, int32_t row, uint32_t c0, uint32_t K, float (&v)[8]) {
+  // c0 = kb * 8 is a multiple of 8 and kTile == 16: the 8 halves lie contiguously in one half-row of a 16x16 x16 tile
+  const uint64_t off = mm::x16_at((uint32_t) row, c0, K);
+  if (((uintptr_t) x & 15u) == 0) {
+    __attribute__((aligned(16))) _Float16 h[8];
+    *(uint4*) h = *(const uint4*) (x + off);
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = (float) h[j];
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = (float) x[off + j];
+  }
+}
+
+// quantize 8 values to bfp16ebs8: shared 8-bit exponent + 8 signed int8 mantissas (carry past 127 raises e once)
+__device__ inline void pack_bfp16ebs8(const float (&v)[8], uint8_t* o) {
+  uint32_t e = 0;
+  for (int j = 0; j < 8; j++) {
+    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFFu;
+    e = ej > e ? ej : e;
+  }
+  int32_t q[8];
+  for (int pass = 0; pass < 2; pass++) {
+    bool carry = false;
+    for (int j = 0; j < 8; j++) {
+      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
+      carry |= q[j] > 127;
+    }
+    if (!carry || e >= 255u) break;
+    e++;
+  }
+  o[0] = (uint8_t) e;
+  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
 }
 
 // a thread a block of 8 values: part p, token row m, block kb along K. rows[p * NPU_TOKENS + m] the part's token m's
@@ -36,28 +77,16 @@ __global__ void pack_kernel(const T* x, uint32_t K, const int32_t* rows, uint32_
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb % NPU_TOKENS), p = (uint32_t) (id / nb / NPU_TOKENS);
   const int32_t row = rows[p * NPU_TOKENS + m];
   float v[8];
-  uint32_t e = 0;
-  for (int j = 0; j < 8; j++) {
-    v[j] = row < 0 ? 0.0f : at(x, row, kb * 8 + j, K);
-    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFF;
-    e = ej > e ? ej : e;
-  }
-  // mantissa m_j = rint(v_j / 2^(e - 133)); a carry past 127 raises e (the block requantized)
-  int32_t q[8];
-  for (int pass = 0; pass < 2; pass++) {
-    bool carry = false;
-    for (int j = 0; j < 8; j++) {
-      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
-      carry |= q[j] > 127;
-    }
-    if (!carry || e >= 255u) break;
-    e++;
+  if (row < 0) {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = 0.0f;
+  } else {
+    load8(x, row, kb * 8, K, v);
   }
   const uint32_t s = kb / 32, kq = kb % 32 / 16, sx = kb % 16, h = m / 64, sy = m % 64 / 8, i = m % 8;
   const uint32_t piece = halves ? (kb / 16) * 2 + h : (s * 2 + h) * 2 + kq;
   uint8_t* o = dst + (uint64_t) p * NPU_TOKENS * K * 9 / 8 + piece * (uint64_t) kPiece + ((sy * 16 + sx) * 8 + i) * 9;
-  o[0] = (uint8_t) e;
-  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
+  pack_bfp16ebs8(v, o);
 }
 
 // Qwen's parts: the first `want` entries of the 128-token run (its tables' last: [first, first + count)) that are
@@ -150,7 +179,9 @@ __global__ void select_static_kernel(int32_t* cnt, uint32_t entries, const int32
 __global__ void copy_tail_kernel(const NpuTailCopy* copies, uint32_t cols) {
   const NpuTailCopy cp = copies[blockIdx.x];
   const uint64_t total = (uint64_t) cp.rows * cols;
-  if (cols % 4 == 0) {
+  const bool vec = (cols % 4 == 0) &&
+                   (((uintptr_t) cp.src0 | (uintptr_t) cp.dst0 | (uintptr_t) cp.src1 | (uintptr_t) cp.dst1) & 15u) == 0u;
+  if (vec) {
     const uint64_t n4 = total / 4;
     const float4* s0 = (const float4*) cp.src0;
     float4* d0 = (float4*) cp.dst0;
@@ -178,21 +209,11 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
   if (id >= (uint64_t) m_pad * nb) return;
   const uint32_t kb = (uint32_t) (id % nb), m = (uint32_t) (id / nb);
   float v[8];
-  uint32_t e = 0;
-  for (int j = 0; j < 8; j++) {
-    v[j] = m < n ? x[(uint64_t) m * K + kb * 8 + j] : 0.0f;
-    const uint32_t ej = (__float_as_uint(v[j]) >> 23) & 0xFFu;
-    e = ej > e ? ej : e;
-  }
-  int32_t q[8];
-  for (int pass = 0; pass < 2; pass++) {
-    bool carry = false;
-    for (int j = 0; j < 8; j++) {
-      q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
-      carry |= q[j] > 127;
-    }
-    if (!carry || e >= 255u) break;
-    e++;
+  if (m < n) {
+    load8(x, (int32_t) m, kb * 8, K, v);
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) v[j] = 0.0f;
   }
   const uint32_t slice = m / 256u, mr = m % 256u;
   const uint32_t ch = mr / m_tile, mc = mr % m_tile;
@@ -203,21 +224,20 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
   const uint64_t piece_bytes = (uint64_t) m_tile * 128u * 9u / 8u;
   const uint64_t piece = (uint64_t) step * halves + ch;
   uint8_t* o = dst + (uint64_t) slice * slice_bytes + piece * piece_bytes + ((z * 16u + i) * 8u + r) * 9u;
-  o[0] = (uint8_t) e;
-  for (int j = 0; j < 8; j++) o[1 + j] = (uint8_t) (int8_t) (q[j] < -128 ? -128 : q[j] > 127 ? 127 : q[j]);
+  pack_bfp16ebs8(v, o);
 }
 
 }  // namespace
 
 extern "C" bool npu_pack_a(const float* x, uint32_t K, const int32_t* tok, uint32_t parts, uint8_t* dst, void* stream) {
-  if (!parts || !K || K % 256) return false;
+  if (!x || !tok || !dst || !parts || !K || K % 256) return false;
   pack_kernel<float><<<grid((uint64_t) parts * NPU_TOKENS * (K / 8)), kThreads, 0, st(stream)>>>(x, K, tok, parts, false, dst);
   return ok();
 }
 
 extern "C" bool npu_pack_a_x16(const void* x16, uint32_t K, const int32_t* rows, uint32_t parts, bool halves,
                                uint8_t* dst, void* stream) {
-  if (!parts || !K || K % (halves ? 128 : 256)) return false;
+  if (!x16 || !rows || !dst || !parts || !K || K % (halves ? 128 : 256)) return false;
   pack_kernel<_Float16><<<grid((uint64_t) parts * NPU_TOKENS * (K / 8)), kThreads, 0, st(stream)>>>(
       (const _Float16*) x16, K, rows, parts, halves, dst);
   return ok();
@@ -227,7 +247,9 @@ extern "C" bool npu_select_q4x(int32_t* cnt, uint32_t first, uint32_t count, uin
                                uint32_t entries, const uint32_t* xg, const uint32_t* yg, const uint32_t* xd,
                                const uint32_t* yd, const int32_t* gidx, uint32_t D, uint32_t ff, NpuPart* sel,
                                uint32_t* n_sel, int32_t* tok, int32_t* slot, void* stream) {
-  if (want > NPU_SELECT_MAX || !D || !ff) return false;
+  if (!cnt || !ptr || !xg || !yg || !xd || !yd || !gidx || !sel || !n_sel || !tok || !slot || first > entries ||
+      count > entries - first || want > NPU_SELECT_MAX || !D || !ff)
+    return false;
   select_kernel<<<1, kThreads, 0, st(stream)>>>(cnt, first, count, want, ptr, entries, xg, yg, xd, yd, gidx, D, ff, sel,
                                                 n_sel, tok, slot);
   return ok();
@@ -238,7 +260,9 @@ extern "C" bool npu_select_q4x_static(int32_t* cnt, uint32_t entries, const int3
                                       const uint32_t* yg, const uint32_t* xd, const uint32_t* yd, const int32_t* gidx,
                                       uint32_t D, uint32_t ff, NpuPart* sel, uint32_t* n_sel, int32_t* tok,
                                       int32_t* slot, void* stream) {
-  if (!entries || !off || !n_exp || !cap || cap > NPU_SELECT_MAX || !D || !ff) return false;
+  if (!cnt || !entries || !off || !n_exp || !cap || cap > NPU_SELECT_MAX || !ptr || !xg || !yg || !xd || !yd || !gidx ||
+      !D || !ff || !sel || !n_sel || !tok || !slot)
+    return false;
   select_static_kernel<<<1, kThreads, 0, st(stream)>>>(cnt, entries, off, n_exp, k, pad_parts, cap, ptr, xg, yg, xd, yd,
                                                        gidx, D, ff, sel, n_sel, tok, slot);
   return ok();

@@ -85,6 +85,7 @@ int main(void)
   assert(fit_room(50 * GIB, K - FIT_HEADROOM, K) == 0 && fit_room(50 * GIB, 0, K) == 0);
   /* --fill: another amount kept free - 0 the RAM's every byte (the headroom still), past what there is none */
   assert(fit_room(50 * GIB, 20 * GIB, 0) == 20 * GIB + FIT_HEADROOM);
+  assert(fit_room(50 * GIB, 0, 0) == 0); /* unreadable /proc/meminfo (0 available) fails closed even with --fill 0 */
   assert(fit_room(50 * GIB, 20 * GIB, 4 * GIB) == 16 * GIB + FIT_HEADROOM);
   assert(fit_room(50 * GIB, 20 * GIB, 1000 * GIB) == 0);
   assert(fit_room(50 * GIB, 20 * GIB, UINT64_MAX) == 0); /* no wrap */
@@ -296,6 +297,43 @@ int main(void)
     assert(ferr[0] == '\0');
     unbuild(&q);
     printf("  speculative refusal recovery: err stayed clean\n");
+  }
+  /* 0.29.0 (S11): dense_room == 0 hint must not overshoot; want == 0 must skip redundant dense fast-path;
+     failed fast-path must clear stale hint before cold sized() */
+  {
+    Engine q = {64 * GIB, 4 * GIB, 12 * GIB, 100 * GIB, 40, 0, 0, 0, 0, 0, 0, INT64_MAX, 0};
+    FitHint bad_dense = {.dense_room = 0, .budget = 40 * GIB, .start_room = 0, .room = 0, .capped = false};
+    budget = 0;
+    assert(fit_sized_hint(build, unbuild, &q, GIB, 0, &bad_dense, &budget, err) && q.live);
+    assert(q.least >= (int64_t)GIB - (int64_t)FIT_SLACK); /* never overshot past memory from dense_room == 0 */
+    unbuild(&q);
+
+    /* start_room shrank drastically so hinted(budget, start_room_then, start_room_now, 0) clamps to 0:
+       skip fast-path so we don't pay for two identical dense builds */
+    Engine q2 = {32 * GIB, 4 * GIB, 12 * GIB, 100 * GIB, 40, 0, 0, 0, 0, 0, 0, INT64_MAX, 0};
+    FitHint shrunk = {.dense_room = 80 * GIB, .budget = 20 * GIB, .start_room = 100 * GIB, .room = GIB, .capped = false};
+    budget = 0;
+    assert(fit_sized_hint(build, unbuild, &q2, GIB, 28 * GIB, &shrunk, &budget, err) && q2.live);
+    const int b_shrunk = q2.builds;
+    unbuild(&q2);
+    q2.builds = 0;
+    assert(fit_sized(build, unbuild, &q2, GIB, &budget, err) && q2.live);
+    assert(b_shrunk <= q2.builds); /* skipped redundant dense fast-path */
+    unbuild(&q2);
+
+    /* fast-path refused (build 1 fails because hint is way too big for current machine): must not reuse stale hint in sized() */
+    Engine q3 = {32 * GIB, 4 * GIB, 12 * GIB, 100 * GIB, 40, 0, 0, 0, 0, 0, 0, INT64_MAX, 0};
+    FitHint huge_hint = {.dense_room = 10 * GIB, .budget = 200 * GIB, .start_room = 28 * GIB, .room = GIB, .capped = false};
+    budget = 0;
+    assert(fit_sized_hint(build, unbuild, &q3, GIB, 28 * GIB, &huge_hint, &budget, err) && q3.live);
+    /* build 1 was the rejected fast-path; cold sized() should take the same builds as cold fit_sized (not waste i==1 on huge_hint again) */
+    const int with_failed_hint = q3.builds;
+    unbuild(&q3);
+    q3.builds = 0;
+    assert(fit_sized(build, unbuild, &q3, GIB, &budget, err) && q3.live);
+    assert(with_failed_hint == q3.builds + 1);
+    unbuild(&q3);
+    printf("  stale/shrunk/zero-dense hints handled without overshoot or redundant builds\n");
   }
   printf("[test_fit] ok\n");
   return 0;

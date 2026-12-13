@@ -1,14 +1,12 @@
+/* DeepSeek's request reader (dialect.h): attaches validated top-level tools/response_format to first system message,
+   always strips client-supplied messages[*].{tools,response_format} so unvalidated values cannot bypass validation */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "api.h"
 #include "dialect.h"
 #include "osmos/err.h"
-#include "api.h"
-
-/* DeepSeek's reader: tools and the response format's schema (the encoding's
-   response_format) onto the first system message, an empty one put first if none; the reasoning effort as the
-   encoding's budget (DESIGN.md, "osmos-api: the mapping"). built directly as an owned Json tree */
 
 static int effort_of(const Json *v, char *err)
 {
@@ -24,7 +22,7 @@ static int effort_of(const Json *v, char *err)
   char cerr[OSMOS_ERR] = "";
   const int e = chat_effort(v, cerr);
   if (e < 0)
-    osmos_fail(err, "reasoning_effort: an integer 1-100 or a level's name");
+    osmos_fail(err, "reasoning_effort: an integer 1-100 or a level's name (minimal, low, medium, high, xhigh, max, none)");
   return e;
 }
 
@@ -40,9 +38,10 @@ static bool obj_put(Json *o, const char *k, size_t kl, Json *v, size_t *rem, boo
   return true;
 }
 
-/* clone message with role DeepSeek's (developer: system) and `reasoning` as reasoning_content; takes ownership of
-   *tools_io and *rf_io (setting them to NULL on transfer or freeing on error) */
-static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, size_t *rem, bool *budget_hit)
+/* clone message: developer->system, reasoning->reasoning_content; strips tools/response_format when overridden or
+   absent on non-system messages (validated upfront in request_ds) */
+static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool keep_native_rf, size_t *rem,
+                              bool *budget_hit)
 {
   const bool take_tools = tools_io && *tools_io;
   const bool take_rf = rf_io && *rf_io;
@@ -56,8 +55,8 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, size
     const char *k = m->key[i];
     const size_t kl = m->klen[i];
     if (json_eq(k, kl, "role") || (json_eq(k, kl, "reasoning") && has_rc) ||
-        (drop_rc && json_eq(k, kl, "reasoning_content")) || (take_tools && json_eq(k, kl, "tools")) ||
-        (take_rf && json_eq(k, kl, "response_format")))
+        (drop_rc && json_eq(k, kl, "reasoning_content")) || json_eq(k, kl, "tools") ||
+        (!keep_native_rf && json_eq(k, kl, "response_format")))
       continue;
     count++;
   }
@@ -75,8 +74,8 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, size
     const char *k = m->key[i];
     const size_t kl = m->klen[i];
     if (json_eq(k, kl, "role") || (json_eq(k, kl, "reasoning") && has_rc) ||
-        (drop_rc && json_eq(k, kl, "reasoning_content")) || (take_tools && json_eq(k, kl, "tools")) ||
-        (take_rf && json_eq(k, kl, "response_format")))
+        (drop_rc && json_eq(k, kl, "reasoning_content")) || json_eq(k, kl, "tools") ||
+        (!keep_native_rf && json_eq(k, kl, "response_format")))
       continue;
     const bool is_r = json_eq(k, kl, "reasoning");
     Json *val = json_clone_within(m->item[i], rem, budget_hit);
@@ -92,9 +91,9 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, size
   }
   if (take_rf)
   {
-    Json *r = *rf_io;
+    Json *rf = *rf_io;
     *rf_io = NULL;
-    if (!obj_put(o, "response_format", 15, r, rem, budget_hit))
+    if (!obj_put(o, "response_format", 15, rf, rem, budget_hit))
       return json_free(o), NULL;
   }
   return o;
@@ -106,16 +105,39 @@ static bool system_role(const Json *m)
   return rv && rv->type == JSON_STRING && (json_eq(rv->s, rv->len, "system") || json_eq(rv->s, rv->len, "developer"));
 }
 
-bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR])
+bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
+  (void)d;
   const Json *msgs = json_get(body, "messages");
+  const size_t budget = r->tree_budget ? r->tree_budget : API_TREE_MAX;
   JsonBuf rf_buf = {0};
   if (!request_format(body, &rf_buf, err))
     return free(rf_buf.p), false;
   Json *tl = NULL;
-  if (!request_tools(body, &tl, err))
+  if (!request_tools(body, budget, &tl, err))
     return free(rf_buf.p), false;
-  size_t rem = API_TREE_MAX;
+  /* validate any client-supplied messages[*].{tools,response_format} (never pass unvalidated values to chat_render) */
+  for (size_t i = 0; i < msgs->n; i++)
+  {
+    const Json *m = msgs->item[i];
+    const Json *mt = json_get(m, "tools");
+    if (mt && mt->type != JSON_NULL)
+    {
+      if (i > 0 || !system_role(m))
+        return free(rf_buf.p), json_free(tl),
+               osmos_fail(err, "messages[%zu].tools: pass top-level tools instead", i);
+      if (!tl && !request_tools(m, budget, &tl, err))
+        return free(rf_buf.p), false;
+    }
+    const Json *mrf = json_get(m, "response_format");
+    if (mrf && mrf->type != JSON_NULL && !rf_buf.n)
+    {
+      if (i > 0 || !system_role(m) || mrf->type != JSON_OBJECT)
+        return free(rf_buf.p), json_free(tl),
+               osmos_fail(err, "messages[%zu].response_format: must be a JSON object on leading system message", i);
+    }
+  }
+  size_t rem = budget;
   bool budget_hit = false;
   Json *rf = NULL;
   if (rf_buf.n > 0)
@@ -160,8 +182,9 @@ bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR])
   }
   for (size_t i = 0; i < msgs->n; i++)
   {
-    Json *cm = clone_ds_message(msgs->item[i], i == 0 && first ? &tl : NULL, i == 0 && first ? &rf : NULL, &rem,
-                                &budget_hit);
+    const bool keep_native_rf = (i == 0 && !has_rf && system_role(msgs->item[0]));
+    Json *cm = clone_ds_message(msgs->item[i], i == 0 && first ? &tl : NULL, i == 0 && first ? &rf : NULL,
+                                keep_native_rf, &rem, &budget_hit);
     if (!cm)
       return json_free(arr), json_free(tl), json_free(rf),
              osmos_fail(err, "%s", budget_hit ? "json: past its memory budget" : "out of memory");

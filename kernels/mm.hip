@@ -1,7 +1,7 @@
-// mm (include/osmos/gpu/mm.h): the kernel is mm.h's
+// mm (include/osmos/gpu/mm.h): dense kernels live in mm.h, MoE grouped kernels in mm_group.h
 #include <cmath>
 
-#include "mm.h"
+#include "mm_group.h"
 #include "round.h"
 
 extern "C" {
@@ -28,7 +28,6 @@ template <> struct Short<quant::kQ6_K> { using S = mm::Shape<64, 8, 4>; };
 #define MM_BF16_SHORT 64, 1, 4
 #endif
 template <> struct Short<quant::kBF16> { using S = mm::Shape<MM_BF16_SHORT>; };
-template <> struct Short<quant::kBF16R> : Short<quant::kBF16> {};
 // a width the type's slab does not divide (Qwen3.8's mixers' up: 320 columns of Q8_0): 64-value slabs - a shape only
 // such a width takes, so no matrix that tiled before changes
 template <quant::Type T> struct Odd { using S = typename Short<T>::S; };
@@ -75,7 +74,6 @@ template <> struct Tuned<quant::kFP8_128> { using S = mm::Shape<128, 8, 8>; stat
 #endif
 template <> struct Tuned<quant::kBF16> { using S = mm::Shape<MM_BF16_SHAPE>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kBF16R> : Tuned<quant::kBF16> {};
-template <quant::Type T> constexpr bool kIsBf16 = T == quant::kBF16 || T == quant::kBF16R;
 // a long BF16 row whose 128-value slabs 9 waves divide evenly (Mini's 2,304 columns: q, gate, k, v, rel, the router,
 // the head; the loop controls' down 4,608): 9 waves, each 2 slabs (4 for down); 3,072 columns (24 slabs: the output)
 // keep 128 x 8 x 8. by its columns alone, so a matrix's every count
@@ -133,31 +131,54 @@ __global__ void x16_vec_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t
 
 // the attention's output to f16 on the way to wo_a: a wave an FP8 block of a token's row, a lane a value - each
 // head's last rope_dim values rotated back (a pair's lanes trading theirs), the block rounded to FP8, then to f16.
-// ops_rope's, ops_fp8_round's and x16_kernel's expressions in their order, so the same bits as the three (the rows
-// past n zero, as x16_kernel's)
+// caches rope_dim/2 (cos, -sin) pairs in LDS per block (128x fewer trig calls on prefill, 8x fewer on decode).
+// ops_rope's, ops_fp8_round's and x16_kernel's expressions in their order, so the same bits as the three
+constexpr uint32_t kAttnMaxRopeHalf = 256;
 __global__ void x16_attn_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t cols, uint32_t head_dim,
                                 uint32_t rope_dim, const float* freqs, const int32_t* pos, _Float16* x16,
                                 int32_t* overflow) {
   static_assert(kThreads % rnd::kFp8Block == 0, "whole waves");
-  const uint64_t blk = (uint64_t) blockIdx.x * (kThreads / rnd::kFp8Block) + threadIdx.x / rnd::kFp8Block;
-  const uint32_t lane = threadIdx.x % rnd::kFp8Block, per_row = cols / rnd::kFp8Block;
-  const uint32_t t = (uint32_t) (blk / per_row), c = (uint32_t) (blk % per_row) * rnd::kFp8Block + lane;
-  if (t >= (n + mm::kTile - 1) / mm::kTile * mm::kTile) return;  // the whole wave: a block is one token's
-  float v = 0.0f;
-  if (t < n) {
-    v = x[(uint64_t) t * xs + c];
-    const uint32_t d = c % head_dim, r0 = head_dim - rope_dim;
-    if (d >= r0) {  // the whole block in the rope's part (r0 a multiple of the block: the launch checks)
-      const float other = __shfl_xor(v, 1, rnd::kFp8Block);
-      const float ang = (float) pos[t] * freqs[(d - r0) / 2];
-      const float cs = cosf(ang), sn = -sinf(ang);
-      const float a = lane & 1 ? other : v, b = lane & 1 ? v : other;
-      v = lane & 1 ? a * sn + b * cs : a * cs - b * sn;
+  constexpr uint32_t kWaves = kThreads / rnd::kFp8Block;
+  __shared__ float s_cs[kAttnMaxRopeHalf], s_sn[kAttnMaxRopeHalf];
+  const uint32_t t = blockIdx.y, tid = threadIdx.x;
+  const uint32_t half_rd = rope_dim / 2u, r0 = head_dim - rope_dim;
+  const bool cached = t < n && half_rd > 0u && half_rd <= kAttnMaxRopeHalf;
+  if (cached) {
+    const float p_tok = (float) pos[t];
+    for (uint32_t p = tid; p < half_rd; p += kThreads) {
+      const float ang = p_tok * freqs[p];
+      s_cs[p] = cosf(ang), s_sn[p] = -sinf(ang);
     }
-    v = rnd::fp8_block(v);
   }
-  if (!(fabsf(v) <= kF16Max)) atomicOr(overflow, 1);
-  x16[mm::x16_at(t, c, cols)] = (_Float16) v;
+  __syncthreads();
+  const uint32_t lane = tid % rnd::kFp8Block, wave = tid / rnd::kFp8Block, per_row = cols / rnd::kFp8Block;
+  bool over = false;
+  for (uint32_t blk = blockIdx.x * kWaves + wave; blk < per_row; blk += gridDim.x * kWaves) {
+    const uint32_t c = blk * rnd::kFp8Block + lane;
+    float v = 0.0f;
+    if (t < n) {
+      v = x[(uint64_t) t * xs + c];
+      const uint32_t d = c % head_dim;
+      if (d >= r0) {  // the whole block in the rope's part (r0 a multiple of the block: the launch checks)
+        const float other = __shfl_xor(v, 1, rnd::kFp8Block);
+        const uint32_t idx = (d - r0) / 2u;
+        float cs, sn;
+        if (cached) {
+          cs = s_cs[idx], sn = s_sn[idx];
+        } else {
+          const float ang = (float) pos[t] * freqs[idx];
+          cs = cosf(ang), sn = -sinf(ang);
+        }
+        const float a = lane & 1 ? other : v, b = lane & 1 ? v : other;
+        v = lane & 1 ? a * sn + b * cs : a * cs - b * sn;
+      }
+      v = rnd::fp8_block(v);
+    }
+    over |= !(fabsf(v) <= kF16Max);
+    osmos_keep(v);
+    x16[mm::x16_at(t, c, cols)] = (_Float16) v;
+  }
+  if (over) atomicOr(overflow, 1);
 }
 
 // slot s: row idx[s] of x (-1: zero), to f16 - a thread 8 adjacent columns of a slot (half a fragment's row: 16
@@ -248,10 +269,10 @@ bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32
   return hipGetLastError() == hipSuccess;
 }
 
-// the codebook types' one-tile steps on mm.h's group_tile_kernel (group_ct<T, 1>'s bits): as many blocks as the GPU
+// the codebook types' one-tile steps on mm_group.h's group_tile_kernel (group_ct<T, 1>'s bits): as many blocks as the GPU
 // holds at once, each taking tiles until none are left. what a WGP holds: its VGPRs' blocks or its LDS's, the fewer -
 // the LDS both CUs' (WGP mode; the runtime's figure, and its occupancy call, are one CU's 64 KB)
-#if defined(__HIP__)  // mm.h's group_tile_kernel: RDNA's alone (kOneTile false on CUDA)
+#if defined(__HIP__)
 template <quant::Type T, int W>
 uint32_t resident_blocks() {
   static const uint32_t n = [] {
@@ -332,22 +353,24 @@ template <quant::Type T>
 bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
                   uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                   uint32_t ys, hipStream_t s) {
-  if (rows % mm::kTile || cols % quant::Block<T>::values || xts < cols || xts % mm::kTile || !max_cnt ||
-      max_cnt > MM_MAX_TOKENS)
+  if (!w || !cnt || !x16 || !y || !yoff || !rows || !cols || rows % mm::kTile || cols % quant::Block<T>::values ||
+      xts < cols || xts % mm::kTile || !max_cnt || max_cnt > MM_MAX_TOKENS)
     return false;
-  if (odd<T>(cols)) {
-    using OS = typename Odd<T>::S;
-    if (cols % OS::kSlab) return false;
-    switch (col_tiles<T>(max_cnt)) {
-      case 1: return group_ct<T, 1, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      case 2: return group_ct<T, 2, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      case 4:
-        if constexpr (T == quant::kQ8_0)
-          if (rows % (mm::kTile * kGroupRm) == 0)
-            return group_rm<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-        return group_ct<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      default:
-        return group_ct<T, Tuned<T>::kMaxCt, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+  if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab) {
+    if (odd<T>(cols)) {
+      using OS = typename Odd<T>::S;
+      if (cols % OS::kSlab) return false;
+      switch (col_tiles<T>(max_cnt)) {
+        case 1: return group_ct<T, 1, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+        case 2: return group_ct<T, 2, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+        case 4:
+          if constexpr (T == quant::kQ8_0)
+            if (rows % (mm::kTile * kGroupRm) == 0)
+              return group_rm<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+          return group_ct<T, 4, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+        default:
+          return group_ct<T, Tuned<T>::kMaxCt, OS>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      }
     }
   }
   if constexpr (T == quant::kFP8_128)
@@ -362,24 +385,15 @@ struct Mats {
   uint32_t rows[2];
   float* y[2];
   uint32_t ys[2];
-  float scale[2] = {1.0f, 1.0f};  // each matrix's sums times it (mm_tokens_scaled)
 };
-
-template <quant::Type T, int CT, typename S>
-bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
-  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT), rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
-  mm::kernel<T, S, CT><<<dim3(rows / mm::kTile, m.w[1] ? 2 : 1, z), mm::kWave * S::kWaves, 0, s>>>(
-      (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n, m.y[0],
-      m.y[1], m.ys[0], m.ys[1], m.scale[0], m.scale[1]);
-  return hipGetLastError() == hipSuccess;
-}
 
 // a prompt's matrix on mm.h's gemm_kernel: Q6_K, Q8_0 and Q5_K (the models' dense), on its rows' own shape (tile's: Short
 // below kShortCols; every partition a slab) and more than 64 tokens (CT 8's: below, tile's own); the same bits as tile
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
 constexpr bool kGemm = T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kNVFP4 || T == quant::kBF16 ||
-                       T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ5_K || T == quant::kQ5_KR;
+                       T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ5_K || T == quant::kQ5_KR ||
+                       T == quant::kQ4_K || T == quant::kIQ4_XS;
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
 template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };
@@ -388,14 +402,35 @@ template <> struct GemmPlan<quant::kNVFP4> { static constexpr int Rm = GEMM_RM, 
 #endif
 constexpr uint32_t kGemmMinTokens = 4 * mm::kTile;  // past it: CT 8's counts
 
-template <quant::Type T, class S = typename Tuned<T>::S>
-bool gemm_takes(const Mats& m, uint32_t cols, uint32_t n) {
-  return kGemm<T> && n > kGemmMinTokens && !odd<T>(cols) && cols >= (uint32_t) S::kSlab;
+// Single unified dense-shape resolver shared across launch, silu_launch, batch, gm_launch, fits, and gemm_runs.
+// Passes (ShapeTag{}, std::bool_constant<AllowGemm>{}) so unreachable kBF16R shapes and shadowed CT=8 tile kernels
+// are never instantiated.
+template <quant::Type T, typename Fn>
+bool with_shape(uint32_t cols, Fn&& fn) {
+  if constexpr (T == quant::kBF16R)
+    if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
+  if constexpr (T == quant::kBF16) {
+    if (bf16_four(cols)) return fn(Bf16Four{}, std::false_type{});
+    if (bf16_nine(cols)) return fn(Bf16Nine{}, std::true_type{});
+    if (bf16_256(cols)) return fn(Bf16256{}, std::true_type{});
+    if (bf16_512(cols)) return fn(Bf16512{}, std::true_type{});
+  }
+  if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab) {
+    if (odd<T>(cols)) return fn(Odd<T>{}, std::false_type{});
+  }
+  if constexpr (!std::is_same_v<typename Short<T>::S, typename Tuned<T>::S>) {
+    if (cols < kShortCols) return fn(Short<T>{}, std::bool_constant<kGemm<T>>{});
+  }
+  return fn(Tuned<T>{}, std::bool_constant<kGemm<T>>{});
 }
-// the gemm on a row's own shape (the tile's: a short row's Short, else Tuned) - its sums' order at every count
-template <quant::Type T>
-bool gemm_on(const Mats& m, uint32_t cols, uint32_t n) {
-  return cols < kShortCols ? gemm_takes<T, typename Short<T>::S>(m, cols, n) : gemm_takes<T>(m, cols, n);
+
+template <quant::Type T, int CT, typename S>
+bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
+  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT), rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
+  mm::kernel<T, S, CT><<<dim3(rows / mm::kTile, m.w[1] ? 2 : 1, z), mm::kWave * S::kWaves, 0, s>>>(
+      (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n, m.y[0],
+      m.y[1], m.ys[0], m.ys[1]);
+  return hipGetLastError() == hipSuccess;
 }
 
 template <quant::Type T, class S = typename Tuned<T>::S>
@@ -406,55 +441,29 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc>
       <<<dim3((rows + BM - 1) / BM, m.w[1] ? 2 : 1, (n + BN - 1) / BN), 256, 0, s>>>(
           (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
-          m.y[0], m.y[1], m.ys[0], m.ys[1], m.scale[0], m.scale[1]);
+          m.y[0], m.y[1], m.ys[0], m.ys[1]);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int CT>
-bool launch_ct(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
-  if constexpr (kIsBf16<T>) {
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) return launch_shape<T, CT, Bf16Four::S>(m, cols, x16, n, s);
-    if (bf16_nine(cols)) {  // (the gemm and the tile the same shape: its sums' order at every count)
-      using S9 = Bf16Nine::S;
-      if (gemm_takes<T, S9>(m, cols, n)) return launch_gemm<T, S9>(m, cols, x16, n, s);
-      return launch_shape<T, CT, S9>(m, cols, x16, n, s);
-    }
-    if (bf16_256(cols)) {
-      using S2 = Bf16256::S;
-      if (gemm_takes<T, S2>(m, cols, n)) return launch_gemm<T, S2>(m, cols, x16, n, s);
-      return launch_shape<T, CT, S2>(m, cols, x16, n, s);
-    }
-    if (bf16_512(cols)) {
-      using S5 = Bf16512::S;
-      if (gemm_takes<T, S5>(m, cols, n)) return launch_gemm<T, S5>(m, cols, x16, n, s);
-      return launch_shape<T, CT, S5>(m, cols, x16, n, s);
-    }
-  }
-  if constexpr (kGemm<T>)
-    if (gemm_on<T>(m, cols, n))
-      return cols < kShortCols ? launch_gemm<T, typename Short<T>::S>(m, cols, x16, n, s)
-                               : launch_gemm<T>(m, cols, x16, n, s);
-  if (odd<T>(cols)) return launch_shape<T, CT, typename Odd<T>::S>(m, cols, x16, n, s);
-  return cols < kShortCols ? launch_shape<T, CT, typename Short<T>::S>(m, cols, x16, n, s)
-                           : launch_shape<T, CT, typename Tuned<T>::S>(m, cols, x16, n, s);
-}
-
-
 template <quant::Type T>
 bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
-  if constexpr (T == quant::kBF16R)
-    if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
   for (int i = 0; i < (m.w[1] ? 2 : 1); i++)
     if (m.rows[i] % mm::kTile || (n > 1 && m.ys[i] < m.rows[i])) return false;
-  const int slab = odd<T>(cols) ? Odd<T>::S::kSlab : cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab;
-  if (cols % quant::Block<T>::values || cols % slab) return false;
-  switch (col_tiles<T>(n)) {
-    case 1: return launch_ct<T, 1>(m, cols, x16, n, s);
-    case 2: return launch_ct<T, 2>(m, cols, x16, n, s);
-    case 4: return launch_ct<T, 4>(m, cols, x16, n, s);
-    default: return launch_ct<T, Tuned<T>::kMaxCt>(m, cols, x16, n, s);
-  }
+  if (cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    if constexpr (decltype(allow_gemm)::value)
+      if (n > kGemmMinTokens) return launch_gemm<T, S>(m, cols, x16, n, s);
+    switch (col_tiles<T>(n)) {
+      case 1: return launch_shape<T, 1, S>(m, cols, x16, n, s);
+      case 2: return launch_shape<T, 2, S>(m, cols, x16, n, s);
+      case 4: return launch_shape<T, 4, S>(m, cols, x16, n, s);
+      default:
+        if constexpr (!decltype(allow_gemm)::value) return launch_shape<T, Tuned<T>::kMaxCt, S>(m, cols, x16, n, s);
+        else return false;
+    }
+  });
 }
 
 template <quant::Type T, int CT, typename S>
@@ -466,56 +475,25 @@ bool silu_shape(const void* w, uint32_t rows, uint32_t cols, const void* x16, ui
   return hipGetLastError() == hipSuccess;
 }
 
-// mm_run's launch with the silu epilogue: the shape launch_ct takes (the same sums), a matrix the gemm would take
-// refused (its caller's two launches instead)
-template <quant::Type T, int CT>
-bool silu_ct(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float* y, uint32_t ys,
-             mm::Silu ep, hipStream_t s) {
-  const Mats m = {{w, nullptr}, {rows, 0}, {y, nullptr}, {ys, 0}};
-  if constexpr (kIsBf16<T>) {
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) return silu_shape<T, CT, Bf16Four::S>(w, rows, cols, x16, n, y, ys, ep, s);
-    if (bf16_nine(cols)) {
-      if (gemm_takes<T, Bf16Nine::S>(m, cols, n)) return false;
-      return silu_shape<T, CT, Bf16Nine::S>(w, rows, cols, x16, n, y, ys, ep, s);
-    }
-    if (bf16_256(cols)) {
-      if (gemm_takes<T, Bf16256::S>(m, cols, n)) return false;
-      return silu_shape<T, CT, Bf16256::S>(w, rows, cols, x16, n, y, ys, ep, s);
-    }
-    if (bf16_512(cols)) {
-      if (gemm_takes<T, Bf16512::S>(m, cols, n)) return false;
-      return silu_shape<T, CT, Bf16512::S>(w, rows, cols, x16, n, y, ys, ep, s);
-    }
-  }
-  if constexpr (kGemm<T>)
-    if (gemm_on<T>(m, cols, n)) return false;
-  if (odd<T>(cols)) return silu_shape<T, CT, typename Odd<T>::S>(w, rows, cols, x16, n, y, ys, ep, s);
-  return cols < kShortCols ? silu_shape<T, CT, typename Short<T>::S>(w, rows, cols, x16, n, y, ys, ep, s)
-                           : silu_shape<T, CT, typename Tuned<T>::S>(w, rows, cols, x16, n, y, ys, ep, s);
-}
-
 template <quant::Type T>
 bool silu_launch(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float* y, uint32_t ys,
                  mm::Silu ep, hipStream_t s) {
-  if constexpr (T == quant::kBF16R)
-    if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
-  int slab = odd<T>(cols) ? Odd<T>::S::kSlab : cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab;
-  if constexpr (kIsBf16<T>) {
-    if (bf16_nine(cols)) slab = Bf16Nine::S::kSlab;
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) slab = Bf16Four::S::kSlab;
-  }
-  if (rows % mm::kTile || (n > 1 && ys < rows) || cols % quant::Block<T>::values || cols % slab) return false;
-  switch (col_tiles<T>(n)) {
-    case 1: return silu_ct<T, 1>(w, rows, cols, x16, n, y, ys, ep, s);
-    case 2: return silu_ct<T, 2>(w, rows, cols, x16, n, y, ys, ep, s);
-    case 4: return silu_ct<T, 4>(w, rows, cols, x16, n, y, ys, ep, s);
-    default: return silu_ct<T, Tuned<T>::kMaxCt>(w, rows, cols, x16, n, y, ys, ep, s);
-  }
+  if (rows % mm::kTile || (n > 1 && ys < rows) || cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    if constexpr (decltype(allow_gemm)::value)
+      if (n > kGemmMinTokens) return false;
+    switch (col_tiles<T>(n)) {
+      case 1: return silu_shape<T, 1, S>(w, rows, cols, x16, n, y, ys, ep, s);
+      case 2: return silu_shape<T, 2, S>(w, rows, cols, x16, n, y, ys, ep, s);
+      case 4: return silu_shape<T, 4, S>(w, rows, cols, x16, n, y, ys, ep, s);
+      default: return false;  // mm_run_silu / mm_run_x16 reject n > MM_SILU_MAX_TOKENS (64)
+    }
+  });
 }
 
-// mm_batch's launch: the shape launch_ct takes at its counts (n <= kGemmMinTokens: the tile's, never the gemm)
+// mm_batch's launch: the shape with_shape takes at its counts (n <= kGemmMinTokens: the tile's, never the gemm)
 template <quant::Type T, int CT, typename S>
 bool batch_shape(const mm::Parts& p, uint32_t count, uint32_t total_tiles, uint32_t cols, uint32_t n, hipStream_t s) {
   const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
@@ -523,68 +501,74 @@ bool batch_shape(const mm::Parts& p, uint32_t count, uint32_t total_tiles, uint3
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int CT>
-bool batch_ct(const mm::Parts& p, uint32_t count, uint32_t total_tiles, uint32_t cols, uint32_t n, hipStream_t s) {
-  if constexpr (kIsBf16<T>) {
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) return batch_shape<T, CT, Bf16Four::S>(p, count, total_tiles, cols, n, s);
-    if (bf16_nine(cols)) return batch_shape<T, CT, Bf16Nine::S>(p, count, total_tiles, cols, n, s);
-    if (bf16_256(cols)) return batch_shape<T, CT, Bf16256::S>(p, count, total_tiles, cols, n, s);
-    if (bf16_512(cols)) return batch_shape<T, CT, Bf16512::S>(p, count, total_tiles, cols, n, s);
-  }
-  if (odd<T>(cols)) return batch_shape<T, CT, typename Odd<T>::S>(p, count, total_tiles, cols, n, s);
-  return cols < kShortCols ? batch_shape<T, CT, typename Short<T>::S>(p, count, total_tiles, cols, n, s)
-                           : batch_shape<T, CT, typename Tuned<T>::S>(p, count, total_tiles, cols, n, s);
-}
-
 template <quant::Type T>
 bool batch(mm::Parts p, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s) {
-  if constexpr (T == quant::kBF16R)
-    if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
   uint32_t total_tiles = 0;
   for (uint32_t i = 0; i < count; i++) {  // launch()'s refusals, each part
-    if (!p.rows[i] || p.rows[i] % mm::kTile || (n > 1 && p.ys[i] < p.rows[i]) || !p.w[i] || !p.x16[i]) return false;
+    if (!p.rows[i] || p.rows[i] % mm::kTile || (n > 1 && p.ys[i] < p.rows[i]) || !p.w[i] || !p.x16[i] || !p.y[i])
+      return false;
     total_tiles += p.rows[i] / mm::kTile;
     p.tile_end[i] = total_tiles;
   }
-  const int slab = odd<T>(cols) ? Odd<T>::S::kSlab : cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab;
-  if (cols % quant::Block<T>::values || cols % slab) return false;
-  switch (col_tiles<T>(n)) {
-    case 1: return batch_ct<T, 1>(p, count, total_tiles, cols, n, s);
-    case 2: return batch_ct<T, 2>(p, count, total_tiles, cols, n, s);
-    case 4: return batch_ct<T, 4>(p, count, total_tiles, cols, n, s);
-    default: return batch_ct<T, Tuned<T>::kMaxCt>(p, count, total_tiles, cols, n, s);
-  }
+  if (cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    switch (col_tiles<T>(n)) {
+      case 1: return batch_shape<T, 1, S>(p, count, total_tiles, cols, n, s);
+      case 2: return batch_shape<T, 2, S>(p, count, total_tiles, cols, n, s);
+      case 4: return batch_shape<T, 4, S>(p, count, total_tiles, cols, n, s);
+      default: return false;  // mm_batch routes n > MM_BATCH_TOKENS (64) to run()
+    }
+  });
 }
 
-bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
-  if (!n || n > MM_MAX_TOKENS || !m.rows[0] || (m.w[1] && !m.rows[1])) return false;
+template <quant::Type T, int CT, typename S>
+bool batch_x16_shape(const mm::PartsX16& px, uint32_t count, uint32_t total_tiles, uint32_t cols, uint32_t n,
+                     hipStream_t s) {
+  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
+  mm::batch_x16_kernel<T, S, CT><<<dim3(total_tiles, 1, z), mm::kWave * S::kWaves, 0, s>>>(px, count, cols, n);
+  return hipGetLastError() == hipSuccess;
+}
+
+template <quant::Type T>
+bool batch_x16(mm::PartsX16 px, uint32_t count, uint32_t cols, uint32_t n, hipStream_t s) {
+  uint32_t total_tiles = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (!px.p.rows[i] || px.p.rows[i] % mm::kTile || (px.p.y[i] && n > 1 && px.p.ys[i] < px.p.rows[i]) || !px.p.w[i] ||
+        !px.p.x16[i] || !px.x16_out[i] || px.x16_out[i] == px.p.x16[i])
+      return false;
+    total_tiles += px.p.rows[i] / mm::kTile;
+    px.p.tile_end[i] = total_tiles;
+  }
+  if (cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    switch (col_tiles<T>(n)) {
+      case 1: return batch_x16_shape<T, 1, S>(px, count, total_tiles, cols, n, s);
+      case 2: return batch_x16_shape<T, 2, S>(px, count, total_tiles, cols, n, s);
+      case 4: return batch_x16_shape<T, 4, S>(px, count, total_tiles, cols, n, s);
+      default: return false;
+    }
+  });
+}
+
+#define MM_GROUP_TYPES(X)                                                                                    \
+  X(kQ8_0) X(kQ5_K) X(kQ5_KR) X(kQ6_K) X(kIQ1_M) X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS)      \
+      X(kIQ3_S) X(kIQ4_NL) X(kQ4_0) X(kIQ4_XS) X(kQ2_0) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ5_1) X(kMXFP4)        \
+      X(kMXFP8) X(kFP8_128) X(kNVFP4)
+#define MM_TYPES(X) MM_GROUP_TYPES(X) X(kBF16) X(kBF16R)
+
+bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s,
+         uint32_t max_n = MM_MAX_TOKENS) {
+  if (!m.w[0] || !m.y[0] || !x16 || !cols || !n || n > max_n || !m.rows[0] || (m.w[1] && (!m.rows[1] || !m.y[1])))
+    return false;
   switch (type) {
-    case quant::kQ8_0: return launch<quant::kQ8_0>(m, cols, x16, n, s);
-    case quant::kQ5_K: return launch<quant::kQ5_K>(m, cols, x16, n, s);
-    case quant::kQ5_KR: return launch<quant::kQ5_KR>(m, cols, x16, n, s);
-    case quant::kQ6_K: return launch<quant::kQ6_K>(m, cols, x16, n, s);
-    case quant::kIQ1_M: return launch<quant::kIQ1_M>(m, cols, x16, n, s);
-    case quant::kIQ2_XXS: return launch<quant::kIQ2_XXS>(m, cols, x16, n, s);
-    case quant::kIQ2_XS: return launch<quant::kIQ2_XS>(m, cols, x16, n, s);
-    case quant::kIQ1_S: return launch<quant::kIQ1_S>(m, cols, x16, n, s);
-    case quant::kIQ2_S: return launch<quant::kIQ2_S>(m, cols, x16, n, s);
-    case quant::kIQ3_XXS: return launch<quant::kIQ3_XXS>(m, cols, x16, n, s);
-    case quant::kIQ3_S: return launch<quant::kIQ3_S>(m, cols, x16, n, s);
-    case quant::kQ2_K: return launch<quant::kQ2_K>(m, cols, x16, n, s);
-    case quant::kQ3_K: return launch<quant::kQ3_K>(m, cols, x16, n, s);
-    case quant::kIQ4_NL: return launch<quant::kIQ4_NL>(m, cols, x16, n, s);
-    case quant::kQ4_0: return launch<quant::kQ4_0>(m, cols, x16, n, s);
-    case quant::kIQ4_XS: return launch<quant::kIQ4_XS>(m, cols, x16, n, s);
-    case quant::kQ2_0: return launch<quant::kQ2_0>(m, cols, x16, n, s);
-    case quant::kNVFP4: return launch<quant::kNVFP4>(m, cols, x16, n, s);
-    case quant::kQ4_K: return launch<quant::kQ4_K>(m, cols, x16, n, s);
-    case quant::kQ5_1: return launch<quant::kQ5_1>(m, cols, x16, n, s);
-    case quant::kMXFP4: return launch<quant::kMXFP4>(m, cols, x16, n, s);
-    case quant::kMXFP8: return launch<quant::kMXFP8>(m, cols, x16, n, s);
-    case quant::kFP8_128: return launch<quant::kFP8_128>(m, cols, x16, n, s);
-    case quant::kBF16: return launch<quant::kBF16>(m, cols, x16, n, s);
-    case quant::kBF16R: return launch<quant::kBF16R>(m, cols, x16, n, s);
+#define RUN(t) \
+  case quant::t: return launch<quant::t>(m, cols, x16, n, s);
+    MM_TYPES(RUN)
+#undef RUN
     default: return false;
   }
 }
@@ -598,19 +582,15 @@ extern "C" bool mm_known(uint32_t type) {
 
 template <quant::Type T>
 bool fits(uint32_t rows, uint32_t cols) {
-  if constexpr (T == quant::kBF16R)
-    return rows && !(rows % mm::kTile) && cols >= 2048 && cols <= 16384 && !(cols & (cols - 1));
-  const int slab = odd<T>(cols) ? Odd<T>::S::kSlab : cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab;
-  return rows && cols && !(rows % mm::kTile) && !(cols % quant::Block<T>::values) && !(cols % slab);
+  if (!rows || !cols || (rows % mm::kTile) || (cols % quant::Block<T>::values)) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) { return cols % decltype(tag)::S::kSlab == 0; });
 }
 
 extern "C" bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols) {
   switch (type) {
 #define FITS(t) \
   case quant::t: return fits<quant::t>(rows, cols);
-    FITS(kQ8_0) FITS(kQ5_K) FITS(kQ5_KR) FITS(kQ6_K) FITS(kIQ1_M) FITS(kIQ2_XXS) FITS(kIQ2_XS) FITS(kIQ1_S)
-    FITS(kIQ2_S) FITS(kIQ3_XXS) FITS(kIQ3_S) FITS(kIQ4_NL) FITS(kQ4_0) FITS(kIQ4_XS) FITS(kQ2_0) FITS(kQ2_K) FITS(kQ3_K) FITS(kQ4_K) FITS(kQ5_1)
-    FITS(kMXFP4) FITS(kMXFP8) FITS(kFP8_128) FITS(kNVFP4) FITS(kBF16) FITS(kBF16R)
+    MM_TYPES(FITS)
 #undef FITS
     default: return false;
   }
@@ -618,24 +598,17 @@ extern "C" bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols) {
 
 template <quant::Type T>
 bool gemm_runs(uint32_t rows, uint32_t cols, uint32_t n) {
-  const Mats m = {{nullptr, nullptr}, {rows, 0}, {nullptr, nullptr}, {rows, 0}};
-  if (!fits<T>(rows, cols) || n > MM_MAX_TOKENS) return false;
-  if constexpr (kIsBf16<T>) {
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) return false;  // (the tile's alone)
-    if (bf16_nine(cols)) return gemm_takes<T, Bf16Nine::S>(m, cols, n);
-    if (bf16_256(cols)) return gemm_takes<T, Bf16256::S>(m, cols, n);
-    if (bf16_512(cols)) return gemm_takes<T, Bf16512::S>(m, cols, n);
-  }
-  if constexpr (kGemm<T>) return gemm_on<T>(m, cols, n);
-  return false;
+  if (!fits<T>(rows, cols) || n <= kGemmMinTokens || n > MM_MAX_TOKENS) return false;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    return decltype(allow_gemm)::value && cols >= (uint32_t) decltype(tag)::S::kSlab;
+  });
 }
 
 extern "C" bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n) {
   switch (type) {
 #define GEMM(t) \
   case quant::t: return gemm_runs<quant::t>(rows, cols, n);
-    GEMM(kQ8_0) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
+    GEMM(kQ8_0) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
 #undef GEMM
     default: return false;
   }
@@ -645,9 +618,7 @@ extern "C" uint32_t mm_col_tiles(uint32_t type, uint32_t n) {
   switch (type) {
 #define TILES(t) \
   case quant::t: return col_tiles<quant::t>(n);
-    TILES(kQ8_0) TILES(kQ5_K) TILES(kQ5_KR) TILES(kQ6_K) TILES(kIQ1_M) TILES(kIQ2_XXS) TILES(kIQ2_XS) TILES(kIQ1_S)
-    TILES(kIQ2_S) TILES(kIQ3_XXS) TILES(kIQ3_S) TILES(kIQ4_NL) TILES(kQ4_0) TILES(kIQ4_XS) TILES(kQ2_0) TILES(kQ2_K) TILES(kQ3_K) TILES(kQ4_K) TILES(kQ5_1)
-    TILES(kMXFP4) TILES(kMXFP8) TILES(kFP8_128) TILES(kNVFP4) TILES(kBF16) TILES(kBF16R)
+    MM_TYPES(TILES)
 #undef TILES
     default: return 0;
   }
@@ -655,7 +626,8 @@ extern "C" uint32_t mm_col_tiles(uint32_t type, uint32_t n) {
 
 extern "C" bool mm_x16(const float* x, uint32_t xs, uint32_t n, uint32_t cols, void* x16, int32_t* overflow,
                        void* stream) {
-  if (!n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols)) return false;
+  if (!x || !x16 || !overflow || !n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols))
+    return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;  // whole tiles: past n, zero
   if ((uintptr_t) x % 16 == 0 && xs % 4 == 0 && (uintptr_t) x16 % 16 == 0) {
     const uint64_t blocks = (work / kX16Vec + kThreads - 1) / kThreads;
@@ -675,44 +647,35 @@ extern "C" bool mm_x16_attn(const float* x, uint32_t xs, uint32_t n, uint32_t co
                             uint32_t rope_dim, const float* freqs, const int32_t* pos, void* x16, int32_t* overflow,
                             void* stream) {
   const uint32_t blk = rnd::kFp8Block;
-  if (!n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols) || !head_dim || cols % head_dim ||
-      head_dim % blk || rope_dim > head_dim || rope_dim % 2 || (head_dim - rope_dim) % blk)
+  if (!x || !x16 || !overflow || (rope_dim && (!freqs || !pos)) || !n || n > MM_MAX_TOKENS || !cols ||
+      cols % mm::kTile || (n > 1 && xs < cols) || !head_dim || cols % head_dim || head_dim % blk ||
+      rope_dim > head_dim || rope_dim % 2 || (head_dim - rope_dim) % blk)
     return false;
-  const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;
-  x16_attn_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
+  const uint32_t padded_n = (n + mm::kTile - 1) / mm::kTile * mm::kTile;
+  const uint32_t per_row = cols / blk, kWaves = kThreads / blk;
+  const uint32_t gx = n >= 16u ? 1u : (per_row + kWaves - 1u) / kWaves;
+  x16_attn_kernel<<<dim3(gx, padded_n), kThreads, 0, (hipStream_t) stream>>>(
       x, xs, n, cols, head_dim, rope_dim, freqs, pos, (_Float16*) x16, overflow);
   return hipGetLastError() == hipSuccess;
 }
 
-// mm_run_x16's launch: launch_ct's shape at its counts (BF16's special widths included), a step the gemm would take
-// refused (its caller's mm_run and mm_x16 instead)
-template <quant::Type T, int CT>
-bool x16_ct(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float* y, uint32_t ys,
-            mm::Silu ep, hipStream_t s) {
-  return silu_ct<T, CT>(w, rows, cols, x16, n, y, ys, ep, s);
-}
-
-template <quant::Type T>
-bool x16_launch(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float* y, uint32_t ys,
-                mm::Silu ep, hipStream_t s) {
-  return silu_launch<T>(w, rows, cols, x16, n, y, ys, ep, s);
-}
-
 extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
                            float* y, uint32_t ys, void* x16_out, int32_t* overflow, void* stream) {
-  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows) return false;
+  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
+    return false;
   const mm::Silu ep = {1.0f, (_Float16*) x16_out, overflow, rows, true};
   switch (type) {
-    case quant::kBF16: return x16_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    case quant::kBF16R: return x16_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    case quant::kQ8_0: return x16_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
+    case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
+    case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
+    case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     default: return false;  /* Inkling's control downs' types, so far */
   }
 }
 
 extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
                             float* y, uint32_t ys, float scale, void* x16_out, int32_t* overflow, void* stream) {
-  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows) return false;
+  if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
+    return false;
   const mm::Silu ep = {scale, (_Float16*) x16_out, overflow, rows, false};
   switch (type) {
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
@@ -722,7 +685,7 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
   }
 }
 
-// mm_run_gated_mean's launch: the shape launch_ct takes for the up's rows (the same sums), using gemm_gated_mean_kernel
+// mm_run_gated_mean's launch: the shape with_shape takes for the up's rows (the same sums), using gemm_gated_mean_kernel
 // past kGemmMinTokens so up's F32 output is never written or read back
 constexpr int kGmGemmRm = 2, kGmGemmRn = 2, kGmGemmWr = 2, kGmGemmWc = 4;
 
@@ -743,62 +706,30 @@ bool gm_shape(const void* w, uint32_t cols, const void* x16, uint32_t n, const m
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int CT>
-bool gm_ct(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
-  const uint32_t rows = gm.hc * gm.dim;
-  const Mats m = {{w, nullptr}, {rows, 0}, {nullptr, nullptr}, {rows, 0}};
-  if constexpr (kIsBf16<T>) {
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) return gm_shape<T, CT, Bf16Four::S>(w, cols, x16, n, gm, s);
-    if (bf16_nine(cols)) {
-      using S9 = Bf16Nine::S;
-      if (gemm_takes<T, S9>(m, cols, n)) return gm_gemm<T, S9>(w, cols, x16, n, gm, s);
-      return gm_shape<T, CT, S9>(w, cols, x16, n, gm, s);
-    }
-    if (bf16_256(cols)) {
-      using S2 = Bf16256::S;
-      if (gemm_takes<T, S2>(m, cols, n)) return gm_gemm<T, S2>(w, cols, x16, n, gm, s);
-      return gm_shape<T, CT, S2>(w, cols, x16, n, gm, s);
-    }
-    if (bf16_512(cols)) {
-      using S5 = Bf16512::S;
-      if (gemm_takes<T, S5>(m, cols, n)) return gm_gemm<T, S5>(w, cols, x16, n, gm, s);
-      return gm_shape<T, CT, S5>(w, cols, x16, n, gm, s);
-    }
-  }
-  if constexpr (kGemm<T>)
-    if (gemm_on<T>(m, cols, n))
-      return cols < kShortCols ? gm_gemm<T, typename Short<T>::S>(w, cols, x16, n, gm, s)
-                               : gm_gemm<T, typename Tuned<T>::S>(w, cols, x16, n, gm, s);
-  if (odd<T>(cols)) return gm_shape<T, CT, typename Odd<T>::S>(w, cols, x16, n, gm, s);
-  return cols < kShortCols ? gm_shape<T, CT, typename Short<T>::S>(w, cols, x16, n, gm, s)
-                           : gm_shape<T, CT, typename Tuned<T>::S>(w, cols, x16, n, gm, s);
-}
-
 template <quant::Type T>
 bool gm_launch(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
-  if constexpr (T == quant::kBF16R)
-    if (cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
-  int slab = odd<T>(cols) ? Odd<T>::S::kSlab : cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab;
-  if constexpr (kIsBf16<T>) {
-    if (bf16_nine(cols)) slab = Bf16Nine::S::kSlab;
-    if constexpr (T == quant::kBF16)
-      if (bf16_four(cols)) slab = Bf16Four::S::kSlab;
-  }
-  if (cols % quant::Block<T>::values || cols % slab) return false;
-  switch (col_tiles<T>(n)) {
-    case 1: return gm_ct<T, 1>(w, cols, x16, n, gm, s);
-    case 2: return gm_ct<T, 2>(w, cols, x16, n, gm, s);
-    case 4: return gm_ct<T, 4>(w, cols, x16, n, gm, s);
-    default: return gm_ct<T, Tuned<T>::kMaxCt>(w, cols, x16, n, gm, s);
-  }
+  if (cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    if constexpr (decltype(allow_gemm)::value)
+      if (n > kGemmMinTokens) return gm_gemm<T, S>(w, cols, x16, n, gm, s);
+    switch (col_tiles<T>(n)) {
+      case 1: return gm_shape<T, 1, S>(w, cols, x16, n, gm, s);
+      case 2: return gm_shape<T, 2, S>(w, cols, x16, n, gm, s);
+      case 4: return gm_shape<T, 4, S>(w, cols, x16, n, gm, s);
+      default:
+        if constexpr (!decltype(allow_gemm)::value) return gm_shape<T, Tuned<T>::kMaxCt, S>(w, cols, x16, n, gm, s);
+        else return false;
+    }
+  });
 }
 
 extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uint32_t dim, uint32_t cols,
                                   const void* x16, uint32_t n, const float* xn, float* out, void* out16, uint32_t row0,
                                   int32_t* overflow, void* stream) {
   if (!w || !x16 || !xn || !out || out16 == x16 || (out16 && !overflow) || !n || n > MM_MAX_TOKENS || !hc ||
-      hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile)
+      hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile || !cols)
     return false;
   const mm::GatedMean gm = {xn, out, (_Float16*) out16, overflow, row0, hc, dim};
   switch (type) {
@@ -817,7 +748,7 @@ extern "C" bool mm_run(uint32_t type, const void* w, uint32_t rows, uint32_t col
 extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint32_t count, uint32_t n,
                          void* stream) {
   static_assert(MM_BATCH_MAX == mm::kBatch && MM_BATCH_TOKENS == kGemmMinTokens, "mm.h's batch: its parts, its counts");
-  if (!parts || !count || count > MM_BATCH_MAX || !n || n > MM_MAX_TOKENS) return false;
+  if (!parts || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_MAX_TOKENS) return false;
   const hipStream_t s = (hipStream_t) stream;
   if (n > kGemmMinTokens) {  // (the gemm's counts: each part its own launch, the gemm where it takes it)
     bool ok = true;
@@ -833,10 +764,28 @@ extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint
   switch (type) {
 #define BATCH(t) \
   case quant::t: return batch<quant::t>(p, count, cols, n, s);
-    BATCH(kQ8_0) BATCH(kQ5_K) BATCH(kQ5_KR) BATCH(kQ6_K) BATCH(kIQ1_M) BATCH(kIQ2_XXS) BATCH(kIQ2_XS) BATCH(kIQ1_S)
-    BATCH(kIQ2_S) BATCH(kIQ3_XXS) BATCH(kIQ3_S) BATCH(kQ2_K) BATCH(kQ3_K) BATCH(kIQ4_NL) BATCH(kQ4_0) BATCH(kIQ4_XS) BATCH(kQ2_0)
-    BATCH(kNVFP4) BATCH(kQ4_K) BATCH(kQ5_1) BATCH(kMXFP4) BATCH(kMXFP8) BATCH(kFP8_128) BATCH(kBF16) BATCH(kBF16R)
+    MM_TYPES(BATCH)
 #undef BATCH
+    default: return false;
+  }
+}
+
+extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, void* const* x16_out, uint32_t count,
+                             uint32_t n, int32_t* overflow, void* stream) {
+  if (!parts || !x16_out || !overflow || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_BATCH_TOKENS)
+    return false;
+  mm::PartsX16 px = {};
+  px.overflow = overflow;
+  for (uint32_t i = 0; i < count; i++) {
+    px.p.w[i] = (const uint8_t*) parts[i].w, px.p.x16[i] = (const _Float16*) parts[i].x16;
+    px.p.y[i] = parts[i].y, px.p.rows[i] = parts[i].rows, px.p.ys[i] = parts[i].ys;
+    px.x16_out[i] = (_Float16*) x16_out[i];
+  }
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+    case quant::kQ8_0: return batch_x16<quant::kQ8_0>(px, count, cols, n, s);
+    case quant::kBF16: return batch_x16<quant::kBF16>(px, count, cols, n, s);
+    case quant::kBF16R: return batch_x16<quant::kBF16R>(px, count, cols, n, s);
     default: return false;
   }
 }
@@ -848,54 +797,47 @@ extern "C" bool mm_run2(uint32_t type, const void* w0, uint32_t rows0, float* y0
          run(type, Mats{{w0, w1}, {rows0, rows1}, {y0, y1}, {ys0, ys1}}, cols, x16, n, (hipStream_t) stream);
 }
 
-extern "C" bool mm_tokens_scaled(uint32_t type, const void* w0, uint32_t rows0, float* y0, uint32_t ys0, float s0,
-                                 const void* w1, uint32_t rows1, float* y1, uint32_t ys1, float s1, uint32_t cols,
-                                 const float* x, uint32_t xs, uint32_t n, void* x16, int32_t* overflow, bool ready,
-                                 void* stream) {
-  if (!w0) return false;
-  bool ok = true;
-  for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {
-    const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
-    Mats ms{{w0, w1}, {rows0, w1 ? rows1 : 0}, {y0 + (uint64_t) k0 * ys0, w1 ? y1 + (uint64_t) k0 * ys1 : nullptr},
-            {ys0, w1 ? ys1 : 0}};
-    ms.scale[0] = s0, ms.scale[1] = s1;
-    ok = ((ready && n <= MM_MAX_TOKENS) || mm_x16(x + (uint64_t) k0 * xs, xs, m, cols, x16, overflow, stream)) &&
-         run(type, ms, cols, x16, m, (hipStream_t) stream);
-  }
-  return ok;
-}
-
 extern "C" bool mm_x16_whole(const float* x, uint32_t xs, uint32_t n, uint32_t cols, void* x16, int32_t* overflow,
                              void* stream) {
-  if (!x || !x16 || !n || n > MM_X16_ROWS_MAX) return false;
-  bool ok = true;
-  for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {
-    const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
-    ok = mm_x16(x + (uint64_t) k0 * xs, xs, m, cols, (_Float16*) x16 + mm::x16_at(k0, 0, cols), overflow, stream);
+  if (!x || !x16 || !overflow || !n || n > MM_X16_ROWS_MAX || !cols || cols % mm::kTile || (n > 1 && xs < cols))
+    return false;
+  const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;
+  if ((uintptr_t) x % 16 == 0 && xs % 4 == 0 && (uintptr_t) x16 % 16 == 0) {
+    const uint64_t blocks = (work / kX16Vec + kThreads - 1) / kThreads;
+    if (blocks > 0xffffffffu) return false;
+    x16_vec_kernel<<<(unsigned) blocks, kThreads, 0, (hipStream_t) stream>>>(
+        x, xs, n, cols, (_Float16*) x16, overflow);
+  } else {
+    const uint64_t blocks = (work + kThreads - 1) / kThreads;
+    if (blocks > 0xffffffffu) return false;
+    x16_kernel<<<(unsigned) blocks, kThreads, 0, (hipStream_t) stream>>>(
+        x, xs, n, cols, (_Float16*) x16, overflow);
   }
-  return ok;
+  return hipGetLastError() == hipSuccess;
 }
 
 extern "C" bool mm_tokens_x16(uint32_t type, const void* w0, uint32_t rows0, float* y0, uint32_t ys0, const void* w1,
                               uint32_t rows1, float* y1, uint32_t ys1, uint32_t cols, const void* x16, uint32_t n,
                               void* stream) {
-  if (!w0 || !x16 || !n || n > MM_X16_ROWS_MAX || !cols || cols % mm::kTile) return false;
-  bool ok = true;
-  for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {  // (k0 a whole tile: a slice x16 + k0 cols)
-    const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
-    Mats ms{{w0, w1}, {rows0, w1 ? rows1 : 0}, {y0 + (uint64_t) k0 * ys0, w1 ? y1 + (uint64_t) k0 * ys1 : nullptr},
-            {ys0, w1 ? ys1 : 0}};
-    ms.scale[0] = 1.0f, ms.scale[1] = 1.0f;
-    ok = run(type, ms, cols, (const _Float16*) x16 + mm::x16_at(k0, 0, cols), m, (hipStream_t) stream);
-  }
-  return ok;
+  if (!w0 || !y0 || (w1 && !y1) || !x16 || !n || n > MM_X16_ROWS_MAX || !cols || cols % mm::kTile) return false;
+  const Mats ms{{w0, w1}, {rows0, w1 ? rows1 : 0}, {y0, w1 ? y1 : nullptr}, {ys0, w1 ? ys1 : 0}};
+  return run(type, ms, cols, x16, n, (hipStream_t) stream, MM_X16_ROWS_MAX);
 }
 
 extern "C" bool mm_tokens(uint32_t type, const void* w0, uint32_t rows0, float* y0, uint32_t ys0, const void* w1,
                           uint32_t rows1, float* y1, uint32_t ys1, uint32_t cols, const float* x, uint32_t xs,
                           uint32_t n, void* x16, int32_t* overflow, bool ready, void* stream) {
-  return mm_tokens_scaled(type, w0, rows0, y0, ys0, 1.0f, w1, rows1, y1, ys1, 1.0f, cols, x, xs, n, x16, overflow,
-                          ready, stream);
+  if (!w0 || !y0 || (w1 && !y1) || !n || !cols || !x16 || ((!ready || n > MM_MAX_TOKENS) && (!x || !overflow)))
+    return false;
+  bool ok = true;
+  for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS) {
+    const uint32_t m = n - k0 < MM_MAX_TOKENS ? n - k0 : MM_MAX_TOKENS;
+    Mats ms{{w0, w1}, {rows0, w1 ? rows1 : 0}, {y0 + (uint64_t) k0 * ys0, w1 ? y1 + (uint64_t) k0 * ys1 : nullptr},
+            {ys0, w1 ? ys1 : 0}};
+    ok = ((ready && n <= MM_MAX_TOKENS) || mm_x16(x + (uint64_t) k0 * xs, xs, m, cols, x16, overflow, stream)) &&
+         run(type, ms, cols, x16, m, (hipStream_t) stream);
+  }
+  return ok;
 }
 
 // every head's slice of x's rows to its own tiled x16 in one pass (x read along its rows: a head's slice converted
@@ -926,8 +868,8 @@ __global__ void x16_heads_kernel(const float* x, uint32_t xs, uint32_t n, uint32
 
 extern "C" bool mm_x16_heads(const float* x, uint32_t xs, uint32_t n, uint32_t heads, uint32_t hs, uint32_t cols,
                              void* x16, int32_t* overflow, void* stream) {
-  if (!n || n > MM_MAX_TOKENS || !heads || !cols || cols % mm::kTile || hs % 4 || xs % 4 || (uintptr_t) x % 16 ||
-      (uintptr_t) x16 % 16 || (heads - 1) * (uint64_t) hs + cols > xs)
+  if (!x || !x16 || !overflow || !n || n > MM_MAX_TOKENS || !heads || !cols || cols % mm::kTile || hs % 4 || xs % 4 ||
+      (uintptr_t) x % 16 || (uintptr_t) x16 % 16 || (heads - 1) * (uint64_t) hs + cols > xs)
     return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * heads * (cols / kX16Vec);
   const uint64_t blocks = (work + kThreads - 1) / kThreads;
@@ -940,7 +882,9 @@ extern "C" bool mm_x16_heads(const float* x, uint32_t xs, uint32_t n, uint32_t h
 extern "C" bool mm_x16_rows(const float* x, uint32_t xs, const int32_t* idx, uint32_t slots, uint32_t cols, void* x16,
                             int32_t* overflow, void* stream) {
   // a run's two float4 loads: x's rows 16-byte aligned (hipMalloc's, a stride of 4s)
-  if (!slots || !cols || cols % mm::kTile || xs < cols || xs % 4 || (uintptr_t) x % 16) return false;
+  if (!x || !idx || !x16 || !overflow || !slots || !cols || cols % mm::kTile || xs < cols || xs % 4 ||
+      (uintptr_t) x % 16)
+    return false;
   const uint64_t runs = (uint64_t) (slots + mm::kTile - 1) / mm::kTile * mm::kTile * cols / kRun;
   x16_rows_kernel<<<(unsigned) ((runs + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
       x, xs, idx, slots, cols, (_Float16*) x16, overflow);
@@ -950,15 +894,13 @@ extern "C" bool mm_x16_rows(const float* x, uint32_t xs, const int32_t* idx, uin
 extern "C" bool mm_group(uint32_t type, const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
                          uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y,
                          const uint32_t* yoff, uint32_t ys, void* stream) {
-  if (!n_mat || n_mat > MM_MAX_GROUP) return false;
+  if (!w || !cnt || !x16 || !y || !yoff || !n_mat || n_mat > MM_MAX_GROUP) return false;
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
 #define GROUP(t)                                                                                                     \
   case quant::t:                                                                                                     \
     return group_launch<quant::t>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-    GROUP(kQ8_0) GROUP(kQ5_K) GROUP(kQ5_KR) GROUP(kQ6_K) GROUP(kIQ1_M) GROUP(kIQ2_XXS) GROUP(kIQ2_XS) GROUP(kIQ1_S)
-    GROUP(kIQ2_S) GROUP(kIQ3_XXS) GROUP(kIQ3_S) GROUP(kIQ4_NL) GROUP(kQ4_0) GROUP(kIQ4_XS) GROUP(kQ2_0) GROUP(kQ2_K) GROUP(kQ3_K) GROUP(kQ4_K) GROUP(kQ5_1)
-    GROUP(kMXFP4) GROUP(kMXFP8) GROUP(kFP8_128) GROUP(kNVFP4)
+    MM_GROUP_TYPES(GROUP)
 #undef GROUP
     default: return false;
   }
@@ -968,8 +910,9 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
                               uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
                               const uint32_t* xoff, uint32_t xts, float* y0, float* y1, const uint32_t* yoff,
                               uint32_t ys, void* stream) {
-  if (type == quant::kFP8_128 && n_mat && n_mat * 2u <= MM_MAX_GROUP && max_cnt && max_cnt <= mm::kTile &&
-      !(rows % mm::kTile) && !(cols % quant::Block<quant::kFP8_128>::values) && xts >= cols && !(xts % mm::kTile)) {
+  if (type == quant::kFP8_128 && w0 && w1 && cnt && x16 && y0 && y1 && yoff && n_mat && n_mat * 2u <= MM_MAX_GROUP &&
+      max_cnt && max_cnt <= mm::kTile && rows && !(rows % mm::kTile) && cols &&
+      !(cols % quant::Block<quant::kFP8_128>::values) && xts >= cols && !(xts % mm::kTile)) {
     const hipStream_t s = (hipStream_t) stream;
     if (cols < kShortCols) {
       using SS = typename Short<quant::kFP8_128>::S;
@@ -987,11 +930,148 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
          mm_group(type, w1, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y1, yoff, ys, stream);
 }
 
+#if defined(__HIP__)
+#define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
+  F(kQ8_0) F(kFP8_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) F(kIQ1_S)         \
+  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP8) F(kQ2_0)
+#define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
+  F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
+  F(kIQ2_S) F(kIQ1_M)
+
+template <quant::Type T, class S>
+bool group_swiglu_shape_ok(uint32_t rows, uint32_t cols) {
+  constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
+  return rows && !(rows % gemm_rows) && cols && !(cols % quant::Block<T>::values) && !(cols % S::kSlab);
+}
+
+template <quant::Type T>
+bool group_swiglu_type_ok(uint32_t rows, uint32_t cols) {
+  if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab)
+    if (odd<T>(cols)) return false;
+  if constexpr (T == quant::kFP8_128)
+    if (cols < kShortCols) return group_swiglu_shape_ok<T, typename Short<T>::S>(rows, cols);
+  return group_swiglu_shape_ok<T, typename Tuned<T>::S>(rows, cols);
+}
+
+template <quant::Type T, class S, bool INK2>
+bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                               uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
+                               const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
+                               float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
+  if (max_cnt > 4 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+    mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, INK2>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+            scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  const uint32_t ct = col_tiles<T>(max_cnt);
+  const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
+  switch (ct) {
+    case 1:
+      mm::group_swiglu_kernel<T, S, 1, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    case 2:
+      mm::group_swiglu_kernel<T, S, 2, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    default:
+      mm::group_swiglu_kernel<T, S, 4, INK2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+  }
+}
+
+template <quant::Type T, bool INK2 = false>
+bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                         uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
+                         const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
+                         float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
+  if constexpr (T == quant::kFP8_128)
+    if (cols < kShortCols)
+      return group_swiglu_launch_shape<T, typename Short<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16,
+                                                                      xoff, gidx, scale, su_scale, yoff, lim, ucap,
+                                                                      xe16, overflow, s);
+  return group_swiglu_launch_shape<T, typename Tuned<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff,
+                                                                  gidx, scale, su_scale, yoff, lim, ucap, xe16,
+                                                                  overflow, s);
+}
+#endif
+
+#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kBF16) F(kQ4_0)
+
+constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
+
+template <quant::Type T>
+bool dense_swiglu_ok(uint32_t rows, uint32_t cols) {
+  constexpr uint32_t BM = mm::kTile * kSwiRm * kSwiWr;
+  if (!rows || rows % BM || !cols || cols % quant::Block<T>::values) return false;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    return cols % S::kSlab == 0 && (S::kSlab == 128 || S::kSlab == 64 || S::kSlab == 32);
+  });
+}
+
+template <quant::Type T>
+bool dense_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const void* x16, uint32_t n,
+                         float lim, void* xe16, int32_t* overflow, hipStream_t s) {
+  constexpr uint32_t BM = mm::kTile * kSwiRm * kSwiWr, BN = mm::kTile * kSwiRn * kSwiWc;
+  return with_shape<T>(cols, [&](auto tag, auto) {
+    using S = typename decltype(tag)::S;
+    if (cols % S::kSlab) return false;
+    mm::gemm_swiglu_kernel<T, S, kSwiRm, kSwiRn, kSwiWr, kSwiWc>
+        <<<dim3(rows / BM, (n + BN - 1) / BN), 256, 0, s>>>((const uint8_t*) wg, (const uint8_t*) wu, rows, cols,
+                                                            (const _Float16*) x16, n, lim, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  });
+}
+
+extern "C" bool mm_swiglu_x16_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+  switch (type) {
+#define DSWOK(t) case quant::t: return dense_swiglu_ok<quant::t>(rows, cols);
+    MM_DENSE_SWIGLU_TYPES(DSWOK)
+#undef DSWOK
+    default: return false;
+  }
+}
+
+extern "C" bool mm_tokens_swiglu_x16(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
+                                     const void* x16, uint32_t n, float lim, void* xe16, int32_t* overflow,
+                                     void* stream) {
+  if (!wg || !wu || !x16 || !xe16 || x16 == xe16 || !overflow || !n || n > MM_X16_ROWS_MAX ||
+      !mm_swiglu_x16_ok(type, rows, cols))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  for (uint32_t t0 = 0; t0 < n; t0 += MM_MAX_TOKENS) {
+    const uint32_t m = n - t0 < MM_MAX_TOKENS ? n - t0 : MM_MAX_TOKENS;
+    const _Float16* xi = (const _Float16*) x16 + (uint64_t) t0 * cols;
+    _Float16* xo = (_Float16*) xe16 + (uint64_t) t0 * rows;
+    bool ok = false;
+    switch (type) {
+#define DSWRUN(t)                                                                                                      \
+  case quant::t: ok = dense_swiglu_launch<quant::t>(wg, wu, rows, cols, xi, m, lim, xo, overflow, s); break;
+      MM_DENSE_SWIGLU_TYPES(DSWRUN)
+#undef DSWRUN
+      default: return false;
+    }
+    if (!ok) return false;
+  }
+  return true;
+}
+
 extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {
 #if defined(__HIP__)
-  using S = typename Tuned<quant::kQ8_0>::S;
-  constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
-  return type == quant::kQ8_0 && rows && !(rows % gemm_rows) && cols && !(cols % S::kSlab);
+  switch (type) {
+#define SWOK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
+    MM_GROUP_SWIGLU_TYPES(SWOK)
+#undef SWOK
+    default: return false;
+  }
 #else
   (void) type; (void) rows; (void) cols;
   return false;
@@ -1006,39 +1086,63 @@ extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void
   if (!mm_group_swiglu_ok(type, rows, cols) || !wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt ||
       max_cnt > MM_MAX_TOKENS || !x16 || !xoff || !gidx || !yoff || !xe16 || !overflow)
     return false;
-  using S = typename Tuned<quant::kQ8_0>::S;
   const hipStream_t s = (hipStream_t) stream;
-  if (max_cnt > 4 * mm::kTile) {
-    constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
-    mm::group_gemm_swiglu_kernel<quant::kQ8_0, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
-        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
-            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-            scale, yoff, lim, (_Float16*) xe16, overflow);
-    return hipGetLastError() == hipSuccess;
-  }
-  const uint32_t ct = col_tiles<quant::kQ8_0>(max_cnt);
-  const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
-  switch (ct) {
-    case 1:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 1><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
-    case 2:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
-    default:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 4><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
+  switch (type) {
+#define SWRUN(t)                                                                                                      \
+  case quant::t:                                                                                                      \
+    return group_swiglu_launch<quant::t, false>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale,      \
+                                                nullptr, yoff, lim, 0.0f, xe16, overflow, s);
+    MM_GROUP_SWIGLU_TYPES(SWRUN)
+#undef SWRUN
+    default: return false;
   }
 #else
   (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
   (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) lim; (void) xe16; (void) overflow;
   (void) stream;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_swiglu_ink2_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+#if defined(__HIP__)
+  switch (type) {
+#define SWIOK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
+    MM_GROUP_SWIGLU_INK2_TYPES(SWIOK)
+#undef SWIOK
+    default: return false;
+  }
+#else
+  (void) type; (void) rows; (void) cols;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
+                                     uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                     const uint32_t* xoff, const int32_t* gidx, const float* sg, const float* su,
+                                     const uint32_t* yoff, float gcap, float ucap, void* xe16, int32_t* overflow,
+                                     void* stream) {
+#if defined(__HIP__)
+  if (!wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
+      !gidx || !sg || !su || !yoff || !xe16 || !overflow || !std::isfinite(gcap) || !(gcap > 0.0f) ||
+      !std::isfinite(ucap) || !(ucap > 0.0f))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+#define SWINK(t)                                                                                                      \
+  case quant::t:                                                                                                      \
+    return group_swiglu_type_ok<quant::t>(rows, cols) &&                                                              \
+           group_swiglu_launch<quant::t, true>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, sg, su,      \
+                                               yoff, gcap, ucap, xe16, overflow, s);
+    MM_GROUP_SWIGLU_INK2_TYPES(SWINK)
+#undef SWINK
+    default: return false;
+  }
+#else
+  (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
+  (void) x16; (void) xoff; (void) gidx; (void) sg; (void) su; (void) yoff; (void) gcap; (void) ucap; (void) xe16;
+  (void) overflow; (void) stream;
   return false;
 #endif
 }

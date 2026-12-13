@@ -1,72 +1,67 @@
 #!/usr/bin/env python3
-"""tools/serve/decode_bench.py - fast pure multi-lane decode scaling and bit-exactness check on osmos-serve.
+"""tools/serve/decode_bench.py - deterministic multi-lane decode scaling and bit-exactness check on osmos-serve.
 
-    python tools/serve/decode_bench.py --model <first shard> [--dspark <drafter>] [--picks <file>] \\
-        --prompts <token dir> [--streams 1,2,4,8] [--modes plain,drafted] \\
-        [--prompt-len 2048] [--decode 128] [--json out.json] [--against base.json]
+    python3 tools/serve/decode_bench.py (--config <pack dir|osmos.json> | --model <first shard>) \\
+        [--dspark <drafter|inline>] [--picks <file>] --prompts <token dir> \\
+        [--streams 1,2,4,8] [--modes plain,drafted] [--prompt-len 2048] [--decode 128] \\
+        [--json out.json] [--against base.json]
 
-every stream receives its own slice of calib16k.txt (offset i * --stride, length --prompt-len) and generates up to
---decode greedy tokens concurrently. reports clean decode throughput strictly after all streams finish prompt prefill,
-scaling vs the first stream count, and verifies every stream's answer hashes identically across every stream count and
-mode (and --against, when given). exit 0 iff every stream answered with zero hash diffs.
+Every stream receives its own slice of calib16k.txt (offset i * --stride, length --prompt-len) sent in deterministic
+order 0..n-1 via a single atomic flush, and generates up to --decode greedy tokens concurrently. Reports both steady
+S-stream decode [t0, min(last_t)] and full post-prefill clean decode [t0, max(last_t)], scaling vs the first stream
+count, and verifies every stream hashes identically across all stream counts, modes, and --against.
 """
 import argparse
 import json
 import os
 import sys
-import threading
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from drive import Multi, hash_tokens, read_ids  # noqa: E402
+from drive import (  # noqa: E402
+    Multi,
+    hash_tokens,
+    install_signal_cleanup,
+    load_pack_config,
+    pack_serve_args,
+    read_ids,
+)
 
 
 def run_one(exe, args, env, prompts, decode, spec):
-    eng = Multi(exe, args, env)
     n = len(prompts)
-    send_mu = threading.Lock()
-    start = threading.Barrier(n + 1)
     results, errors = {}, []
-
-    def worker(i):
-        rid = i + 1
-        start.wait()
-        try:
-            with send_mu:
-                ts = time.monotonic()
-                eng.send(rid, prompts[i], decode, spec=spec)
-            r = eng.wait(rid)
-            if "err" in r or not r["tokens"]:
-                raise RuntimeError(f"stream {i}: {r.get('err', 'no tokens')}")
-            with eng.cv:
-                times = [t for t, kind, rr in eng.log if kind == "T" and rr == rid]
-            results[i] = {
-                "stream": i,
-                "tokens": len(r["tokens"]),
-                "hash": f"{hash_tokens(r['tokens']):016x}",
-                "first": times[0] - ts,
-                "times": times,
-                "accepted": int(r["done"][7]) if len(r["done"]) >= 9 else 0,
-                "drafted": int(r["done"][8]) if len(r["done"]) >= 9 else 0,
-            }
-        except Exception as e:  # noqa: BLE001
-            errors.append(str(e))
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
-    for th in threads:
-        th.start()
-    start.wait()
-    for th in threads:
-        th.join()
-    eng.quit()
+    with Multi(exe, args, env) as eng:
+        ts = eng.send_many([(i + 1, prompts[i], decode, spec) for i in range(n)])
+        for i in range(n):
+            rid = i + 1
+            try:
+                r = eng.wait(rid)
+                if "err" in r or not r["tokens"]:
+                    raise RuntimeError(f"stream {i}: {r.get('err', 'no tokens')}")
+                times = list(r["times"])
+                results[i] = {
+                    "stream": i,
+                    "tokens": len(r["tokens"]),
+                    "hash": f"{hash_tokens(r['tokens']):016x}",
+                    "first": times[0] - ts,
+                    "times": times,
+                    "accepted": r.get("accepted", 0),
+                    "drafted": r.get("drafted", 0),
+                }
+            except Exception as e:  # noqa: BLE001
+                errors.append(str(e))
 
     if errors or len(results) != n:
-        return {"streams": n, "errors": errors, "turns": [], "clean": 0.0, "dur": 0.0, "accept": None}
+        return {"streams": n, "errors": errors, "turns": [], "steady": 0.0, "clean": 0.0, "dur": 0.0,
+                "steady_dur": 0.0, "accept": None}
 
     t0 = max(r["times"][0] for r in results.values())
-    t1 = max(r["times"][-1] for r in results.values())
-    dur = t1 - t0
+    t_min = min(r["times"][-1] for r in results.values())
+    t_max = max(r["times"][-1] for r in results.values())
+    dur = t_max - t0
+    steady_dur = max(0.0, t_min - t0)
     clean_toks = sum(sum(1 for t in r["times"] if t > t0) for r in results.values())
+    steady_toks = sum(sum(1 for t in r["times"] if t0 < t <= t_min) for r in results.values()) if steady_dur > 0 else 0
     tot_toks = sum(r["tokens"] for r in results.values())
     acc = sum(r["accepted"] for r in results.values())
     dr = sum(r["drafted"] for r in results.values())
@@ -77,8 +72,11 @@ def run_one(exe, args, env, prompts, decode, spec):
         "turns": turns,
         "tokens": tot_toks,
         "clean_tokens": clean_toks,
+        "steady_tokens": steady_toks,
         "dur": dur,
+        "steady_dur": steady_dur,
         "clean": clean_toks / dur if dur > 0 else 0.0,
+        "steady": steady_toks / steady_dur if steady_dur > 0 else 0.0,
         "accepted": acc,
         "drafted": dr,
         "accept": acc / dr if dr else None,
@@ -86,16 +84,18 @@ def run_one(exe, args, env, prompts, decode, spec):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    install_signal_cleanup()
+    ap = argparse.ArgumentParser(description="Deterministic multi-lane decode scaling and bit-exactness benchmark.")
     ap.add_argument("--exe", default="bin/osmos-serve")
-    ap.add_argument("--model", required=True)
+    ap.add_argument("--config", help="pack dir or osmos.json (populates model/drafter/engram/picks/flags)")
+    ap.add_argument("--model", help="first GGUF shard (required without --config)")
     ap.add_argument("--engram", help="external Engram table GGUF")
     ap.add_argument("--stream-ngram", action="store_true", help="stream Engram table from SSD")
-    ap.add_argument("--dspark", help="drafter path (enables drafted mode)")
+    ap.add_argument("--dspark", "--drafter", dest="dspark", help="drafter path or 'inline' (enables drafted mode)")
     ap.add_argument("--picks")
     ap.add_argument("--prompts", default=os.path.expanduser("~/bench/osmos-prompts"))
     ap.add_argument("--streams", default="1,2,4,8")
-    ap.add_argument("--modes", help="plain,drafted (default: plain, and drafted with --dspark)")
+    ap.add_argument("--modes", help="plain,drafted (default: plain, and drafted when a drafter is configured)")
     ap.add_argument("--prompt-len", type=int, default=2048)
     ap.add_argument("--stride", type=int, default=512)
     ap.add_argument("--decode", type=int, default=128)
@@ -108,20 +108,41 @@ def main():
     ap.add_argument("--against", help="earlier --json: verify every stream hash matches")
     a = ap.parse_args()
 
+    cfg = {}
+    if a.config:
+        cfg, _ = load_pack_config(a.config)
+    if a.model:
+        cfg["model"] = a.model
+    if a.engram:
+        cfg["engram"] = a.engram
+    if a.stream_ngram:
+        cfg["stream_ngram"] = True
+    if a.dspark:
+        cfg["drafter"] = a.dspark
+    if a.picks:
+        cfg["picks"] = a.picks
+    if not cfg.get("model"):
+        ap.error("--model or --config is required")
+    has_drafter = bool(cfg.get("drafter"))
+
     counts = [int(x) for x in a.streams.split(",")]
-    modes = a.modes.split(",") if a.modes else ["plain"] + (["drafted"] if a.dspark else [])
+    modes = a.modes.split(",") if a.modes else ["plain"] + (["drafted"] if has_drafter else [])
     bad = [m for m in modes if m not in ("plain", "drafted")]
     if bad or not modes:
-        return print(f"--modes: plain and/or drafted, not {a.modes!r}", file=sys.stderr) or 2
-    if "drafted" in modes and not a.dspark:
-        return print("--modes drafted needs --dspark (the drafter): nothing would be checked", file=sys.stderr) or 2
-    ids = read_ids(f"{a.prompts}/calib16k.txt")
+        print(f"--modes: plain and/or drafted, not {a.modes!r}", file=sys.stderr)
+        return 2
+    if "drafted" in modes and not has_drafter:
+        print("--modes drafted needs --dspark / --drafter (or a pack config with drafter)", file=sys.stderr)
+        return 2
+    ids = read_ids(os.path.join(a.prompts, "calib16k.txt"))
+    if not ids or a.prompt_len <= 0:
+        print("prompts file is empty or --prompt-len <= 0", file=sys.stderr)
+        return 2
     max_n = max(counts)
     prompts = []
     for i in range(max_n):
         off = (i * a.stride) % len(ids)
-        toks = (ids + ids)[off:off + a.prompt_len]
-        prompts.append(toks)
+        prompts.append([ids[(off + k) % len(ids)] for k in range(a.prompt_len)])
 
     env = dict(os.environ)
     for kv in a.env:
@@ -133,11 +154,7 @@ def main():
     runs, ok = [], True
     for mode in modes:
         for n in counts:
-            args = (["--model", a.model]
-                    + (["--engram", a.engram] if a.engram else [])
-                    + (["--stream-ngram"] if a.stream_ngram else [])
-                    + (["--dspark", a.dspark] if a.dspark and mode == "drafted" else [])
-                    + (["--picks", a.picks] if a.picks else [])
+            args = (pack_serve_args(cfg, include_drafter=(mode == "drafted"))
                     + ["--budget", a.budget, "--max-tokens", a.max_tokens, "--max-context", str(a.ctx),
                        "--parallel", str(n), "--no-slots"]
                     + a.osmos_flag)
@@ -146,8 +163,9 @@ def main():
             runs.append(res)
             ok &= not res["errors"] and len(res["turns"]) == n
             acc_s = f"  acc={res['accepted']}/{res['drafted']} ({100 * res['accept']:.1f}%)" if res["accept"] is not None else ""
-            print(f"  {mode:7s} S={n}: {res['clean']:6.1f} tok/s  ({res.get('clean_tokens', 0)}/{res.get('tokens', 0)} tok "
-                  f"in {res['dur']:.2f}s){acc_s}", flush=True)
+            print(f"  {mode:7s} S={n}: steady {res['steady']:6.1f} tok/s  clean {res['clean']:6.1f} tok/s  "
+                  f"({res.get('steady_tokens', 0)}/{res.get('clean_tokens', 0)}/{res.get('tokens', 0)} tok "
+                  f"in {res['steady_dur']:.2f}s/{res['dur']:.2f}s){acc_s}", flush=True)
             for e in res["errors"]:
                 print(f"    ERR {e}", flush=True)
 
@@ -159,26 +177,32 @@ def main():
                 h, m, c = seen[key]
                 diff.append(f"stream {key}: {t['hash']} at {res['mode']} S={res['streams']}, {h} at {m} S={c}")
     if a.against:
-        old = json.load(open(a.against)).get("hashes", {})
-        for key, (h, _, _) in sorted(seen.items()):
+        with open(a.against, encoding="utf-8") as f:
+            old = json.load(f).get("hashes", {})
+        for key in sorted(set(seen) | set(old)):
             if key not in old:
                 diff.append(f"stream {key}: missing in {a.against}")
-            elif old[key] != h:
-                diff.append(f"stream {key}: {h}, {old[key]} in {a.against}")
+            elif key not in seen:
+                diff.append(f"stream {key}: missing in current run")
+            elif old[key] != seen[key][0]:
+                diff.append(f"stream {key}: {seen[key][0]}, {old[key]} in {a.against}")
     if not seen:
         diff.append("no stream answered: nothing was checked")
     for d in diff:
         print(f"  DIFFERENT {d}", flush=True)
 
-    print("\nscaling (clean pure-decode tok/s; x first stream count):")
-    for mode in modes:
-        base = next((r["clean"] for r in runs if r["mode"] == mode and r["streams"] == counts[0]), 0.0)
-        print(f"  {mode:8s} " + "  ".join(
-            f"{r['streams']}: {r['clean']:6.1f} ({r['clean'] / base if base else 0.0:.2f}x)"
-            for r in runs if r["mode"] == mode))
+    for metric, label in (("steady", "steady S-stream decode tok/s [t0, min(last_t)]"),
+                          ("clean", "clean post-prefill decode tok/s [t0, max(last_t)]")):
+        print(f"\nscaling ({label}; x first stream count):")
+        for mode in modes:
+            base = next((r[metric] for r in runs if r["mode"] == mode and r["streams"] == counts[0]), 0.0)
+            print(f"  {mode:8s} " + "  ".join(
+                f"{r['streams']}: {r[metric]:6.1f} ({r[metric] / base if base else 0.0:.2f}x)"
+                for r in runs if r["mode"] == mode))
 
     if a.json and seen:
-        json.dump({"hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, open(a.json, "w"), indent=1)
+        with open(a.json, "w", encoding="utf-8") as f:
+            json.dump({"hashes": {k: v[0] for k, v in seen.items()}, "runs": runs}, f, indent=1)
     ok &= not diff
     print("\nevery stream answered, every answer bit-exact" if ok else "\nFAILED: error or hash diff above", flush=True)
     return 0 if ok else 1
