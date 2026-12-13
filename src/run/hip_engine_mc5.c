@@ -87,7 +87,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
   if (o->drafter)
   {
-    const Q4xDflashTarget t = {g->n_embd, g->n_vocab, g->n_layers, 0, false};
+    const Q4xDflashTarget t = {g->n_embd, g->n_vocab, g->n_layers, 0, false, false};
     if (!(e->dg = gguf_create(o->drafter, err)) || !(e->df = q4x_dflash_create_for(e->dg, &t, err)))
       return e_destroy(e), NULL;
   }

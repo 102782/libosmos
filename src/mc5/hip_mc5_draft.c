@@ -197,7 +197,7 @@ static DfHost host(Mc5DfCtx *ctx)
                   h_after_sync,
                   h_type,
                   all_mm ? f->x16 : NULL,
-                  all_mm ? f->df_overflow : NULL,
+                  f->df_overflow, /* (always: the F16 rings' too) */
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
                   all_mm ? f->x16_rows : 0u,

@@ -46,7 +46,7 @@ int main() {
   }
   Mc5Weights* w = mc5_weights_create(g, err);
   CHECK(w);
-  const Q4xDflashTarget tgt = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers, 0, false};
+  const Q4xDflashTarget tgt = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers, 0, false, false};
   Q4xDflash* df = q4x_dflash_create_for(dg, &tgt, err);
   if (!df) std::printf("  drafter refused: %s\n", err);
   CHECK(df);

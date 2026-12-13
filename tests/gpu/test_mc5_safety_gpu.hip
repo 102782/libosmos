@@ -263,11 +263,14 @@ static void test_dflash_kernel_safety() {
 
   // Negative / NaN eps and subnormal / <=1 base MUST be refused
   Q4xDfRingRun dr = {(float *)dkr, (float *)dvr, RING, 0, NT, 0};
+  int32_t *dovf;
+  HIP_OK(hipMalloc(&dovf, sizeof(int32_t)));
   CHECK(!q4x_df_qk_rms_rope(dq, dk, NT, H, KV, H * HD, KV * HD, dqw, dkw, -1.0f, dpos, 0, 5e6f, nullptr));
   CHECK(!q4x_df_qk_rms_rope(dq, dk, NT, H, KV, H * HD, KV * HD, dqw, dkw, NAN, dpos, 0, 5e6f, nullptr));
-  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, -1.0f, 5e6f, nullptr));
-  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, NAN, 5e6f, nullptr));
-  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, 1e-6f, 1e-44f, nullptr));
+  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, -1.0f, 5e6f, dovf, nullptr));
+  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, NAN, 5e6f, dovf, nullptr));
+  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, 1e-6f, 1e-44f, dovf, nullptr));
+  CHECK(!q4x_df_k_rms_rope_ring_f16(&dr, 1, dk, dv, KV, KV * HD, dkw, 1e-6f, 5e6f, nullptr, nullptr));  // no flag
 
   // attn_core ATTN_BLOCK_DRAFT (attn_df16) pos0 overflow refusal
   AttnCoreDesc ad = {};
@@ -292,7 +295,7 @@ static void test_dflash_kernel_safety() {
   HIP_OK(hipFree(dscr));
   HIP_OK(hipFree(dq)); HIP_OK(hipFree(dk)); HIP_OK(hipFree(dv));
   HIP_OK(hipFree(dqw)); HIP_OK(hipFree(dkw));
-  HIP_OK(hipFree(dkr)); HIP_OK(hipFree(dvr)); HIP_OK(hipFree(dpos));
+  HIP_OK(hipFree(dkr)); HIP_OK(hipFree(dvr)); HIP_OK(hipFree(dpos)); HIP_OK(hipFree(dovf));
   printf("  dflash kernel & attn_df16 safety guards ok\n");
 }
 

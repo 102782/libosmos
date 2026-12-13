@@ -266,6 +266,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
     else if (strcmp(f->v.s, "mean") != 0)
       return meta_fail(&m, KEY("target_feature"), "must be mean or hc_mixed");
   }
+  if (g->feature == Q4X_DF_FEATURE_HC_MIXED && !t->hc_mixed)
+    return meta_fail(&m, KEY("target_feature"), "hc_mixed, but this target captures no mixed taps (q4x's alone)");
   if (g->feature == Q4X_DF_FEATURE_HC_MIXED && n && taps[n - 1] + 1 >= t->n_layers) /* (read in layer taps[i] + 1) */
     return meta_fail(&m, KEY("target_feature"), "hc_mixed with a tap at the last layer: no layer after it to mix");
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = vocab, g->valid_vocab = valid, g->final_tap = t->final_tap;
@@ -277,7 +279,7 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 {
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
-  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false};
+  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false, true};
   return q4x_dflash_create_for(g, &t, err);
 }
 

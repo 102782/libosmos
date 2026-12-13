@@ -17,7 +17,7 @@
 #define T_F32 0
 
 static Gguf *draft;
-static const Q4xDflashTarget mc5 = {2048, 130560, 28, 0, false};
+static const Q4xDflashTarget mc5 = {2048, 130560, 28, 0, false, false};
 
 static GgufKv *kv(const char *key)
 {

@@ -69,7 +69,7 @@ typedef struct DfHost
   uint32_t (*type)(void *ctx, const GgufTensor *t);       /* a drafter tensor's type as held (a copy's: MiniCPM5's
                                                              Q8_0), or NULL: the file's */
   void *x16;                                              /* caller's shared f16 activation buffer (mm), or NULL */
-  int32_t *overflow;                                      /* caller's f16 overflow flag paired with x16, or NULL */
+  int32_t *overflow;                                      /* the drafter's f16 overflow flag: x16's and the F16 rings' */
   bool (*mat_n)(void *ctx, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
                 uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
   bool (*head_ready)(void *ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);

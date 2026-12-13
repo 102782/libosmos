@@ -178,7 +178,7 @@ static DfHost host(Lfm3DfCtx *ctx)
                   h_after_sync,
                   NULL,
                   use_mm ? f->x16 : NULL,
-                  use_mm ? f->df_overflow : NULL,
+                  f->df_overflow, /* (always: the F16 rings' too) */
                   use_mm ? h_mat_n : NULL,
                   use_mm ? h_head_ready : NULL,
                   use_mm ? f->x16_rows : 0u,

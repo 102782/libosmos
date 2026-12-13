@@ -262,7 +262,7 @@ constexpr uint32_t kSeedTokPerBlock = 8;
 
 __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr, const float* k, const float* v,
                                                                     uint32_t hk, uint32_t kv_stride, const float* wk,
-                                                                    float eps, DfInvFreq freq) {
+                                                                    float eps, DfInvFreq freq, int32_t* overflow) {
   __shared__ float lds[32];
   const Q4xDfRingRun& rn = rr.r[blockIdx.y];
   const uint32_t d = threadIdx.x;
@@ -276,6 +276,7 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
   _Float16* rv = (_Float16*) rn.rv;
   const uint32_t t_end = t_base + kSeedTokPerBlock < rn.n ? t_base + kSeedTokPerBlock : rn.n;
   const uint32_t t_start = t_base < skip ? skip : t_base;
+  bool over = false;  // a value past f16's range (or NaN): the drafter's flag, as mm_x16's
   for (uint32_t t = t_start; t < t_end; t++) {
     const float a = (float) (rn.pos0 + (int32_t) t) * inv;
     const float c = cosf(a), s = sinf(a);
@@ -293,10 +294,14 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
       rk[dst_row + h_off + d] = (_Float16) rk0;
       rk[dst_row + h_off + d + kHalf] = (_Float16) rk1;
       const float* vs = v + src_row + h_off;
-      rv[dst_row + h_off + d] = (_Float16) vs[d];
-      rv[dst_row + h_off + d + kHalf] = (_Float16) vs[d + kHalf];
+      const float v0 = vs[d], v1 = vs[d + kHalf];
+      over |= !(fabsf(rk0) <= mm::kF16Max && fabsf(rk1) <= mm::kF16Max && fabsf(v0) <= mm::kF16Max &&
+                fabsf(v1) <= mm::kF16Max);
+      rv[dst_row + h_off + d] = (_Float16) v0;
+      rv[dst_row + h_off + d + kHalf] = (_Float16) v1;
     }
   }
+  if (over) atomicOr(overflow, 1);
 }
 
 // fused DSpark Markov head: half-wave (16 lanes, cols <= 128) or full-wave (32 lanes, 128 < cols <= 256) per
@@ -889,8 +894,8 @@ extern "C" bool q4x_df_qk_rms_rope(float* q, float* k, uint32_t n_tok, uint32_t 
 
 extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_runs, const float* k, const float* v,
                                            uint32_t hk, uint32_t kv_stride, const float* wk, float eps, float base,
-                                           void* stream) {
-  if (!runs || !k || !v || !wk || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) ||
+                                           int32_t* overflow, void* stream) {
+  if (!runs || !k || !v || !wk || !overflow || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) ||
       eps < 0.0f || !df_base_ok(base))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
@@ -910,7 +915,7 @@ extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_
     const uint64_t gx = ((uint64_t) max_n + kSeedTokPerBlock - 1) / kSeedTokPerBlock;
     if (gx > 0xffffffffull) return false;
     k_rms_rope_ring_f16_kernel<<<dim3((uint32_t) gx, cnt), kHalf, 0, st(stream)>>>(rr, k, v, hk, kv_stride, wk, eps,
-                                                                                   freq);
+                                                                                   freq, overflow);
     if (!ok()) return false;
   }
   return true;

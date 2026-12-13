@@ -313,6 +313,11 @@ bool q4x_mat(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, c
 bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
               uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
               bool ready);
+/* k (MM_BATCH_MAX at most for one launch) matrices on one x: one mm_batch when mm takes every one and they share a
+   type, else each its own call - `ready` (b.x16 holds x; x itself may be stale: the DFlash2 core's fused conv) carried
+   to every one */
+bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+               uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
 /* the step's mm activations all within f16: coherent mapped flag checked after step sync (false with why, the flag
    reset, when set) */
 bool q4x_overflow_ok(Q4xForward *f, char *err);

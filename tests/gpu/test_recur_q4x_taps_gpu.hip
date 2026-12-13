@@ -257,6 +257,8 @@ int main() {
     Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
     CHECK(f && std::strstr(q4x_forward_recur_line(f), "1 tensors unused (dflash_bridges.*)"));
     q4x_forward_destroy(f);
+    const std::string side = bridged.substr(0, bridged.rfind('.')) + ".json";  // the copy gone: /tmp is RAM
+    CHECK(!std::remove(bridged.c_str()) && !std::remove(side.c_str()) && !rmdir(bridged.substr(0, bridged.rfind('/')).c_str()));
     o.recur.path = adapter.c_str(), o.tap_layers = kLayers, o.n_taps = kTaps;
     CHECK((f = q4x_forward_create_with(w, nullptr, &o, err)) && !std::strstr(q4x_forward_recur_line(f), "unused"));
     q4x_forward_destroy(f);

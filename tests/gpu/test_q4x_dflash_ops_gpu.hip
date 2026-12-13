@@ -716,7 +716,9 @@ static void fused_qk_and_seed() {
                           {(float*) rk1_f16, (float*) rv1_f16, ring, n0, n1, p1}};
   CHECK(q4x_df_ring_runs(rref, 2, dk_s, dv, ks, nullptr));
   float* dk_raw = dev_of(hk0);
-  CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv, hk, ks, dwk, eps, base, nullptr));
+  int32_t* dovf = dev_of(std::vector<int32_t>{0});
+  CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv, hk, ks, dwk, eps, base, dovf, nullptr));
+  CHECK(host_of(dovf, 1)[0] == 0);
   auto chk_f16 = [&](const float* dref, const uint16_t* dgot) {
     const std::vector<float> a = host_of(dref, (size_t) ring * ks);
     const std::vector<uint16_t> b = host_of(dgot, (size_t) ring * ks);
@@ -728,9 +730,17 @@ static void fused_qk_and_seed() {
     }
   };
   chk_f16(rk0, rk0_f16), chk_f16(rv0, rv0_f16), chk_f16(rk1, rk1_f16), chk_f16(rv1, rv1_f16);
+  {  // a value past f16's range (the last token's last V of lane 1): the flag set, as mm_x16's
+    std::vector<float> hv_big = host_of(dv, (size_t) nt * ks);
+    hv_big[(size_t) (nt - 1) * ks + ks - 1] = 1.0e5f;
+    float* dv_big = dev_of(hv_big);
+    CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv_big, hk, ks, dwk, eps, base, dovf, nullptr));
+    CHECK(host_of(dovf, 1)[0] == 1);
+    hipFree(dv_big);
+  }
   hipFree(dq_ref), hipFree(dk_ref), hipFree(dq_got), hipFree(dk_got), hipFree(dwq), hipFree(dwk), hipFree(dv),
       hipFree(dpos), hipFree(dspos), hipFree(dk_s), hipFree(dk_raw), hipFree(rk0), hipFree(rv0), hipFree(rk1),
-      hipFree(rv1), hipFree(rk0_f16), hipFree(rv0_f16), hipFree(rk1_f16), hipFree(rv1_f16);
+      hipFree(rv1), hipFree(rk0_f16), hipFree(rv0_f16), hipFree(rk1_f16), hipFree(rv1_f16), hipFree(dovf);
   std::printf("  fused_qk_and_seed: qk_rms_rope & k_rms_rope_ring_f16 match unfused bit for bit\n");
 }
 

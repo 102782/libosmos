@@ -37,27 +37,7 @@ static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
 static bool h_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
                     uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
 {
-  Q4xForward *f = ((Q4xDfCtx *)c)->f;
-  if (k == 1)
-    return q4x_mat(f, t[0], rows[0], cols, x, xs, n, y[0], ys[0], ready);
-  if (k == 2)
-    return q4x_mat2(f, t[0], rows[0], y[0], ys[0], t[1], rows[1], y[1], ys[1], cols, x, xs, n, ready);
-  const uint32_t type = q4x_type(f, t[0]);
-  bool all_mm = k <= MM_BATCH_MAX && n <= MM_MAX_TOKENS && q4x_mm_takes(f, t[0], rows[0], cols, xs, ys[0]);
-  for (uint32_t i = 1; all_mm && i < k; i++)
-    all_mm = q4x_type(f, t[i]) == type && q4x_mm_takes(f, t[i], rows[i], cols, xs, ys[i]);
-  if (all_mm)
-  {
-    MmPart parts[MM_BATCH_MAX];
-    for (uint32_t i = 0; i < k; i++)
-      parts[i] = (MmPart){q4x_dev(f, t[i]), rows[i], f->b.x16, y[i], ys[i]};
-    return (ready || mm_x16(x, xs, n, cols, f->b.x16, f->b.overflow, f->st)) &&
-           mm_batch(type, cols, parts, k, n, f->st);
-  }
-  for (uint32_t i = 0; i < k; i++)
-    if (!q4x_mat(f, t[i], rows[i], cols, x, xs, n, y[i], ys[i], ready && i == 0))
-      return false;
-  return true;
+  return q4x_mat_n(((Q4xDfCtx *)c)->f, t, rows, y, ys, k, cols, x, xs, n, ready);
 }
 
 static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready)
@@ -112,7 +92,7 @@ static DfHost host(Q4xDfCtx *ctx)
                   h_after,
                   NULL,
                   all_mm ? f->b.x16 : NULL,
-                  all_mm ? f->df_overflow : NULL,
+                  f->df_overflow, /* (always: the F16 rings' too) */
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
                   0u,

@@ -332,7 +332,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   MarkHeader h;
   memset(&h, 0, sizeof h);
-  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.df_gen = s->df.gen;
+  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.df_gen = df_cursor_mark_gen(&s->df, s->pos);
   fill_meta(s, &h.pos, &h.n_last, h.last, &h.pend_pos, &h.mring);
   memcpy(out, &h, sizeof h);
   Part p[MAX_PARTS];

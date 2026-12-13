@@ -14,6 +14,8 @@
 extern "C" {
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/err.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
@@ -296,6 +298,79 @@ static void check_model_backed() {
   std::printf("  H5/H6/H10 model-backed option validation: ok\n");
 }
 
+// q4x_mat_n over matrices of more than one type with b.x16 already holding x (ready: the DFlash2 core's fused conv
+// leaves the f32 x stale): every matrix reads x16 - the same bits as from x itself
+static void check_mat_n_mixed(Q4xForward* f) {
+  const Gguf* g = f->w->model;
+  const uint32_t D = (uint32_t)f->w->geo.n_embd, n = 8;
+  const GgufTensor* t[3] = {};
+  uint32_t rows[3] = {};
+  int k = 0;
+  for (uint64_t i = 0; i < g->n_tensors && k < 3; i++) {
+    const GgufTensor* c = &g->tensors[i];
+    const uint32_t r = (uint32_t)c->dims[1];
+    if (c->n_dims != 2 || c->dims[0] != D || r > 4 * D || !q4x_dev(f, c) || !q4x_mm_takes(f, c, r, D, D, r)) continue;
+    if (k == 1 && q4x_type(f, c) == q4x_type(f, t[0])) continue;
+    t[k] = c, rows[k++] = r;
+  }
+  if (k < 3) {
+    std::printf("  q4x_mat_n mixed types skipped (no three mm matrices of two types)\n");
+    return;
+  }
+  std::vector<float> hx((size_t)n * D);
+  for (size_t i = 0; i < hx.size(); i++) hx[i] = (float)((int)(i * 2654435761u % 2001) - 1000) / 1000.0f;
+  float *x = nullptr, *stale = nullptr, *y[2][3] = {};
+  CHECK(hipMalloc(&x, hx.size() * 4) == hipSuccess && hipMalloc(&stale, hx.size() * 4) == hipSuccess);
+  CHECK(hipMemcpy(x, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(stale, 0x7f, hx.size() * 4) == hipSuccess);
+  for (int r = 0; r < 2; r++)
+    for (int i = 0; i < 3; i++) CHECK(hipMalloc(&y[r][i], (size_t)n * rows[i] * 4) == hipSuccess);
+  CHECK(q4x_mat_n(f, t, rows, y[0], rows, 3, D, x, D, n, false));
+  CHECK(mm_x16(x, D, n, D, f->b.x16, f->b.overflow, f->st));
+  CHECK(q4x_mat_n(f, t, rows, y[1], rows, 3, D, stale, D, n, true));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  for (int i = 0; i < 3; i++) {
+    std::vector<float> a((size_t)n * rows[i]), b(a.size());
+    CHECK(hipMemcpy(a.data(), y[0][i], a.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(b.data(), y[1][i], b.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(a.data(), b.data(), a.size() * 4) == 0);
+    CHECK(hipFree(y[0][i]) == hipSuccess && hipFree(y[1][i]) == hipSuccess);
+  }
+  CHECK(hipFree(x) == hipSuccess && hipFree(stale) == hipSuccess);
+  std::printf("  q4x_mat_n ready over types %u/%u/%u (%s ..): the x16's bits, not the stale x's: ok\n",
+              q4x_type(f, t[0]), q4x_type(f, t[1]), q4x_type(f, t[2]), t[0]->name);
+}
+
+// Q4X_DF_DRAFT_LANES sequences drafted in one pass (N = 16 x 8 rows: the fused SwiGLU, the shortlist head's rows
+// lane-major) each the bits of its draft alone
+static void check_draft_lanes(Osmos* e) {
+  constexpr uint32_t L = Q4X_DF_DRAFT_LANES, P = 64;
+  char err[OSMOS_ERR] = "";
+  OsmosSeq* s[L] = {};
+  int32_t y[L] = {};
+  std::vector<int32_t> prompt(P);
+  for (uint32_t l = 0; l < L; l++) {
+    CHECK((s[l] = oseq_create(e, err)));
+    for (uint32_t i = 0; i < P; i++) prompt[i] = (int32_t)(1000 + (i * 73 + l * 977) % 50000);
+    std::vector<OsmosSeq*> sv(P, s[l]);
+    CHECK(osmos_read(e, sv.data(), prompt.data(), P, err) && oseq_seed(s[l], 0, (int32_t)P, err));
+    CHECK(osmos_greedy(e, P - 1, 1, &y[l], err));
+  }
+  int32_t d_all[L][OSMOS_MAX_BLOCK] = {}, d_one[OSMOS_MAX_BLOCK] = {};
+  float c_all[L][OSMOS_MAX_BLOCK] = {}, c_one[OSMOS_MAX_BLOCK] = {};
+  int n_all[L] = {}, n_one = 0, differ = 0;
+  CHECK(oseq_draft_all(s, y, L, 0.0f, 0.0f, d_all, c_all, n_all, err));
+  for (uint32_t l = 0; l < L; l++) {
+    CHECK(oseq_draft_all(&s[l], &y[l], 1, 0.0f, 0.0f, &d_one, &c_one, &n_one, err));
+    CHECK(n_one == n_all[l] && n_one == (int)osmos_block(e));
+    CHECK(std::memcmp(d_one, d_all[l], (size_t)n_one * 4) == 0 && std::memcmp(c_one, c_all[l], (size_t)n_one * 4) == 0);
+    differ += l && std::memcmp(c_all[l], c_all[0], (size_t)n_one * 4) != 0;
+  }
+  CHECK(differ);  // the lanes' contexts differ, so a lane reading another's rows shows
+  for (uint32_t l = 0; l < L; l++) oseq_destroy(s[l]);
+  std::printf("  %u lanes drafted together == each alone (0-ULP): ok\n", L);
+}
+
 static void check_dflash_mark_ring() {
   const char* home = std::getenv("HOME");
   if (!home) return;
@@ -319,7 +394,7 @@ static void check_dflash_mark_ring() {
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);
   OsmosOptions o{};
-  o.max_ctx = 4096, o.max_tokens = 256, o.kv_tokens = 4096, o.stream_ngram = true;
+  o.max_ctx = 4096, o.max_tokens = 256, o.kv_tokens = 4096 + Q4X_DF_DRAFT_LANES * KV_PAGE_TOKENS, o.stream_ngram = true;
   o.budget = 24ull << 30;
   o.drafter = df_path.c_str();
   o.drafter_feature = "hc_mixed";
@@ -398,8 +473,10 @@ static void check_dflash_mark_ring() {
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
   CHECK(q_mk->df.lo == 64 && q_mk->df.pos == 64);
 
+  check_mat_n_mixed(q_mk->f);
   oseq_destroy(s_mk);
   oseq_destroy(s_ref);
+  check_draft_lanes(e);
   osmos_destroy(e);
   // Inline MTP keeps full native_ctx seed window; no drafter returns 0
   {

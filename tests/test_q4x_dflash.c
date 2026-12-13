@@ -81,7 +81,7 @@ static void ink2_mini_dflash(const char *home)
     printf("  Inkling-2-Mini DFlash2: not on this machine, skipped (%s)\n", gerr);
     return;
   }
-  const Q4xDflashTarget t = {2304, 201024, 48, 200058, true};
+  const Q4xDflashTarget t = {2304, 201024, 48, 200058, true, false};
   Q4xDflash *d = q4x_dflash_create_for(df, &t, err);
   if (!d)
     printf("  ink2 dflash refused: %s\n", err), exit(1);
@@ -150,6 +150,17 @@ static void ink2_mini_dflash(const char *home)
   osmos_clear(err);
   assert(!q4x_dflash_create_for(df, &t, err) && (strstr(err, "type") || strstr(err, "Q8_0")));
   sp->type = sp_ty, sp->bytes = sp_bytes;
+
+  /* a drafter stating hc_mixed (general.name's entry made dflash2.target_feature) for a target that captures no mixed
+     taps (Ink2's): refused, not read as the streams' mean */
+  GgufKv *name = (GgufKv *)gguf_kv(df, "general.name");
+  assert(name && name->type == GGUF_STRING);
+  char *name_key = name->key;
+  char *name_v = name->v.s;
+  name->key = (char *)"dflash2.target_feature", name->v.s = (char *)"hc_mixed";
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "no mixed taps"));
+  name->key = name_key, name->v.s = name_v;
 
   osmos_clear(err);
   d = q4x_dflash_create_for(df, &t, err);
@@ -297,6 +308,18 @@ static void df_cursor_tests(void)
   df_cursor_reset(&c, INT32_MAX - 100, ++g);
   df_cursor_seed(&c, ring, INT32_MAX - 100, INT32_MAX);
   assert(c.lo == INT32_MAX - 100 && c.pos == INT32_MAX && c.hi == INT32_MAX);
+
+  /* 6. A mark saved while the drafter lags names no lineage: target at 120, drafter seeded to 100; rollback to 110
+     (above df.pos: no bump), a new branch seeded [100, 125); restoring the mark at 120 would keep [110, 120) of the
+     new branch */
+  df_cursor_reset(&c, 0, ++g);
+  df_cursor_seed(&c, ring, 0, 100);
+  assert(df_cursor_mark_gen(&c, 100) == c.gen);
+  const uint64_t lag = df_cursor_mark_gen(&c, 120);
+  assert(!lag && !df_cursor_rewind(&c, ring, 110, g + 1));
+  df_cursor_seed(&c, ring, 100, 125);
+  assert(!df_cursor_mark_restore(&c, ring, 120, lag, ++g));
+  assert(c.lo == 120 && c.pos == 120 && c.hi == 120);
   printf("  DfCursor ring preservation, wrap, rollback, and lineage isolation: ok\n");
 }
 

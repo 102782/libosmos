@@ -69,6 +69,7 @@ typedef struct Q4xDflashTarget
   int n_embd, n_vocab, n_layers;
   int valid_vocab; /* 0: n_vocab; else real unpadded vocab <= n_vocab (Ink2: 200058 vs padded 201024) */
   bool final_tap;  /* true: last tap must equal n_layers (post-final-norm); false: every tap < n_layers */
+  bool hc_mixed;   /* the target captures hc_mixed taps (q4x's q4x_tap_mixed); false: a drafter stating them refused */
 } Q4xDflashTarget;
 
 Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR]);
@@ -125,6 +126,10 @@ static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uin
 /* Restore cursor on mark load at pos with lineage mark_gen. Preserves all unoverwritten ring positions
    [max(lo, hi - ring), pos) when the mark matches the current lineage, then advances gen so stale marks from the
    abandoned tail cannot match a diverged branch. Returns true if any ring context was preserved. */
+/* the lineage a mark saved at the target's pos names: none (0; generations start at 1) while the drafter lags - its
+   rows [c->pos, pos) are unseeded, and a rollback into them discards no seeded row (no new gen) */
+static inline uint64_t df_cursor_mark_gen(const DfCursor *c, int32_t pos) { return c->pos == pos ? c->gen : 0u; }
+
 static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t pos, uint64_t mark_gen, uint64_t next_gen)
 {
   if (!ring || mark_gen != c->gen || pos < c->lo || pos > c->pos)

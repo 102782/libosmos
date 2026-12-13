@@ -136,7 +136,8 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
         rr[j] = (Q4xDfRingRun){r[i].k[l], r[i].v[l], r[i].ring, t0, n[i], from[i]};
         t0 += n[i];
       }
-      ok = f16 ? q4x_df_k_rms_rope_ring_f16(rr, m, d->k, d->v, kh, kv, f32(h, L->k_norm), g->eps, g->rope_base, s)
+      ok = f16 ? q4x_df_k_rms_rope_ring_f16(rr, m, d->k, d->v, kh, kv, f32(h, L->k_norm), g->eps, g->rope_base,
+                                               h->overflow, s)
                : q4x_df_ring_runs(rr, m, d->k, d->v, kv, s);
     }
   }
