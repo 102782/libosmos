@@ -229,6 +229,31 @@ static bool layer_attn(const DfHost *h, const Q4xDflashGeometry *g, DfBuf *d, co
   return true;
 }
 
+/* FFN block (gate, up, SwiGLU, down): for N > MM_BATCH_TOKENS fuses gate+up+SwiGLU directly into tiled f16 in d->gate
+   (disjoint from h->x16, zero extra VRAM, 0-ULP exact with mat2 + q4x_swiglu), eliminating F32 gate/up traffic & BN=256 pad */
+static bool ffn_block(const DfHost *h, const Q4xDflashLayer *L, DfBuf *d, uint32_t D, uint32_t ff, uint32_t N,
+                      const float *in_f32, bool use_x16)
+{
+  void *s = h->stream;
+  const uint32_t t_g = ty(h, L->gate), t_u = ty(h, L->up), t_d = ty(h, L->down);
+  const uint64_t n16 = ((uint64_t)N + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  if (use_x16 && N > MM_BATCH_TOKENS && t_g == t_u && mm_swiglu_x16_ok(t_g, ff, D) &&
+      (mm_known(t_d) || t_d == QTYPE_BF16) && mm_fits(t_d, D, ff) && (void *)d->gate != h->x16 &&
+      n16 <= (uint64_t)d->block_cap * 2u)
+    return mm_tokens_swiglu_x16(t_g, h->dev(h->ctx, L->gate), h->dev(h->ctx, L->up), ff, D, h->x16, N, INFINITY,
+                                d->gate, h->overflow, s) &&
+           mm_tokens_x16(t_d, h->dev(h->ctx, L->down), D, d->a, D, NULL, 0, NULL, 0, ff, d->gate, N, s);
+  const GgufTensor *gu_t[2] = {L->gate, L->up};
+  const uint32_t gu_r[2] = {ff, ff};
+  float *const gu_y[2] = {d->gate, d->up};
+  const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
+  return (h->mat_n ? h->mat_n(h->ctx, gu_t, gu_r, gu_y, gu_r, 2, D, in_f32, D, N, use_x16)
+                   : mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, in_f32, D, N)) &&
+         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, use_x16 ? NULL : d->gate, use_x16 ? &sw_side : NULL, s) &&
+         (h->mat_n ? h->mat_n(h->ctx, &L->down, &D, &d->a, &D, 1, ff, d->gate, ff, N, use_x16)
+                   : h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D));
+}
+
 /* DSpark's layer (no convolutions) over 1 or more lanes' blocks (lane-major rows, B per lane): every matrix, norm and
    rotation on all N = lanes * B rows at once, each lane's attention over its own rings. d->x (and h->x16 when use_x16)
    already holds attn_norm(d->h); exits with next_w norm in next_dst (and h->x16). */
@@ -244,10 +269,6 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
   const uint32_t qkv_r[3] = {q, kv, kv};
   float *const qkv_y[3] = {d->q, d->k, d->v};
-  const GgufTensor *gu_t[2] = {L->gate, L->up};
-  const uint32_t gu_r[2] = {ff, ff};
-  float *const gu_y[2] = {d->gate, d->up};
-  const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
   const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
@@ -258,11 +279,7 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, att_x16)
                    : h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D)) &&
          add_and_norm(h, g, d->h, d->a, L->ffn_norm, N, use_x16, use_x16 ? NULL : d->x) &&
-         (h->mat_n ? h->mat_n(h->ctx, gu_t, gu_r, gu_y, gu_r, 2, D, d->x, D, N, use_x16)
-                   : mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, N)) &&
-         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, use_x16 ? NULL : d->gate, use_x16 ? &sw_side : NULL, s) &&
-         (h->mat_n ? h->mat_n(h->ctx, &L->down, &D, &d->a, &D, 1, ff, d->gate, ff, N, use_x16)
-                   : h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D)) &&
+         ffn_block(h, L, d, D, ff, N, d->x, use_x16) &&
          add_and_norm(h, g, d->h, d->a, next_w, N, use_x16, next_dst);
 }
 
@@ -281,11 +298,7 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
   const uint32_t qkv_r[3] = {q, kv, kv};
   float *const qkv_y[3] = {d->q, d->k, d->v};
-  const GgufTensor *gu_t[2] = {L->gate, L->up};
-  const uint32_t gu_r[2] = {ff, ff};
-  float *const gu_y[2] = {d->gate, d->up};
   const Q4xX16 d_side = {h->x16, h->overflow, D, 0u};
-  const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
   const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, &L->attn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->attn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
@@ -302,11 +315,7 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          (h->mat_n ? h->mat_n(h->ctx, &L->ffn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->ffn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
          conv_x16(h, df, d, L->ffn_conv, d->x, 0, use_x16 ? NULL : d->xc, use_x16 ? &d_side : NULL, lanes, B) &&
-         (h->mat_n ? h->mat_n(h->ctx, gu_t, gu_r, gu_y, gu_r, 2, D, d->xc, D, N, use_x16)
-                   : mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->xc, D, N)) &&
-         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, use_x16 ? NULL : d->gate, use_x16 ? &sw_side : NULL, s) &&
-         (h->mat_n ? h->mat_n(h->ctx, &L->down, &D, &d->a, &D, 1, ff, d->gate, ff, N, use_x16)
-                   : h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D)) &&
+         ffn_block(h, L, d, D, ff, N, d->xc, use_x16) &&
          conv_add_and_norm(h, df, d, L->ffn_conv, d->a, next_w, lanes, B, use_x16, next_dst, skip_anchor);
 }
 
