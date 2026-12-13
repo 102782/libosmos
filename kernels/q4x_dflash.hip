@@ -9,8 +9,11 @@
 #include "launch.h"
 #include "quant.h"
 #include "round.h"
+#include "x16side.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/qtype.h"
 }
@@ -86,6 +89,99 @@ __global__ __launch_bounds__(kThreads) void conv_lanes_kernel(const float* __res
     z = z + drow[(uint64_t) off * groups + grp] * v;
   }
   y[row * dim + c] = z;
+}
+
+// 2D (dim, ceil16(lanes * block)): fused grouped causal conv + tiled f16 side output (0-ULP vs conv_lanes + mm_x16)
+__global__ __launch_bounds__(kThreads) void conv_lanes_x16_kernel(const float* __restrict__ x, uint32_t total,
+                                                                  uint32_t block, uint32_t dim, uint32_t group,
+                                                                  const float* __restrict__ base,
+                                                                  const float* __restrict__ dyn, uint32_t dyn_stride,
+                                                                  float* __restrict__ y, Q4xX16 side) {
+  const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
+  if (c >= dim) return;
+  const uint32_t row = blockIdx.y;
+  if (row >= total) {
+    x16_side_rc(side, row, c, 0.0f);
+    return;
+  }
+  const uint32_t t = row % block;
+  const uint32_t groups = dim / group, grp = c / group;
+  const float* drow = dyn + (uint64_t) row * dyn_stride;
+  float z = 0.0f;
+  for (uint32_t off = 0; off < 2; off++) {
+    const float v = t >= off ? x[(uint64_t) (row - off) * dim + c] : 0.0f;
+    z = z + base[(uint64_t) off * dim + c] * v;
+    z = z + drow[(uint64_t) off * groups + grp] * v;
+  }
+  if (y) y[(uint64_t) row * dim + c] = z;
+  x16_side_rc(side, row, c, z);
+}
+
+// 1-block/row fused grouped causal conv + residual add (h += z) + optional RMS norm (-> xn and/or tiled f16 side x16).
+// Matches q4x_df_conv_lanes + ops_rms_add_rms[_x16] bit-for-bit (0-ULP). When SKIP_ANCHOR is true, row t == 0 of each
+// lane still updates h in place and is omitted from compacted xn / x16 outputs (out_rows = lanes * (block - 1)).
+constexpr uint32_t kConvRmsNarrow = 8;  // dim <= 2048
+constexpr uint32_t kConvRmsWide = 24;   // dim <= OPS_RMS_ADD_MAX_DIM (6144)
+static_assert(kConvRmsWide * kThreads == OPS_RMS_ADD_MAX_DIM, "conv_add_rms width matches ops_rms_add_rms");
+
+template <bool X16, bool SKIP_ANCHOR, uint32_t REGS>
+__global__ __launch_bounds__(kThreads) void conv_add_rms_kernel(const float* __restrict__ x, uint32_t total,
+                                                                uint32_t out_rows, uint32_t block, uint32_t dim,
+                                                                uint32_t group, const float* __restrict__ base,
+                                                                const float* __restrict__ dyn, uint32_t dyn_stride,
+                                                                float* __restrict__ h, const float* __restrict__ w_next,
+                                                                float eps, float* __restrict__ xn, Q4xX16 side) {
+  if constexpr (X16) {
+    if (blockIdx.x >= total) {
+      const uint32_t pad_row = out_rows + (blockIdx.x - total);
+      for (uint32_t i = threadIdx.x; i < dim; i += kThreads) x16_side_rc(side, pad_row, i, 0.0f);
+      return;
+    }
+  }
+  __shared__ float lds[kThreads];
+  const uint32_t row = blockIdx.x;
+  const uint32_t ln = row / block, t = row % block;
+  const uint32_t groups = dim / group;
+  const float* a0 = x + (uint64_t) row * dim;
+  const float* a1 = t > 0u ? x + (uint64_t) (row - 1u) * dim : nullptr;
+  const float* drow = dyn + (uint64_t) row * dyn_stride;
+  float* hr = h + (uint64_t) row * dim;
+  float hv[REGS];
+  float ss2 = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < REGS; j++) {
+    const uint32_t c = threadIdx.x + j * kThreads;
+    if (c < dim) {
+      const float v0 = a0[c];
+      const float v1 = a1 ? a1[c] : 0.0f;
+      const uint32_t grp = c / group;
+      float z = 0.0f;
+      z = z + base[c] * v0;
+      z = z + drow[grp] * v0;
+      z = z + base[(uint64_t) dim + c] * v1;
+      z = z + drow[(uint64_t) groups + grp] * v1;
+      const float nv = hr[c] + z;
+      hv[j] = nv;
+      hr[c] = nv;
+      ss2 += nv * nv;
+    }
+  }
+  if (!w_next) return;
+  if constexpr (SKIP_ANCHOR) {
+    if (t == 0u) return;
+  }
+  const float r = 1.0f / sqrtf(block_sum<kThreads>(ss2, lds) / (float) dim + eps);
+  const uint32_t out_row = SKIP_ANCHOR ? (ln * (block - 1u) + (t - 1u)) : row;
+  float* xr = xn ? xn + (uint64_t) out_row * dim : nullptr;
+#pragma unroll
+  for (uint32_t j = 0; j < REGS; j++) {
+    const uint32_t c = threadIdx.x + j * kThreads;
+    if (c < dim) {
+      const float ov = (hv[j] * r) * w_next[c];
+      if (xr) xr[c] = ov;
+      if constexpr (X16) x16_side_rc(side, out_row, c, ov);
+    }
+  }
 }
 
 __global__ __launch_bounds__(kThreads) void ring_kernel(float* ring, uint32_t ring_rows, const float* x, uint32_t n,
@@ -166,7 +262,7 @@ constexpr uint32_t kSeedTokPerBlock = 8;
 
 __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr, const float* k, const float* v,
                                                                     uint32_t hk, uint32_t kv_stride, const float* wk,
-                                                                    float eps, DfInvFreq freq) {
+                                                                    float eps, DfInvFreq freq, int32_t* overflow) {
   __shared__ float lds[32];
   const Q4xDfRingRun& rn = rr.r[blockIdx.y];
   const uint32_t d = threadIdx.x;
@@ -180,6 +276,7 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
   _Float16* rv = (_Float16*) rn.rv;
   const uint32_t t_end = t_base + kSeedTokPerBlock < rn.n ? t_base + kSeedTokPerBlock : rn.n;
   const uint32_t t_start = t_base < skip ? skip : t_base;
+  bool over = false;  // a value past f16's range (or NaN): the drafter's flag, as mm_x16's
   for (uint32_t t = t_start; t < t_end; t++) {
     const float a = (float) (rn.pos0 + (int32_t) t) * inv;
     const float c = cosf(a), s = sinf(a);
@@ -197,10 +294,14 @@ __global__ __launch_bounds__(kHalf) void k_rms_rope_ring_f16_kernel(RingRuns rr,
       rk[dst_row + h_off + d] = (_Float16) rk0;
       rk[dst_row + h_off + d + kHalf] = (_Float16) rk1;
       const float* vs = v + src_row + h_off;
-      rv[dst_row + h_off + d] = (_Float16) vs[d];
-      rv[dst_row + h_off + d + kHalf] = (_Float16) vs[d + kHalf];
+      const float v0 = vs[d], v1 = vs[d + kHalf];
+      over |= !(fabsf(rk0) <= mm::kF16Max && fabsf(rk1) <= mm::kF16Max && fabsf(v0) <= mm::kF16Max &&
+                fabsf(v1) <= mm::kF16Max);
+      rv[dst_row + h_off + d] = (_Float16) v0;
+      rv[dst_row + h_off + d + kHalf] = (_Float16) v1;
     }
   }
+  if (over) atomicOr(overflow, 1);
 }
 
 // fused DSpark Markov head: half-wave (16 lanes, cols <= 128) or full-wave (32 lanes, 128 < cols <= 256) per
@@ -427,79 +528,102 @@ __global__ __launch_bounds__(32) void conf_dots_kernel(const uint8_t* __restrict
 
 __device__ inline bool better(float a, int32_t ia, float b, int32_t ib) { return a > b || (a == b && ia < ib); }
 
-__device__ inline void topk_insert(float* v, int32_t* id, uint32_t k, float x, int32_t idx) {
-  if (!better(x, idx, v[k - 1], id[k - 1])) return; /* a NaN never better: its compares false */
-  uint32_t j = k - 1;
-  for (; j > 0 && better(x, idx, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-  v[j] = x, id[j] = idx;
+// Wave-register exact top-k (1 <= k <= Q4X_DF_TOPK = 16): lanes 0 .. k-1 of each 32-lane wave hold the wave's sorted
+// descending (v_top, i_top) in registers (zero local arrays -> zero scratch spills, 1 KB LDS instead of 32 KB).
+// (tv, ti) tracks lane (k-1)'s value/index across all 32 lanes (wave-uniform).
+__device__ inline void wave_topk_insert_one(float& v_top, int32_t& i_top, float& tv, int32_t& ti, uint32_t lane,
+                                            uint32_t k, uint32_t k_mask, float cx, int32_t ci) {
+  if (!better(cx, ci, tv, ti)) return;
+  const float prev_v = __shfl_up(v_top, 1, 32);
+  const int32_t prev_i = __shfl_up(i_top, 1, 32);
+  const uint32_t m = ((uint32_t) __ballot(better(cx, ci, v_top, i_top))) & k_mask;
+  const uint32_t pos = (uint32_t) (__ffs((int) m) - 1);
+  if (lane == pos) {
+    v_top = cx;
+    i_top = ci;
+  } else if (lane > pos && lane < k) {
+    v_top = prev_v;
+    i_top = prev_i;
+  }
+  tv = __shfl(v_top, (int) (k - 1u), 32);
+  ti = __shfl(i_top, (int) (k - 1u), 32);
 }
 
-__device__ inline void topk_scan_range(const float* row, uint32_t lo, uint32_t hi, uint32_t k, float* v, int32_t* id) {
-  for (uint32_t j = 0; j < k; j++) v[j] = -INFINITY, id[j] = INT32_MAX;
-  if ((((uintptr_t) row) & 15u) == 0 && (lo & 3u) == 0) {
-    const uint32_t hi4 = lo + ((hi - lo) & ~3u);
-    for (uint32_t i = lo + threadIdx.x * 4u; i < hi4; i += kThreads * 4u) {
-      const float4 f = *reinterpret_cast<const float4*>(row + i);
-      topk_insert(v, id, k, f.x, (int32_t) i);
-      topk_insert(v, id, k, f.y, (int32_t) (i + 1u));
-      topk_insert(v, id, k, f.z, (int32_t) (i + 2u));
-      topk_insert(v, id, k, f.w, (int32_t) (i + 3u));
-    }
-    if (hi4 + threadIdx.x < hi) {
-      const uint32_t i = hi4 + threadIdx.x;
-      topk_insert(v, id, k, row[i], (int32_t) i);
-    }
-  } else {
-    for (uint32_t i = lo + threadIdx.x; i < hi; i += kThreads) topk_insert(v, id, k, row[i], (int32_t) i);
+__device__ inline void wave_topk_offer(float& v_top, int32_t& i_top, float& tv, int32_t& ti, uint32_t lane, uint32_t k,
+                                       uint32_t k_mask, float x, int32_t idx) {
+  uint32_t mask = (uint32_t) __ballot(better(x, idx, tv, ti));
+  while (mask) {
+    const int src = __ffs((int) mask) - 1;
+    mask &= mask - 1u;
+    const float cx = __shfl(x, src, 32);
+    const int32_t ci = __shfl(idx, src, 32);
+    wave_topk_insert_one(v_top, i_top, tv, ti, lane, k, k_mask, cx, ci);
   }
 }
 
-__device__ inline void topk_block_reduce(float* sv, int32_t* si, uint32_t k, float* v, int32_t* id, float* out_v,
-                                         int32_t* out_i) {
-  for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  auto merge_lists = [&](uint32_t first_list, uint32_t n_lists) {
-    for (uint32_t j = 0; j < k; j++) v[j] = sv[first_list * k + j], id[j] = si[first_list * k + j];
-    for (uint32_t l = 1; l < n_lists; l++) {
-      const uint32_t base = (first_list + l) * k;
-      for (uint32_t m = 0; m < k; m++) {
-        const float x = sv[base + m];
-        const int32_t ii = si[base + m];
-        if (!better(x, ii, v[k - 1], id[k - 1])) break; /* sorted descending: rest cannot beat v[k - 1] */
-        uint32_t j = k - 1;
-        for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-        v[j] = x, id[j] = ii;
+__device__ inline void wave_topk_scan_range(const float* row, uint32_t lo, uint32_t hi, uint32_t k, uint32_t k_mask,
+                                            float& v_top, int32_t& i_top, float& tv, int32_t& ti) {
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  v_top = -INFINITY, i_top = INT32_MAX, tv = -INFINITY, ti = INT32_MAX;
+  if ((((uintptr_t) row) & 15u) == 0 && (lo & 3u) == 0) {
+    const uint32_t hi4 = lo + ((hi - lo) & ~3u);
+    for (uint32_t base = lo + wave * 128u; base < hi4; base += kThreads * 4u) {
+      const uint32_t i = base + lane * 4u;
+      const bool active = i < hi4;
+      const float4 f = active ? *reinterpret_cast<const float4*>(row + i)
+                              : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+      const float mx = fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w));
+      if (__any(active && mx >= tv)) {
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.x, active ? (int32_t) i : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.y, active ? (int32_t) (i + 1u) : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.z, active ? (int32_t) (i + 2u) : INT32_MAX);
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, f.w, active ? (int32_t) (i + 3u) : INT32_MAX);
       }
     }
-  };
-  // Stage 1: 32 threads merge 8 sorted lists each (256 -> 32)
-  if (threadIdx.x < 32) merge_lists(threadIdx.x * 8u, 8u);
-  __syncthreads();
-  if (threadIdx.x < 32)
-    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  // Stage 2: 4 threads merge 8 sorted lists each (32 -> 4)
-  if (threadIdx.x < 4) merge_lists(threadIdx.x * 8u, 8u);
-  __syncthreads();
-  if (threadIdx.x < 4)
-    for (uint32_t j = 0; j < k; j++) sv[threadIdx.x * k + j] = v[j], si[threadIdx.x * k + j] = id[j];
-  __syncthreads();
-  // Stage 3: thread 0 merges 4 sorted lists (4 -> 1)
-  if (threadIdx.x) return;
-  merge_lists(0u, 4u);
-  for (uint32_t j = 0; j < k; j++) out_v[j] = v[j], out_i[j] = id[j];
+    if (hi4 < hi && wave == 0u) {
+      const uint32_t i = hi4 + lane;
+      const bool active = i < hi;
+      wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, active ? row[i] : -INFINITY,
+                      active ? (int32_t) i : INT32_MAX);
+    }
+  } else {
+    for (uint32_t base = lo + wave * 32u; base < hi; base += kThreads) {
+      const uint32_t i = base + lane;
+      const bool active = i < hi;
+      const float x = active ? row[i] : -INFINITY;
+      if (__any(active && x >= tv))
+        wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, x, active ? (int32_t) i : INT32_MAX);
+    }
+  }
 }
 
-// a block a row: float4 coalesced scan + 3-stage parallel tree merge (256 -> 32 -> 4 -> 1)
+__device__ inline void wave_topk_block_reduce(float* sv, int32_t* si, uint32_t k, uint32_t k_mask, float v_top,
+                                              int32_t i_top, float tv, int32_t ti, float* out_v, int32_t* out_i) {
+  constexpr uint32_t kWaves = kThreads / 32u;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  if (lane < k) sv[wave * k + lane] = v_top, si[wave * k + lane] = i_top;
+  __syncthreads();
+  if (wave != 0u) return;
+  for (uint32_t w = 1u; w < kWaves; w++) {
+    const float xv = lane < k ? sv[w * k + lane] : -INFINITY;
+    const int32_t xi = lane < k ? si[w * k + lane] : INT32_MAX;
+    wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, xv, xi);
+  }
+  if (lane < k) out_v[lane] = v_top, out_i[lane] = i_top;
+}
+
+// a block a row: float4 coalesced wave-register scan + 1 KB LDS 8-wave merge
 __global__ __launch_bounds__(kThreads) void topk_kernel(const float* __restrict__ logits, uint32_t vocab, uint32_t k,
                                                         float* __restrict__ val, int32_t* __restrict__ idx) {
-  __shared__ float sv[kThreads * Q4X_DF_TOPK];
-  __shared__ int32_t si[kThreads * Q4X_DF_TOPK];
+  __shared__ float sv[(kThreads / 32u) * Q4X_DF_TOPK];
+  __shared__ int32_t si[(kThreads / 32u) * Q4X_DF_TOPK];
   const float* row = logits + (uint64_t) blockIdx.x * vocab;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  topk_scan_range(row, 0, vocab, k, v, id);
-  topk_block_reduce(sv, si, k, v, id, val + (uint64_t) blockIdx.x * k, idx + (uint64_t) blockIdx.x * k);
+  const uint32_t k_mask = (1u << k) - 1u;
+  float v_top, tv;
+  int32_t i_top, ti;
+  wave_topk_scan_range(row, 0, vocab, k, k_mask, v_top, i_top, tv, ti);
+  wave_topk_block_reduce(sv, si, k, k_mask, v_top, i_top, tv, ti, val + (uint64_t) blockIdx.x * k,
+                         idx + (uint64_t) blockIdx.x * k);
 }
 
 // multi-block split topk for small row counts (e.g. 7 draft rows x 16 splits = 112 blocks saturating all 40 CUs)
@@ -511,58 +635,34 @@ struct alignas(16) TopkRowScratch {
 
 __global__ __launch_bounds__(kThreads) void topk_part_kernel(const float* __restrict__ logits, uint32_t vocab,
                                                              uint32_t k, TopkRowScratch* sc) {
-  __shared__ float sv[kThreads * Q4X_DF_TOPK];
-  __shared__ int32_t si[kThreads * Q4X_DF_TOPK];
+  __shared__ float sv[(kThreads / 32u) * Q4X_DF_TOPK];
+  __shared__ int32_t si[(kThreads / 32u) * Q4X_DF_TOPK];
   const uint32_t r = blockIdx.x, b = blockIdx.y;
   const float* row = logits + (uint64_t) r * vocab;
   const uint32_t per = ((vocab + kTopkSplit - 1) / kTopkSplit + 3u) & ~3u;
   const uint32_t lo = (uint64_t) b * per < vocab ? b * per : vocab;
   const uint32_t hi = (uint64_t) lo + per < vocab ? lo + per : vocab;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  topk_scan_range(row, lo, hi, k, v, id);
-  topk_block_reduce(sv, si, k, v, id, sc[r].pv + (uint64_t) b * k, sc[r].pi + (uint64_t) b * k);
+  const uint32_t k_mask = (1u << k) - 1u;
+  float v_top, tv;
+  int32_t i_top, ti;
+  wave_topk_scan_range(row, lo, hi, k, k_mask, v_top, i_top, tv, ti);
+  wave_topk_block_reduce(sv, si, k, k_mask, v_top, i_top, tv, ti, sc[r].pv + (uint64_t) b * k,
+                         sc[r].pi + (uint64_t) b * k);
 }
 
 __global__ __launch_bounds__(32) void topk_merge_kernel(const TopkRowScratch* sc, uint32_t k, float* __restrict__ val,
                                                         int32_t* __restrict__ idx) {
-  __shared__ float sv[4 * Q4X_DF_TOPK];
-  __shared__ int32_t si[4 * Q4X_DF_TOPK];
-  const uint32_t r = blockIdx.x, tid = threadIdx.x;
-  float v[Q4X_DF_TOPK];
-  int32_t id[Q4X_DF_TOPK];
-  // 4 threads merge 4 split lists each (16 -> 4)
-  if (tid < 4) {
-    const uint32_t first = tid * 4u;
-    for (uint32_t j = 0; j < k; j++) v[j] = sc[r].pv[first * k + j], id[j] = sc[r].pi[first * k + j];
-    for (uint32_t l = 1; l < 4; l++) {
-      const uint32_t base = (first + l) * k;
-      for (uint32_t m = 0; m < k; m++) {
-        const float x = sc[r].pv[base + m];
-        const int32_t ii = sc[r].pi[base + m];
-        if (!better(x, ii, v[k - 1], id[k - 1])) break;
-        uint32_t j = k - 1;
-        for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-        v[j] = x, id[j] = ii;
-      }
-    }
-    for (uint32_t j = 0; j < k; j++) sv[tid * k + j] = v[j], si[tid * k + j] = id[j];
+  const uint32_t r = blockIdx.x, lane = threadIdx.x, k_mask = (1u << k) - 1u;
+  float v_top = lane < k ? sc[r].pv[lane] : -INFINITY;
+  int32_t i_top = lane < k ? sc[r].pi[lane] : INT32_MAX;
+  float tv = __shfl(v_top, (int) (k - 1u), 32);
+  int32_t ti = __shfl(i_top, (int) (k - 1u), 32);
+  for (uint32_t b = 1u; b < kTopkSplit; b++) {
+    const float xv = lane < k ? sc[r].pv[(uint64_t) b * k + lane] : -INFINITY;
+    const int32_t xi = lane < k ? sc[r].pi[(uint64_t) b * k + lane] : INT32_MAX;
+    wave_topk_offer(v_top, i_top, tv, ti, lane, k, k_mask, xv, xi);
   }
-  __syncthreads();
-  if (tid != 0) return;
-  for (uint32_t j = 0; j < k; j++) v[j] = sv[j], id[j] = si[j];
-  for (uint32_t l = 1; l < 4; l++) {
-    const uint32_t base = l * k;
-    for (uint32_t m = 0; m < k; m++) {
-      const float x = sv[base + m];
-      const int32_t ii = si[base + m];
-      if (!better(x, ii, v[k - 1], id[k - 1])) break;
-      uint32_t j = k - 1;
-      for (; j > 0 && better(x, ii, v[j - 1], id[j - 1]); j--) v[j] = v[j - 1], id[j] = id[j - 1];
-      v[j] = x, id[j] = ii;
-    }
-  }
-  for (uint32_t j = 0; j < k; j++) val[(uint64_t) r * k + j] = v[j], idx[(uint64_t) r * k + j] = id[j];
+  if (lane < k) val[(uint64_t) r * k + lane] = v_top, idx[(uint64_t) r * k + lane] = i_top;
 }
 
 // 1 wave (32 threads) per lane: cooperatively precomputes ph[r] = q8(pred[prev][r]) * hp[j][r] into LDS in 256-float
@@ -674,6 +774,72 @@ extern "C" bool q4x_df_conv(const float* x, uint32_t n_tok, uint32_t dim, uint32
   return q4x_df_conv_lanes(x, 1, n_tok, dim, group, base, dyn, dyn_stride, y, stream);
 }
 
+extern "C" bool q4x_df_conv_lanes_x16(const float* x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                                      const float* base, const float* dyn, uint32_t dyn_stride, float* y,
+                                      const Q4xX16* side, void* stream) {
+  if (!side || !side->x16) return q4x_df_conv_lanes(x, lanes, block, dim, group, base, dyn, dyn_stride, y, stream);
+  if (!x || !base || !dyn || !lanes || !block || !dim || !group || dim % group || dyn_stride < 2ull * (dim / group) ||
+      !side_ok(side) || side->cols != dim || side->row0 != 0)
+    return false;
+  const uint64_t total = (uint64_t) lanes * block;
+  const uint64_t rows16 = (total + mm::kTile - 1u) / mm::kTile * mm::kTile;
+  if (total > MM_MAX_TOKENS || rows16 > launches::kMaxGridY) return false;
+  conv_lanes_x16_kernel<<<dim3(grid(dim), (uint32_t) rows16), kThreads, 0, st(stream)>>>(
+      x, (uint32_t) total, block, dim, group, base, dyn, dyn_stride, y, *side);
+  return ok();
+}
+
+extern "C" bool q4x_df_conv_add_rms_x16(const float* x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                                        const float* base, const float* dyn, uint32_t dyn_stride, float* h,
+                                        const float* w_next, float eps, float* xn, const Q4xX16* side, bool skip_anchor,
+                                        void* stream) {
+  if (!x || !base || !dyn || !h || !lanes || !block || !dim || dim > OPS_RMS_ADD_MAX_DIM || !group || dim % group ||
+      dyn_stride < 2ull * (dim / group) || !std::isfinite(eps) || eps < 0.0f)
+    return false;
+  if (skip_anchor && (!w_next || block < 2u)) return false;
+  const bool use_x16 = side && side->x16 && w_next;
+  if (w_next && !xn && !use_x16) return false;
+  const uint64_t total = (uint64_t) lanes * block;
+  const uint64_t out_rows = skip_anchor ? (uint64_t) lanes * (block - 1u) : total;
+  if (use_x16 && (!side_ok(side) || side->cols != dim || side->row0 != 0 || out_rows > MM_MAX_TOKENS)) return false;
+  const uint64_t out_rows16 = use_x16 ? (out_rows + mm::kTile - 1u) / mm::kTile * mm::kTile : out_rows;
+  const uint64_t blocks = total + (out_rows16 - out_rows);
+  if (total > UINT32_MAX || blocks > UINT32_MAX) return false;
+  const Q4xX16 sd = use_x16 ? *side : Q4xX16{nullptr, nullptr, 1, 0};
+  const bool narrow = dim <= kConvRmsNarrow * kThreads;
+  hipStream_t s = st(stream);
+  if (use_x16 && skip_anchor) {
+    if (narrow)
+      conv_add_rms_kernel<true, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<true, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else if (use_x16) {
+    if (narrow)
+      conv_add_rms_kernel<true, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<true, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else if (skip_anchor) {
+    if (narrow)
+      conv_add_rms_kernel<false, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<false, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  } else {
+    if (narrow)
+      conv_add_rms_kernel<false, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+    else
+      conv_add_rms_kernel<false, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
+          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  }
+  return ok();
+}
+
 extern "C" bool q4x_df_ring(float* ring, uint32_t ring_rows, const float* x, uint32_t n, uint32_t row, int32_t pos0,
                             void* stream) {
   if (!ring || !x || !ring_rows || !row || pos0 < 0) return false;
@@ -728,8 +894,8 @@ extern "C" bool q4x_df_qk_rms_rope(float* q, float* k, uint32_t n_tok, uint32_t 
 
 extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_runs, const float* k, const float* v,
                                            uint32_t hk, uint32_t kv_stride, const float* wk, float eps, float base,
-                                           void* stream) {
-  if (!runs || !k || !v || !wk || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) ||
+                                           int32_t* overflow, void* stream) {
+  if (!runs || !k || !v || !wk || !overflow || !n_runs || !hk || kv_stride < (uint64_t) hk * Q4X_DF_HEAD || !std::isfinite(eps) ||
       eps < 0.0f || !df_base_ok(base))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
@@ -749,7 +915,7 @@ extern "C" bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun* runs, uint32_t n_
     const uint64_t gx = ((uint64_t) max_n + kSeedTokPerBlock - 1) / kSeedTokPerBlock;
     if (gx > 0xffffffffull) return false;
     k_rms_rope_ring_f16_kernel<<<dim3((uint32_t) gx, cnt), kHalf, 0, st(stream)>>>(rr, k, v, hk, kv_stride, wk, eps,
-                                                                                   freq);
+                                                                                   freq, overflow);
     if (!ok()) return false;
   }
   return true;

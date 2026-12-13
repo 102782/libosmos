@@ -111,6 +111,8 @@ typedef struct AttnCoreDesc
                                in the shared KV pool: logical row r -> block_table[r / page_size] * page_size +
                                r % page_size). For ATTN_ROWS_FP8 (latent), applies to keys.rows (ckv) while slots
                                remains the FP8 window ring */
+  bool causal;              /* ATTN_BLOCK_DRAFT's DFlash/DSpark ring (not Inkling's MTP): a block place's own keys
+                               the block's places up to itself (Qwen4's DFlash2; the context as before); false: all */
 } AttnCoreDesc;
 
 typedef struct AttnCore AttnCore;

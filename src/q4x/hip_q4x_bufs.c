@@ -334,6 +334,7 @@ bool q4x_df_buffers(Q4xForward *f, char *err)
 {
   Q4xDflashGeometry gw = f->df->geo;
   gw.block = f->df->geo.block * Q4X_DF_DRAFT_LANES;
+  gw.valid_vocab = (int)f->df_vocab;
   return df_buffers(&f->d, f->ledger, &gw, f->max_tokens, f->max_ctx, f->df_ring) ||
          osmos_fail(err, "GPU memory refused (the drafter's buffers)");
 }

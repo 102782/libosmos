@@ -21,6 +21,9 @@
 /* the MTP head's draft scored over the vocabulary's first ids alone (BPE's order: the frequent first). a draft is a
    proposal: the answer's bits are the verify step's, whatever the drafts */
 #define Q4X_MTP_VOCAB 65536
+/* DFlash2's shortlist: 96K rows (2.53x smaller than Qwen4's 248K vocab) recovers full-vocab English/code acceptance
+   that falls in [65536, 98304) while cutting LM head + topk/softmax latency */
+#define Q4X_DF_VOCAB 98304
 /* the MTP head's drafts a round by their cost (draft_depth_*, osmos/run/draft.h; Q4xOptions' no_draft_depth: the
    floors alone): a verified draft's row and a head step, each a part of a one-token step, and the head's calibration
    (a draft taken at confidence c ^ gamma) - Qwen4-35B-A3B's and Qwen3.8-Flash-Next's measured means (row 0.108 / 0.125
@@ -61,6 +64,7 @@ typedef struct Q4xOptions
   uint64_t kv_bytes;  /* or the pool's bytes at most (0: kv_tokens): its whole pages, a page every attention slot's */
   RecurOptions recur; /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h): its path and passes - {0}: none */
   bool vision; /* steps take image rows (q4x_step_spans): their rotary tables' and rows' buffers made with it */
+  uint32_t df_vocab; /* DFlash2 shortlist vocab rows scored by the head (0: full valid_vocab; engine sets Q4X_DF_VOCAB) */
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32
@@ -138,7 +142,7 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
                        float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                        char err[OSMOS_ERR]);
 
-#define Q4X_DF_DRAFT_LANES 8 /* max sequences drafted together in one q4x_dflash_draft_all pass */
+#define Q4X_DF_DRAFT_LANES 16 /* max sequences drafted together in one q4x_dflash_draft_all pass */
 bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
 bool q4x_dflash_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
                          char err[OSMOS_ERR]);

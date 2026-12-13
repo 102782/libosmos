@@ -27,6 +27,7 @@ typedef struct Config
   bool no_draft_depth;
   char keep[16];
   bool profile;
+  char drafter_feature[16];
   char rope_stages[256];
   double temperature, top_p;
   unsigned top_k;

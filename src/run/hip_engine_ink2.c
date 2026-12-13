@@ -163,7 +163,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (dflash)
     {
       const Ink2Geometry *geo = &m->w->geo;
-      const Q4xDflashTarget dt = {geo->n_embd, (int)m->w->output->dims[1], geo->n_slots, geo->n_vocab, true};
+      const Q4xDflashTarget dt = {geo->n_embd, (int)m->w->output->dims[1], geo->n_slots, geo->n_vocab, true, false};
       if (!(e->df = q4x_dflash_create_for(e->mg, &dt, ierr)))
         return osmos_fail(err, "%s", ierr), e_destroy(e), NULL;
     }
@@ -300,4 +300,5 @@ const OsmosFamily osmos_ink2 = {
     s_seed_all,
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
+    NULL, /* seed_window: facts.seed_window */
 };

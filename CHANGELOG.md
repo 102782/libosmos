@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.29.1]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)
+
+### A causal DFlash2 drafter and the hc-mixed taps
+
+- `Q4xDflashGeometry` gains `causal` and `feature`; GGUF keys `dflash2.attention.causal` (absent: false) and `dflash2.target_feature` (`mean` / `hc_mixed`, absent: `mean`). Every existing drafter keeps its bits (absent keys).
+- The attention core's DFlash kernel (`attn_df`) masks the block causally when the drafter says so: place *i* sees the block's places 0 .. *i*; the oracle (`oracle/q4x_dflash.py`) the same. `test_q4x_dflash_qwen4_gpu` checks Qwen4's drafter against it.
+- `tools/convert/dflash2_gguf.py` converts a causal drafter (RadixArk/Qwen4-35B-A3B-Dflash2): `--target-block-count` when the config has null, `--target-feature`.
+- The `hc_mixed` tap (`q4x_tap_mixed`): layer `taps[i] + 1`'s `hc_attn` mix, captured per sub-batch; `test_q4x_taps_mixed_gpu`.
+
+### A DFlash2 drafter beside a looped core
+
+- A tap reads its layer's last visit (`RecurVisit.later`), in both feature kinds; the q4x refusal of a DFlash2 drafter beside `--recur` is lifted (DeepSeek's `recur_taps_ok` still refuses a core tap). `test_recur_q4x_taps_gpu`, `test_recur_q4x_draft` (drafted == plain at stock, T 2, T 3).
+
+### The published Qwen4 DFlash2 GGUFs read directly & `--dflash2`
+
+- Added a reader for llama.cpp's DFlash2 layout (`src/q4x/dflash_llama.c`, `osmos/q4x/dflash_llama.h`): architecture `dflash` with a candidate selector (`selector_hidden` / `selector_predecessor` / `selector_successor`, `enc.output_norm`, `blk.N.{attn,ffn}_conv_base`) mapped onto the house `Q4xDflash` roles. `target_layers` keep llama.cpp's `+1` (taps the checkpoint's ids, `19 .. 35` for Qwen4), `dflash.attention.causal` and gufo-org's `dflash.target_feature` (`stream_mean` or `hc_mixed`, absent `stream_mean`) are read. MiniCPM5's DSpark file (architecture `dflash`, no selector) reads as before.
+- `e_create` (q4x) routes a `dflash` drafter file with a selector to it; a DSpark file on a Qwen4 model is refused naming the file. The selector reads `Q8_0` codebook rows only: unsloth's `Q8_0` file loads, the published `Q4_K_M` files (`Q4_K` codebooks) are refused naming `selector_predecessor.weight`.
+- Added `--dflash2` (`osmos_install.py`): `qwen4-35b-a3b-q4`, `-fp8` and `-gsq-iq3xxs` can lay out `unsloth/Qwen4-35B-A3B-GGUF` @`3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` (431 MB, SHA-256 pinned) as `osmos.json`'s drafter. The inline MTP head stays the default. `--dflash2 --recur` lays it out beside the looped adapter (drafter kind `dflash2` in `RECUR_DRAFTERS`).
+- The packs state the drafter's tap feature, `"dflash2_feature": "hc_mixed"`: the pinned file records none, and its checkpoint was trained on the hc-mixed input. `--dflash2` writes it as `osmos.json`'s `drafter_feature`, which osmos-api passes as osmos-serve's `--drafter-feature` (`OsmosOptions.drafter_feature`). The llama.cpp-layout reader applies it only where the file has no `target_feature`, and refuses a file that states another. By counts on stock (3,342 tokens, one lane), hc_mixed needs 911 rounds, the streams' mean 1,267, and the inline MTP head 933.
+- End-to-end speed against the inline MTP head: see the optimizations section below (faster on `decode_bench.py`, slower on the `session_bench.py` coding replay).
+
+### Q4x DFlash2 engine fixes & `v0.29.0` integration
+
+- Wired causal DFlash2 block masking into `v0.29.0`'s coalesced GQA-tiled `attn_tiled_body<GB>` and 8-lane batched `run_many()` kernels (`kernels/attn_core_draft.h`), verified 0-ULP across `GB=4/2/1/plain` and 4-lane `run_many` (`tests/gpu/test_attn_core_draft_gpu.hip`).
+- Added `drafter_feature` support to fit hints (`tools/serve/fit_hint.c`), `drive.py`, and `session_bench.py --plain`, plus `v0.29.0` bounds hardening in `src/q4x/dflash_llama.c`.
+- Fixed `q4x_seq_mark_load()` wiping DFlash2's 2,048-token KV ring on every `reads_apart` multi-turn continuation: tracks per-sequence high-water ring position and per-forward monotonic lineage (`DfCursor`, `MarkHeader.df_gen`) so intact ring slots `[max(df.lo, df.hi - df_ring), h.pos)` survive mark restoration while abandoned branches and rollbacks past seeded positions fail closed (`tests/test_q4x_dflash.c`, `tests/gpu/test_q4x_safety_gpu.hip`).
+- Added `osmos_seed_window()` so `q4x` reports DFlash2's actual sliding window (`2048`) to `osmos-serve` instead of MTP's `native_ctx` (1M), avoiding wasted 5-layer K/V projections on prompt chunks older than the ring, and clamped oversized direct calls in `q4x_dflash_seed[_all]()`.
+
+### Review fixes
+
+- q4x's three-matrix call (`q4x_mat_n`, moved from the drafter's host to `hip_q4x_layers.c`) carries `ready` to every matrix when Q/K/V are not one type: the fused conv writes only `b.x16`, so K and V had been converted again from a stale `d->xc` (a mixed-quant drafter's drafts garbage, its output still verified). `test_q4x_safety_gpu` checks three target matrices of two types against a stale x.
+- A DFlash2 file stating `hc_mixed` is refused for a target that captures no mixed taps (`Q4xDflashTarget.hc_mixed`: q4x's alone), in both readers - Ink2, LFM3 and MiniCPM5 had read it as the streams' mean.
+- A mark saved while the drafter lags the target names no ring lineage (`df_cursor_mark_gen`): a rollback into the unseeded span bumps no generation, so its restore could keep another branch's rows.
+- The F16 rings' writer (`q4x_df_k_rms_rope_ring_f16`) sets the drafter's f16 overflow flag for a key or value past f16's range, as `mm_x16` does (a NULL flag refused); every family's drafter host now hands the flag over whether or not its matrices take the matmul.
+- `osmos-api` refuses `drafter_feature` without a drafter file (absent or `inline`); the bench drivers drop a pack's `drafter_feature` when `--dspark` replaces its drafter (`drive.with_drafter`, `override_flag`); `dflash2_gguf.py` refuses `rope_is_neox_style: false`.
+- Tests: the `dflash_llama.c` refusals run in CI on a small written file (every key and tensor check, mutation-checked); 16 lanes drafted together == each alone; `test_recur_q4x_taps_gpu` removes its ~100 MB bridged adapter copy from `/tmp`; `tools/serve/test_drive.py` and `tools/convert/test_dflash2_gguf.py` in CI.
+
+### DFlash2 single-stream & multi-agent optimizations (0-ULP target invariance)
+
+- **Generalized split-K WMMA `attn_df16` & F16 KV rings (`kernels/attn_core_draft_g16.h`, `attn_core.hip`, `src/dflash/hip_dflash_core.c`):** extended `attn_df16` from fixed `G == 16` non-causal to any `1 <= G <= 16` with causal block masking (`Causal` template), enabled F16 KV rings (`df_ring_f16`, halving per-sequence KV ring VRAM and activating fused `q4x_df_k_rms_rope_ring_f16`), and fused `att_x16` directly into `L->out` (`test_attn_core_draft_gpu` **50/50 PASS**). Cuts 5-layer `nctx=2048` draft attention **9×** at `L=1` (`1.18 → 0.13 ms`) and **18×** at `L=8` (`10.6–12.9 → 0.66–0.70 ms`).
+- **96K DFlash2 LM-head shortlist & 16-lane draft batches (`include/osmos/q4x/forward.h`, `src/q4x/`, `src/run/hip_engine_q4x.c`):** added `DfHost.head_vocab` / `Q4xOptions.df_vocab` (`Q4X_DF_VOCAB = 98304` for every q4x DFlash2 drafter, preserving full-vocab `df_vocab == 0` for oracles and full `g->n_vocab` in `q4x_df_select_lanes` so special-token anchors remain valid), cutting LM-head/top-k/softmax work by ~60% with no lost hits on the Qwen4 oracle fixture (22 of 567 drafts in `[65536, 92750]`, none `>= 98304`; drafts can no longer propose ids `>= 98304`, which may lower acceptance on text that uses them, never the output); raised `Q4X_DF_DRAFT_LANES` from `8` to `16` so `S=9..16` multi-agent rounds draft in a single weight pass.
+- **Fused conv/norm & large-batch FFN (`kernels/q4x_dflash.hip`, `src/dflash/hip_dflash_core.c`):** added 0-ULP `q4x_df_conv_lanes_x16` and `q4x_df_conv_add_rms_x16` (including final-layer `skip_anchor` compaction directly into `d->x` and `h->x16`), eliminating 22 launches and 20 `N×D` DRAM round-trips per draft round; wired 0-ULP `mm_tokens_swiglu_x16` into `d->gate` (zero extra VRAM) for `N > MM_BATCH_TOKENS` (`L=9..16`), cutting `L=16` FFN cost from `1.75 → 1.02 ms`.
+- **Wave-register ballot Top-K (`kernels/q4x_dflash.hip`):** replaced spilled per-thread `v[16]`/`id[16]` arrays and 32 KB LDS tree reduction in `q4x_df_topk[_fast]` with a 0-spill wave-register ballot scan (1 KB LDS), speeding up `q4x_df_topk_fast` **4.4–10.7×** (`331 → 31 µs` at `L=1`, `350 → 51 µs` at `L=8`, `875 → 200 µs` at `L=16`).
+- **Strix Halo (`gfx1151`, `performance` mode, 0 hash diffs vs plain & inline MTP across `S=1..16`):**
+  - `oseq_draft_all` (`nctx=2048`): `qwen4-gsq` `L=1/8/16` **`2.51 / 4.78 / 9.12 ms`** (`0.570 ms/lane` at `L=16`, **5.1–5.4× faster**); `qwen4-fp8` `L=1/8/16` **`3.53 / 5.70 / 9.06 ms`** (`0.566 ms/lane` at `L=16`, **4.8–6.0× faster**).
+  - `decode_bench.py` (`prompt_len=2048`, `decode=128`, clean post-prefill tok/s, vs baseline DF2 / vs inline MTP):
+    - `qwen4-gsq`: `S=1` **`89.2`** (+15.8% / **+4.6% vs MTP**), `S=2` **`147.2`** (steady `171.7`, +16.5% / **+6.2%**), `S=4` **`172.3`** (steady `263.3`, +24.5% / **+4.4%**), `S=8` **`253.0`** (+22.2% / **+4.7%**), `S=16` **`310.0`** (**+6.7% vs MTP** `290.6`).
+    - `qwen4-q4`: `S=1` **`94.0`** (+13.1% / **+18.1% vs MTP**), `S=2` **`144.6`** (+13.1% / **+14.9%**), `S=4` **`155.3`** (+18.7% / **+9.8%**), `S=8` **`218.5`** (+16.8% / **+8.5%**).
+    - `qwen4-fp8`: `S=1` **`51.5`** (+12.0% / **+10.3% vs MTP**), `S=2` **`74.6`** (+14.2%), `S=4` **`91.8`** (+13.3%), `S=8` **`148.4`** (+13.5% / **+4.1% vs MTP**), `S=16` **`194.1`** (**+8.6% vs MTP** `178.8`).
+    - Looped `T=3` (`qwen4-gsq`): `S=1` **`65.1`** (+5.2% / **+9.4% vs MTP**), `S=4` **`103.7`** (steady `149.1`, +10.9% / **+6.5% vs MTP**).
+  - `session_bench.py --fast` (`8/8` exact vs MTP): `qwen4-gsq` `82.9 →` **`96.0 tok/s`** (+15.8%), `qwen4-q4` `69.1 →` **`77.4 tok/s`** (+12.0%), `qwen4-fp8` `49.0 →` **`53.5 tok/s`** (+9.2%). Still below inline MTP on this replay (`150.6` / `122.0` / `85.1 tok/s` greedy, README session table), so inline MTP stays the default.
+
 ## [0.29.0]: Full-stack hardening, VRAM reclamation, `osmos-api`/`osmos-serve` UX & safety, and cross-family 0-ULP optimizations
 
 A full-stack quality, correctness, `SCOPE.md` compliance, memory reclamation, UX, and strictly **0-ULP bit-exact** optimization release spanning the core engine, all 6 model families (`ds4`, `q4x`, `ink2`, `hy4`, `mc5`, `lfm3`+`lsa`), `osmos-api`, `osmos-serve`, `Slots`, and every test/benchmark harness. Verified **0 hash diffs vs `v0.28.1`** across all 6 model families (plain, drafted, and `--parallel`), **139/139** GPU tests passing, **0 leaks/races** under ASan+LSan+UBSan and TSan, **0.8–4.4 GiB** of VRAM reclaimed per pack, and **10/10** new `4×8` concurrent agent records on Strix Halo (`performance` mode).

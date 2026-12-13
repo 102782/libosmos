@@ -339,6 +339,10 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return path_val(v, cfg_dir, c->picks, sizeof c->picks, false, k, err);
   if (!strcmp(k, "drafter"))
     return path_val(v, cfg_dir, c->drafter, sizeof c->drafter, true, k, err);
+  if (!strcmp(k, "drafter_feature")) /* (a DFlash2 drafter's feature where its file records none) */
+    return v->type == JSON_STRING && (json_eq(v->s, v->len, "mean") || json_eq(v->s, v->len, "hc_mixed"))
+               ? str_val(v, c->drafter_feature, sizeof c->drafter_feature, k, err)
+               : fail(err, "mean or hc_mixed", k);
   if (!strcmp(k, "overlay"))
     return path_val(v, cfg_dir, c->overlay, sizeof c->overlay, false, k, err);
   if (!strcmp(k, "lsa"))
@@ -489,6 +493,8 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return fail(err, "is nothing without npu (its kernels' directory)", "npu_share");
   if (ok && c->keep[0] && !c->picks[0])
     return fail(err, "needs picks (experts are ranked by picks)", "keep");
+  if (ok && c->drafter_feature[0] && (!c->drafter[0] || !strcmp(c->drafter, "inline")))
+    return fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return fail(err, "cannot both be set with kv_gb", "kv_tokens");
   return ok;

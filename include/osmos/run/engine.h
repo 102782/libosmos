@@ -88,6 +88,10 @@ typedef struct OsmosOptions
   bool recur_prompt_split;
   bool vision; /* a build that takes image rows (below: "vision"): its step's rows' buffers made with it; the others
                   refuse it */
+  const char *drafter_feature; /* a DFlash2 drafter's taps' feature where its file records none, "mean" or "hc_mixed"
+                                  (osmos-serve's --drafter-feature, osmos.json's drafter_feature: a pack's setting for
+                                  the published Qwen4 Q8_0, llama.cpp's layout); NULL the file's, absent the streams'
+                                  mean. a file that states another refused; Qwen's alone, with such a drafter */
 } OsmosOptions;
 
 /*
@@ -183,6 +187,7 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
 bool osmos_reads_apart(const Osmos *e);
 bool osmos_whole(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);
+uint32_t osmos_seed_window(const Osmos *e);
 bool osmos_kv_full(const Osmos *e);
 const float *osmos_logits(const Osmos *e, uint32_t row);
 bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
@@ -282,10 +287,11 @@ osmos_read
   conversation's state at its prompt's end and reads a turn's earlier answer again, never continues on it). false:
   one math for both (Qwen's), osmos_read osmos_batch.
 
-osmos_whole, osmos_round_tokens
-  whether every routed expert of this build is resident in GPU memory (false when experts stream from SSD), and this
+osmos_whole, osmos_round_tokens, osmos_seed_window
+  whether every routed expert of this build is resident in GPU memory (false when experts stream from SSD), this
   build's decode round token limit (a resident MoE build can verify full multi-lane draft blocks without hitting the
-  streamed P < E threshold).
+  streamed P < E threshold), and this build's drafter seed window (families supporting multiple drafter kinds - e.g.
+  Qwen's full-context MTP head vs sliding-window DFlash2 - return the built drafter's actual context window).
 
 osmos_greedy_except
   row's greatest token among those not in `except` (osmos/text/answer.h's answer_best: ties to the lower id, NaNs

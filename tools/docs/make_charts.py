@@ -5,10 +5,11 @@ Usage:
     python3 tools/docs/make_charts.py
 
 Outputs light and dark 200-DPI PNGs into docs/charts/ for GitHub <picture> embedding:
-    - multi_stream_scaling-{light,dark}.png   (1 vs 4 vs 8 concurrent streams, all 9 packs)
+    - multi_stream_scaling-{light,dark}.png   (1 vs 4 vs 8 concurrent streams, all 11 packs)
     - depth_scaling-{light,dark}.png          (prompt processing & plain decode vs context depth)
-    - session_speed-{light,dark}.png          (single-stream real coding session replay)
+    - session_speed-{light,dark}.png          (single-stream real coding session replay + DFlash2 markers)
     - quality_eval-{light,dark}.png           (HumanEval-164, GSM8K-100, Agent-Tool-20)
+    - dflash2_scaling-{light,dark}.png        (Qwen4 DFlash2 vs inline MTP S=1..16 + draft latency L=1..16)
 """
 import math
 import os
@@ -197,9 +198,9 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.29.0 · decode_bench.py (2K prompt / 128 decode, 0 hash diffs vs v0.28.1 across all 11 packs)  ·  "
-        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean (137.6 steady); Ink2-Small peaks at S=4",
-        ha="center", va="bottom", fontsize=7.5, color=t["muted"],
+        "AMD Strix Halo 128 GB (performance) · osmos v0.29.1 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
+        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small peaks at S=4; see DFlash2 chart below for opt-in --dflash2 (faster than MTP on decode_bench, slower on the session replay)",
+        ha="center", va="bottom", fontsize=7.4, color=t["muted"],
     )
 
     fig.subplots_adjust(left=0.065, right=0.985, top=0.78, bottom=0.145)
@@ -460,53 +461,65 @@ def make_session_speed(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig, ax = plt.subplots(figsize=(11.8, 5.75), dpi=200)
+    fig, ax = plt.subplots(figsize=(12.4, 5.85), dpi=200)
     style_ax(ax, t, "x")
 
+    # (label, color_key, speed, dflash2_speed_or_None, note)
     rows = [
-        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 134.5, "134.5 tok/s  ·  1M · T=1.0 (150.6 greedy) · inline MTP"),
-        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  122.7, "122.7 tok/s  ·  1M · T=1.0 (122.0 greedy) · inline MTP"),
-        ("osmos1.7b (1.7B)", "osmos1.7b", 103.8, "103.8 tok/s  ·  256K · plain (LSA, 104.5 greedy)"),
-        ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, "81.5 tok/s   ·  1M · T=1.0 (87.3 greedy) · q8 KV · drafted"),
-        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  79.9, "79.9 tok/s   ·  1M · lossless FP8 (85.1 greedy) · inline MTP"),
-        ("MiniCPM5 (15B)",   "MiniCPM5",   76.1, "76.1 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
-        ("Qwen3.8 (177B)",   "Qwen3.8",    72.8, "72.8 tok/s   ·  512K · 100% resident · MTP"),
-        ("DS-GSQ (Coder)",   "DS-GSQ",     49.9, "49.9 tok/s   ·  1M · 192e all-resident (52.6 greedy) · DSpark"),
-        ("DeepSeek (768B)",  "DeepSeek",   42.5, "42.5 tok/s   ·  1M · greedy (41.6 sampled) · DSpark"),
-        ("Hy4-flash (220B)", "Hy4-flash",  36.0, "36.0 tok/s   ·  1M · DFly2 drafter"),
-        ("Ink2-Small (512K)","Ink2-Small", 36.0, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
+        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 134.5, 96.0, "134.5 tok/s  ·  1M · inline MTP (150.6 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
+        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  122.7, 77.4, "122.7 tok/s  ·  1M · inline MTP (122.0 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
+        ("osmos1.7b (1.7B)", "osmos1.7b", 103.8, None, "103.8 tok/s  ·  256K · plain (LSA, 104.5 greedy)"),
+        ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.3 greedy) · q8 KV · drafted"),
+        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  79.9, 53.5, "79.9 tok/s   ·  1M · lossless FP8 · inline MTP  |  --dflash2: 53.5 (−1.5 GiB)"),
+        ("MiniCPM5 (15B)",   "MiniCPM5",   76.1, None, "76.1 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
+        ("Qwen3.8 (177B)",   "Qwen3.8",    72.8, None, "72.8 tok/s   ·  512K · 100% resident · MTP"),
+        ("DS-GSQ (Coder)",   "DS-GSQ",     49.9, None, "49.9 tok/s   ·  1M · 192e all-resident (52.6 greedy) · DSpark"),
+        ("DeepSeek (768B)",  "DeepSeek",   42.5, None, "42.5 tok/s   ·  1M · greedy (41.6 sampled) · DSpark"),
+        ("Hy4-flash (220B)", "Hy4-flash",  36.0, None, "36.0 tok/s   ·  1M · DFly2 drafter"),
+        ("Ink2-Small (512K)","Ink2-Small", 36.0, None, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
     ]
     packs = [r[0] for r in rows]
     colors = [t["models"][r[1]] for r in rows]
     speeds = [r[2] for r in rows]
-    notes = [r[3] for r in rows]
+    df2_speeds = [r[3] for r in rows]
+    notes = [r[4] for r in rows]
 
     y = np.arange(len(packs))[::-1]
     bars = ax.barh(y, speeds, height=0.62, color=colors, zorder=3, edgecolor="none")
 
+    # Overlay crisp diamond marker for opt-in --dflash2 on the 3 Qwen4 rows
+    df2_y = [yi for yi, ds in zip(y, df2_speeds) if ds is not None]
+    df2_x = [ds for ds in df2_speeds if ds is not None]
+    ax.scatter(
+        df2_x, df2_y, marker="D", s=44,
+        facecolor=t["bg"], edgecolor=t["fg"], linewidth=1.6, zorder=5,
+        label="Opt-in --dflash2 (greedy, 8/8 bit-exact, −1.1–1.5 GiB VRAM)",
+    )
+
     ax.set_yticks(y)
     ax.set_yticklabels(packs, fontsize=9.4, fontweight="semibold")
-    ax.set_xlim(0, 248)
+    ax.set_xlim(0, 295)
     ax.set_xlabel("Median Decode Speed (tok/s)", fontsize=10, fontweight="semibold", labelpad=7)
     ax.set_title(
         "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
         fontsize=12.8, fontweight="bold", pad=12, color=t["fg"],
     )
+    ax.legend(loc="lower right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.1)
 
     for bar, note in zip(bars, notes):
         w = bar.get_width()
         ax.text(
-            w + 2.2, bar.get_y() + bar.get_height() / 2,
-            note, va="center", ha="left", fontsize=8.4, fontweight="medium", color=t["fg"],
+            w + 2.4, bar.get_y() + bar.get_height() / 2,
+            note, va="center", ha="left", fontsize=8.1, fontweight="medium", color=t["fg"],
         )
 
     fig.text(
         0.5, 0.018,
-        "osmos v0.29.0 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 18/18 replays, 100% drafted == plain bit-exact, 0 loops",
+        "osmos v0.29.1 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 
-    fig.subplots_adjust(left=0.17, right=0.978, top=0.88, bottom=0.17)
+    fig.subplots_adjust(left=0.16, right=0.98, top=0.88, bottom=0.17)
     fig.savefig(OUT_DIR / f"session_speed-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
@@ -569,12 +582,134 @@ def make_quality_eval(mode):
     )
     fig.text(
         0.5, 0.015,
-        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 2,232 items · 0 HTTP/engine errors · 0 tool-parse errors",
-        ha="center", va="bottom", fontsize=8.0, color=t["muted"],
+        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 2,232 items · 0 HTTP/engine/tool-parse errors · 0-ULP identical across plain, inline MTP & --dflash2",
+        ha="center", va="bottom", fontsize=7.8, color=t["muted"],
     )
 
     fig.subplots_adjust(left=0.068, right=0.985, top=0.815, bottom=0.16)
     fig.savefig(OUT_DIR / f"quality_eval-{mode}.png", dpi=200, facecolor=t["bg"])
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Chart 5: Qwen4 DFlash2 (--dflash2) vs Inline MTP Scaling & Draft Latency
+# ---------------------------------------------------------------------------
+def make_dflash2_scaling(mode):
+    t = THEMES[mode]
+    setup_rc(t)
+
+    fig = plt.figure(figsize=(15.4, 5.55), dpi=200)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[1.55, 1.0], wspace=0.22)
+    ax1 = fig.add_subplot(gs[0])
+    ax2 = fig.add_subplot(gs[1])
+
+    # Left panel: DFlash2 vs Inline MTP clean aggregate decode across S=1..16 (decode_bench.py, Qwen prompts, 0 hash diffs)
+    labels = [
+        "GSQ\nS=1", "GSQ\nS=4", "GSQ\nS=8", "GSQ\nS=16",
+        "Q4\nS=1",  "Q4\nS=4",  "Q4\nS=8",
+        "FP8\nS=1", "FP8\nS=8", "FP8\nS=16",
+        "GSQ T=3\nS=1", "GSQ T=3\nS=4",
+    ]
+    mtp_vals = [85.3, 165.1, 241.7, 290.6, 79.6, 141.4, 201.3, 46.7, 142.5, 178.8, 59.5, 97.4]
+    df2_vals = [89.2, 172.3, 253.0, 310.0, 94.0, 155.3, 218.5, 51.5, 148.4, 194.1, 65.1, 103.7]
+
+    x = np.arange(len(labels))
+    w = 0.36
+    c_mtp = t["muted"]
+    c_df2 = t["models"]["Qwen4-GSQ"]
+    b_mtp = ax1.bar(x - w / 2, mtp_vals, width=w, color=c_mtp, alpha=0.72, label="Inline MTP (default)", zorder=3)
+    b_df2 = ax1.bar(x + w / 2, df2_vals, width=w, color=c_df2, label="DFlash2 (--dflash2, v0.29.1)", zorder=3)
+
+    # Subtle vertical dividers separating packs
+    for sep in (3.5, 6.5, 9.5):
+        ax1.axvline(sep, color=t["grid"], linestyle=":", linewidth=1.1, zorder=1)
+
+    style_ax(ax1, t, "y")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, fontsize=8.2, fontweight="medium")
+    ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=9.8, fontweight="semibold", labelpad=7)
+    ax1.set_ylim(0, 360)
+    ax1.set_title("End-to-End Multi-Stream Decode: DFlash2 vs Inline MTP", fontsize=10.6, fontweight="semibold", pad=10)
+
+    for bm, bd, vm, vd in zip(b_mtp, b_df2, mtp_vals, df2_vals):
+        pct = (vd - vm) / vm * 100.0
+        # Centered green/accent delta pill cleanly above the taller bar, value numbers side-by-side without touching
+        ax1.text(
+            bm.get_x() + bm.get_width() * 0.45, vm + 3.0,
+            f"{vm:.0f}", ha="center", va="bottom",
+            fontsize=6.5, fontweight="medium", color=t["muted"],
+        )
+        ax1.text(
+            bd.get_x() + bd.get_width() * 0.55, vd + 3.0,
+            f"{vd:.0f}", ha="center", va="bottom",
+            fontsize=7.0, fontweight="bold", color=t["fg"],
+        )
+        ax1.text(
+            (bm.get_x() + bd.get_x() + bd.get_width()) / 2, max(vm, vd) + 17.0,
+            f"+{pct:.1f}%", ha="center", va="bottom",
+            fontsize=6.9, fontweight="bold", color=c_df2,
+        )
+
+    # Right panel: Draft round latency oseq_draft_all (nctx=2048) across L=1..16 lanes (before vs after v0.29.1)
+    lanes = [1, 2, 4, 8, 16]
+    gsq_after  = [2.51, 2.67, 3.34, 4.78, 9.12]
+    fp8_after  = [3.53, 3.73, 4.23, 5.70, 9.06]
+    gsq_before = [5.40, 9.00, 14.20, 24.50, 49.00]
+    fp8_before = [7.00, 10.50, 16.00, 27.10, 54.20]
+
+    style_ax(ax2, t, "both")
+    ax2.set_xscale("log", base=2)
+    c_gsq = t["models"]["Qwen4-GSQ"]
+    c_fp8 = t["models"]["Qwen4-FP8"]
+
+    ax2.plot(lanes, gsq_before, color=c_gsq, linestyle="--", linewidth=1.7, alpha=0.55, marker="o", markersize=4.5,
+             label="GSQ before (F32 ring, 8-lane cap)")
+    ax2.plot(lanes, fp8_before, color=c_fp8, linestyle="--", linewidth=1.7, alpha=0.55, marker="s", markersize=4.5,
+             label="FP8 before (F32 ring, 8-lane cap)")
+    ax2.plot(lanes, gsq_after, color=c_gsq, linewidth=2.4, marker="o", markersize=6.0, zorder=5,
+             label="GSQ v0.29.1 (attn_df16 + 96K + 16-lane)")
+    ax2.plot(lanes, fp8_after, color=c_fp8, linewidth=2.4, marker="s", markersize=6.0, zorder=5,
+             label="FP8 v0.29.1 (attn_df16 + 96K + 16-lane)")
+
+    ax2.annotate(
+        "4.78 ms\n(5.1× faster)", xy=(8, 4.78), xytext=(4.8, 10.2),
+        fontsize=7.5, fontweight="semibold", color=c_gsq, ha="center",
+        arrowprops=dict(arrowstyle="->", color=c_gsq, lw=1.0, shrinkA=2, shrinkB=4),
+    )
+    ax2.annotate(
+        "9.1 ms @ L=16\n0.57 ms/agent\n(5.4–6.0×)", xy=(16, 9.12), xytext=(16.2, 19.5),
+        fontsize=7.4, fontweight="semibold", color=t["fg"], ha="right",
+        arrowprops=dict(arrowstyle="->", color=t["fg"], lw=1.0, shrinkA=2, shrinkB=4),
+    )
+    ax2.annotate(
+        "49–54 ms\n(2× 8-lane passes)", xy=(16, 51.6), xytext=(6.2, 47.0),
+        fontsize=7.3, color=t["muted"], ha="center",
+        arrowprops=dict(arrowstyle="->", color=t["muted"], lw=0.9, shrinkA=2, shrinkB=4),
+    )
+
+    ax2.set_xticks(lanes)
+    ax2.set_xticklabels(["1", "2", "4", "8", "16"], fontsize=9.0)
+    ax2.xaxis.set_minor_locator(ticker.NullLocator())
+    ax2.set_xlim(0.85, 22.0)
+    ax2.set_ylim(0, 60)
+    ax2.set_xlabel("Concurrent Agent Lanes (L)", fontsize=9.8, fontweight="semibold", labelpad=7)
+    ax2.set_ylabel("Draft Round Wall Time (ms, lower is better)", fontsize=9.8, fontweight="semibold", labelpad=7)
+    ax2.set_title("Draft Round Scaling (oseq_draft_all, nctx=2048)", fontsize=10.6, fontweight="semibold", pad=10)
+    ax2.legend(loc="upper left", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=7.2)
+
+    fig.suptitle(
+        "Qwen4 DFlash2 (--dflash2): Multi-Stream Decode Speedup & 16-Lane Draft Scaling",
+        fontsize=13.2, fontweight="bold", y=0.975, color=t["fg"],
+    )
+    ax1.legend(loc="upper left", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.3)
+    fig.text(
+        0.5, 0.015,
+        "AMD Strix Halo 128 GB (performance) · osmos v0.29.1 · decode_bench.py (Qwen-tokenized 2K/128, ctx=32K; S=16 @ 48K) · 0 hash diffs (drafted == plain == MTP) · −1.15–1.55 GiB VRAM vs MTP",
+        ha="center", va="bottom", fontsize=7.5, color=t["muted"],
+    )
+
+    fig.subplots_adjust(left=0.055, right=0.985, top=0.84, bottom=0.16)
+    fig.savefig(OUT_DIR / f"dflash2_scaling-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
 
@@ -585,7 +720,8 @@ def main():
         make_depth_scaling(mode)
         make_session_speed(mode)
         make_quality_eval(mode)
-    print(f"Generated 8 charts in {OUT_DIR}")
+        make_dflash2_scaling(mode)
+    print(f"Generated 10 charts in {OUT_DIR}")
 
 
 if __name__ == "__main__":

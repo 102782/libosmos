@@ -170,6 +170,7 @@ static bool dspark_geometry(const Gguf *gg, const Q4xDflashTarget *t, int valid,
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = t->n_vocab, g->valid_vocab = valid, g->final_tap = false;
   g->window = Q4X_DFLASH_WINDOW_MAX, g->conv_group = 0, g->sel_top_k = Q4X_DFLASH_TOPK_MAX;
   g->sel_hidden = false, g->from_anchor = true, g->confidence = true, g->softcap = 0.0f, g->softcap_after = false;
+  g->causal = false, g->feature = Q4X_DF_FEATURE_MEAN;
   return true;
 }
 
@@ -247,6 +248,28 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
     if (!(g->softcap > 0.0f))
       return meta_fail(&m, KEY("selector_softcap_mode"), "set without final_logit_softcapping");
   }
+  g->causal = false, g->feature = Q4X_DF_FEATURE_MEAN; /* absent: both ways, the streams' mean (today's) */
+  if (meta_present(&m, KEY("attention.causal")))
+  {
+    const GgufKv *c = meta_find(&m, KEY("attention.causal"), GGUF_BOOL);
+    if (!c)
+      return false;
+    g->causal = c->v.u != 0;
+  }
+  if (meta_present(&m, KEY("target_feature")))
+  {
+    const GgufKv *f = meta_find(&m, KEY("target_feature"), GGUF_STRING);
+    if (!f)
+      return false;
+    if (!strcmp(f->v.s, "hc_mixed"))
+      g->feature = Q4X_DF_FEATURE_HC_MIXED;
+    else if (strcmp(f->v.s, "mean") != 0)
+      return meta_fail(&m, KEY("target_feature"), "must be mean or hc_mixed");
+  }
+  if (g->feature == Q4X_DF_FEATURE_HC_MIXED && !t->hc_mixed)
+    return meta_fail(&m, KEY("target_feature"), "hc_mixed, but this target captures no mixed taps (q4x's alone)");
+  if (g->feature == Q4X_DF_FEATURE_HC_MIXED && n && taps[n - 1] + 1 >= t->n_layers) /* (read in layer taps[i] + 1) */
+    return meta_fail(&m, KEY("target_feature"), "hc_mixed with a tap at the last layer: no layer after it to mix");
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = vocab, g->valid_vocab = valid, g->final_tap = t->final_tap;
   g->sel_hidden = true, g->from_anchor = false, g->confidence = false;
   return true;
@@ -256,7 +279,7 @@ Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[O
 {
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
-  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false};
+  const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false, true};
   return q4x_dflash_create_for(g, &t, err);
 }
 

@@ -115,6 +115,8 @@ struct Q4xForward
   const Q4xDflash *df; /* or NULL */
   void **df_dev;       /* its tensors' bytes on the device (its file's table) */
   uint32_t df_ring;    /* a sequence's drafter rings' rows: the drafter's window and Q4X_SLOTS (max_ctx at most) */
+  uint32_t df_vocab;   /* DFlash2 shortlist vocab rows scored by the head (valid_vocab when o->df_vocab == 0) */
+  uint64_t df_gen_next; /* monotonic per-forward lineage counter for sequence DFlash2 ring preservation across marks */
   Q4xDfBuf d;
   void **dev, **tab_dev, **mtp_dev, **ov_dev; /* a tensor's bytes on the device, by its index in its file's table (the
                                                  model's - none where the overlay or external table stands in for it -,
@@ -156,6 +158,8 @@ struct Q4xForward
      to b.ple_sbuf at the n-gram layer; ple_copied that copy's end (the next step's reads wait for it) */
   int32_t tap_layer[Q4X_MAX_TAPS]; /* Q4xOptions' tap_layers, ascending; n_taps of them */
   uint32_t n_taps;
+  int tap_feature; /* what a tap is (Q4X_DF_FEATURE_*): the drafter's geo.feature; MEAN without one. HC_MIXED: the rows
+                      q4x_tap_mixed keeps in layer tap_layer[k] + 1 */
   bool stream_ngram;
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
@@ -253,9 +257,9 @@ struct Q4xSeq
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the
-     context positions they hold (df_lo .. df_pos - 1: seeded since the last gap - a load, a seed past its end) */
+     context positions they hold (df.lo .. df.pos - 1, high-water df.hi, lineage df.gen) */
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
-  int32_t df_lo, df_pos;
+  DfCursor df;
   int32_t *step_tok; /* [max_tokens], host */
   /* a step failed after its GPU work began (q4x_step): its DeltaNet and n-gram rings part written - refused by every
      step, rollback, save and draft until a load (q4x_seq_reset: refuse() and a new sequence clear it) */
@@ -309,6 +313,11 @@ bool q4x_mat(Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, c
 bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
               uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n,
               bool ready);
+/* k (MM_BATCH_MAX at most for one launch) matrices on one x: one mm_batch when mm takes every one and they share a
+   type, else each its own call - `ready` (b.x16 holds x; x itself may be stale: the DFlash2 core's fused conv) carried
+   to every one */
+bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+               uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
 /* the step's mm activations all within f16: coherent mapped flag checked after step sync (false with why, the flag
    reset, when set) */
 bool q4x_overflow_ok(Q4xForward *f, char *err);
@@ -325,6 +334,10 @@ bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff);
 void q4x_npu_destroy(Q4xForward *f);
 bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* Q4xOptions' npu */
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n);
+/* hip_q4x_step.c: an HC_MIXED tap (f->tap_feature) - layer l's hc-mixed attention input, b.mixed's n rows right after
+   its hc_attn mix (a sub-batch's: the step's rows k0 .. k0 + n), into b.taps where layer l - 1 is a tap; nothing for
+   another layer or a MEAN forward. a looped core's visit: only its layer's last (f->visit->later false) */
+bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n);
 
 /* hip_q4x_layers.c: a layer's blocks on n tokens of b.h (the residual), its output into b.h */
 /* combine: the block before's output (b.out, b.inj) into b.h first, in its norm's launch (q4x_hc_combine_norm) */

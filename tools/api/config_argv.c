@@ -73,6 +73,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--no-int8");
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
+  if (ok && c->drafter_feature[0])
+    ok = push2(argv, &n, "--drafter-feature", c->drafter_feature);
   if (ok && c->keep[0])
     ok = push2(argv, &n, "--keep", c->keep);
   if (ok && c->profile)

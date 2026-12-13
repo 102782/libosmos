@@ -195,7 +195,7 @@ bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, c
           t0 += an[i];
         }
         ok = q4x_df_k_rms_rope_ring_f16(rr, cnt, d->kctx, d->vctx, KH, KV, d->k_norm_ctx[l], m->eps, m->rope_base,
-                                        f->st);
+                                        d->overflow, f->st);
       }
     }
     else

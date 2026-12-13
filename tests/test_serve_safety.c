@@ -70,6 +70,7 @@ bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 bool osmos_whole(const Osmos *e) { return (void)e, true; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
 uint32_t osmos_round_tokens(const Osmos *e) { return (void)e, 64; }
+uint32_t osmos_seed_window(const Osmos *e) { return (void)e, 0; }
 bool osmos_kv_full(const Osmos *e) { return e && e->kv_full; }
 bool osmos_sampled(const OsmosSampling *s) { return s && s->temperature > 0.0f; }
 
@@ -348,6 +349,10 @@ static void test_cli(void)
   assert(!strcmp(a.model, "/tmp/m.gguf") && !strcmp(a.dspark, "inline"));
   assert(a.max_ctx == 65536 && a.max_tokens == 4096 && a.lanes == 4 && a.framed);
   assert(a.n_eos == 2 && a.eos[0] == 1 && a.eos[1] == 2 && !strcmp(a.fit_cache, "/tmp/fc") && a.ram_kept == 0);
+  char *ok2[] = {"osmos-serve", "--model=/tmp/m.gguf", "--drafter=/tmp/df.gguf", "--drafter-feature=hc_mixed"};
+  assert(serve_cli_parse((int)(sizeof ok2 / sizeof *ok2), ok2, &a, err) && !strcmp(a.drafter_feature, "hc_mixed"));
+  char *ok3[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "mean"};
+  assert(serve_cli_parse((int)(sizeof ok3 / sizeof *ok3), ok3, &a, err) && !strcmp(a.drafter_feature, "mean"));
 
   /* empty string, float narrowing, hex/whitespace, cross-flag violations */
   char *bad_cases[][8] = {
@@ -365,6 +370,8 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--fill", "1e9", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--budget", "1e-12", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--kv-gb", "1e-12", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "stream_mean", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature=", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {

@@ -182,9 +182,10 @@ static DfHost make_host(DfCtx *ctx)
                   h_after_sync,
                   NULL,
                   all_mm ? f->x16 : NULL,
-                  all_mm ? f->df_overflow : NULL,
+                  f->df_overflow, /* (always: the F16 rings' too) */
                   all_mm ? h_mat_n : NULL,
                   all_mm ? h_head_ready : NULL,
+                  0u,
                   0u};
 }
 

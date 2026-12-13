@@ -321,6 +321,12 @@ bool q4x_df_conv(const float *x, uint32_t n_tok, uint32_t dim, uint32_t group, c
                  uint32_t dyn_stride, float *y, void *stream);
 bool q4x_df_conv_lanes(const float *x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group, const float *base,
                        const float *dyn, uint32_t dyn_stride, float *y, void *stream);
+bool q4x_df_conv_lanes_x16(const float *x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                           const float *base, const float *dyn, uint32_t dyn_stride, float *y, const Q4xX16 *side,
+                           void *stream);
+bool q4x_df_conv_add_rms_x16(const float *x, uint32_t lanes, uint32_t block, uint32_t dim, uint32_t group,
+                             const float *base, const float *dyn, uint32_t dyn_stride, float *h, const float *w_next,
+                             float eps, float *xn, const Q4xX16 *side, bool skip_anchor, void *stream);
 bool q4x_df_ring(float *ring, uint32_t ring_rows, const float *x, uint32_t n, uint32_t row, int32_t pos0, void *stream);
 #define Q4X_DF_RING_RUNS 16 /* max lanes per q4x_df_ring_runs launch (chunked past it) */
 typedef struct Q4xDfRingRun
@@ -335,7 +341,8 @@ bool q4x_df_qk_rms_rope(float *q, float *k, uint32_t n_tok, uint32_t hq, uint32_
                         uint32_t k_stride, const float *wq, const float *wk, float eps, const int32_t *pos,
                         int32_t pos0, float base, void *stream);
 bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun *runs, uint32_t n_runs, const float *k, const float *v,
-                                uint32_t hk, uint32_t kv_stride, const float *wk, float eps, float base, void *stream);
+                                uint32_t hk, uint32_t kv_stride, const float *wk, float eps, float base,
+                                int32_t *overflow, void *stream);
 #define Q4X_DF_MARKOV_MAX_COLS 256
 #define Q4X_DF_MARKOV_MAX_TOK 8
 uint64_t q4x_df_markov_scratch(uint32_t n_tok);

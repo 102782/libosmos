@@ -111,6 +111,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
       {o->keep != 0, OSMOS_TAKES_KEEP, "keep (DeepSeek's)"},
       {o->no_draft_depth, OSMOS_TAKES_DRAFT_DEPTH, "no_draft_depth (Qwen's MTP head's)"},
+      {o->drafter_feature != NULL, OSMOS_TAKES_DRAFTER_FEATURE, "drafter_feature (Qwen's DFlash2 drafter's)"},
       {o->recur != NULL || o->recur_passes || o->recur_cd != 0.0f || o->recur_cd_first || o->recur_prompt_split,
        OSMOS_TAKES_RECUR,
        "recur (a looped adapter: DeepSeek-V4.1's R5-A, Qwen4's and Qwen3.8's alesha-v3 and Loop4-HC)"},
@@ -140,7 +141,7 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
   e->fam = m->fam, e->vocab = (uint32_t)m->facts.vocab;
-  e->streams = m->facts.streams, e->round_tokens = m->facts.round_tokens;
+  e->streams = m->facts.streams, e->round_tokens = m->facts.round_tokens, e->seed_window = m->facts.seed_window;
   e->step_cap = o->max_tokens && (!o->max_ctx || o->max_tokens < o->max_ctx) ? o->max_tokens : o->max_ctx;
   e->vision = o->vision, e->embd = m->facts.embd;
   if (!(e->row = malloc((size_t)e->vocab * sizeof *e->row)))
@@ -301,6 +302,11 @@ uint32_t osmos_round_tokens(const Osmos *e)
     return 0;
   const uint32_t r = e->fam->round_tokens ? e->fam->round_tokens(e->impl) : e->round_tokens;
   return e->step_cap && r > e->step_cap ? e->step_cap : r;
+}
+
+uint32_t osmos_seed_window(const Osmos *e)
+{
+  return !e ? 0 : e->fam->seed_window ? e->fam->seed_window(e->impl) : e->seed_window;
 }
 
 bool osmos_kv_full(const Osmos *e)

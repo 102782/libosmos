@@ -1,5 +1,6 @@
 // the drafters' attention (the attention core's ATTN_BLOCK_DRAFT, docs/attention-core.md C3): a block's queries against
-// the ring's context and the block's own keys, not causal - each family's kernel moved whole, its bits: Inkling's MTP
+// the ring's context and the block's own keys, not causal (DFlash's alone causal when its desc says so) - each family's
+// kernel moved whole, its bits: Inkling's MTP
 // (ink2_mtp_attn's: an f16 ring, spans merged in order) and Qwen's DFlash (q4x_df_attn's: an F32 ring, one softmax a
 // (query, head))
 #pragma once
@@ -355,16 +356,17 @@ using launches::ok;
 using launches::st;
 
 // a block a (query, head): plain fallback for extreme ring sizes past tiled LDS budget (no __launch_bounds__ so
-// compiler unrolls d=0..127 with full MLP)
+// compiler unrolls d=0..127 with full MLP). causal: query qi's own keys the block's places 0 .. qi alone (Qwen4's
+// DFlash2), the context the same; else every place's (the keys past it are not read)
 __device__ inline void attn_plain_body(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
                                        const float* kr, const float* vr, uint32_t ring_rows, int32_t ctx_from,
-                                       uint32_t heads, uint32_t kv_heads, uint32_t window, float scale, float* out,
-                                       float* lds) {
+                                       uint32_t heads, uint32_t kv_heads, uint32_t window, float scale, bool causal,
+                                       float* out, float* lds) {
   __shared__ float qv[Q4X_DF_HEAD], red[kThreads];
   const uint32_t qi = blockIdx.x, h = blockIdx.y, g = h / (heads / kv_heads), row = kv_heads * Q4X_DF_HEAD;
   const int32_t qp = pos0 + (int32_t) qi;
   const int32_t lo = ctx_from > qp - (int32_t) window + 1 ? ctx_from : qp - (int32_t) window + 1;
-  const uint32_t nctx = pos0 > lo ? (uint32_t) (pos0 - lo) : 0, nk = nctx + n_q;
+  const uint32_t nctx = pos0 > lo ? (uint32_t) (pos0 - lo) : 0, nk = nctx + (causal ? qi + 1 : n_q);
   const float* qh = q + ((uint64_t) qi * heads + h) * Q4X_DF_HEAD;
   for (uint32_t d = threadIdx.x; d < Q4X_DF_HEAD; d += kThreads) qv[d] = qh[d];
   __syncthreads();
@@ -406,7 +408,8 @@ __device__ inline void attn_tiled_body(const float* __restrict__ q, uint32_t n_q
                                        const float* __restrict__ kb, const float* __restrict__ vb,
                                        const float* __restrict__ kr, const float* __restrict__ vr, uint32_t ring_rows,
                                        int32_t ctx_from, uint32_t heads, uint32_t kv_heads, uint32_t window,
-                                       float scale, uint32_t score_stride, float* __restrict__ out, float* lds) {
+                                       float scale, bool causal, uint32_t score_stride, float* __restrict__ out,
+                                       float* lds) {
   __shared__ float qv[GB][Q4X_DF_HEAD];
   __shared__ float tile[kDfTile * kDfStride];
   __shared__ float red[kThreads];
@@ -414,7 +417,7 @@ __device__ inline void attn_tiled_body(const float* __restrict__ q, uint32_t n_q
   const uint32_t g = h0 / (heads / kv_heads), row = kv_heads * Q4X_DF_HEAD;
   const int32_t qp = pos0 + (int32_t) qi;
   const int32_t lo = ctx_from > qp - (int32_t) window + 1 ? ctx_from : qp - (int32_t) window + 1;
-  const uint32_t nctx = pos0 > lo ? (uint32_t) (pos0 - lo) : 0, nk = nctx + n_q;
+  const uint32_t nctx = pos0 > lo ? (uint32_t) (pos0 - lo) : 0, nk = nctx + (causal ? qi + 1 : n_q);
   for (uint32_t i = tid; i < GB * Q4X_DF_HEAD; i += kThreads) {
     const uint32_t hl = i / Q4X_DF_HEAD, d = i % Q4X_DF_HEAD;
     qv[hl][d] = q[((uint64_t) qi * heads + (h0 + hl)) * Q4X_DF_HEAD + d];
@@ -510,9 +513,10 @@ __device__ inline void attn_tiled_body(const float* __restrict__ q, uint32_t n_q
 
 __global__ void attn_plain_kernel(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
                                   const float* kr, const float* vr, uint32_t ring_rows, int32_t ctx_from,
-                                  uint32_t heads, uint32_t kv_heads, uint32_t window, float scale, float* out) {
+                                  uint32_t heads, uint32_t kv_heads, uint32_t window, float scale, bool causal,
+                                  float* out) {
   extern __shared__ float lds[];
-  attn_plain_body(q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, out, lds);
+  attn_plain_body(q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, out, lds);
 }
 
 template <uint32_t GB>
@@ -520,10 +524,11 @@ __global__ __launch_bounds__(kThreads) void attn_tiled_kernel(const float* q, ui
                                                               const float* kb, const float* vb, const float* kr,
                                                               const float* vr, uint32_t ring_rows, int32_t ctx_from,
                                                               uint32_t heads, uint32_t kv_heads, uint32_t window,
-                                                              float scale, uint32_t score_stride, float* out) {
+                                                              float scale, bool causal, uint32_t score_stride,
+                                                              float* out) {
   extern __shared__ float lds[];
-  attn_tiled_body<GB>(q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, score_stride,
-                      out, lds);
+  attn_tiled_body<GB>(q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal,
+                      score_stride, out, lds);
 }
 
 constexpr uint32_t kManyMax = 16;
@@ -542,23 +547,23 @@ struct DfBatch {
 
 template <uint32_t N>
 __global__ void attn_plain_many_kernel(DfBatch<N> b, uint32_t ring_rows, uint32_t heads, uint32_t kv_heads,
-                                       uint32_t window, float scale) {
+                                       uint32_t window, float scale, bool causal) {
   extern __shared__ float lds[];
   const DfItem& it = b.it[blockIdx.z];
   if (blockIdx.x >= it.n_q) return;
   attn_plain_body(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.ctx_from, heads, kv_heads, window,
-                  scale, it.out, lds);
+                  scale, causal, it.out, lds);
 }
 
 template <uint32_t N, uint32_t GB>
 __global__ __launch_bounds__(kThreads) void attn_tiled_many_kernel(DfBatch<N> b, uint32_t ring_rows, uint32_t heads,
                                                                    uint32_t kv_heads, uint32_t window, float scale,
-                                                                   uint32_t score_stride) {
+                                                                   bool causal, uint32_t score_stride) {
   extern __shared__ float lds[];
   const DfItem& it = b.it[blockIdx.z];
   if (blockIdx.x >= it.n_q) return;
   attn_tiled_body<GB>(it.q, it.n_q, it.pos0, it.kb, it.vb, it.kr, it.vr, ring_rows, it.ctx_from, heads, kv_heads, window,
-                      scale, score_stride, it.out, lds);
+                      scale, causal, score_stride, it.out, lds);
 }
 
 inline size_t tiled_static_lds(uint32_t gb) {
@@ -575,7 +580,7 @@ inline uint32_t pick_gb(uint32_t heads, uint32_t kv_heads, uint32_t score_stride
 
 inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb, const float* kr,
                 const float* vr, uint32_t ring_rows, int32_t ctx_from, uint32_t heads, uint32_t kv_heads,
-                uint32_t window, float scale, float* out, void* stream) {
+                uint32_t window, float scale, float* out, void* stream, bool causal = false) {
   if (!q || !kb || !vb || !kr || !vr || !out || !n_q || !heads || !kv_heads || heads % kv_heads || !window ||
       window < n_q || !std::isfinite(scale) || !(scale > 0.0f) || ctx_from < 0 || ctx_from > pos0 ||
       ctx_from < pos0 - (int32_t) ring_rows)
@@ -585,16 +590,16 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
   const hipStream_t ss = st(stream);
   if (gb == 4u)
     attn_tiled_kernel<4u><<<dim3(n_q, heads / 4u), kThreads, 4ull * stride * sizeof(float), ss>>>(
-        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, stride, out);
+        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, stride, out);
   else if (gb == 2u)
     attn_tiled_kernel<2u><<<dim3(n_q, heads / 2u), kThreads, 2ull * stride * sizeof(float), ss>>>(
-        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, stride, out);
+        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, stride, out);
   else if (gb == 1u)
     attn_tiled_kernel<1u><<<dim3(n_q, heads), kThreads, (size_t) stride * sizeof(float), ss>>>(
-        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, stride, out);
+        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, stride, out);
   else
     attn_plain_kernel<<<dim3(n_q, heads), kThreads, (size_t) stride * sizeof(float), ss>>>(
-        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, out);
+        q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, out);
   return ok();
 }
 
@@ -614,7 +619,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
       const AttnStep& s = steps[a];
       if (!run(s.q, s.n_tok, (int32_t) s.pos0, s.keys.own_k, s.keys.own_v, (const float*) s.keys.k,
                (const float*) s.keys.v, d.slots, (int32_t) s.keys.key0, d.heads, d.kv_heads, d.window, d.scaling,
-               s.out, ss))
+               s.out, ss, d.causal))
         return false;
       continue;
     }
@@ -630,16 +635,18 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     const uint32_t gb = pick_gb(d.heads, d.kv_heads, stride);
     if (gb == 4u)
       attn_tiled_many_kernel<kManyMax, 4u><<<dim3(max_nq, d.heads / 4u, m), kThreads, 4ull * stride * sizeof(float),
-                                             ss>>>(b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, stride);
+                                             ss>>>(b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal,
+                                                   stride);
     else if (gb == 2u)
       attn_tiled_many_kernel<kManyMax, 2u><<<dim3(max_nq, d.heads / 2u, m), kThreads, 2ull * stride * sizeof(float),
-                                             ss>>>(b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, stride);
+                                             ss>>>(b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal,
+                                                   stride);
     else if (gb == 1u)
       attn_tiled_many_kernel<kManyMax, 1u><<<dim3(max_nq, d.heads, m), kThreads, (size_t) stride * sizeof(float), ss>>>(
-          b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, stride);
+          b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal, stride);
     else
       attn_plain_many_kernel<kManyMax><<<dim3(max_nq, d.heads, m), kThreads, (size_t) stride * sizeof(float), ss>>>(
-          b, d.slots, d.heads, d.kv_heads, d.window, d.scaling);
+          b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal);
     if (!ok()) return false;
   }
   return true;

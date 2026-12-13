@@ -6,6 +6,7 @@
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/q4x/dflash_llama.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
 
@@ -31,6 +32,7 @@ typedef struct Eng
 {
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   uint32_t round_tokens; /* a decode round's most tokens: full round when whole, else (E - 1) / K */
+  uint32_t seed_window;  /* built drafter's seed window: DFlash2's sliding window, or MTP's native_ctx */
   Q4xForward *f;
   Gguf *mg;      /* the drafter's file, or NULL */
   Q4xMtp *mtp;   /* the MTP head, or NULL */
@@ -105,6 +107,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return osmos_fail(err, "out of memory"), NULL;
   const bool inline_mtp = o->drafter && m->w->geo.has_mtp &&
                           (!strcmp(o->drafter, "inline") || !strcmp(o->drafter, m->g->paths[0]));
+  if (o->drafter_feature && (inline_mtp || !o->drafter))
+    return osmos_fail(err, "drafter_feature %s: for llama.cpp's DFlash2 layout alone, not %s", o->drafter_feature,
+                      o->drafter ? "the inline MTP head" : "no drafter"),
+           e_destroy(e), NULL;
   if (inline_mtp)
   {
     if (!(e->mtp = q4x_mtp_create(m->g, m->w, err)))
@@ -114,8 +120,28 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   {
     if (o->drafter && !(e->mg = gguf_create(o->drafter, err)))
       return e_destroy(e), NULL;
-    const bool dflash = e->mg && gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2"); /* (else its MTP head) */
-    if (e->mg && (dflash ? !(e->df = q4x_dflash_create(e->mg, m->w, err)) : !(e->mtp = q4x_mtp_create(e->mg, m->w, err))))
+    /* the file's kind: architecture dflash2 (dflash2_gguf.py's DFlash2), dflash with a candidate selector (llama.cpp's
+       DFlash2: the published Qwen4 drafter, osmos/q4x/dflash_llama.h), dflash without one (DSpark's: MiniCPM5's
+       drafter, not this family's), else its MTP head */
+    const char *arch = e->mg ? gguf_arch(e->mg) : NULL;
+    const bool df2 = arch && !strcmp(arch, "dflash2"), df_llama = q4x_dflash_llama_is(e->mg);
+    if (arch && !strcmp(arch, "dflash") && !df_llama)
+      return osmos_fail(err, "%s: architecture dflash without selector_hidden.weight - DSpark's drafter (MiniCPM5's), "
+                        "not a DFlash2 one this model runs", o->drafter), e_destroy(e), NULL;
+    /* a pack's feature for a file that records none: llama.cpp's layout alone (dflash2_gguf.py's writes its own) */
+    const char *feat = o->drafter_feature;
+    if (feat && !df_llama)
+      return osmos_fail(err, "drafter_feature %s: for llama.cpp's DFlash2 layout alone (architecture dflash with a "
+                        "candidate selector), not %s", feat, o->drafter), e_destroy(e), NULL;
+    if (feat && strcmp(feat, "mean") != 0 && strcmp(feat, "hc_mixed") != 0)
+      return osmos_fail(err, "drafter_feature %s: mean or hc_mixed", feat), e_destroy(e), NULL;
+    const int feature = !feat ? Q4X_DF_FEATURE_FILE : !strcmp(feat, "hc_mixed") ? Q4X_DF_FEATURE_HC_MIXED
+                                                                                : Q4X_DF_FEATURE_MEAN;
+    if (e->mg && (df2 || df_llama) &&
+        !(e->df = df2 ? q4x_dflash_create(e->mg, m->w, err)
+                      : q4x_dflash_llama_create(e->mg, m->w, feature, err)))
+      return osmos_context(err, o->drafter), e_destroy(e), NULL; /* (the file, then the key or the tensor and why) */
+    if (e->mg && !e->df && !(e->mtp = q4x_mtp_create(e->mg, m->w, err)))
       return e_destroy(e), NULL;
   }
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
@@ -136,7 +162,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .kv_bytes = o->kv_bytes,
                          .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first,
                                    o->recur_prompt_split},
-                         .vision = o->vision};
+                         .vision = o->vision,
+                         .df_vocab = e->df ? Q4X_DF_VOCAB : 0};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
@@ -144,6 +171,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (!stream_r)
     stream_r = 1;
   e->round_tokens = q4x_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
+  e->seed_window = e->df ? (uint32_t)e->df->geo.window : e->mtp ? (uint32_t)m->w->geo.native_ctx : 0;
   return e;
 }
 
@@ -202,6 +230,7 @@ static bool e_apart(const void *p)
 }
 static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
+static uint32_t e_seed_window(const void *p) { return ((const Eng *)p)->seed_window; }
 
 static uint32_t e_block(const void *p)
 {
@@ -254,6 +283,7 @@ const OsmosFamily osmos_q4x = {
     "qwen4exp",
     /* its options (engine_impl.h) */
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
+        OSMOS_TAKES_DRAFTER_FEATURE |
         OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,
@@ -268,4 +298,5 @@ const OsmosFamily osmos_q4x = {
     s_seed_all,
     s_draft_ready,
     e_step_spans, /* image rows (q4x_step_spans: interleaved M-RoPE on the attention and the QSA indexer) */
+    e_seed_window, /* built drafter's window: DFlash2's sliding window (2048), or MTP's native_ctx */
 };

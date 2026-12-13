@@ -127,7 +127,7 @@ int main() {
     Gguf* dg = gguf_create(dflash.c_str(), g_err);
     Gguf* tg = gguf_create(mtp.c_str(), g_err);
     CHECK(mg && w && dg && tg);
-    const Q4xDflashTarget dt = {w->geo.n_embd, (int) w->output->dims[1], w->geo.n_slots, w->geo.n_vocab, true};
+    const Q4xDflashTarget dt = {w->geo.n_embd, (int) w->output->dims[1], w->geo.n_slots, w->geo.n_vocab, true, false};
     Q4xDflash* df = q4x_dflash_create_for(dg, &dt, g_err);
     Ink2Mtp* mp = ink2_mtp_create(tg, w, g_err);
     CHECK(df && mp);

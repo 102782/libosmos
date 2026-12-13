@@ -1,6 +1,6 @@
 // DFlash2's drafter kernels (q4x_dflash.hip) against host references on random inputs: the rope (rotate-half), the
 // grouped dynamic convolution (its sums' order: the bits), the ring's rows, the windowed attention over the ring and
-// the block (GQA, not causal), the top-k (ties to the lower id, NaNs never), the selector's greedy path (its scores'
+// the block (GQA, not causal; and causal inside the block, Qwen4's DFlash2: a place's own keys the places up to it), the top-k (ties to the lower id, NaNs never), the selector's greedy path (its scores'
 // sums in order: the same picks). needs a GPU; skipped (77) without one.
 #include <hip/hip_runtime.h>
 #pragma clang fp contract(off) /* the references' sums as written: their bits the kernels' */
@@ -15,6 +15,7 @@
 #include "../../tools/bench/attn_core_call.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
@@ -118,8 +119,137 @@ static void conv() {
   std::printf("  conv: prepare's and finish's halves + 4-lane causal reset the reference's bits\n");
 }
 
-static void ring_attn() {
-  const uint32_t heads = 8, kvh = 2, ring = 64, window = 40, nq = 8, row = kvh * HD;
+static void conv_fused() {
+  const uint32_t block = 8, group = 64;
+  const float eps = 1e-6f;
+  // 1) q4x_df_conv_lanes_x16: lanes 1 (total=8 -> pad 8..15) and 5 (total=40 -> pad 40..47), y != NULL and y == NULL
+  {
+    const uint32_t dim = 2048, groups = dim / group, stride = 2 * 2 * groups;
+    const std::vector<float> base = rand_vec(2 * dim);
+    float* db = dev_of(base);
+    for (uint32_t lanes : {1u, 5u}) {
+      const uint32_t total = lanes * block;
+      const uint32_t rows16 = (total + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const size_t x16_u16 = (size_t) rows16 * dim;
+      const std::vector<float> x = rand_vec((size_t) total * dim), dyn = rand_vec((size_t) total * stride);
+      float *dx = dev_of(x), *dd = dev_of(dyn), *dy_ref, *dy_got;
+      uint16_t *dx16_ref, *dx16_got;
+      int32_t *dovf_ref, *dovf_got;
+      CHECK(hipMalloc(&dy_ref, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dy_got, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dx16_ref, x16_u16 * 2) == hipSuccess && hipMalloc(&dx16_got, x16_u16 * 2) == hipSuccess &&
+            hipMalloc(&dovf_ref, 4) == hipSuccess && hipMalloc(&dovf_got, 4) == hipSuccess);
+      CHECK(hipMemset(dx16_ref, 0xAA, x16_u16 * 2) == hipSuccess && hipMemset(dx16_got, 0xAA, x16_u16 * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes(dx, lanes, block, dim, group, db, dd, stride, dy_ref, nullptr) &&
+            mm_x16(dy_ref, dim, total, dim, dx16_ref, dovf_ref, nullptr));
+      const Q4xX16 side = {dx16_got, dovf_got, dim, 0u};
+      CHECK(q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &side, nullptr));
+      CHECK(host_of(dy_ref, (size_t) total * dim) == host_of(dy_got, (size_t) total * dim));
+      CHECK(host_of(dx16_ref, x16_u16) == host_of(dx16_got, x16_u16));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // y == NULL still writes identical x16 including zeroed pad rows
+      CHECK(hipMemset(dx16_got, 0x55, x16_u16 * 2) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, nullptr, &side, nullptr));
+      CHECK(host_of(dx16_ref, x16_u16) == host_of(dx16_got, x16_u16));
+      // fail-closed guards
+      if (lanes == 1) {
+        const Q4xX16 bad_row0 = {dx16_got, dovf_got, dim, 16u};
+        const Q4xX16 bad_cols = {dx16_got, dovf_got, dim - 16u, 0u};
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &bad_row0, nullptr));
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group, db, dd, stride, dy_got, &bad_cols, nullptr));
+        CHECK(!q4x_df_conv_lanes_x16(dx, lanes, block, dim, group + 1u, db, dd, stride, dy_got, &side, nullptr));
+      }
+      hipFree(dx), hipFree(dd), hipFree(dy_ref), hipFree(dy_got), hipFree(dx16_ref), hipFree(dx16_got),
+          hipFree(dovf_ref), hipFree(dovf_got);
+    }
+    hipFree(db);
+  }
+  // 2) q4x_df_conv_add_rms_x16: narrow (2048) & wide (4096), lanes 1 & 5, skip_anchor false/true, w_next NULL/non-NULL
+  for (uint32_t dim : {2048u, 4096u}) {
+    const uint32_t groups = dim / group, stride = 2 * 2 * groups;
+    const std::vector<float> base = rand_vec(2 * dim), wn = rand_vec(dim);
+    float *db = dev_of(base), *dwn = dev_of(wn);
+    for (uint32_t lanes : {1u, 5u}) {
+      const uint32_t total = lanes * block, out_skip = lanes * (block - 1u);
+      const uint32_t rows16_all = (total + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const uint32_t rows16_skip = (out_skip + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      const std::vector<float> x = rand_vec((size_t) total * dim), h0 = rand_vec((size_t) total * dim);
+      const std::vector<float> dyn = rand_vec((size_t) total * stride);
+      float *dx = dev_of(x), *dd = dev_of(dyn), *dc;
+      float *dh_ref = dev_of(h0), *dh_got = dev_of(h0), *dxn_ref, *dxn_got, *dcomp;
+      uint16_t *dx16_ref, *dx16_got;
+      int32_t *dovf_ref, *dovf_got;
+      CHECK(hipMalloc(&dc, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dxn_ref, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dxn_got, (size_t) total * dim * 4) == hipSuccess &&
+            hipMalloc(&dcomp, (size_t) out_skip * dim * 4) == hipSuccess &&
+            hipMalloc(&dx16_ref, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMalloc(&dx16_got, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMalloc(&dovf_ref, 4) == hipSuccess && hipMalloc(&dovf_got, 4) == hipSuccess);
+      // (a) skip_anchor = false, w_next != NULL, xn != NULL, side != NULL
+      CHECK(hipMemset(dx16_ref, 0xAA, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMemset(dx16_got, 0xAA, (size_t) rows16_all * dim * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(q4x_df_conv_lanes(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dc, nullptr) &&
+            ops_rms_add_rms_x16(dh_ref, dc, nullptr, dwn, eps, dim, total, dxn_ref, dx16_ref, dovf_ref, nullptr));
+      const Q4xX16 side = {dx16_got, dovf_got, dim, 0u};
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, dwn, eps,
+                                    dxn_got, &side, false, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      CHECK(host_of(dxn_ref, (size_t) total * dim) == host_of(dxn_got, (size_t) total * dim));
+      CHECK(host_of(dx16_ref, (size_t) rows16_all * dim) == host_of(dx16_got, (size_t) rows16_all * dim));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // (b) skip_anchor = false, w_next == NULL (residual add only)
+      CHECK(hipMemcpy(dh_got, h0.data(), h0.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, nullptr, eps,
+                                    nullptr, nullptr, false, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      // (c) skip_anchor = true, w_next != NULL, xn != NULL, side != NULL: matches memcpy2d + ops_rms_x16 0-ULP
+      CHECK(hipMemcpy(dh_got, h0.data(), h0.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemset(dx16_ref, 0xAA, (size_t) rows16_skip * dim * 2) == hipSuccess &&
+            hipMemset(dx16_got, 0xAA, (size_t) rows16_skip * dim * 2) == hipSuccess &&
+            hipMemset(dovf_ref, 0, 4) == hipSuccess && hipMemset(dovf_got, 0, 4) == hipSuccess);
+      CHECK(hipMemcpy2DAsync(dcomp, (size_t) (block - 1u) * dim * 4, dh_ref + dim, (size_t) block * dim * 4,
+                             (size_t) (block - 1u) * dim * 4, lanes, hipMemcpyDeviceToDevice, nullptr) == hipSuccess &&
+            ops_rms_x16(dcomp, dim, dim, dwn, eps, out_skip, dxn_ref, dim, dx16_ref, dovf_ref, nullptr));
+      CHECK(q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd + 2 * groups, stride, dh_got, dwn, eps,
+                                    dxn_got, &side, true, nullptr));
+      CHECK(host_of(dh_ref, (size_t) total * dim) == host_of(dh_got, (size_t) total * dim));
+      CHECK(host_of(dxn_ref, (size_t) out_skip * dim) == host_of(dxn_got, (size_t) out_skip * dim));
+      CHECK(host_of(dx16_ref, (size_t) rows16_skip * dim) == host_of(dx16_got, (size_t) rows16_skip * dim));
+      CHECK(host_of(dovf_ref, 1) == host_of(dovf_got, 1));
+      // fail-closed guards
+      if (dim == 2048u && lanes == 1u) {
+        const Q4xX16 bad_row0 = {dx16_got, dovf_got, dim, 16u};
+        const Q4xX16 bad_cols = {dx16_got, dovf_got, dim - 16u, 0u};
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, nullptr, eps, nullptr,
+                                       nullptr, true, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, 1u, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got, &side,
+                                       true, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, nullptr, nullptr,
+                                       false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got,
+                                       &bad_row0, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, eps, dxn_got,
+                                       &bad_cols, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, OPS_RMS_ADD_MAX_DIM + 64u, group, db, dd, stride, dh_got, dwn,
+                                       eps, dxn_got, nullptr, false, nullptr));
+        CHECK(!q4x_df_conv_add_rms_x16(dx, lanes, block, dim, group, db, dd, stride, dh_got, dwn, -1.0f, dxn_got, &side,
+                                       false, nullptr));
+      }
+      hipFree(dx), hipFree(dd), hipFree(dc), hipFree(dh_ref), hipFree(dh_got), hipFree(dxn_ref), hipFree(dxn_got),
+          hipFree(dcomp), hipFree(dx16_ref), hipFree(dx16_got), hipFree(dovf_ref), hipFree(dovf_got);
+    }
+    hipFree(db), hipFree(dwn);
+  }
+  std::printf("  conv_fused: conv_lanes_x16 & conv_add_rms_x16 (narrow/wide, skip_anchor, pad rows) match unfused 0-ULP\n");
+}
+
+// heads over kvh (Qwen3.8's 4 a KV head; Qwen4's DFlash2 16 over 2: 8), causal or not; mutation: the causal kernel
+// against the both-ways reference, and the reverse, must miss the bound
+static void ring_attn(uint32_t heads, uint32_t kvh, bool causal) {
+  const uint32_t ring = 64, window = 40, nq = 8, row = kvh * HD;
   const int32_t pos0 = 150, from = pos0 - (int32_t) ring;  // the ring full: positions 86 .. 149 in it
   // the context's keys and values, written into the ring at their positions (and some overwritten: wrapped)
   std::vector<float> kr(ring * row, NAN), vr(ring * row, NAN);
@@ -132,9 +262,11 @@ static void ring_attn() {
     CHECK(std::memcmp(&hk[(p % ring) * row], &kc[(size_t) (p - 50) * row], row * 4) == 0 &&
           std::memcmp(&hv[(p % ring) * row], &vc[(size_t) (p - 50) * row], row * 4) == 0);
   const std::vector<float> q = rand_vec(nq * heads * HD), kb = rand_vec(nq * row), vb = rand_vec(nq * row);
-  std::vector<float> want(nq * heads * HD);
+  std::vector<float> want(nq * heads * HD), other(nq * heads * HD);
+  for (int pass = 0; pass < 2; pass++)  // want: the kernel's mode; other: the opposite's (the mutation)
   for (uint32_t i = 0; i < nq; i++)
     for (uint32_t h = 0; h < heads; h++) {
+      const bool c = pass ? !causal : causal;
       const uint32_t g = h / (heads / kvh);
       const int32_t qp = pos0 + (int32_t) i;
       std::vector<std::pair<float, const float*>> keys;  // score, value row
@@ -145,24 +277,37 @@ static void ring_attn() {
       };
       for (int32_t p = from; p < pos0; p++)
         if (std::abs(qp - p) < (int32_t) window) add(&hk[(p % ring) * row + g * HD], &hv[(p % ring) * row + g * HD]);
-      for (uint32_t j = 0; j < nq; j++) add(&kb[j * row + g * HD], &vb[j * row + g * HD]);
+      for (uint32_t j = 0; j < (c ? i + 1 : nq); j++) add(&kb[j * row + g * HD], &vb[j * row + g * HD]);
       float mx = -INFINITY, sum = 0;
       for (auto& k : keys) mx = std::fmax(mx, k.first);
       for (auto& k : keys) sum += std::exp(k.first - mx);
       for (uint32_t d = 0; d < HD; d++) {
         float o = 0;
         for (auto& k : keys) o += std::exp(k.first - mx) / sum * k.second[d];
-        want[(i * heads + h) * HD + d] = o;
+        (pass ? other : want)[(i * heads + h) * HD + d] = o;
       }
     }
   float *dq = dev_of(q), *dkb = dev_of(kb), *dvb = dev_of(vb), *dout;
   CHECK(hipMalloc(&dout, want.size() * 4) == hipSuccess);
-  CHECK(core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr));
-  const double e = max_rel(host_of(dout, want.size()), want);
+  CHECK(core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr, causal));
+  const std::vector<float> got = host_of(dout, want.size());
+  const double e = max_rel(got, want), m = max_rel(got, other);
   std::printf("  ring and attention: the ring's rows at p %% %u (wrapped); attention max rel error %.2e (%u of %u heads,"
-              " window %u, not causal)\n", ring, e, heads, kvh, window);
+              " window %u, %s; the other mode's reference %.2e)\n", ring, e, heads, kvh, window,
+              causal ? "causal in the block" : "not causal", m);
   CHECK(e < 1e-4);
-  CHECK(!core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from - 1, heads, kvh, window, dout, nullptr));  // past the ring
+  CHECK(m > 1e-2);  // the mask on (or off) changes the answer: the other mode's reference misses
+  if (causal) {     // the last place sees every block place: its rows the both-ways' exactly as computed here
+    const size_t last = (size_t) (nq - 1) * heads * HD;
+    CHECK(max_rel(std::vector<float>(got.begin() + last, got.end()),
+                  std::vector<float>(other.begin() + last, other.end())) < 1e-4);
+  }
+  CHECK(!core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from - 1, heads, kvh, window, dout, nullptr,
+                          causal));  // past the ring
+  if (causal) {  // causal on Inkling's MTP f16 ring (window == 0, non-DFlash): refused by the core
+    CHECK(!attn_core_draft_call(true, dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, 0, dout, nullptr,
+                                true));
+  }
   hipFree(dkr), hipFree(dvr), hipFree(dkc), hipFree(dvc), hipFree(dq), hipFree(dkb), hipFree(dvb), hipFree(dout);
 }
 
@@ -216,7 +361,51 @@ static void topk() {
     hipFree(dl2), hipFree(dv_f), hipFree(di_f), hipFree(dp_ref), hipFree(dp_got), hipFree(did_ref), hipFree(scr);
   }
   CHECK(!q4x_df_topk(dl, rows, vocab, Q4X_DF_TOPK + 1, dv, di, nullptr));
-  std::printf("  top-k: %u rows of %u, topk_fast & top_sum_given_max (0/30 softcap) match bit for bit\n", rows, vocab);
+  // adversarial edge cases: non-multiple-of-4 vocab (5003 -> tail + unaligned odd rows), k={1,7,16},
+  // all-equal, all--INF, all-NaN, and strictly ascending rows (both q4x_df_topk and q4x_df_topk_fast)
+  {
+    const uint32_t ar = 5, av = 5003;
+    std::vector<float> al((size_t) ar * av);
+    for (uint32_t i = 0; i < av; i++) {
+      al[(size_t) 0 * av + i] = 0.0f;                 // all equal -> 0..k-1
+      al[(size_t) 1 * av + i] = -INFINITY;            // all -INF -> 0..k-1
+      al[(size_t) 2 * av + i] = NAN;                  // all NaN -> (-INF, INT32_MAX)
+      al[(size_t) 3 * av + i] = (float) i * 0.01f;    // strictly ascending -> av-1 .. av-k
+      al[(size_t) 4 * av + i] = (i % 13 == 0) ? NAN : rnd();
+    }
+    float* dal = dev_of(al);
+    float *adv, *adv_f;
+    int32_t *adi, *adi_f;
+    void* scr;
+    CHECK(hipMalloc(&adv, ar * Q4X_DF_TOPK * 4) == hipSuccess && hipMalloc(&adv_f, ar * Q4X_DF_TOPK * 4) == hipSuccess &&
+          hipMalloc(&adi, ar * Q4X_DF_TOPK * 4) == hipSuccess && hipMalloc(&adi_f, ar * Q4X_DF_TOPK * 4) == hipSuccess &&
+          hipMalloc(&scr, q4x_df_topk_scratch(ar)) == hipSuccess);
+    for (uint32_t ak : {1u, 7u, 16u}) {
+      CHECK(q4x_df_topk(dal, ar, av, ak, adv, adi, nullptr));
+      CHECK(q4x_df_topk_fast(dal, ar, av, ak, adv_f, adi_f, scr, nullptr));
+      const std::vector<float> gv = host_of(adv, ar * ak), gvf = host_of(adv_f, ar * ak);
+      const std::vector<int32_t> gi = host_of(adi, ar * ak), gif = host_of(adi_f, ar * ak);
+      CHECK(gv == gvf && gi == gif);
+      for (uint32_t j = 0; j < ak; j++) {
+        CHECK(gi[0 * ak + j] == (int32_t) j && gv[0 * ak + j] == 0.0f);
+        CHECK(gi[1 * ak + j] == (int32_t) j && gv[1 * ak + j] == -INFINITY);
+        CHECK(gi[2 * ak + j] == INT32_MAX && gv[2 * ak + j] == -INFINITY);
+        CHECK(gi[3 * ak + j] == (int32_t) (av - 1u - j) && gv[3 * ak + j] == al[(size_t) 3 * av + (av - 1u - j)]);
+      }
+      std::vector<int32_t> ord;
+      for (uint32_t i = 0; i < av; i++)
+        if (!std::isnan(al[(size_t) 4 * av + i])) ord.push_back((int32_t) i);
+      std::partial_sort(ord.begin(), ord.begin() + ak, ord.end(), [&](int32_t a, int32_t b) {
+        const float x = al[(size_t) 4 * av + a], y = al[(size_t) 4 * av + b];
+        return x > y || (x == y && a < b);
+      });
+      for (uint32_t j = 0; j < ak; j++)
+        CHECK(gi[4 * ak + j] == ord[j] && gv[4 * ak + j] == al[(size_t) 4 * av + ord[j]]);
+    }
+    hipFree(dal), hipFree(adv), hipFree(adv_f), hipFree(adi), hipFree(adi_f), hipFree(scr);
+  }
+  std::printf("  top-k: %u rows of %u, topk_fast & top_sum_given_max (0/30 softcap) + edge cases match bit for bit\n",
+              rows, vocab);
   hipFree(dl), hipFree(dv), hipFree(di);
 }
 
@@ -527,7 +716,9 @@ static void fused_qk_and_seed() {
                           {(float*) rk1_f16, (float*) rv1_f16, ring, n0, n1, p1}};
   CHECK(q4x_df_ring_runs(rref, 2, dk_s, dv, ks, nullptr));
   float* dk_raw = dev_of(hk0);
-  CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv, hk, ks, dwk, eps, base, nullptr));
+  int32_t* dovf = dev_of(std::vector<int32_t>{0});
+  CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv, hk, ks, dwk, eps, base, dovf, nullptr));
+  CHECK(host_of(dovf, 1)[0] == 0);
   auto chk_f16 = [&](const float* dref, const uint16_t* dgot) {
     const std::vector<float> a = host_of(dref, (size_t) ring * ks);
     const std::vector<uint16_t> b = host_of(dgot, (size_t) ring * ks);
@@ -539,9 +730,17 @@ static void fused_qk_and_seed() {
     }
   };
   chk_f16(rk0, rk0_f16), chk_f16(rv0, rv0_f16), chk_f16(rk1, rk1_f16), chk_f16(rv1, rv1_f16);
+  {  // a value past f16's range (the last token's last V of lane 1): the flag set, as mm_x16's
+    std::vector<float> hv_big = host_of(dv, (size_t) nt * ks);
+    hv_big[(size_t) (nt - 1) * ks + ks - 1] = 1.0e5f;
+    float* dv_big = dev_of(hv_big);
+    CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv_big, hk, ks, dwk, eps, base, dovf, nullptr));
+    CHECK(host_of(dovf, 1)[0] == 1);
+    hipFree(dv_big);
+  }
   hipFree(dq_ref), hipFree(dk_ref), hipFree(dq_got), hipFree(dk_got), hipFree(dwq), hipFree(dwk), hipFree(dv),
       hipFree(dpos), hipFree(dspos), hipFree(dk_s), hipFree(dk_raw), hipFree(rk0), hipFree(rv0), hipFree(rk1),
-      hipFree(rv1), hipFree(rk0_f16), hipFree(rv0_f16), hipFree(rk1_f16), hipFree(rv1_f16);
+      hipFree(rv1), hipFree(rk0_f16), hipFree(rv0_f16), hipFree(rk1_f16), hipFree(rv1_f16), hipFree(dovf);
   std::printf("  fused_qk_and_seed: qk_rms_rope & k_rms_rope_ring_f16 match unfused bit for bit\n");
 }
 
@@ -552,7 +751,9 @@ int main() {
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_q4x_dflash_ops_gpu] skipped: no GPU\n"), 77;
   rope();
   conv();
-  ring_attn();
+  conv_fused();
+  ring_attn(8, 2, false), ring_attn(8, 2, true);    // Qwen3.8 / Inkling-2: 4 a KV head; then causal
+  ring_attn(16, 2, true), ring_attn(16, 2, false);  // Qwen4's DFlash2: 16 over 2
   ring_runs();
   topk();
   softcap();

@@ -153,7 +153,7 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
 static bool h_after_sync(void *c, char *err)
 {
   Lfm3DfCtx *ctx = c;
-  if (ctx->mm && *ctx->f->df_pin_overflow)
+  if (*ctx->f->df_pin_overflow)
   {
     ctx->ovf_hit = true;
     return false;
@@ -178,10 +178,11 @@ static DfHost host(Lfm3DfCtx *ctx)
                   h_after_sync,
                   NULL,
                   use_mm ? f->x16 : NULL,
-                  use_mm ? f->df_overflow : NULL,
+                  f->df_overflow, /* (always: the F16 rings' too) */
                   use_mm ? h_mat_n : NULL,
                   use_mm ? h_head_ready : NULL,
-                  use_mm ? f->x16_rows : 0u};
+                  use_mm ? f->x16_rows : 0u,
+                  0u};
 }
 
 static DfRings rings(const Lfm3Forward *f, Lfm3Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }
@@ -209,8 +210,9 @@ bool lfm3_dflash_ready(const Lfm3Seq *s)
 static bool seed_exec(Lfm3Forward *f, const DfRings *r, uint32_t lanes, const float *taps, const int32_t *from,
                       const uint32_t *ns, uint32_t total, char err[OSMOS_ERR])
 {
-  /* Prompt / wide batches (> MV_MAX_TOKENS) use matrix cores with overflow check + F32 retry; small decode/verify
-     batches (<= MV_MAX_TOKENS) run async on F32 matvec with zero host wait and zero f16 overflow risk */
+  /* Prompt / wide batches (> MV_MAX_TOKENS) use matrix cores with overflow check + F32 retry (re-checked for F16 ring
+     overflow); small decode/verify batches (<= MV_MAX_TOKENS) run async on F32 matvec (any F16 ring overflow caught by
+     h_after_sync on the next draft) */
   Lfm3DfCtx ctx = {f, f->df_all_mm && total > MV_MAX_TOKENS, false};
   DfHost h = host(&ctx);
   if (!df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns))
@@ -227,9 +229,15 @@ static bool seed_exec(Lfm3Forward *f, const DfRings *r, uint32_t lanes, const fl
         return false;
       ctx.mm = false;
       h = host(&ctx);
-      if (!df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns))
+      if (!df_seed_lanes(&h, f->df, &f->d, r, lanes, taps, from, ns) ||
+          !gpu_stream_wait(f->d.wait_ev, f->st, false))
         return df_cleanup_err(f), osmos_fail(err, "a GPU call failed (the drafter's context)");
-      f->st_busy = true;
+      if (*f->df_pin_overflow)
+      {
+        char rerr[OSMOS_ERR] = "";
+        overflow_reset(&f->df_ovf, rerr);
+        return osmos_fail(err, "the drafter's context past f16's range");
+      }
     }
   }
   return true;
@@ -250,7 +258,7 @@ bool lfm3_dflash_seed(Lfm3Forward *f, Lfm3Seq *s, int32_t from, int32_t to, char
   const float *taps = f->taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
   const DfRings r = rings(f, s);
   if (!seed_exec(f, &r, 1, taps, &from, &n, n, err))
-    return false;
+    return s->df_lo = s->df_pos = 0, false;
   df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
   return true;
 }
@@ -320,7 +328,11 @@ bool lfm3_dflash_seed_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *from
     taps = f->h;
   }
   if (!seed_exec(f, r, lanes, taps, from, ns, (uint32_t)total, err))
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+      s[i]->df_lo = s[i]->df_pos = 0;
     return false;
+  }
   for (uint32_t i = 0; i < lanes; i++)
     df_cursor_advance(&s[i]->df_lo, &s[i]->df_pos, from[i], to[i]);
   return true;

@@ -38,6 +38,11 @@ typedef struct Q4xDflashGeometry
   float softcap;      /* final_logit_softcapping (0: none; Ink2: 30.0) */
   bool softcap_after; /* true: softcap applied after selector edge correction; false: before */
   bool final_tap;     /* true: last tap is target_block_count (post-final-norm hidden; Ink2) */
+#define Q4X_DF_FEATURE_MEAN 0     /* layer taps[i]'s output residual, its hc streams' mean (today's) */
+#define Q4X_DF_FEATURE_HC_MIXED 1 /* the hc-mixed attention input of layer taps[i] + 1 (after its hc_attn mix) */
+  bool causal; /* inside a round's block, place i attends the block's places <= i; the context in the window stays
+                  visible to every place. false: both ways (Qwen3.8's, Inkling-2's) */
+  int feature; /* what a tap is: Q4X_DF_FEATURE_* */
 } Q4xDflashGeometry;
 
 typedef struct Q4xDflashLayer
@@ -64,11 +69,86 @@ typedef struct Q4xDflashTarget
   int n_embd, n_vocab, n_layers;
   int valid_vocab; /* 0: n_vocab; else real unpadded vocab <= n_vocab (Ink2: 200058 vs padded 201024) */
   bool final_tap;  /* true: last tap must equal n_layers (post-final-norm); false: every tap < n_layers */
+  bool hc_mixed;   /* the target captures hc_mixed taps (q4x's q4x_tap_mixed); false: a drafter stating them refused */
 } Q4xDflashTarget;
 
 Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR]);
 Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR]);
 void q4x_dflash_destroy(Q4xDflash *d);
+
+/* DFlash2 KV-ring cursor state (ring rows, position p at p % ring): [lo, pos) are contiguous valid seeded positions;
+   hi is the highest position (exclusive) written into the ring under lineage gen, so any position < hi - ring was
+   overwritten by wrap-around. */
+typedef struct DfCursor
+{
+  int32_t lo, pos, hi;
+  uint64_t gen;
+} DfCursor;
+
+static inline void df_cursor_reset(DfCursor *c, int32_t pos, uint64_t next_gen)
+{
+  c->lo = c->pos = c->hi = pos;
+  c->gen = next_gen;
+}
+
+static inline void df_cursor_seed(DfCursor *c, uint32_t ring, int32_t from, int32_t to)
+{
+  c->lo = from > c->pos ? from : (from < c->lo ? from : c->lo);
+  c->pos = to;
+  if (to > c->hi)
+    c->hi = to;
+  if (ring > 0)
+  {
+    const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+    if (wrap > (int64_t)c->lo)
+      c->lo = wrap < (int64_t)c->pos ? (int32_t)wrap : c->pos;
+  }
+}
+
+/* Rewind cursor after rolling back sequence to pos. Returns true iff seeded positions were discarded (gen bumped). */
+static inline bool df_cursor_rewind(DfCursor *c, uint32_t ring, int32_t pos, uint64_t next_gen)
+{
+  if (c->pos <= pos)
+    return false;
+  c->pos = pos;
+  if (c->lo > pos)
+    c->lo = pos;
+  if (ring > 0)
+  {
+    const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+    if (wrap > (int64_t)c->lo)
+      c->lo = wrap < (int64_t)c->pos ? (int32_t)wrap : c->pos;
+  }
+  c->gen = next_gen;
+  return true;
+}
+
+/* Restore cursor on mark load at pos with lineage mark_gen. Preserves all unoverwritten ring positions
+   [max(lo, hi - ring), pos) when the mark matches the current lineage, then advances gen so stale marks from the
+   abandoned tail cannot match a diverged branch. Returns true if any ring context was preserved. */
+/* the lineage a mark saved at the target's pos names: none (0; generations start at 1) while the drafter lags - its
+   rows [c->pos, pos) are unseeded, and a rollback into them discards no seeded row (no new gen) */
+static inline uint64_t df_cursor_mark_gen(const DfCursor *c, int32_t pos) { return c->pos == pos ? c->gen : 0u; }
+
+static inline bool df_cursor_mark_restore(DfCursor *c, uint32_t ring, int32_t pos, uint64_t mark_gen, uint64_t next_gen)
+{
+  if (!ring || mark_gen != c->gen || pos < c->lo || pos > c->pos)
+  {
+    df_cursor_reset(c, pos, next_gen);
+    return false;
+  }
+  int64_t lo = (int64_t)c->lo;
+  const int64_t wrap = (int64_t)c->hi - (int64_t)ring;
+  if (wrap > lo)
+    lo = wrap;
+  if (lo > (int64_t)pos)
+    lo = (int64_t)pos;
+  c->lo = (int32_t)lo;
+  c->pos = pos;
+  c->hi = pos;
+  c->gen = next_gen;
+  return c->lo < c->pos;
+}
 
 #endif
 
@@ -77,7 +157,9 @@ q4x_dflash_create
   the drafter in g for the target w: its geometry from its metadata (dflash2.*) - its width and vocabulary w's, its
   target's layer count w's, its taps w's layers ascending (Q4X_MAX_TAPS at most), its mask token in the vocabulary -
   within its kernels' (Q4X_DFLASH_*: the head dim, the convolutions' taps, a block, the selector's candidates, the
-  window; the conv group dividing the width, the heads a multiple of the KV heads), then every tensor given its role,
+  window; the conv group dividing the width, the heads a multiple of the KV heads; dflash2.attention.causal a bool,
+  absent false; dflash2.target_feature mean or hc_mixed, absent mean, another value refused by name), then every
+  tensor given its role,
   checked as q4x_weights_create checks the model's: its name, dims, a type its reader takes (a matrix the matvec's
   and the matmul's, the codebooks a row gather's, the norms and the conv kernels F32), its bytes; a tensor no role
   takes refused. NULL with why, the key or the tensor named. the drafter points into g's tensors: g outlives it.

@@ -93,6 +93,34 @@ bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, ui
   return mat2_at(f, t0, 0, rows0, y0, ys0, t1, 0, rows1, y1, ys1, cols, x, xs, n, ready);
 }
 
+bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+               uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
+{
+  if (k == 1)
+    return q4x_mat(f, t[0], rows[0], cols, x, xs, n, y[0], ys[0], ready);
+  if (k == 2)
+    return q4x_mat2(f, t[0], rows[0], y[0], ys[0], t[1], rows[1], y[1], ys[1], cols, x, xs, n, ready);
+  const uint32_t type = TY(t[0]);
+  bool all_mm = k <= MM_BATCH_MAX && n <= MM_MAX_TOKENS && q4x_mm_takes(f, t[0], rows[0], cols, xs, ys[0]);
+  for (uint32_t i = 1; all_mm && i < k; i++)
+    all_mm = TY(t[i]) == type && q4x_mm_takes(f, t[i], rows[i], cols, xs, ys[i]);
+  if (all_mm)
+  {
+    MmPart parts[MM_BATCH_MAX];
+    for (uint32_t i = 0; i < k; i++)
+      parts[i] = (MmPart){q4x_dev(f, t[i]), rows[i], f->b.x16, y[i], ys[i]};
+    return (ready || mm_x16(x, xs, n, cols, f->b.x16, f->b.overflow, f->st)) &&
+           mm_batch(type, cols, parts, k, n, f->st);
+  }
+  for (uint32_t i = 0; i < k; i++) /* b.x16 holds x once ready or an mm converted it (mat2_at's) */
+  {
+    if (!mat_at(f, t[i], 0, rows[i], cols, x, xs, n, y[i], ys[i], ready))
+      return false;
+    ready = ready || q4x_mm_takes(f, t[i], rows[i], cols, xs, ys[i]);
+  }
+  return true;
+}
+
 /* an op's output also as mm's f16 (b.x16), for the matmul after it - a step within one x16's tokens; else NULL (the
    matmul converts) */
 const Q4xX16 *q4x_side(Q4xForward *f, uint32_t n, uint32_t cols, Q4xX16 *s)

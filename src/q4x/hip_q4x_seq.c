@@ -126,8 +126,8 @@ bool q4x_seq_reset(Q4xSeq *s)
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
   s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1; /* the head: nothing pending, no step */
-  s->df_lo = s->df_pos = 0;         /* the drafter: no context */
-  s->broken = !ok;                  /* a reset that failed leaves it refused */
+  df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);                        /* the drafter: no context */
+  s->broken = !ok;                                                        /* a reset that failed leaves it refused */
   return ok;
 }
 
@@ -136,7 +136,7 @@ bool q4x_seq_draft_ready(const Q4xSeq *s)
   if (!s || !s->f || s->broken)
     return false;
   if (s->f->df)
-    return s->df_pos == s->pos;
+    return s->df.pos == s->pos;
   return s->f->mtp != NULL;
 }
 
@@ -241,7 +241,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   s->pos = h.pos, s->n_last = h.n_last;
   s->pend_pos = h.pend_pos, s->step_n = 0; /* the head's cache the state's (parts()); its last step's taps not */
   s->mtp_own = s->f->mtp ? h.pos : 0, s->mtp_seed_from = -1;
-  s->df_lo = s->df_pos = s->pos;           /* the drafter's rings are not the state's: its context starts here */
+  df_cursor_reset(&s->df, s->pos, ++s->f->df_gen_next); /* the drafter's rings are not the state's: its context starts here */
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
   s->broken = false;
@@ -270,7 +270,8 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
+  if (s->f->df && s->df.pos > s->pos)
+    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen_next);
   if (s->pend_pos >= s->pos)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)
@@ -290,8 +291,9 @@ typedef struct MarkHeader
   uint64_t identity;
   int32_t pos, n_last;
   int32_t last[Q4X_MAX_NGRAM];
-  int32_t pend_pos; /* the head's pending h's (-1: none) */
-  MropeRing mring;  /* the last cells' rotary positions */
+  int32_t pend_pos, pad; /* the head's pending h's (-1: none) */
+  uint64_t df_gen;       /* the sequence's DFlash2 ring lineage at the mark */
+  MropeRing mring;       /* the last cells' rotary positions */
 } MarkHeader;
 
 static int mark_parts(const Q4xSeq *s, Part *p)
@@ -330,7 +332,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   MarkHeader h;
   memset(&h, 0, sizeof h);
-  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f);
+  h.magic = MARK_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f), h.df_gen = df_cursor_mark_gen(&s->df, s->pos);
   fill_meta(s, &h.pos, &h.n_last, h.last, &h.pend_pos, &h.mring);
   memcpy(out, &h, sizeof h);
   Part p[MAX_PARTS];
@@ -366,6 +368,6 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   s->mring = h.mring, s->step_mpos = NULL;
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */
   s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos, s->mtp_seed_from = -1;
-  s->df_lo = s->df_pos = s->pos; /* the drafter's context starts here */
+  (void)df_cursor_mark_restore(&s->df, s->f->df ? s->f->df_ring : 0u, s->pos, h.df_gen, ++s->f->df_gen_next);
   return true;
 }

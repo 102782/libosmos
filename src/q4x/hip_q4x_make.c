@@ -120,8 +120,10 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   const int32_t *tl = df ? df->geo.taps : o->tap_layers; /* a drafter's taps: its own */
   const uint32_t nt = df ? (uint32_t)df->geo.n_taps : o->n_taps;
   bool taps_ok = df_ok && nt <= Q4X_MAX_TAPS && (!nt || tl);
+  f->tap_feature = df ? df->geo.feature : Q4X_DF_FEATURE_MEAN; /* HC_MIXED: a layer after each tap's (q4x_tap_mixed) */
   for (uint32_t i = 0; taps_ok && i < nt; i++)
-    taps_ok = tl[i] >= 0 && tl[i] < w->geo.n_layers && (!i || tl[i] > tl[i - 1]) &&
+    taps_ok = tl[i] >= 0 && tl[i] < w->geo.n_layers - (f->tap_feature == Q4X_DF_FEATURE_HC_MIXED) &&
+              (!i || tl[i] > tl[i - 1]) &&
               (!df || !o->n_taps || o->tap_layers[i] == tl[i]),
     f->tap_layer[i] = tl[i];
   f->n_taps = taps_ok ? nt : 0;
@@ -146,6 +148,13 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
            q4x_forward_destroy(f), NULL;
   if (!taps_ok)
     return osmos_fail(err, "tap layers past the model's, out of order, or more than Q4X_MAX_TAPS"), q4x_forward_destroy(f), NULL;
+  if (f->df)
+  {
+    if (o->df_vocab && o->df_vocab < (uint32_t)f->df->geo.sel_top_k)
+      return osmos_fail(err, "df_vocab smaller than the drafter's selector top-k"), q4x_forward_destroy(f), NULL;
+    const uint32_t vv = (uint32_t)f->df->geo.valid_vocab;
+    f->df_vocab = (o->df_vocab && o->df_vocab < vv) ? o->df_vocab : vv;
+  }
   if (!(f->sub_seq = calloc(Q4X_MAX_RUNS, sizeof *f->sub_seq)))
     return osmos_fail(err, "out of memory"), q4x_forward_destroy(f), NULL;
   if (!q4x_rope((uint32_t)w->geo.rope_dim, (uint32_t)w->geo.rope_dim / 2, w->geo.rope_base, w->geo.native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope))
