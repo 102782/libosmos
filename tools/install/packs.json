@@ -199,6 +199,9 @@
     "qwen4-35b-engram-bf16": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
                               "path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file", "bytes": 40960917696,
                               "sha256": "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"},
+    "osmos35b-q2_0-qat-q8_0": {"repo": "mrsirg97-rgb/osmos35b-GGUF", "revision": "c243c954fd22842cd63ce2ee8a3eb51773fc77e5",
+                               "path": "osmos35b-Q2_0-QAT-Q8_0.gguf", "bytes": 16588982688,
+                               "sha256": "2e2d96f4d6cd6ecd0e9a222da7f87444c830c02d029f2bc7f9066e14ea45f918"},
     "qwen38-abl-patch": {"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
       "revision": "6e298f56319a5735f88ae952dd27222369f2f44a",
       "path": "patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-Flash-Next-abliterated-patch-all.gguf",
@@ -624,6 +627,15 @@
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": "qwen4-35b-fp8-lib-kl2",
       "mmproj": "qwen4-35b-mmproj-bf16",
       "rig": {"id": "qwen4-35b-a3b-fp8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4", "qwen4-fp8"]},
+      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    },
+    "osmos35b": {
+      "title": "osmos35b (Q2_0-QAT experts, 6 FP8_128 layers, Q8_0 dense; liberated + v-r20 + EI2 post-trained Qwen4-35B-A3B) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "shards": ["osmos35b-q2_0-qat-q8_0"], "gpu_gib": 25,
+      "recur": ["alesha-v3-qwen4", "loop4hc"],
+      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": null,
+      "mmproj": "qwen4-35b-mmproj-bf16",
+      "rig": {"id": "osmos35b", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["osmos-35b", "osmos35b-q2"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     }
   }
