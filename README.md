@@ -145,8 +145,8 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` | 32K | 106.7 / 207.6 / 378.8 / **606.8 tok/s** | — |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 32K | 55.6 / 97.9 / 160.6 / **238.6 tok/s** | 146.2 / 176.8 / 275.4 / **357.0 tok/s** |
+| `osmos35b` | 32K | 51.6 / 92.5 / 151.4 / **228.8 tok/s** | 100.9 / 166.2 / 244.3 / **328.4 tok/s** |
 | `qwen4-35b-a3b-q4` | 32K | 48.0 / 79.9 / 129.2 / **194.8 tok/s** | 100.2 / 148.4 / 219.7 / **290.2 tok/s** |
-| `osmos35b` | 32K | 51.6 / 92.3 / 150.8 / **228.2 tok/s** | 74.6 / 130.6 / 200.9 / **286.6 tok/s** |
 | `minicpm5` | 32K | 68.6 / 103.7 / 148.3 / **198.7 tok/s** | 97.9 / 131.0 / 192.5 / **253.8 tok/s** |
 | `qwen4-35b-a3b-fp8` | 32K | 29.9 / 52.2 / 86.1 / **137.2 tok/s** | 63.5 / 98.7 / 153.4 / **214.4 tok/s** |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 31.0 / 52.5 / 67.8 (**79.8**) / **101.1 tok/s** | 48.0 / 75.1 / 90.7 (**101.8**) / **120.4 tok/s** |
@@ -158,11 +158,11 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 32/32 turns)
 
-| Metric | `osmos1.7b` | `qwen4-gsq` | `qwen4-q4` | `minicpm5` | `osmos35b` | `qwen4-fp8` | `inkling-2-mini` | `qwen38` | `gsq-rco-coder` | `hy4-flash` | `osmos-evo-1017` |
+| Metric | `osmos1.7b` | `osmos35b` | `qwen4-gsq` | `qwen4-q4` | `minicpm5` | `qwen4-fp8` | `inkling-2-mini` | `qwen38` | `gsq-rco-coder` | `hy4-flash` | `osmos-evo-1017` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (32 turns) | **56.5 s** | **95.4 s** | **98.9 s** | **99.5 s** | **102.8 s** | **106.6 s** | **144.5 s** | **149.2 s** | **294.4 s** | **321.9 s** | **399.5 s** |
-| First token, p50 / p95 | 0.27 / 3.26 s | 0.85 / 11.47 s | 0.88 / 11.19 s | 0.66 / 9.23 s | **0.74 / 9.79 s** | 0.79 / 11.27 s | 1.26 / 16.00 s | 1.79 / 20.14 s | 3.95 / 48.03 s | 2.99 / 47.56 s | 7.63 / 51.04 s |
-| Turn done, p50 / p95 | 4.11 / 7.24 s | 6.98 / 18.97 s | 8.54 / 19.06 s | 7.86 / 20.41 s | 7.66 / 18.99 s | 8.94 / 20.15 s | 9.53 / 28.98 s | 10.75 / 34.42 s | 27.82 / 64.53 s | 31.70 / 74.16 s | 39.02 / 84.03 s |
+| Wall time (32 turns) | **56.5 s** | **90.7 s** | **95.4 s** | **98.9 s** | **99.5 s** | **106.6 s** | **144.5 s** | **149.2 s** | **294.4 s** | **321.9 s** | **399.5 s** |
+| First token, p50 / p95 | 0.27 / 3.26 s | **0.78 / 9.47 s** | 0.85 / 11.47 s | 0.88 / 11.19 s | 0.66 / 9.23 s | 0.79 / 11.27 s | 1.26 / 16.00 s | 1.79 / 20.14 s | 3.95 / 48.03 s | 2.99 / 47.56 s | 7.63 / 51.04 s |
+| Turn done, p50 / p95 | 4.11 / 7.24 s | **6.35 / 17.64 s** | 6.98 / 18.97 s | 8.54 / 19.06 s | 7.86 / 20.41 s | 8.94 / 20.15 s | 9.53 / 28.98 s | 10.75 / 34.42 s | 27.82 / 64.53 s | 31.70 / 74.16 s | 39.02 / 84.03 s |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
@@ -170,8 +170,8 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (256K) | — | 105.1 / 201.0 / 359.3 / **561.1 tok/s** | **37.1 s** |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 156.4 / 215.5 / 277.6 / **362.1 tok/s** | 55.9 / 96.8 / 140.6 / **190.1 tok/s** | **94.7 s** |
+| `osmos35b` | 161.8 / 215.8 / 285.3 / **335.3 tok/s** | 51.7 / 91.7 / 131.4 / **180.6 tok/s** | **91.8 s** |
 | `qwen4-35b-a3b-q4` | 153.3 / 197.6 / 239.2 / **283.8 tok/s** | 48.4 / 79.8 / 112.6 / **153.9 tok/s** | **101.3 s** |
-| `osmos35b` | 97.8 / 138.6 / 193.2 / **245.5 tok/s** | 51.8 / 91.5 / 131.0 / **180.4 tok/s** | **107.6 s** |
 | `qwen4-35b-a3b-fp8` | 107.2 / 135.8 / 188.3 / **235.5 tok/s** | 29.9 / 51.7 / 75.2 / **105.6 tok/s** | **114.4 s** |
 | `minicpm5` | 119.2 / 140.3 / 185.3 / **215.5 tok/s** | 66.8 / 98.1 / 126.2 / **160.7 tok/s** | **91.1 s** |
 | `qwen38-ud-iq3_xxs` | 70.9 / 92.4 / 109.5 / **120.0 tok/s** | 31.1 / 45.7 / 61.1 / **88.3 tok/s** | **165.2 s** |
@@ -185,7 +185,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 ### Qwen4 DFlash2 (`--dflash2`) vs inline MTP
 
-Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **4.3–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster on the base Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 134.5 / 150.6 vs 96.0 tok/s, `qwen4-q4` 122.7 / 122.0 vs 77.4, `qwen4-fp8` 79.9 / 85.1 vs 53.5) and nearly tied on `osmos35b` (82.1 / 89.0 vs 85.7 tok/s, identical 14.8 s wall), so inline MTP stays the default.
+Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 134.5 / 150.6 vs 96.0 tok/s, `qwen4-q4` 122.7 / 122.0 vs 77.4, `osmos35b` 110.8 / 128.8 vs 86.8, `qwen4-fp8` 79.9 / 85.1 vs 53.5), so inline MTP stays the default.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dflash2_scaling-dark.png">
@@ -200,8 +200,8 @@ Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and 
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `qwen4-gsq` | Inline MTP | `85.3` | `152.7 / 138.6` | `157.6 / 165.1` | `241.7` | `290.6` |
 | `qwen4-gsq` | **DFlash2** | **89.2 (+4.6%)** | **171.7 / 147.2 (+6.2%)** | **263.3 / 172.3 (+4.4%)** | **253.0 (+4.7%)** | **310.0 (+6.7%)** |
-| `osmos35b` | Inline MTP | `70.7` | `118.8 / 114.9` | `146.5 / 151.9` | `231.6` | `288.4` |
-| `osmos35b` | **DFlash2** | **75.2 (+6.4%)** | **134.0 / 128.1 (+11.5%)** | **142.3 / 162.1 (+6.7%)** | **241.5 (+4.3%)** | **301.3 (+4.5%)** |
+| `osmos35b` | Inline MTP | `73.9` | `126.8 / 123.2` | `145.2 / 160.8` | `226.4` | `280.8` |
+| `osmos35b` | **DFlash2** | **76.1 (+3.0%)** | **135.6 / 129.5 (+5.1%)** | **253.3 / 167.1 (+3.9%)** | **243.0 (+7.3%)** | **303.0 (+7.9%)** |
 | `qwen4-q4` | Inline MTP | `79.6` | `137.0 / 125.8` | `126.9 / 141.4` | `201.3` | — |
 | `qwen4-q4` | **DFlash2** | **94.0 (+18.1%)** | **161.1 / 144.6 (+14.9%)** | **161.1 / 155.3 (+9.8%)** | **218.5 (+8.5%)** | — |
 | `qwen4-fp8` | Inline MTP | `46.7` | `76.8 / 76.6` | `101.7 / 92.8` | `142.5` | `178.8` |
@@ -277,8 +277,8 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | --- | ---: | ---: | ---: |
 | `qwen4-35b-a3b-gsq-iq3xxs` | **134.5** / 55.3 (`150.6` greedy · **96.0** `--dflash2`) | **13.4 s** (`12.2 s` DF2) | **23.5 GiB** (**22.4** DF2) |
 | `qwen4-35b-a3b-q4` | **122.7** / 48.3 (`122.0` greedy · **77.4** `--dflash2`) | **12.3 s** (`13.3 s` DF2) | **23.6 GiB** (**22.4** DF2) |
+| `osmos35b` | **110.8** / 51.6 (`128.8` greedy · **86.8** `--dflash2`) | **13.0 s** (`14.6 s` DF2) | **24.1 GiB** (**22.6** DF2) |
 | `osmos1.7b` | **103.8** tok/s (`104.5` greedy) | **7.5 s** | **5.5 GiB** |
-| `osmos35b` | **82.1** / 51.5 (`89.0` greedy · **85.7** `--dflash2`) | **14.8 s** (`14.8 s` DF2) | **24.1 GiB** (**22.6** DF2) |
 | `inkling-2-mini` | **81.5** / 28.6 (`87.3` greedy) | **28.4 s** | **28.0 GiB** |
 | `qwen4-35b-a3b-fp8` | **79.9** / 30.1 (`85.1` greedy · **53.5** `--dflash2`) | **15.9 s** (`17.2 s` DF2) | **26.0 GiB** (**24.5** DF2) |
 | `minicpm5` | **76.1** / 64.8 | **14.2 s** | **12.0 GiB** |

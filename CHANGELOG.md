@@ -3,16 +3,16 @@
 ## [0.29.2]: `osmos35b` Q2_0-QAT pack
 
 - **New pack `osmos35b` (`tools/install/packs.json`, `tools/install/test_install.py`):**
-  - Pinned `mrsirg97-rgb/osmos35b-GGUF` @`42b79fa8` `osmos35b-Q2_0-QAT-Q8_0.gguf` (`16,588,982,688` bytes, `15.45 GiB`, SHA-256 `31979d5f...`) — liberated + `v-r20` SFT + `EI2` post-trained Qwen4-35B-A3B (`34L` QAT `Q2_0` routed experts, `6L` `[0,1,3,4,14,39]` & inline MTP layer 40 in lossless `FP8_128`, `Q8_0` dense).
+  - Pinned `mrsirg97-rgb/osmos35b-GGUF` @`c243c954` `osmos35b-Q2_0-QAT-Q8_0.gguf` (`16,588,982,688` bytes, `15.45 GiB`, SHA-256 `2e2d96f4...`) — liberated + `v-r20` SFT + `EI2` post-trained Qwen4-35B-A3B (`34L` QAT `Q2_0` routed experts, `6L` `[0,1,3,4,14,39]` & inline MTP layer 40 in lossless `FP8_128`, `Q8_0` dense).
   - Attached to the shared SSD-streamed lossless BF16 Engram (`qwen4-35b-engram-bf16`), with 1M native context, measured `gpu_gib: 25` (`24.22 GiB` smallest build at `0.00 GiB` expert budget @ 1M ctx + inline MTP; `33.92 GiB` all-resident), `rig` id `osmos35b` (aliases `osmos-35b`, `osmos35b-q2`), and full Qwen4 add-on wiring (`--dflash2` on `hc_mixed`, `--vision` `qwen4-35b-mmproj-bf16`, `--recur` `alesha-v3-qwen4` / `loop4hc`).
 - **Strix Halo (`gfx1151`, `performance` mode, 0 hash diffs across `S=1..16`, plain == inline MTP == `--dflash2`, and `--recur`):**
   - **Context-depth prefill (`0 → D`, `4K / 16K / 32K / 64K / 128K / 256K`):** **`2,234 / 2,208 / 2,207 / 2,162 / 2,082 / 1,939 tok/s`** (+6.6–9.7% faster than all other Qwen4 packs; >2,080 tok/s through 128K). Plain decode: **`51.2 / 50.8 / 50.8 / 49.4 / 47.3 / 43.9 tok/s`** (−7.7% 4K→128K).
-  - **Multi-stream decode (`decode_bench.py`, `osmos-prompts`, `ctx=32K`, `S=1/2/4/8`):** plain **`51.6 / 92.3 / 150.8 / 228.2 tok/s`** (+17.1% over `qwen4-q4` at `S=8`); inline MTP drafted **`74.6 / 130.6 / 200.9 / 286.6 tok/s`**.
-  - **Opt-in `--dflash2` (`decode_bench.py`, `qwen-prompts`, `S=1/2/4/8/16`):** **`75.2 / 128.1 / 162.1 / 241.5 / 301.3 tok/s`** (+4.3–11.5% over inline MTP `70.7 / 114.9 / 151.9 / 231.6 / 288.4` in the same runs, −1.5 GiB VRAM).
-  - **Coding session replay (`session_bench.py --fast`, 8/8 exact):** inline MTP **`82.1`** sampled / **`89.0`** greedy vs `51.5 / 52.3` plain (`14.8 s` wall, `24.1 GiB`); `--dflash2` **`85.7`** greedy (`14.8 s` wall, `22.6 GiB`).
-  - **4×8 concurrent agents (`agent_bench.py`, 32/32 turns):** **`102.8 s`** wall, **`0.74 / 9.79 s`** TTFT p50 / p95 (fastest Qwen4 TTFT), `7.66 / 18.99 s` turn done p50 / p95.
-  - **SSD-slot throughput (`throughput_bench.py`, `S=1/2/4/8`):** drafted **`97.8 / 138.6 / 193.2 / 245.5 tok/s`**, plain **`51.8 / 91.5 / 131.0 / 180.4 tok/s`**, `107.6 s` S=8 wall.
-  - **Add-ons verified:** `--vision` (`mmproj-BF16.gguf`) end-to-end via `osmos-api`; `--recur` `alesha-v3-qwen4` (`T=3`, `30.1 / 52.2 tok/s`, 0 diffs) and `loop4hc` (`T=3`, `29.6 / 56.7 tok/s`, 0 diffs).
+  - **Multi-stream decode (`decode_bench.py`, `osmos-prompts`, `ctx=32K`, `S=1/2/4/8`):** plain **`51.6 / 92.5 / 151.4 / 228.8 tok/s`** (+17.5% over `qwen4-q4` at `S=8`); inline MTP drafted **`100.9 / 166.2 / 244.3 / 328.4 tok/s`** (+13.2% over `qwen4-q4` at `S=8`).
+  - **Opt-in `--dflash2` (`decode_bench.py`, `qwen-prompts`, `S=1/2/4/8/16`):** **`76.1 / 129.5 / 167.1 / 243.0 / 303.0 tok/s`** (+3.0–7.9% over inline MTP `73.9 / 123.2 / 160.8 / 226.4 / 280.8` in the same runs, −1.5 GiB VRAM).
+  - **Coding session replay (`session_bench.py --fast`, 8/8 exact):** inline MTP **`110.8`** sampled / **`128.8`** greedy vs `51.6 / 52.5` plain (`13.0 s` wall, `24.1 GiB`); `--dflash2` **`86.8`** greedy (`14.6 s` wall, `22.6 GiB`).
+  - **4×8 concurrent agents (`agent_bench.py`, 32/32 turns):** **`90.7 s`** wall (fastest MoE pack), **`0.78 / 9.47 s`** TTFT p50 / p95 (fastest Qwen4 TTFT), **`6.35 / 17.64 s`** turn done p50 / p95 (fastest MoE turn-done).
+  - **SSD-slot throughput (`throughput_bench.py`, `S=1/2/4/8`):** drafted **`161.8 / 215.8 / 285.3 / 335.3 tok/s`** (92% draft acceptance), plain **`51.7 / 91.7 / 131.4 / 180.6 tok/s`**, **`91.8 s`** S=8 wall (fastest Qwen4 S=8 wall).
+  - **Add-ons verified:** `--vision` (`mmproj-BF16.gguf`) end-to-end via `osmos-api`; `--recur` `alesha-v3-qwen4` (`T=3`, `30.2 / 88.6 tok/s`, 0 diffs) and `loop4hc` (`T=3`, `29.5 / 79.1 tok/s`, 0 diffs).
 - **Docs & charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/*.png`):** added `osmos35b` across Quick Start, pack catalog, benchmark tables, and regenerated light/dark charts.
 
 ## [0.29.1]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)

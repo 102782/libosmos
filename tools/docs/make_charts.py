@@ -129,8 +129,8 @@ def make_multi_stream(mode):
     # MoE models (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
         "Qwen4-GSQ\n35B GSQ · 32K",
-        "Qwen4-Q4\n35B Q4 · 32K",
         "osmos35b\n35B Q2 QAT · 32K",
+        "Qwen4-Q4\n35B Q4 · 32K",
         "MiniCPM5\n15B · 32K",
         "Qwen4-FP8\n35B FP8 · 32K",
         "Qwen3.8\n177B · 32K*",
@@ -140,9 +140,9 @@ def make_multi_stream(mode):
         "Hy4-flash\n220B · 1M",
         "Ink2-Small\n512K q8",
     ]
-    s1_f = [146.2, 100.2, 74.6,  97.9, 63.5, 48.0, 35.3, 31.4, 25.6, 15.2, 13.6]
-    s4_f = [275.4, 219.7, 200.9, 192.5, 153.4, 90.7, 72.7, 64.8, 48.1, 44.7, 28.9]
-    s8_f = [357.0, 290.2, 286.6, 253.8, 214.4, 120.4, 97.0, 78.3, 65.8, 54.3, 24.7]
+    s1_f = [146.2, 100.9, 100.2, 97.9, 63.5, 48.0, 35.3, 31.4, 25.6, 15.2, 13.6]
+    s4_f = [275.4, 244.3, 219.7, 192.5, 153.4, 90.7, 72.7, 64.8, 48.1, 44.7, 28.9]
+    s8_f = [357.0, 328.4, 290.2, 253.8, 214.4, 120.4, 97.0, 78.3, 65.8, 54.3, 24.7]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -480,8 +480,8 @@ def make_session_speed(mode):
     rows = [
         ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 134.5, 96.0, "134.5 tok/s  ·  1M · inline MTP (150.6 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
         ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  122.7, 77.4, "122.7 tok/s  ·  1M · inline MTP (122.0 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
+        ("osmos35b (35B)",   "osmos35b",  110.8, 86.8, "110.8 tok/s  ·  1M · Q2 QAT · MTP (128.8 greedy)  |  --dflash2: 86.8 (−1.5 GiB)"),
         ("osmos1.7b (1.7B)", "osmos1.7b", 103.8, None, "103.8 tok/s  ·  256K · plain (LSA, 104.5 greedy)"),
-        ("osmos35b (35B)",   "osmos35b",   82.1, 85.7, "82.1 tok/s   ·  1M · Q2 QAT · MTP (89.0 greedy)  |  --dflash2: 85.7 (−1.5 GiB)"),
         ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.3 greedy) · q8 KV · drafted"),
         ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  79.9, 53.5, "79.9 tok/s   ·  1M · lossless FP8 · inline MTP  |  --dflash2: 53.5 (−1.5 GiB)"),
         ("MiniCPM5 (15B)",   "MiniCPM5",   76.1, None, "76.1 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
@@ -626,8 +626,8 @@ def make_dflash2_scaling(mode):
         "FP8\nS=1", "FP8\nS=8", "FP8\nS=16",
         "GSQ T3\nS=1", "GSQ T3\nS=4",
     ]
-    mtp_vals = [85.3, 165.1, 241.7, 290.6, 70.7, 151.9, 231.6, 288.4, 79.6, 141.4, 201.3, 46.7, 142.5, 178.8, 59.5, 97.4]
-    df2_vals = [89.2, 172.3, 253.0, 310.0, 75.2, 162.1, 241.5, 301.3, 94.0, 155.3, 218.5, 51.5, 148.4, 194.1, 65.1, 103.7]
+    mtp_vals = [85.3, 165.1, 241.7, 290.6, 73.9, 160.8, 226.4, 280.8, 79.6, 141.4, 201.3, 46.7, 142.5, 178.8, 59.5, 97.4]
+    df2_vals = [89.2, 172.3, 253.0, 310.0, 76.1, 167.1, 243.0, 303.0, 94.0, 155.3, 218.5, 51.5, 148.4, 194.1, 65.1, 103.7]
 
     x = np.arange(len(labels))
     w = 0.36

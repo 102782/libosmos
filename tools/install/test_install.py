@@ -190,9 +190,9 @@ class Manifest(unittest.TestCase):
                          (["none", "low", "high", "xhigh"], "high", ["osmos-35b", "osmos35b-q2"]))
         o35f = m["files"]["osmos35b-q2_0-qat-q8_0"]
         self.assertEqual((o35f["repo"], o35f["revision"], o35f["path"], o35f["bytes"], o35f["sha256"]),
-                         ("mrsirg97-rgb/osmos35b-GGUF", "42b79fa8dd64f9b04e489ccf5b66cdbf97027c7c",
+                         ("mrsirg97-rgb/osmos35b-GGUF", "c243c954fd22842cd63ce2ee8a3eb51773fc77e5",
                           "osmos35b-Q2_0-QAT-Q8_0.gguf", 16588982688,
-                          "31979d5f2266f548056f376837e2d97dfe47c149ee622e8cc30a05ba6f9a8f02"))
+                          "2e2d96f4d6cd6ecd0e9a222da7f87444c830c02d029f2bc7f9066e14ea45f918"))
         self.assertEqual(osmos_install.needed(m, ["osmos35b"], False),
                          ["osmos35b-q2_0-qat-q8_0", "qwen4-35b-engram-bf16"])
         self.assertEqual(osmos_install.needed(m, ["osmos35b"], False, dflash2=True)[-1], "qwen4-35b-dflash2-q8")
