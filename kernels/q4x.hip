@@ -190,6 +190,139 @@ __global__ __launch_bounds__(kThreads) void hc_norm_inject_kernel(float* __restr
   if (lane == 0) inj[(uint64_t) t * hc + wave] = acc;
 }
 
+// 2-token packed prompt hc_norm_inject for hc <= 4, dim <= 2560, dim % 16 == 0:
+// 1) Coalesces x16 side writes from 2-byte strided scatters (partial-line RMW) into exact 64-byte full-line bursts
+//    (4 consecutive lanes x 16B uint4 covering both tokens' 16-col fragment rows at side.row0 + t0/t1).
+// 2) Activates all 2 * hc = 8 waves during the inject matvec (0 idle waves, shared L1 weight reads).
+// Exact same block_sum<kThreads> tree and per-lane chunk FMA order -> 100% 0-ULP identical to hc_norm_inject_kernel.
+template <bool COMBINE, quant::Type WT>
+__global__ __launch_bounds__(kThreads) void hc_norm_inject2_kernel(
+    float* __restrict__ h, const float* __restrict__ out, const float* inject, uint32_t n_tok, uint32_t hc,
+    uint32_t dim, float inject_scale, const float* __restrict__ w, float eps, float* __restrict__ xn, Q4xX16 side,
+    const uint8_t* __restrict__ winj, float* inj) {
+  extern __shared__ float ys[];  // [2][dim]: both tokens' normed values for stream s
+  __shared__ float lds[kThreads];
+  constexpr uint32_t kLanes = 32, kChunk = quant::kChunk;
+  const uint32_t t0 = blockIdx.x * 2u, t1 = t0 + 1u;
+  const bool has1 = t1 < n_tok;
+  const uint32_t wave = threadIdx.x / kLanes, lane = threadIdx.x % kLanes, cpd = dim / kChunk;
+  const uint32_t hd = hc * dim;
+  const uint32_t tok_i = wave / hc, row_q = wave % hc;
+  const bool inj_live = tok_i < (has1 ? 2u : 1u) && wave < 2u * hc;
+  const uint8_t* wr = inj_live ? quant::row_base<WT>(winj, row_q, hd) : nullptr;
+  float acc = 0.0f;
+  bool over = false;
+  _Float16* x16_dst = (_Float16*) side.x16;
+  const uint32_t n_tiles = dim >> 4;  // 16-col tiles per stream
+  // Preload out[t0] and out[t1] once across all hc streams (4x fewer DRAM reads of out; fits in <= 128 VGPRs).
+  float o_buf[2][COMBINE ? kNormCache : 1];
+  if constexpr (COMBINE) {
+    const float* o0 = out + (uint64_t) t0 * dim;
+    const float* o1 = has1 ? out + (uint64_t) t1 * dim : nullptr;
+#pragma unroll
+    for (uint32_t i = 0; i < kNormCache; i++) {
+      const uint32_t d = threadIdx.x + i * kThreads;
+      if (d < dim) {
+        o_buf[0][i] = o0[d];
+        if (has1) o_buf[1][i] = o1[d];
+      }
+    }
+  }
+  for (uint32_t s = 0; s < hc; s++) {
+    const float* ws = w + (uint64_t) s * dim;
+    // Token 0 (and Token 1 if present): sequential per-token pass avoids 32 KB L1 set aliasing between t0 and t1.
+    for (uint32_t ti = 0; ti < 2u; ti++) {
+      if (ti && !has1) break;
+      const uint32_t t = t0 + ti;
+      float* x = h + ((uint64_t) t * hc + s) * dim;
+      float* y = xn + ((uint64_t) t * hc + s) * dim;
+      float* yst = ys + (uint64_t) ti * dim;
+      float xv[kNormCache];
+      float ss = 0.0f;
+      if constexpr (COMBINE) {
+        const float g = 2.0f * sigmoid(inject[(uint64_t) t * hc + s] * inject_scale);
+#pragma unroll
+        for (uint32_t i = 0; i < kNormCache; i++) {
+          const uint32_t d = threadIdx.x + i * kThreads;
+          if (d < dim) {
+            const float u = x[d] + g * o_buf[ti][i];
+            x[d] = u;
+            xv[i] = u;
+            ss += u * u;
+          }
+        }
+      } else {
+#pragma unroll
+        for (uint32_t i = 0; i < kNormCache; i++) {
+          const uint32_t d = threadIdx.x + i * kThreads;
+          if (d < dim) {
+            const float u = x[d];
+            xv[i] = u;
+            ss += u * u;
+          }
+        }
+      }
+      const float r = 1.0f / sqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+#pragma unroll
+      for (uint32_t i = 0; i < kNormCache; i++) {
+        const uint32_t d = threadIdx.x + i * kThreads;
+        if (d < dim) {
+          const float v = xv[i] * r * ws[d];
+#if defined(__HIP__)
+          __builtin_nontemporal_store(v, y + d);
+#else
+          y[d] = v;
+#endif
+          yst[d] = v;
+        }
+      }
+    }
+    __syncthreads();  // ys[0..1][0..dim-1] visible to all threads
+    // 1) Coalesced 64-byte full-line x16 side writes (4 adjacent lanes = 2 tokens x 16 cols = 64 contiguous bytes)
+    if (x16_dst) {
+      const uint32_t sub_t = (threadIdx.x >> 1) & 1u, half8 = (threadIdx.x & 1u) * 8u;
+      const uint32_t tile_step = kThreads >> 2;  // 64 tiles per pass (1024 cols)
+      for (uint32_t tile = threadIdx.x >> 2; tile < n_tiles; tile += tile_step) {
+        if (!sub_t || has1) {
+          const float4* sp = (const float4*) (ys + (uint64_t) sub_t * dim + tile * 16u + half8);
+          const float4 a = sp[0], b = sp[1];
+          const float vals[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+          __attribute__((aligned(16))) _Float16 hv[8];
+#pragma unroll
+          for (int q = 0; q < 8; q++) {
+            float fj = vals[q];
+            over |= !(fabsf(fj) <= mm::kF16Max);
+            osmos_keep(fj);
+            hv[q] = (_Float16) fj;
+          }
+          *(uint4*) (x16_dst + mm::x16_at(side.row0 + t0 + sub_t, s * dim + tile * 16u + half8, side.cols)) =
+              *(const uint4*) hv;
+        }
+      }
+    }
+    // 2) All 2*hc waves run the inject matvec in parallel over ys[tok_i]
+    if (inj_live) {
+      const float* yst = ys + (uint64_t) tok_i * dim;
+      const uint32_t c0 = s * cpd, first = c0 + (lane + kLanes - c0 % kLanes) % kLanes;
+      for (uint32_t c = first; c < c0 + cpd; c += kLanes) {
+        int k;
+        float vv[kChunk];
+        quant::decode<WT>(quant::chunk_at<WT>(wr, row_q, c, &k), k, vv);
+        const float4* ap = (const float4*) (yst + (c - c0) * kChunk);
+        const float4 a0 = ap[0], a1 = ap[1];
+        acc = fmaf(vv[0], a0.x, acc), acc = fmaf(vv[1], a0.y, acc), acc = fmaf(vv[2], a0.z, acc);
+        acc = fmaf(vv[3], a0.w, acc), acc = fmaf(vv[4], a1.x, acc), acc = fmaf(vv[5], a1.y, acc);
+        acc = fmaf(vv[6], a1.z, acc), acc = fmaf(vv[7], a1.w, acc);
+      }
+    }
+    __syncthreads();  // LDS free for the next stream
+  }
+  if (over) atomicOr(side.overflow, 1);
+  if (!inj_live) return;
+  for (uint32_t o = kLanes / 2; o > 0; o >>= 1) acc += __shfl_xor(acc, o, kLanes);
+  if (lane == 0) inj[(uint64_t) (t0 + tok_i) * hc + row_q] = acc;
+}
+
 __global__ __launch_bounds__(kThreads) void scale_silu_kernel(float* __restrict__ x, uint64_t n, float scale,
                                                               Q4xX16 side) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
@@ -314,6 +447,19 @@ template <quant::Type WT>
 static bool hc_norm_inject_launch(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
                                   uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
                                   const Q4xX16* side, const void* winj, float* inj, bool combine, void* stream) {
+  const bool side_fast = !side || !side->x16 ||
+                         (side->cols == hc * dim && (side->row0 & 1u) == 0u && ((uintptr_t) side->x16 & 15u) == 0u);
+  if (n_tok >= 2u && hc <= kThreads / 64u && dim <= kNormCache * kThreads && (dim & 15u) == 0u && side_fast) {
+    const size_t lds2 = (size_t) 2 * dim * 4;
+    const uint32_t nb = (n_tok + 1u) / 2u;
+    if (combine)
+      hc_norm_inject2_kernel<true, WT><<<nb, kThreads, lds2, st(stream)>>>(
+          h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side_of(side), (const uint8_t*) winj, inj);
+    else
+      hc_norm_inject2_kernel<false, WT><<<nb, kThreads, lds2, st(stream)>>>(
+          h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side_of(side), (const uint8_t*) winj, inj);
+    return ok();
+  }
   const size_t lds = (size_t) dim * 4;
   if (combine)
     hc_norm_inject_kernel<true, WT><<<n_tok, kThreads, lds, st(stream)>>>(h, out, inject, hc, dim, inject_scale, w, eps,

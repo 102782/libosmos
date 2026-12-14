@@ -98,6 +98,47 @@ static void check(const char* name, const Ref& r) {
   std::printf("  %-8s %9llu values, bit for bit the reference's, twice; as f16 its rounding\n", name, (unsigned long long) n);
 }
 
+// Exhaustive 0-ULP check of Q2_0 f16 LUT decoder across all 65,536 IEEE-754 f16 scale bit patterns
+// (0, -0, subnormals, normals, 2*d overflows, +/-Inf, NaN) and all four 2-bit codes.
+static void check_q2_0_f16_exhaustive() {
+  constexpr uint32_t kScales = 65536;
+  constexpr uint32_t kBlkVals = 64, kBlkBytes = 18;
+  const uint64_t n = (uint64_t) kScales * kBlkVals;
+  std::vector<uint8_t> raw((size_t) kScales * kBlkBytes);
+  for (uint32_t s = 0; s < kScales; s++) {
+    uint8_t* p = raw.data() + (size_t) s * kBlkBytes;
+    p[0] = (uint8_t) (s & 0xFFu);
+    p[1] = (uint8_t) ((s >> 8) & 0xFFu);
+    for (uint32_t b = 0; b < 16; b++) p[2 + b] = (uint8_t) ((s + b * 17u) ^ 0xE4u);
+  }
+  uint8_t* src = nullptr;
+  float* df = nullptr;
+  _Float16* dh = nullptr;
+  CHECK(hipMalloc(&src, raw.size()) == hipSuccess && hipMalloc(&df, n * 4) == hipSuccess &&
+        hipMalloc(&dh, n * 2) == hipSuccess);
+  CHECK(hipMemcpy(src, raw.data(), raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(dh, 0xA5, n * 2) == hipSuccess);
+  CHECK(quant_dequant(QTYPE_Q2_0, src, n, df, nullptr));
+  CHECK(quant_dequant_f16(QTYPE_Q2_0, src, n, dh, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> vf(n);
+  std::vector<_Float16> vh(n);
+  CHECK(hipMemcpy(vf.data(), df, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(vh.data(), dh, n * 2, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint64_t i = 0; i < n; i++) {
+    const _Float16 want = (_Float16) vf[i];
+    uint16_t gb = 0, wb = 0;
+    std::memcpy(&gb, &vh[i], 2);
+    std::memcpy(&wb, &want, 2);
+    if ((wb & 0x7FFFu) > 0x7C00u)
+      CHECK((gb & 0x7FFFu) > 0x7C00u);  // both NaN
+    else
+      CHECK(gb == wb);
+  }
+  CHECK(hipFree(src) == hipSuccess && hipFree(df) == hipSuccess && hipFree(dh) == hipSuccess);
+  std::printf("  Q2_0 f16 LUT exhaustive (all 65536 f16 scales, %llu values): 0-ULP ok\n", (unsigned long long) n);
+}
+
 int main() {
   std::printf("[test_quant_gpu] start\n");
   const char* home = std::getenv("HOME");
@@ -111,6 +152,7 @@ int main() {
   CHECK(!quant_dequant(13, nullptr, 100, nullptr, nullptr) && !quant_dequant(30, nullptr, 9, nullptr, nullptr));
   CHECK(!quant_dequant_f16(0, nullptr, 8, nullptr, nullptr) && !quant_dequant_f16(16, nullptr, 100, nullptr, nullptr));
   std::printf("  refusals: F32 and unknown types, values not whole blocks\n");
+  check_q2_0_f16_exhaustive();
   // every type the table decodes; each with a reference file checked, the others named (a model holds some types)
   uint64_t total = 0;
   int checked = 0;

@@ -408,7 +408,15 @@ template <> __device__ inline void decode<kBF16>(const uint8_t* b, int k, float*
 template <> __device__ inline void decode<kBF16R>(const uint8_t* b, int k, float* v) { decode<kBF16>(b, k, v); }
 
 template <> __device__ inline void decode<kF32>(const uint8_t* b, int k, float* v) {
-  for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld32(b + 4 * (k * kChunk + j)));
+  const uint8_t* p = b + 4 * (k * kChunk);
+  if (((uintptr_t) p & 15u) == 0u) {
+    const float4* fp = (const float4*) p;
+    const float4 a = fp[0], c = fp[1];
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w;
+    v[4] = c.x, v[5] = c.y, v[6] = c.z, v[7] = c.w;
+  } else {
+    for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld32(p + 4 * j));
+  }
 }
 
 }  // namespace quant

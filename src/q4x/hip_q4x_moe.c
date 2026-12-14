@@ -173,10 +173,25 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     else if (!streamed)
       et.base[i] = q4x_dev(f, t[i]), et.bytes[i] = t[i]->bytes / E;
   }
-  /* router: when q4x_moe_shared ran on s2 using b.x16b for swiglu, b.x16 still holds b.mixed's f16 (read-only on
-     both streams); otherwise b.x16 was overwritten by q4x_moe_shared so mm converts from b.mixed */
-  if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, f->moe_side && n <= MM_MAX_TOKENS) ||
-      !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
+  /* router: when q4x_moe_shared ran on s2 using b.x16b for swiglu, or ran fused into b.xe16, b.x16 still holds
+     b.mixed's f16; when n > MM_MAX_TOKENS and n rows of width D fit inside b.x16, convert once with mm_x16_whole so
+     both an mm-eligible router and fused_gu below share b.x16 without a second pass or mm_x16_rows */
+  const bool sh_x16_ready = f->sh_x16_ready;
+  f->sh_x16_ready = false;
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  const bool x16_fits = n <= MM_X16_ROWS_MAX && n16 * D * 2 <= b->x16_bytes;
+  bool router_x16 = false;
+  if (n > MM_MAX_TOKENS && x16_fits && q4x_mm_takes(f, L->router, E, D, D, E))
+  {
+    if (!mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, NULL) ||
+        !mm_tokens_x16(q4x_type(f, L->router), q4x_dev(f, L->router), E, b->rl, E, NULL, 0, NULL, 0, D, b->x16, n,
+                       NULL) ||
+        !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
+      return false;
+    router_x16 = true;
+  }
+  else if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, (f->moe_side || sh_x16_ready) && n <= MM_MAX_TOKENS) ||
+           !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
     return false;
   /* a decode's or a verify's experts on int8 (q8_experts): every expert in memory route_tok's tables (each expert's
      picks one entry; its fault - a pick out of range or twice, q4x_route's never - b.overflow's: the step refused),
@@ -225,11 +240,12 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const bool npu = npu_res > 0;
   const bool wait_sh = f->moe_side;
   f->moe_side = false;
-  const bool fused_gu = !npu && n <= MM_MAX_TOKENS && TY(t[0]) == TY(t[1]) && mm_group_swiglu_ok(TY(t[0]), ff, D);
+  const bool fused_gu = !npu && x16_fits && TY(t[0]) == TY(t[1]) && mm_group_swiglu_ok(TY(t[0]), ff, D);
   if (fused_gu)
   {
-    const bool x16_ready = wait_sh || q4x_mm_takes(f, L->router, E, D, D, E);
-    return (x16_ready || mm_x16(b->mixed, D, n, D, b->x16, b->overflow, NULL)) &&
+    const bool x16_ready = router_x16 || (n <= MM_MAX_TOKENS && (wait_sh || sh_x16_ready || q4x_mm_takes(f, L->router, E, D, D, E)));
+    return (x16_ready || (n <= MM_MAX_TOKENS ? mm_x16(b->mixed, D, n, D, b->x16, b->overflow, NULL)
+                                             : mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, NULL))) &&
            mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff,
                                      D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, NULL) &&
            experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
@@ -272,6 +288,24 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
      stream may also read b.x16 safely without a race */
   const bool side_stream = !f->sub_step && n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
   f->moe_side = false;
+  f->sh_x16_ready = false;
+  const bool sh_down_mm = q4x_mm_takes(f, L->sh_down, D, sff, sff, D);
+  /* Prompt-sized shared expert: fuse sh_gate + sh_up + SwiGLU directly from b.x16 (b.mixed's f16) into b.xe16 (free
+     during layer_part before q4x_moe), avoiding F32 b.shg/b.shu round-trips and leaving b.x16 intact for q4x_moe. */
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  const uint32_t shg_ty = q4x_type(f, L->sh_gate), shu_ty = q4x_type(f, L->sh_up), shd_ty = q4x_type(f, L->sh_down);
+  if (!side_stream && n > Q4X_SIDE_STEP && n <= MM_MAX_TOKENS && sh_down_mm && (!f->recur || !f->visit) &&
+      shg_ty == shu_ty && q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) && mm_swiglu_x16_ok(shg_ty, sff, D) &&
+      n16 * sff * 2 <= b->xe16_bytes)
+  {
+    const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
+                                         INFINITY, b->xe16, b->overflow, NULL) &&
+                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->xe16, n, b->sh, D, NULL) &&
+                    q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
+    if (ok && !f->sub_step)
+      f->sh_x16_ready = true;
+    return ok;
+  }
   if (side_stream && (hipEventRecord(f->e_in, NULL) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
   if (side_stream)
@@ -281,7 +315,6 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     f->st = NULL;
     return false;
   }
-  const bool sh_down_mm = q4x_mm_takes(f, L->sh_down, D, sff, sff, D);
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
   const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);
   const bool need_shg = !sh_down_mm || (!side_stream && n > MM_MAX_TOKENS) ||

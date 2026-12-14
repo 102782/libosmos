@@ -305,7 +305,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_joint_kernel(const
 // would be 8 R rows, all but R of them past the end, read and summed for nothing. here a wave all R rows for its own
 // NW tokens, their x straight from memory (a wave's own: no LDS, no barrier). lane l sums its chunks l, l + 32, ...
 // in order, 8 fmaf a chunk, then the tree - wide_kernel's sums, so its bits
-template <quant::Type T, int R, int NW>
+template <quant::Type T, int R, int NW, int U = 1>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uint8_t* __restrict__ w, uint32_t rows,
                                                                         uint32_t cols, const float* __restrict__ x,
                                                                         uint32_t xs, uint32_t n_tok,
@@ -322,7 +322,33 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
   float acc[R][NW];
   for (int q = 0; q < R; q++)
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
-  for (uint32_t c = lane; c < chunks; c += kWave) {
+  uint32_t c = lane;
+  if constexpr (NW == 1 && U > 1) {
+    // Issue U chunks (2*U float4 = 32*U bytes/lane) in flight simultaneously per wave while keeping exact c order (0-ULP).
+    for (; c + (uint32_t) (U - 1) * kWave < chunks; c += (uint32_t) U * kWave) {
+      float4 xa[U], xb[U];
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const float4* xp = (const float4*) (xt[0] + (uint64_t) (c + (uint32_t) u * kWave) * quant::kChunk);
+        xa[u] = xp[0], xb[u] = xp[1];
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const uint32_t cu = c + (uint32_t) u * kWave;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          float v[quant::kChunk];
+          quant::decode<T>(quant::chunk_at<T>(base[q], rid[q], cu, &k), k, v);
+          float m = acc[q][0];
+          m = fmaf(v[0], xa[u].x, m), m = fmaf(v[1], xa[u].y, m), m = fmaf(v[2], xa[u].z, m), m = fmaf(v[3], xa[u].w, m);
+          m = fmaf(v[4], xb[u].x, m), m = fmaf(v[5], xb[u].y, m), m = fmaf(v[6], xb[u].z, m), m = fmaf(v[7], xb[u].w, m);
+          acc[q][0] = m;
+        }
+      }
+    }
+  }
+  for (; c < chunks; c += kWave) {
     float v[R][quant::kChunk];
     for (int q = 0; q < R; q++) {
       int k;
@@ -349,13 +375,13 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
     }
 }
 
-template <quant::Type T, int R, int NW>
+template <quant::Type T, int R, int NW, int U = 1>
 bool narrow_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok, float* y,
                    uint32_t ys, hipStream_t s) {
   const uint64_t per_block = (uint64_t) kWavesPerBlock * NW;
   const uint64_t gx = ((uint64_t) n_tok + per_block - 1u) / per_block;
   if (!gx || gx > 0xffffffffull) return false;
-  narrow_kernel<T, R, NW><<<(uint32_t) gx, kWave * kWavesPerBlock, 0, s>>>(
+  narrow_kernel<T, R, NW, U><<<(uint32_t) gx, kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t*) w, rows, cols, x, xs, n_tok, y, ys);
   return hipGetLastError() == hipSuccess;
 }

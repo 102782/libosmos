@@ -1915,30 +1915,34 @@ __global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_dense2_kernel(
     _Float16* vtw = &smem.work.vt[wave][0][0];
     const uint32_t noth = has_nxt ? osmos_other_half_u(npr) : 0xffffffffu;
     const int extra_k = (!has_nxt && t1 < n_tok && pos0 + t1 >= kb) ? (int) (pos0 + t1 - kb) : -1;
+    auto run_pv = [&](const osmos_h16& pb, int ek) {
+      if (__builtin_expect(ek < 0, 1)) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) o[c] = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb, o[c]);
+      } else {
+        // Tail key owned by t1 only (at most once per block): avoid duplicating unrolled WMMA live ranges.
+#pragma nounroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d1 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb, o[c]);
+          if (slot_t) o[c] = d1;
+        }
+        osmos_wave_barrier();
+        vtw[lane * kD4VtStride + (uint32_t) ek] = (_Float16) 0.0f;
+        vtw[(lane + 32u) * kD4VtStride + (uint32_t) ek] = (_Float16) 0.0f;
+        osmos_wave_barrier();
+#pragma nounroll
+        for (int c = 0; c < 4; c++) {
+          const osmos_f8 d0 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb, o[c]);
+          if (!slot_t) o[c] = d0;
+        }
+      }
+    };
     {
       const osmos_h16 pb0 = pack_p(s0);
       d4_store_vt16(vq0, vsc0, vtw, hf, hrow);
       if (has_nxt) d4_load_blk(vc_h, hf ? noth : npr, row, vq0, vsc0);
       osmos_wave_barrier();
-      if (extra_k >= 0 && extra_k < 16) {
-#pragma unroll
-        for (int c = 0; c < 4; c++) {
-          const osmos_f8 d1 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
-          if (slot_t) o[c] = d1;
-        }
-        osmos_wave_barrier();
-        vtw[lane * kD4VtStride + (uint32_t) extra_k] = (_Float16) 0.0f;
-        vtw[(lane + 32u) * kD4VtStride + (uint32_t) extra_k] = (_Float16) 0.0f;
-        osmos_wave_barrier();
-#pragma unroll
-        for (int c = 0; c < 4; c++) {
-          const osmos_f8 d0 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
-          if (!slot_t) o[c] = d0;
-        }
-      } else {
-#pragma unroll
-        for (int c = 0; c < 4; c++) o[c] = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb0, o[c]);
-      }
+      run_pv(pb0, (extra_k >= 0 && extra_k < 16) ? extra_k : -1);
       osmos_wave_barrier();
     }
     {
@@ -1946,26 +1950,7 @@ __global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_dense2_kernel(
       d4_store_vt16(vq1, vsc1, vtw, hf, hrow);
       if (has_nxt) d4_load_blk(vc_h, hf ? npr : noth, row, vq1, vsc1);
       osmos_wave_barrier();
-      if (extra_k >= 16) {
-#pragma unroll
-        for (int c = 0; c < 4; c++) {
-          const osmos_f8 d1 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
-          if (slot_t) o[c] = d1;
-        }
-        osmos_wave_barrier();
-        const uint32_t ek = (uint32_t) (extra_k - 16);
-        vtw[lane * kD4VtStride + ek] = (_Float16) 0.0f;
-        vtw[(lane + 32u) * kD4VtStride + ek] = (_Float16) 0.0f;
-        osmos_wave_barrier();
-#pragma unroll
-        for (int c = 0; c < 4; c++) {
-          const osmos_f8 d0 = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
-          if (!slot_t) o[c] = d0;
-        }
-      } else {
-#pragma unroll
-        for (int c = 0; c < 4; c++) o[c] = osmos_wmma_f16(d4_load_vt16(vtw, (uint32_t) c * 16u + hrow), pb1, o[c]);
-      }
+      run_pv(pb1, (extra_k >= 16) ? (extra_k - 16) : -1);
       osmos_wave_barrier();
     }
     if (live_step) {

@@ -157,8 +157,10 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
   if (cols % quant::Block<T>::values || cols % quant::kChunk) return false;
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;  // tokens apart; x's float4s whole
   if (n_tok > MV_MAX_TOKENS) {  // a prompt's or multi-lane verify's: mv.h's wide tiles, each token's sums its own alone
-    if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16))
-      if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
+    if constexpr (std::is_same_v<Out, SingleOut> && (T == quant::kF32 || T == quant::kQ8_0 || T == quant::kBF16)) {
+      if (rows == 1u) return mv::narrow_launch<T, 1, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
+      if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
+    }
     if constexpr (T == quant::kF32) return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
     if constexpr (T == quant::kQ8_0) {
       switch (pick_q8_wide(n_tok)) {

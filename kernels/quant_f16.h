@@ -136,6 +136,37 @@ template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
   return fp8_128_chunk_h(b, k, du, exp_d, __uint_as_float(du + (8u << 23)));
 }
 
+// Q2_0 as f16, decode<kQ2_0>'s bits with 4-entry f16 LUT + v_perm_b32 (0-ULP exact across all 2^16 f16 scales)
+__device__ inline void q2_0_lut_h(uint16_t d_bits, uint32_t& lut_lo, uint32_t& lut_hi) {
+  const float d = f16(d_bits);
+  float f0 = mul(d, -1.0f), f1 = mul(d, 0.0f), f2 = mul(d, 1.0f), f3 = mul(d, 2.0f);
+  osmos_keep(f0);
+  osmos_keep(f1);
+  osmos_keep(f2);
+  osmos_keep(f3);
+  const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) f0);
+  const uint16_t h1 = __builtin_bit_cast(uint16_t, (_Float16) f1);
+  const uint16_t h2 = __builtin_bit_cast(uint16_t, (_Float16) f2);
+  const uint16_t h3 = __builtin_bit_cast(uint16_t, (_Float16) f3);
+  lut_lo = (uint32_t) h0 | ((uint32_t) h1 << 16);
+  lut_hi = (uint32_t) h2 | ((uint32_t) h3 << 16);
+}
+__device__ inline h8 q2_0_chunk_h(uint32_t q16, uint32_t lut_lo, uint32_t lut_hi) {
+  u4 out;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const uint32_t nib = (q16 >> (4 * i)) & 0x0Fu;
+    const uint32_t sel = 0x01000100u | ((nib & 3u) * 0x00000202u) | ((nib & 12u) * 0x00808000u);
+    out[i] = osmos_perm(lut_hi, lut_lo, sel);
+  }
+  return __builtin_bit_cast(h8, out);
+}
+template <> __device__ inline h8 decode_h<kQ2_0>(const uint8_t* b, int k) {
+  uint32_t lut_lo, lut_hi;
+  q2_0_lut_h((uint16_t) ld16(b), lut_lo, lut_hi);
+  return q2_0_chunk_h(ld16(b + 2 + 2 * k), lut_lo, lut_hi);
+}
+
 // Q8_0 as f16, decode<kQ8_0>'s bits with packed f16 dequant (0-ULP exact across all 2^24 (f16, int8) pairs)
 template <> __device__ inline h8 decode_h<kQ8_0>(const uint8_t* b, int k) {
   const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
@@ -536,6 +567,18 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     const float d256 = __uint_as_float(du + (8u << 23));
 #pragma unroll
     for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+  } else if constexpr (T == kQ2_0 && N > 1) {  // a 64-value block's 4-entry f16 LUT built once for N chunks
+    static_assert(N == 2 || N == 4, "a run within one block");
+    uint32_t lut_lo, lut_hi;
+    q2_0_lut_h((uint16_t) ld16(b), lut_lo, lut_hi);
+    const uint32_t q0 = ld32(b + 2 + 2 * k);
+    out[0] = q2_0_chunk_h(q0 & 0xFFFFu, lut_lo, lut_hi);
+    out[1] = q2_0_chunk_h(q0 >> 16, lut_lo, lut_hi);
+    if constexpr (N == 4) {
+      const uint32_t q1 = ld32(b + 2 + 2 * k + 4);
+      out[2] = q2_0_chunk_h(q1 & 0xFFFFu, lut_lo, lut_hi);
+      out[3] = q2_0_chunk_h(q1 >> 16, lut_lo, lut_hi);
+    }
   } else if constexpr (T == kQ8_0 && N > 1) {  // a 32-value block's f16 scale loaded once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
     const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
