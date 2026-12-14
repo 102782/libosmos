@@ -559,20 +559,37 @@ static void check_prefill_v293_parity() {
     }
   }
 
-  // 2) mm_tokens_swiglu_x16 coalesced hepi epilogue + PipeB=true low-grid gemm_kernel 0-ULP parity (Q8_0)
-  {
+  // 2) mm_tokens_swiglu_x16 coalesced hepi epilogue + PipeB=true low-grid gemm_kernel 0-ULP parity: Q8_0, and Q6_K
+  //    (a dense swiglu type since 0.29.3: the q4x shared expert's, the DFlash core's, lfm3's)
+  for (const uint32_t ty : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_Q6_K}) {
     constexpr uint32_t R = 128, C = 256, N = 131, N16 = ((N + 15u) / 16u) * 16u;
-    const size_t blk_per_row = C / 32u, w_bytes = (size_t) R * blk_per_row * 34u;
+    constexpr size_t kQ8Values = 32, kQ8Bytes = 34, kQ6Values = 256, kQ6Bytes = 210, kQ6Scales = 192, kQ6D = 208;
+    const bool q8 = ty == QTYPE_Q8_0;
+    const size_t bb = q8 ? kQ8Bytes : kQ6Bytes, blk_per_row = C / (q8 ? kQ8Values : kQ6Values);
+    const size_t w_bytes = (size_t) R * blk_per_row * bb;
     std::vector<uint8_t> hwg(w_bytes), hwu(w_bytes);
     for (size_t r = 0; r < R * blk_per_row; r++) {
-      uint8_t* pg = hwg.data() + r * 34u;
-      uint8_t* pu = hwu.data() + r * 34u;
-      // f16 scale = 0.0078125 (0x2000) and -0.0078125 (0xA000)
-      pg[0] = 0x00, pg[1] = (r & 1) ? 0xA0 : 0x20;
-      pu[0] = 0x00, pu[1] = (r & 2) ? 0xA0 : 0x20;
-      for (int q = 0; q < 32; q++) {
-        pg[2 + q] = (uint8_t) (int8_t) (((int) (r * 7 + q * 3) % 21) - 10);
-        pu[2 + q] = (uint8_t) (int8_t) (((int) (r * 5 + q * 11) % 21) - 10);
+      uint8_t* pg = hwg.data() + r * bb;
+      uint8_t* pu = hwu.data() + r * bb;
+      // f16 scale = 0.0078125 (0x2000) and -0.0078125 (0xA000): Q8_0's at the block's start, Q6_K's at its end
+      uint8_t* dg_at = q8 ? pg : pg + kQ6D;
+      uint8_t* du_at = q8 ? pu : pu + kQ6D;
+      dg_at[0] = 0x00, dg_at[1] = (r & 1) ? 0xA0 : 0x20;
+      du_at[0] = 0x00, du_at[1] = (r & 2) ? 0xA0 : 0x20;
+      if (q8) {
+        for (int q = 0; q < 32; q++) {
+          pg[2 + q] = (uint8_t) (int8_t) (((int) (r * 7 + q * 3) % 21) - 10);
+          pu[2 + q] = (uint8_t) (int8_t) (((int) (r * 5 + q * 11) % 21) - 10);
+        }
+      } else {
+        for (size_t q = 0; q < kQ6Scales; q++) {  // ql, qh: any bits
+          pg[q] = (uint8_t) (r * 37 + q * 11);
+          pu[q] = (uint8_t) (r * 23 + q * 7);
+        }
+        for (size_t q = kQ6Scales; q < kQ6D; q++) {  // the 16 int8 sub-block scales
+          pg[q] = (uint8_t) (int8_t) (((int) (r * 3 + q) % 9) - 4);
+          pu[q] = (uint8_t) (int8_t) (((int) (r * 5 + q) % 9) - 4);
+        }
       }
     }
     std::vector<float> hx((size_t) N * C);
@@ -595,12 +612,10 @@ static void check_prefill_v293_parity() {
           hipMemset(dxe_ref, 0xA5, (size_t) N16 * R * 2) == hipSuccess &&
           hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess);
     CHECK(mm_x16(dx, C, N, C, dx16, dov0, nullptr));
-    CHECK(mm_swiglu_x16_ok(8 /* Q8_0 */, R, C));
-    CHECK(mm_swiglu_x16_ok(14 /* Q6_K */, R, C));
-    CHECK(mm_swiglu_x16_ok(30 /* BF16 */, R, C));
-    CHECK(mm_tokens_swiglu_x16(8, dwg, dwu, R, C, dx16, N, INFINITY, dxe_fused, dov0, nullptr));
+    CHECK(mm_swiglu_x16_ok(ty, R, C) && mm_swiglu_x16_ok(QTYPE_BF16, R, C));
+    CHECK(mm_tokens_swiglu_x16(ty, dwg, dwu, R, C, dx16, N, INFINITY, dxe_fused, dov0, nullptr));
     // Reference: mm_run2 (low-grid PipeB=true, gx=2*gy=2*gz=1=4 <= 40) + q4x_swiglu
-    CHECK(mm_run2(8, dwg, R, dg, R, dwu, R, du, R, C, dx16, N, nullptr));
+    CHECK(mm_run2(ty, dwg, R, dg, R, dwu, R, du, R, C, dx16, N, nullptr));
     const Q4xX16 sref = {dxe_ref, dov1, R, 0};
     CHECK(q4x_swiglu(dg, du, (uint64_t) N * R, nullptr, &sref, nullptr));
     CHECK(hipDeviceSynchronize() == hipSuccess);
@@ -618,7 +633,7 @@ static void check_prefill_v293_parity() {
     CHECK(hipMalloc(&dx16_one, (size_t) 16u * C * 2) == hipSuccess);
     for (uint32_t t : {0u, 17u, 64u, 130u}) {
       CHECK(mm_x16(dx + (size_t) t * C, C, 1, C, dx16_one, dov1, nullptr));
-      CHECK(mm_run(8, dwg, R, C, dx16_one, 1, dg1, R, nullptr));
+      CHECK(mm_run(ty, dwg, R, C, dx16_one, 1, dg1, R, nullptr));
       CHECK(hipDeviceSynchronize() == hipSuccess);
       std::vector<float> h1(R);
       CHECK(hipMemcpy(h1.data(), dg1, R * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -688,7 +703,7 @@ static void check_prefill_v293_parity() {
           hipFree(dxe_fused) == hipSuccess && hipFree(dxe_ref) == hipSuccess && hipFree(dxe_wrong) == hipSuccess &&
           hipFree(dov0) == hipSuccess && hipFree(dov1) == hipSuccess);
   }
-  std::printf("  v0.29.3 prefill parity (gated_norm2, gemm_swiglu hepi Q8_0+BF16R, low-grid PipeB): ok\n");
+  std::printf("  v0.29.3 prefill parity (gated_norm2, gemm_swiglu hepi Q8_0+Q6_K+BF16R, low-grid PipeB): ok\n");
 }
 
 static void check_bf16r_moe_parity() {

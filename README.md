@@ -185,7 +185,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 ### Qwen4 DFlash2 (`--dflash2`) vs inline MTP
 
-Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.0 / 150.4 vs 96.0 tok/s, `qwen4-q4` 123.9 / 128.1 vs 77.4, `osmos35b` 110.7 / 131.3 vs 86.8, `qwen4-fp8` 81.0 / 85.2 vs 53.5), so inline MTP stays the default.
+Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.0 / 150.4 vs 96.0 tok/s, `qwen4-q4` 123.9 / 128.1 vs 77.4, `osmos35b` 110.7 / 131.3 vs 86.8, `qwen4-fp8` 81.0 / 85.2 vs 53.5), so inline MTP stays the default. The `--dflash2` session numbers (and the DF2 columns below) predate 0.29.3's prefill work (v0.29.1; `osmos35b`'s v0.29.2); the MTP numbers are v0.29.3's.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dflash2_scaling-dark.png">
@@ -271,7 +271,7 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 </picture>
 
 <details>
-<summary>Session replay table (drafted vs plain vs <code>--dflash2</code>, wall time, GPU memory)</summary>
+<summary>Session replay table (drafted vs plain vs <code>--dflash2</code>, wall time, GPU memory; DF2 columns from v0.29.1, <code>osmos35b</code>'s v0.29.2)</summary>
 
 | Pack | Median decode (drafted / plain) | Wall (`--fast`) | GPU Memory |
 | --- | ---: | ---: | ---: |

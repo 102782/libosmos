@@ -214,7 +214,7 @@ __global__ __launch_bounds__(kThreads) void hc_norm_inject2_kernel(
   bool over = false;
   _Float16* x16_dst = (_Float16*) side.x16;
   const uint32_t n_tiles = dim >> 4;  // 16-col tiles per stream
-  // Preload out[t0] and out[t1] once across all hc streams (4x fewer DRAM reads of out; fits in <= 128 VGPRs).
+  // Preload out[t0] and out[t1] once across all hc streams (read once, not once a stream).
   float o_buf[2][COMBINE ? kNormCache : 1];
   if constexpr (COMBINE) {
     const float* o0 = out + (uint64_t) t0 * dim;

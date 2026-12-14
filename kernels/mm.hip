@@ -11,6 +11,7 @@ extern "C" {
 namespace {
 
 constexpr int kThreads = 256;
+constexpr uint32_t kLowGridBlocks = 40;  // launch_gemm's PipeB bound: gfx1151's CU count
 
 // a type's tile (mm.h's Shape) and its most column tiles, tuned on gfx1151. a shape is a type's for every token count
 // - its K split is the sums' order, so a token's bits would otherwise depend on its batch. Q5_K's decode is the
@@ -445,9 +446,9 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   constexpr uint32_t BM = mm::kTile * P::Rm * P::Wr, BN = mm::kTile * P::Rn * P::Wc;
   const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
   const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
-  // Low-grid shapes (<= 40 blocks, e.g. hc_down 256x8192) run at <= 2 WGs/WGP regardless of VGPRs: enable 1-step
-  // x16 double-buffering to hide DRAM latency without sacrificing 3-WG/WGP occupancy on wide matrices (0-ULP).
-  if (gx * gy * gz <= 40u) {
+  // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
+  // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
+  if (gx * gy * gz <= kLowGridBlocks) {
     mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
         <<<dim3(gx, gy, gz), 256, 0, s>>>(
             (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,

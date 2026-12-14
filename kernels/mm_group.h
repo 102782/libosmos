@@ -707,7 +707,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   }
   const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
   // Transpose each 16x16 _Float16 tile through lds2 and emit a single coalesced 512-byte burst (uint4 per lane)
-  // directly into xe16 when slot0 is tile-aligned and xe16 is 16B-aligned (100% of production MoE paths; 0-ULP).
+  // directly into xe16 when slot0 is tile-aligned and xe16 is 16B-aligned; else the scalar store (the same bits).
   constexpr int kHStride = kTile + 2;  // 36 bytes = 9 banks (gcd(9,32)=1 -> 0 bank conflicts on 2B writes)
   static_assert(8 * kTile * kHStride * sizeof(_Float16) <= sizeof(lds2), "lds2 fits per-wave 16x18 f16 tile");
   const bool fast_store = ((slot0 & 15u) == 0u) && (((uintptr_t) xe16 & 15u) == 0u);
