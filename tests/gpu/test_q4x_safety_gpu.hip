@@ -18,6 +18,7 @@ extern "C" {
 #include "osmos/mem/kv_pool.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
@@ -491,6 +492,277 @@ static void check_dflash_mark_ring() {
   std::printf("  DFlash2 mark_load ring preservation, seed_window (2048 vs MTP 1M), & stale-lineage: ok (%d drafts 0-ULP identical)\n", n_ref);
 }
 
+static void check_prefill_v293_parity() {
+  // 1) gated_norm2_kernel (row0=0, n_tok=35 odd & n_tok=34 even, y!=NULL & y==NULL) vs row0=1 scalar gated_norm_kernel
+  {
+    constexpr uint32_t H = 4, D = 128, C = H * D;
+    for (uint32_t nt : {34u, 35u}) {
+      const uint32_t pad = ((nt + 15u) / 16u) * 16u;
+      std::vector<float> hx((size_t) nt * C), hz((size_t) nt * C), hw(D);
+      for (size_t i = 0; i < hx.size(); i++) {
+        hx[i] = 0.05f * std::sin((float) (i * 13 + 3));
+        hz[i] = 0.25f * std::cos((float) (i * 7 + 1));
+      }
+      for (uint32_t i = 0; i < D; i++) hw[i] = 0.5f + 0.01f * (float) i;
+      float *dx = nullptr, *dz = nullptr, *dw = nullptr, *dy0 = nullptr, *dy1 = nullptr;
+      uint16_t *dx16_fast = nullptr, *dx16_ref = nullptr;
+      int32_t *dov0 = nullptr, *dov1 = nullptr;
+      CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&dz, hz.size() * 4) == hipSuccess &&
+            hipMalloc(&dw, D * 4) == hipSuccess && hipMalloc(&dy0, hx.size() * 4) == hipSuccess &&
+            hipMalloc(&dy1, hx.size() * 4) == hipSuccess);
+      CHECK(hipMalloc(&dx16_fast, (size_t) pad * C * 2) == hipSuccess &&
+            hipMalloc(&dx16_ref, (size_t) (pad + 16u) * C * 2) == hipSuccess &&
+            hipMalloc(&dov0, 4) == hipSuccess && hipMalloc(&dov1, 4) == hipSuccess);
+      CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dz, hz.data(), hz.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemcpy(dw, hw.data(), D * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemset(dx16_fast, 0, (size_t) pad * C * 2) == hipSuccess &&
+            hipMemset(dx16_ref, 0, (size_t) (pad + 16u) * C * 2) == hipSuccess &&
+            hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess);
+      const Q4xX16 s_fast = {dx16_fast, dov0, C, 0};
+      const Q4xX16 s_ref = {dx16_ref, dov1, C, 1};  // odd row0 forces scalar gated_norm_kernel
+      CHECK(q4x_gated_norm(dx, dw, dz, nt, H, D, 1e-6f, dy0, &s_fast, nullptr));
+      CHECK(q4x_gated_norm(dx, dw, dz, nt, H, D, 1e-6f, dy1, &s_ref, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> hy0(hx.size()), hy1(hx.size());
+      std::vector<uint16_t> h16_fast((size_t) pad * C), h16_ref((size_t) (pad + 16u) * C);
+      int32_t ov0 = -1, ov1 = -1;
+      CHECK(hipMemcpy(hy0.data(), dy0, hx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(hy1.data(), dy1, hx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(h16_fast.data(), dx16_fast, h16_fast.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(h16_ref.data(), dx16_ref, h16_ref.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(ov0 == 0 && ov1 == 0 && std::memcmp(hy0.data(), hy1.data(), hx.size() * 4) == 0);
+      auto x16_idx = [](uint32_t t, uint32_t c, uint32_t cols) -> size_t {
+        return (size_t) (t / 16u) * 16u * cols + (size_t) (c / 16u) * 256u + (t % 16u) * 16u + (c % 16u);
+      };
+      for (uint32_t t = 0; t < nt; t++)
+        for (uint32_t c = 0; c < C; c++)
+          CHECK(h16_fast[x16_idx(t, c, C)] == h16_ref[x16_idx(t + 1u, c, C)]);
+      // Also check y == NULL path & overflow detection
+      CHECK(hipMemset(dx16_fast, 0, (size_t) pad * C * 2) == hipSuccess && hipMemset(dov0, 0, 4) == hipSuccess);
+      CHECK(q4x_gated_norm(dx, dw, dz, nt, H, D, 1e-6f, nullptr, &s_fast, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<uint16_t> h16_ny((size_t) pad * C);
+      CHECK(hipMemcpy(h16_ny.data(), dx16_fast, h16_ny.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::memcmp(h16_ny.data(), h16_fast.data(), h16_fast.size() * 2) == 0);
+      hw[7] = 1e6f;
+      CHECK(hipMemcpy(dw, hw.data(), D * 4, hipMemcpyHostToDevice) == hipSuccess &&
+            hipMemset(dov0, 0, 4) == hipSuccess);
+      CHECK(q4x_gated_norm(dx, dw, dz, nt, H, D, 1e-6f, nullptr, &s_fast, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess && ov0 == 1);
+      CHECK(hipFree(dx) == hipSuccess && hipFree(dz) == hipSuccess && hipFree(dw) == hipSuccess &&
+            hipFree(dy0) == hipSuccess && hipFree(dy1) == hipSuccess && hipFree(dx16_fast) == hipSuccess &&
+            hipFree(dx16_ref) == hipSuccess && hipFree(dov0) == hipSuccess && hipFree(dov1) == hipSuccess);
+    }
+  }
+
+  // 2) mm_tokens_swiglu_x16 coalesced hepi epilogue + PipeB=true low-grid gemm_kernel 0-ULP parity: Q8_0, and Q6_K
+  //    (a dense swiglu type since 0.29.3: the q4x shared expert's, the DFlash core's, lfm3's)
+  for (const uint32_t ty : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_Q6_K}) {
+    constexpr uint32_t R = 128, C = 256, N = 131, N16 = ((N + 15u) / 16u) * 16u;
+    constexpr size_t kQ8Values = 32, kQ8Bytes = 34, kQ6Values = 256, kQ6Bytes = 210, kQ6Scales = 192, kQ6D = 208;
+    const bool q8 = ty == QTYPE_Q8_0;
+    const size_t bb = q8 ? kQ8Bytes : kQ6Bytes, blk_per_row = C / (q8 ? kQ8Values : kQ6Values);
+    const size_t w_bytes = (size_t) R * blk_per_row * bb;
+    std::vector<uint8_t> hwg(w_bytes), hwu(w_bytes);
+    for (size_t r = 0; r < R * blk_per_row; r++) {
+      uint8_t* pg = hwg.data() + r * bb;
+      uint8_t* pu = hwu.data() + r * bb;
+      // f16 scale = 0.0078125 (0x2000) and -0.0078125 (0xA000): Q8_0's at the block's start, Q6_K's at its end
+      uint8_t* dg_at = q8 ? pg : pg + kQ6D;
+      uint8_t* du_at = q8 ? pu : pu + kQ6D;
+      dg_at[0] = 0x00, dg_at[1] = (r & 1) ? 0xA0 : 0x20;
+      du_at[0] = 0x00, du_at[1] = (r & 2) ? 0xA0 : 0x20;
+      if (q8) {
+        for (int q = 0; q < 32; q++) {
+          pg[2 + q] = (uint8_t) (int8_t) (((int) (r * 7 + q * 3) % 21) - 10);
+          pu[2 + q] = (uint8_t) (int8_t) (((int) (r * 5 + q * 11) % 21) - 10);
+        }
+      } else {
+        for (size_t q = 0; q < kQ6Scales; q++) {  // ql, qh: any bits
+          pg[q] = (uint8_t) (r * 37 + q * 11);
+          pu[q] = (uint8_t) (r * 23 + q * 7);
+        }
+        for (size_t q = kQ6Scales; q < kQ6D; q++) {  // the 16 int8 sub-block scales
+          pg[q] = (uint8_t) (int8_t) (((int) (r * 3 + q) % 9) - 4);
+          pu[q] = (uint8_t) (int8_t) (((int) (r * 5 + q) % 9) - 4);
+        }
+      }
+    }
+    std::vector<float> hx((size_t) N * C);
+    for (size_t i = 0; i < hx.size(); i++) hx[i] = 0.1f * std::sin((float) (i * 19 + 5));
+    uint8_t *dwg = nullptr, *dwu = nullptr;
+    float *dx = nullptr, *dg = nullptr, *du = nullptr, *dg1 = nullptr;
+    uint16_t *dx16 = nullptr, *dxe_fused = nullptr, *dxe_ref = nullptr;
+    int32_t *dov0 = nullptr, *dov1 = nullptr;
+    CHECK(hipMalloc(&dwg, w_bytes) == hipSuccess && hipMalloc(&dwu, w_bytes) == hipSuccess &&
+          hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&dg, (size_t) N * R * 4) == hipSuccess &&
+          hipMalloc(&du, (size_t) N * R * 4) == hipSuccess && hipMalloc(&dg1, (size_t) N * R * 4) == hipSuccess &&
+          hipMalloc(&dx16, (size_t) N16 * C * 2) == hipSuccess &&
+          hipMalloc(&dxe_fused, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMalloc(&dxe_ref, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMalloc(&dov0, 4) == hipSuccess && hipMalloc(&dov1, 4) == hipSuccess);
+    CHECK(hipMemcpy(dwg, hwg.data(), w_bytes, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dwu, hwu.data(), w_bytes, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemset(dxe_fused, 0x5A, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMemset(dxe_ref, 0xA5, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess);
+    CHECK(mm_x16(dx, C, N, C, dx16, dov0, nullptr));
+    CHECK(mm_swiglu_x16_ok(ty, R, C) && mm_swiglu_x16_ok(QTYPE_BF16, R, C));
+    CHECK(mm_tokens_swiglu_x16(ty, dwg, dwu, R, C, dx16, N, INFINITY, dxe_fused, dov0, nullptr));
+    // Reference: mm_run2 (low-grid PipeB=true, gx=2*gy=2*gz=1=4 <= 40) + q4x_swiglu
+    CHECK(mm_run2(ty, dwg, R, dg, R, dwu, R, du, R, C, dx16, N, nullptr));
+    const Q4xX16 sref = {dxe_ref, dov1, R, 0};
+    CHECK(q4x_swiglu(dg, du, (uint64_t) N * R, nullptr, &sref, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<uint16_t> hf((size_t) N16 * R), hr((size_t) N16 * R);
+    std::vector<float> hg((size_t) N * R);
+    int32_t ov0 = -1, ov1 = -1;
+    CHECK(hipMemcpy(hf.data(), dxe_fused, hf.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hr.data(), dxe_ref, hr.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hg.data(), dg, hg.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(ov0 == 0 && ov1 == 0 && std::memcmp(hf.data(), hr.data(), hf.size() * 2) == 0);
+    // Also verify low-grid PipeB=true mm_run2 matches n=1 mm_run token-by-token (0-ULP)
+    uint16_t* dx16_one = nullptr;
+    CHECK(hipMalloc(&dx16_one, (size_t) 16u * C * 2) == hipSuccess);
+    for (uint32_t t : {0u, 17u, 64u, 130u}) {
+      CHECK(mm_x16(dx + (size_t) t * C, C, 1, C, dx16_one, dov1, nullptr));
+      CHECK(mm_run(ty, dwg, R, C, dx16_one, 1, dg1, R, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> h1(R);
+      CHECK(hipMemcpy(h1.data(), dg1, R * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::memcmp(h1.data(), hg.data() + (size_t) t * R, R * 4) == 0);
+    }
+    CHECK(hipFree(dx16_one) == hipSuccess);
+    CHECK(hipFree(dwg) == hipSuccess && hipFree(dwu) == hipSuccess && hipFree(dx) == hipSuccess &&
+          hipFree(dg) == hipSuccess && hipFree(du) == hipSuccess && hipFree(dg1) == hipSuccess &&
+          hipFree(dx16) == hipSuccess && hipFree(dxe_fused) == hipSuccess && hipFree(dxe_ref) == hipSuccess &&
+          hipFree(dov0) == hipSuccess && hipFree(dov1) == hipSuccess);
+  }
+
+  // 3) mm_tokens_swiglu_x16 on QUANT_BF16R (C=2048 triggers row-rotation) 0-ULP vs mm_run2(QUANT_BF16R) + q4x_swiglu
+  {
+    constexpr uint32_t R = 128, C = 2048, N = 131, N16 = ((N + 15u) / 16u) * 16u;
+    const size_t w_elems = (size_t) R * C;
+    std::vector<uint16_t> hwg(w_elems), hwu(w_elems);
+    auto to_bf16 = [](float v) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &v, 4);
+      return (uint16_t) (u >> 16);
+    };
+    for (size_t i = 0; i < w_elems; i++) {
+      hwg[i] = to_bf16(0.02f * std::sin((float) (i * 11 + 3)));
+      hwu[i] = to_bf16(0.02f * std::cos((float) (i * 17 + 7)));
+    }
+    std::vector<float> hx((size_t) N * C);
+    for (size_t i = 0; i < hx.size(); i++) hx[i] = 0.08f * std::sin((float) (i * 23 + 1));
+    uint16_t *dwg = nullptr, *dwu = nullptr, *dx16 = nullptr, *dxe_fused = nullptr, *dxe_ref = nullptr, *dxe_wrong = nullptr;
+    float *dx = nullptr, *dg = nullptr, *du = nullptr;
+    int32_t *dov0 = nullptr, *dov1 = nullptr;
+    CHECK(hipMalloc(&dwg, w_elems * 2) == hipSuccess && hipMalloc(&dwu, w_elems * 2) == hipSuccess &&
+          hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&dg, (size_t) N * R * 4) == hipSuccess &&
+          hipMalloc(&du, (size_t) N * R * 4) == hipSuccess && hipMalloc(&dx16, (size_t) N16 * C * 2) == hipSuccess &&
+          hipMalloc(&dxe_fused, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMalloc(&dxe_ref, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMalloc(&dxe_wrong, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMalloc(&dov0, 4) == hipSuccess && hipMalloc(&dov1, 4) == hipSuccess);
+    CHECK(hipMemcpy(dwg, hwg.data(), w_elems * 2, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dwu, hwu.data(), w_elems * 2, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(quant_repack_bf16r(dwg, R, C, dwg, nullptr) && quant_repack_bf16r(dwu, R, C, dwu, nullptr));
+    CHECK(hipMemset(dxe_fused, 0x5A, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMemset(dxe_ref, 0xA5, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMemset(dxe_wrong, 0x3C, (size_t) N16 * R * 2) == hipSuccess &&
+          hipMemset(dov0, 0, 4) == hipSuccess && hipMemset(dov1, 0, 4) == hipSuccess);
+    CHECK(mm_x16(dx, C, N, C, dx16, dov0, nullptr));
+    CHECK(mm_swiglu_x16_ok(QUANT_BF16R, R, C));
+    CHECK(mm_tokens_swiglu_x16(QUANT_BF16R, dwg, dwu, R, C, dx16, N, INFINITY, dxe_fused, dov0, nullptr));
+    CHECK(mm_run2(QUANT_BF16R, dwg, R, dg, R, dwu, R, du, R, C, dx16, N, nullptr));
+    const Q4xX16 sref = {dxe_ref, dov1, R, 0};
+    CHECK(q4x_swiglu(dg, du, (uint64_t) N * R, nullptr, &sref, nullptr));
+    // Mutation check: reading BF16R weights as plain BF16 must differ
+    CHECK(mm_tokens_swiglu_x16(QUANT_BF16, dwg, dwu, R, C, dx16, N, INFINITY, dxe_wrong, dov1, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<uint16_t> hf((size_t) N16 * R), hr((size_t) N16 * R), hw_bad((size_t) N16 * R);
+    int32_t ov0 = -1, ov1 = -1;
+    CHECK(hipMemcpy(hf.data(), dxe_fused, hf.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hr.data(), dxe_ref, hr.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hw_bad.data(), dxe_wrong, hw_bad.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&ov0, dov0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&ov1, dov1, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(ov0 == 0 && ov1 == 0 && std::memcmp(hf.data(), hr.data(), hf.size() * 2) == 0);
+    CHECK(std::memcmp(hf.data(), hw_bad.data(), hf.size() * 2) != 0);
+    CHECK(hipFree(dwg) == hipSuccess && hipFree(dwu) == hipSuccess && hipFree(dx) == hipSuccess &&
+          hipFree(dg) == hipSuccess && hipFree(du) == hipSuccess && hipFree(dx16) == hipSuccess &&
+          hipFree(dxe_fused) == hipSuccess && hipFree(dxe_ref) == hipSuccess && hipFree(dxe_wrong) == hipSuccess &&
+          hipFree(dov0) == hipSuccess && hipFree(dov1) == hipSuccess);
+  }
+  std::printf("  v0.29.3 prefill parity (gated_norm2, gemm_swiglu hepi Q8_0+Q6_K+BF16R, low-grid PipeB): ok\n");
+}
+
+static void check_bf16r_moe_parity() {
+  const char* home = std::getenv("HOME");
+  if (!home) return;
+  const std::string model_path = std::string(home) + "/Models/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-FP8.gguf";
+  std::string engram_path = std::string(home) + "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file";
+  if (access(engram_path.c_str(), R_OK))
+    engram_path = std::string(home) + "/Models/qwen4-35b-a3b/engram/Qwen4-35B-A3B-engram-BF16.gguf_file";
+  if (access(model_path.c_str(), R_OK) || access(engram_path.c_str(), R_OK)) {
+    std::printf("  BF16R MoE shared+routed parity skipped (no Qwen4 FP8)\n");
+    return;
+  }
+  char err[OSMOS_ERR] = "";
+  Gguf* g = gguf_create(model_path.c_str(), err);
+  CHECK(g);
+  Gguf* tab = gguf_create(engram_path.c_str(), err);
+  CHECK(tab);
+  Q4xWeights* w = q4x_weights_create_with(g, tab, nullptr, err);
+  CHECK(w);
+  Q4xOptions o{};
+  o.max_ctx = 256, o.max_tokens = 128, o.stream_ngram = true, o.budget = 64ull << 30;
+  Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
+  CHECK(f);
+  const Q4xLayer* L = &w->layer[0];
+  const uint32_t D = (uint32_t) w->geo.n_embd, N = 65;  // > Q4X_SIDE_STEP (64): triggers fused mm_tokens_swiglu_x16
+  CHECK(f->bf16_mm && q4x_type(f, L->sh_gate) == QUANT_BF16R && q4x_type(f, L->sh_up) == QUANT_BF16R &&
+        q4x_type(f, L->router) == QUANT_BF16R);
+  q4x_forward_reading(f, true);  // force mm/mm_group on n=1 so n=1 and n=65 are 0-ULP comparable
+  std::vector<float> hmix((size_t) N * D);
+  for (size_t i = 0; i < hmix.size(); i++) hmix[i] = 0.05f * std::sin((float) (i * 13 + 7));
+  CHECK(hipMemcpy(f->b.mixed, hmix.data(), hmix.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(mm_x16(f->b.mixed, D, N, D, f->b.x16, f->b.overflow, nullptr));
+  CHECK(q4x_moe_shared(f, L, N) && q4x_moe(f, L, N) && hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> sh_bat((size_t) N * D), sl_bat(N), out_bat((size_t) N * D);
+  CHECK(hipMemcpy(sh_bat.data(), f->b.sh, sh_bat.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(sl_bat.data(), f->b.sl, sl_bat.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(out_bat.data(), f->b.out, out_bat.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  // Compare against n=1 (side-stream path) token-by-token on representative rows
+  std::vector<float> sh1(D), out1(D);
+  float sl1 = 0.0f;
+  for (uint32_t t : {0u, 1u, 15u, 16u, 33u, 64u}) {
+    CHECK(hipMemcpy(f->b.mixed, hmix.data() + (size_t) t * D, D * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(mm_x16(f->b.mixed, D, 1, D, f->b.x16, f->b.overflow, nullptr));
+    CHECK(q4x_moe_shared(f, L, 1) && q4x_moe(f, L, 1) && hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(sh1.data(), f->b.sh, D * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&sl1, f->b.sl, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(out1.data(), f->b.out, D * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(sh1.data(), sh_bat.data() + (size_t) t * D, D * 4) == 0);
+    CHECK(std::memcmp(&sl1, &sl_bat[t], 4) == 0);
+    CHECK(std::memcmp(out1.data(), out_bat.data() + (size_t) t * D, D * 4) == 0);
+  }
+  q4x_forward_destroy(f);
+  q4x_weights_destroy(w);
+  gguf_destroy(tab);
+  gguf_destroy(g);
+  std::printf("  BF16R MoE shared (fused n=65 vs side n=1) + routed parity: ok (0-ULP)\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_q4x_safety_gpu] start\n");
@@ -503,6 +775,8 @@ int main() {
   check_side_validation();
   check_moe_tiles_fail_closed();
   check_kernel_bounds_and_edge_cases();
+  check_prefill_v293_parity();
+  check_bf16r_moe_parity();
   check_model_backed();
   check_dflash_mark_ring();
   std::printf("[test_q4x_safety_gpu] ok\n");

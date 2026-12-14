@@ -11,6 +11,7 @@ extern "C" {
 namespace {
 
 constexpr int kThreads = 256;
+constexpr uint32_t kLowGridBlocks = 40;  // launch_gemm's PipeB bound: gfx1151's CU count
 
 // a type's tile (mm.h's Shape) and its most column tiles, tuned on gfx1151. a shape is a type's for every token count
 // - its K split is the sums' order, so a token's bits would otherwise depend on its batch. Q5_K's decode is the
@@ -250,20 +251,21 @@ bool group_rm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, class S = typename Tuned<T>::S>
+template <quant::Type T, class S = typename Tuned<T>::S, int RM = kGroupGemmRm, int RN = kGroupGemmRn,
+          int WR = kGroupGemmWr, int WC = kGroupGemmWc>
 bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
                 uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                 uint32_t ys, hipStream_t s) {
-  constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+  constexpr uint32_t BM = mm::kTile * RM * WR, BN = mm::kTile * RN * WC;
   if constexpr (T == quant::kQ8_0 && S::kSlab == 128) {
     if (cols <= 1024) {
-      mm::group_gemm_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, true>
+      mm::group_gemm_kernel<T, S, RM, RN, WR, WC, true>
           <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
                                                                           (const _Float16*) x16, xoff, xts, y, yoff, ys);
       return hipGetLastError() == hipSuccess;
     }
   }
-  mm::group_gemm_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
+  mm::group_gemm_kernel<T, S, RM, RN, WR, WC>
       <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
                                                                       (const _Float16*) x16, xoff, xts, y, yoff, ys);
   return hipGetLastError() == hipSuccess;
@@ -327,9 +329,14 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
   constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
   const bool rm = GroupPlan<T>::kRm && rows % (mm::kTile * kGroupRm) == 0;
   const bool gemm = GroupPlan<T>::kGemm && rows % gemm_rows == 0;
-  if constexpr (GroupPlan<T>::kGemm)
+  if constexpr (GroupPlan<T>::kGemm) {
     if (gemm && max_cnt > 4 * mm::kTile)
-      return group_gemm<T, S>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      return group_gemm<T, S, 2, 2, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    if (gemm && max_cnt > 2 * mm::kTile)
+      return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    if (gemm && max_cnt > mm::kTile)
+      return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+  }
   switch (col_tiles<T>(max_cnt)) {
     case 1:
 #if defined(__HIP__)
@@ -438,10 +445,20 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   using P = GemmPlan<T>;
   constexpr uint32_t BM = mm::kTile * P::Rm * P::Wr, BN = mm::kTile * P::Rn * P::Wc;
   const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
-  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc>
-      <<<dim3((rows + BM - 1) / BM, m.w[1] ? 2 : 1, (n + BN - 1) / BN), 256, 0, s>>>(
-          (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
-          m.y[0], m.y[1], m.ys[0], m.ys[1]);
+  const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
+  // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
+  // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
+  if (gx * gy * gz <= kLowGridBlocks) {
+    mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
+        <<<dim3(gx, gy, gz), 256, 0, s>>>(
+            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+            m.y[0], m.y[1], m.ys[0], m.ys[1]);
+  } else {
+    mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, false>
+        <<<dim3(gx, gy, gz), 256, 0, s>>>(
+            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+            m.y[0], m.y[1], m.ys[0], m.ys[1]);
+  }
   return hipGetLastError() == hipSuccess;
 }
 
@@ -966,6 +983,14 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
+  if (max_cnt > 2 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 1 * 4;
+    mm::group_gemm_swiglu_kernel<T, S, 2, 1, 2, 4, INK2>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+            scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
   const uint32_t ct = col_tiles<T>(max_cnt);
   const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
   switch (ct) {
@@ -1003,7 +1028,7 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
 }
 #endif
 
-#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kBF16) F(kQ4_0)
+#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
 
 constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
 

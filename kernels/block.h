@@ -21,13 +21,16 @@ __device__ inline float block_sum(float v, float* lds) {
   } else {
     lds[threadIdx.x] = v;
     __syncthreads();
-    for (int s = NT / 2; s > 64; s >>= 1) {
+    for (int s = NT / 2; s > 128; s >>= 1) {
       if (threadIdx.x < (uint32_t) s) lds[threadIdx.x] += lds[threadIdx.x + s];
       __syncthreads();
     }
     if (threadIdx.x < 32) {
       float u;
-      if constexpr (NT >= 128)
+      if constexpr (NT >= 256)
+        u = ((lds[threadIdx.x] + lds[threadIdx.x + 128]) + (lds[threadIdx.x + 64] + lds[threadIdx.x + 192])) +
+            ((lds[threadIdx.x + 32] + lds[threadIdx.x + 160]) + (lds[threadIdx.x + 96] + lds[threadIdx.x + 224]));
+      else if constexpr (NT >= 128)
         u = (lds[threadIdx.x] + lds[threadIdx.x + 64]) + (lds[threadIdx.x + 32] + lds[threadIdx.x + 96]);
       else
         u = lds[threadIdx.x] + lds[threadIdx.x + 32];

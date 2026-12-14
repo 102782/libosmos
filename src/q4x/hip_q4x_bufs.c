@@ -173,6 +173,8 @@ bool q4x_buffers(Q4xForward *f, char *err)
   if (f->mtp)
     pool = max_u64(pool, phase_bytes(ph_mtp, sizeof ph_mtp / sizeof *ph_mtp));
   b->part_scratch_bytes = pool;
+  b->x16_bytes = x16;
+  b->xe16_bytes = xe16;
 
   const AttnCoreDesc ad = attn_desc(f);
   const struct

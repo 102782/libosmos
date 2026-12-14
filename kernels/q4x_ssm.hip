@@ -570,15 +570,18 @@ __device__ __attribute__((always_inline)) inline void delta_body(const float* __
 }
 
 // Single-wave SPLIT=8 delta body (32 threads = 1 wave/block -> ZERO __syncthreads() across n_tok, 256 blocks across
-// 40 CUs, coalesced float4 q/k loads & ds_read_b128 LDS reads). Exact same s[0..63] + s[64..127] sums (0-ULP).
+// 40 CUs, bank-conflict-free +4 padded float4 LDS halves, split hot/keep loops). Exact same s[0..63] + s[64..127]
+// sums (0-ULP).
 __device__ __attribute__((always_inline)) inline void delta_split8_body(
     const float* __restrict__ qkv, const float* __restrict__ qk, const float* __restrict__ g,
     const float* __restrict__ b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads, float* __restrict__ ring,
     uint32_t slots, uint32_t cur, uint32_t keep, float* __restrict__ out) {
-  __shared__ float qs[kHead], ks[kHead], lds_s[8][kRingPad];
+  // +4 float pad between low [0..63] and high [68..131] halves removes the 2-way LDS bank conflict between even/odd lanes.
+  __shared__ float qs[kHead + 4], ks[kHead + 4], lds_s[8][kRingPad];
   const uint32_t h = blockIdx.x, lane = threadIdx.x;
   const uint32_t j = blockIdx.y * 16u + (lane >> 1), half = lane & 1u, kg = h % k_heads;
-  const uint32_t r0 = half * kHalfRows;
+  const uint32_t r0 = half * (kHalfRows + 4u);
+  const uint32_t qk_dst = lane * 4u + (lane >= 16u ? 4u : 0u);
   const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead, qkr = 2ull * k_heads * kHead;
   const uint64_t slot = (uint64_t) v_heads * kHead * kHead;
   const uint64_t wave_col0 = ((uint64_t) h * kHead + blockIdx.y * 16u) * kHead;
@@ -595,52 +598,68 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   float4 nq, nk;
   float nv, ng, nb;
   load(0, &nq, &nk, &nv, &ng, &nb);
-  for (uint32_t t = 0; t < n_tok; t++) {
-    *(float4*) (qs + lane * 4u) = nq;
-    *(float4*) (ks + lane * 4u) = nk;
+  const float *qb = qs + r0, *kb = ks + r0;
+  auto step = [&](uint32_t t, auto do_store) {
+    *(float4*) (qs + qk_dst) = nq;
+    *(float4*) (ks + qk_dst) = nk;
     const float v = nv, decay = expf(ng), beta = nb;
     if (t + 1 < n_tok) load(t + 1, &nq, &nk, &nv, &ng, &nb);
     osmos_wave_barrier();
-    const float *qb = qs + r0, *kb = ks + r0;
+    // Separate decay into an SGPR copy (wave-uniform) + VGPR copy so RDNA3 VOPD v_dual_mul_f32 pairs even/odd
+    // s[i]*decay without a single-VGPR port conflict (0-ULP identical under -ffp-contract=off).
+    const float dec_s = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, decay)));
+    float dec_v = decay;
+    osmos_keep(dec_v);
+    float4 kv[kHalfRows / 4];
     float part = 0;
 #pragma unroll
     for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
       const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
-      s[g8 + 0] *= decay, part += s[g8 + 0] * k0.x;
-      s[g8 + 1] *= decay, part += s[g8 + 1] * k0.y;
-      s[g8 + 2] *= decay, part += s[g8 + 2] * k0.z;
-      s[g8 + 3] *= decay, part += s[g8 + 3] * k0.w;
-      s[g8 + 4] *= decay, part += s[g8 + 4] * k1.x;
-      s[g8 + 5] *= decay, part += s[g8 + 5] * k1.y;
-      s[g8 + 6] *= decay, part += s[g8 + 6] * k1.z;
-      s[g8 + 7] *= decay, part += s[g8 + 7] * k1.w;
+      kv[g8 >> 2] = k0, kv[(g8 >> 2) + 1] = k1;
+      const float s0 = s[g8 + 0] * dec_s, s1 = s[g8 + 1] * dec_v;
+      const float s2 = s[g8 + 2] * dec_s, s3 = s[g8 + 3] * dec_v;
+      const float s4 = s[g8 + 4] * dec_s, s5 = s[g8 + 5] * dec_v;
+      const float s6 = s[g8 + 6] * dec_s, s7 = s[g8 + 7] * dec_v;
+      s[g8 + 0] = s0, s[g8 + 1] = s1, s[g8 + 2] = s2, s[g8 + 3] = s3;
+      s[g8 + 4] = s4, s[g8 + 5] = s5, s[g8 + 6] = s6, s[g8 + 7] = s7;
+      const float p0 = s0 * k0.x, p1 = s1 * k0.y, p2 = s2 * k0.z, p3 = s3 * k0.w;
+      const float p4 = s4 * k1.x, p5 = s5 * k1.y, p6 = s6 * k1.z, p7 = s7 * k1.w;
+      part = part + p0, part = part + p1, part = part + p2, part = part + p3;
+      part = part + p4, part = part + p5, part = part + p6, part = part + p7;
     }
     const float other = __shfl_xor(part, 1, 32);
     const float dot = half ? other + part : part + other;
-    const float delta = (v - dot) * beta;
+    const float delta0 = (v - dot) * beta;
+    float delta1 = delta0;
+    osmos_keep(delta1);
     float po = 0;
 #pragma unroll
     for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
-      const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+      const float4 k0 = kv[g8 >> 2], k1 = kv[(g8 >> 2) + 1];
       const float4 q0 = *(const float4*) (qb + g8), q1 = *(const float4*) (qb + g8 + 4);
-      s[g8 + 0] += k0.x * delta, po += s[g8 + 0] * q0.x;
-      s[g8 + 1] += k0.y * delta, po += s[g8 + 1] * q0.y;
-      s[g8 + 2] += k0.z * delta, po += s[g8 + 2] * q0.z;
-      s[g8 + 3] += k0.w * delta, po += s[g8 + 3] * q0.w;
-      s[g8 + 4] += k1.x * delta, po += s[g8 + 4] * q1.x;
-      s[g8 + 5] += k1.y * delta, po += s[g8 + 5] * q1.y;
-      s[g8 + 6] += k1.z * delta, po += s[g8 + 6] * q1.z;
-      s[g8 + 7] += k1.w * delta, po += s[g8 + 7] * q1.w;
+      const float d0 = k0.x * delta0, d1 = k0.y * delta1, d2 = k0.z * delta0, d3 = k0.w * delta1;
+      const float d4 = k1.x * delta0, d5 = k1.y * delta1, d6 = k1.z * delta0, d7 = k1.w * delta1;
+      const float s0 = s[g8 + 0] + d0, s1 = s[g8 + 1] + d1, s2 = s[g8 + 2] + d2, s3 = s[g8 + 3] + d3;
+      const float s4 = s[g8 + 4] + d4, s5 = s[g8 + 5] + d5, s6 = s[g8 + 6] + d6, s7 = s[g8 + 7] + d7;
+      s[g8 + 0] = s0, s[g8 + 1] = s1, s[g8 + 2] = s2, s[g8 + 3] = s3;
+      s[g8 + 4] = s4, s[g8 + 5] = s5, s[g8 + 6] = s6, s[g8 + 7] = s7;
+      const float r0 = s0 * q0.x, r1 = s1 * q0.y, r2 = s2 * q0.z, r3 = s3 * q0.w;
+      const float r4 = s4 * q1.x, r5 = s5 * q1.y, r6 = s6 * q1.z, r7 = s7 * q1.w;
+      po = po + r0, po = po + r1, po = po + r2, po = po + r3;
+      po = po + r4, po = po + r5, po = po + r6, po = po + r7;
     }
     const float oo = __shfl_xor(po, 1, 32);
     if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
     osmos_wave_barrier();
-    if (t >= n_tok - keep) {
+    if constexpr (decltype(do_store)::value) {
       float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
       ring_store_32(to_wave, lds_s, lane, 0, s);
       ring_store_32(to_wave, lds_s, lane, 32, s + 32);
     }
-  }
+  };
+  const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+  for (uint32_t t = 0; t < hot_end; t++) step(t, std::false_type{});
+  for (uint32_t t = hot_end; t < n_tok; t++) step(t, std::true_type{});
 }
 
 // batched delta_kernel across N independent runs (blockIdx.z the run): bit-exact with delta_kernel at any SPLIT
@@ -901,6 +920,54 @@ bool launch_delta_n(const Q4xDeltaRun* runs, uint32_t m, uint32_t k_heads, uint3
   return false;
 }
 
+// 2-token packed gated_norm: coalesces x16 side writes into 64-byte full-line bursts (eliminating partial-line 32B
+// RMWs) and hides token 1 DRAM loads under token 0's block_sum reduction (0-ULP identical to gated_norm_kernel).
+__global__ __launch_bounds__(kHead) void gated_norm2_kernel(const float* __restrict__ x, const float* __restrict__ w,
+                                                            const float* __restrict__ z, uint32_t n_tok, float eps,
+                                                            float* __restrict__ y, Q4xX16 side) {
+  __shared__ float lds[kHead];
+  __shared__ __attribute__((aligned(16))) _Float16 lh[2][kHead + 16];
+  const uint32_t head = blockIdx.x, tid = threadIdx.x;
+  const float wt = w[tid];
+  _Float16* x16_dst = (_Float16*) side.x16;
+  const uint32_t tile = tid >> 4, sub = (tid >> 3) & 1u, pair = (tid & 7u) * 2u;
+  const uint32_t col_off = head * kHead + tile * 16u + pair;
+  bool over = false;
+  const uint32_t pairs = (n_tok + 1u) >> 1;
+  for (uint32_t p = blockIdx.y; p < pairs; p += gridDim.y) {
+    const uint32_t t0 = p * 2u, t1 = t0 + 1u;
+    const bool has1 = t1 < n_tok;
+    const uint64_t at0 = ((uint64_t) t0 * gridDim.x + head) * kHead + tid;
+    const uint64_t at1 = ((uint64_t) t1 * gridDim.x + head) * kHead + tid;
+    const float v0 = x[at0], z0 = z[at0];
+    float v1 = 0.0f, z1 = 0.0f;
+    if (has1) v1 = x[at1], z1 = z[at1];
+    const float r0 = 1.0f / sqrtf(block_sum<kHead>(v0 * v0, lds) / (float) kHead + eps);
+    const float yv0 = v0 * r0 * wt * sigmoid(z0);
+    if (y) y[at0] = yv0;
+    over |= !(fabsf(yv0) <= mm::kF16Max);
+    float k0 = yv0;
+    osmos_keep(k0);
+    lh[0][tid] = (_Float16) k0;
+    if (has1) {
+      const float r1 = 1.0f / sqrtf(block_sum<kHead>(v1 * v1, lds) / (float) kHead + eps);
+      const float yv1 = v1 * r1 * wt * sigmoid(z1);
+      if (y) y[at1] = yv1;
+      over |= !(fabsf(yv1) <= mm::kF16Max);
+      float k1 = yv1;
+      osmos_keep(k1);
+      lh[1][tid] = (_Float16) k1;
+    }
+    __syncthreads();
+    if (!sub || has1) {
+      *(uint32_t*) (x16_dst + mm::x16_at(side.row0 + t0 + sub, col_off, side.cols)) =
+          *(const uint32_t*) &lh[sub][tile * 16u + pair];
+    }
+    if (p + gridDim.y < pairs) __syncthreads();
+  }
+  if (over) atomicOr(side.overflow, 1);
+}
+
 // a block a (head, token): x normed by its own sum of squares, weighted, gated by sigmoid(z)
 __global__ __launch_bounds__(kHead) void gated_norm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                                            const float* __restrict__ z, uint32_t n_tok, float eps,
@@ -1031,6 +1098,12 @@ extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, u
                                uint32_t dim, float eps, float* y, const Q4xX16* side, void* stream) {
   if (!x || !w || !z || (!y && !(side && side->x16)) || !n_tok || !heads || dim != kHead || !side_ok(side))
     return false;
+  if (side && side->x16 && side->cols == (uint64_t) heads * kHead && (side->row0 & 1u) == 0u &&
+      (((uintptr_t) side->x16) & 15u) == 0u && n_tok >= 2u) {
+    const uint32_t pairs = (n_tok + 1u) >> 1;
+    gated_norm2_kernel<<<dim3(heads, launches::grid_y(pairs)), kHead, 0, st(stream)>>>(x, w, z, n_tok, eps, y, *side);
+    return ok();
+  }
   gated_norm_kernel<<<dim3(heads, launches::grid_y(n_tok)), kHead, 0, st(stream)>>>(x, w, z, n_tok, eps, y,
                                                                                     side_of(side));
   return ok();

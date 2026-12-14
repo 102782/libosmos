@@ -179,6 +179,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                     (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0,
                                                  ready && pick_full, ixq_batched)))) &&
        (!side_ix || hipStreamWaitEvent(NULL, f->e_ix, 0) == hipSuccess); /* the picks done */
+  const bool drop_ao = all && (!f->recur || !f->visit) && q4x_mm_takes(f, L->out, D, q, q, D);
   if (split_dense)
   {
     const uint64_t t0 = c[0].t0, ts = t0 + split_dense;
@@ -188,7 +189,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                            .keys = {.k = c[0].kc, .v = c[0].vc, .n_keys = (uint32_t)c[0].pos + split_dense,
                                     .block_table = c[0].block_table},
                            .gate = b->gt + t0 * q,
-                           .out = b->ao + t0 * q,
+                           .out = drop_ao ? NULL : b->ao + t0 * q,
                            .x16 = all ? all->x16 : NULL,
                            .overflow = all ? all->overflow : NULL,
                            .x16_row0 = (uint32_t)t0};
@@ -199,7 +200,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                                     .sel = b->sel, .npick = b->npick, .stride = blocks,
                                     .block_table = c[0].block_table},
                            .gate = b->gt + ts * q,
-                           .out = b->ao + ts * q,
+                           .out = drop_ao ? NULL : b->ao + ts * q,
                            .x16 = all ? all->x16 : NULL,
                            .overflow = all ? all->overflow : NULL,
                            .x16_row0 = (uint32_t)ts};
@@ -221,7 +222,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                                 .stride = sparse ? blocks : 0,
                                 .block_table = c[i].block_table},
                        .gate = b->gt + t0 * q,
-                       .out = b->ao + t0 * q,
+                       .out = drop_ao ? NULL : b->ao + t0 * q,
                        .x16 = all ? all->x16 : NULL,
                        .overflow = all ? all->overflow : NULL,
                        .x16_row0 = (uint32_t)t0};

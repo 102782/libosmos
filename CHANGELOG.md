@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.29.3]: Pure 0-ULP prefill acceleration across Qwen4, `osmos35b`, and Qwen3.8
+
+A strictly **0-ULP bit-exact** prefill optimization release for AMD Strix Halo (`gfx1151`), pushing all four Qwen4 packs past **2,315–2,637 tok/s** (and `osmos35b` / `qwen4-fp8` past **2,089–2,215 tok/s** even at 256K depth) while cutting `4×8` concurrent agent wall time by **4.7–8.7%**, p95 TTFT by **14.3–22.2%**, and SSD-slot `S=8` wall time by **5.2–6.9%** with **0 hash diffs vs `v0.29.0`/`v0.29.2`** (`prefill == decode`, `S=1..16`, plain == drafted).
+
+### Strictly 0-ULP GPU Kernel & Q4x Prefill Optimizations
+
+- **4K fused MoE & shared-expert prefill fusion (`src/q4x/hip_q4x_moe.c`, `hip_q4x_bufs.c`, `q4x_impl.h`):**
+  - Enabled whole-step `fused_gu` (`mm_group_tile_runs_swiglu`) across `n <= 4096` prompt steps (when the step's rows fit in `b.x16`, already `hc * D` wide on Qwen4, else the old path) and reusing `b.x16` (`sh_x16_ready`) across `q4x_moe_shared`, `L->router`, and routed `fused_gu` without redundant `mm_x16_rows` passes.
+  - Fused prompt-sized `q4x_moe_shared` (`n > 64`) via `mm_tokens_swiglu_x16` directly into `b.xe16` (eliminating F32 `b.shg`/`b.shu` round-trips), using `q4x_type(f, ...)` across `L->router`, `L->sh_gate`, `L->sh_up`, and `L->sh_down` so in-place `QUANT_BF16R` weights on `qwen4-35b-a3b-fp8` keep 0-ULP parity across all prompt lengths.
+- **Dense & grouped WMMA GEMM pipelines (`kernels/mm.h`, `kernels/mm_group.h`, `kernels/mm.hip`):**
+  - Added `kRuns<kQ2_0>`, 2D L2 swizzle (`kGM=8`) on `gemm_kernel`, and conditional 1-step `x16` `bc/bn` double-buffering (`PipeB=true` for low-grid shapes of at most `kLowGridBlocks = 40` blocks, gfx1151's CU count; wide shapes keep the single-buffered loop).
+  - Upgraded `gemm_gated_mean_kernel` with coalesced writes, `PipeB=true`, and HIP `__builtin_nontemporal_load` on read-once `gm.xn`.
+  - Replaced scalar epilogues in `gemm_swiglu_kernel` and `group_gemm_swiglu_kernel` with coalesced 512-byte `uint4` burst `hepi` stores; added `kBF16R` and `kQ6_K` to `MM_DENSE_SWIGLU_TYPES`.
+  - Upgraded `group_gemm_kernel` with XOR-swizzled 32 KB LDS, `__launch_bounds__(256, 2)`, coalesced epilogue, matched Run 1 (`BN=32`) & Run 2 (`BN=64`) tile shapes, and 1-step `bc/bn` activation double-buffering across all `group_gemm*` variants.
+- **Fast `Q2_0` dequant, `mv` pipelining, Hyper-Connections, DeltaNet & Dense FA256 (`kernels/quant_f16.h`, `quant.h`, `mv.h`, `mv.hip`, `block.h`, `q4x.hip`, `q4x_ssm.hip`, `attn_core_heads.h`, `src/q4x/hip_q4x_attn.c`):**
+  - Added a 4-entry f16 LUT + `v_perm_b32` `Q2_0` decoding and vectorized `decode<kF32>`, plus chunk pipelining in `mv::narrow_kernel<T, R, 1, 4>`.
+  - Added 2-token coalesced `hc_norm_inject2_kernel` (preloading `out` across `hc=4` streams for 4× fewer reads and writing `b->xn` non-temporally to preserve 32 MB MALL residency for `hc_down`), wave-0 fold in `block_sum<256>`, and 2-token coalesced `gated_norm2_kernel`.
+  - Accelerated DeltaNet `delta_split8_body` (`+4` LDS padding, cached `kv[16]`, split hot/keep loop, VOPD dual-issue) and eliminated register spills in `fa256_d4_dense2_kernel` + dead `ao` F32 writes (`drop_ao`).
+- **Regression tests (`tests/gpu/test_quant_gpu.hip`, `tests/gpu/test_q4x_safety_gpu.hip`):**
+  - Exhaustive 65,536-scale `Q2_0` f16 LUT 0-ULP verification (`4,194,304` values).
+  - 0-ULP parity guards for `gated_norm2_kernel`, coalesced `hepi` `mm_tokens_swiglu_x16` (`Q8_0`, `Q6_K` and `QUANT_BF16R` with mutation check), low-grid `PipeB=true` `gemm_kernel`, and model-backed FP8 `QUANT_BF16R` `q4x_moe_shared` + `q4x_moe` (`n=65` vs `n=1`).
+
+### Benchmarks (AMD Strix Halo 128 GB, `performance` mode, 0 hash diffs vs `v0.29.0`/`v0.29.2`)
+
+- **Context-depth prefill (`0 → D`, `4K / 16K / 32K / 64K / 128K / 256K`):**
+  - `osmos35b`: **`2,622 / 2,637 / 2,599 / 2,547 / 2,423 / 2,215 tok/s`** (**+14.2% to +19.4%**, peak warm 4K `2,703 tok/s`).
+  - `qwen4-35b-a3b-fp8`: **`2,441 / 2,426 / 2,393 / 2,347 / 2,261 / 2,089 tok/s`** (**+15.8% to +19.0%**).
+  - `qwen4-35b-a3b-gsq-iq3xxs`: **`2,365 / 2,343 / 2,313 / 2,268 / 2,176 / 1,995 tok/s`** (**+12.9% to +15.6%**).
+  - `qwen4-35b-a3b-q4`: **`2,316 / 2,295 / 2,264 / 2,217 / 2,137 / 1,949 tok/s`** (**+7.2% to +12.6%**).
+  - `qwen38-ud-iq3_xxs`: **`1,320 / 1,312 / 1,298 / 1,273 / 1,231 tok/s`** (**+10.0% to +11.0%** through 128K).
+- **4×8 concurrent coding agents (`agent_bench.py`, 32/32 turns, new records on all 5 packs):**
+  - `osmos35b`: wall `90.7 →` **`83.9 s`** (−7.5%), TTFT p50/p95 `0.78 / 9.47 →` **`0.70 / 8.12 s`** (−14.3% p95), turn done `6.35 / 17.64 →` **`5.81 / 15.30 s`**.
+  - `qwen4-gsq`: wall `95.4 →` **`87.1 s`** (−8.7%), TTFT p50/p95 `0.85 / 11.47 →` **`0.76 / 8.92 s`** (−22.2% p95), turn done `6.98 / 18.97 →` **`6.54 / 16.71 s`**.
+  - `qwen4-q4`: wall `98.9 →` **`93.4 s`** (−5.6%), TTFT p50/p95 `0.88 / 11.19 →` **`0.95 / 9.47 s`** (−15.4% p95), turn done `8.54 / 19.06 →` **`7.55 / 16.99 s`**.
+  - `qwen4-fp8`: wall `106.6 →` **`98.1 s`** (−8.0%), TTFT p50/p95 `0.79 / 11.27 →` **`0.73 / 8.89 s`** (−21.1% p95), turn done `8.94 / 20.15 →` **`7.57 / 17.94 s`**.
+  - `qwen38-ud-iq3_xxs`: wall `149.2 →` **`142.2 s`** (−4.7%), TTFT p50/p95 `1.79 / 20.14 →` **`1.46 / 16.81 s`** (−16.5% p95), drafted `decode_bench` `S=8` `120.4 →` **`124.6 tok/s`** (+3.5%).
+- **SSD-slot throughput `S=8` wall (`throughput_bench.py`, 32/32 identical):** `osmos35b` `91.8 →` **`87.0 s`**, `qwen4-gsq` `94.7 →` **`88.2 s`**, `qwen4-q4` `101.3 →` **`96.0 s`**, `qwen4-fp8` `114.4 →` **`106.8 s`**, `qwen38` `165.2 →` **`155.4 s`** (drafted `S=8` `120.0 →` **`123.9 tok/s`**).
+- **Coding session replay (`session_bench.py --fast`, 8/8 exact vs baseline):** wall time improved across all 5 packs (`osmos35b` `13.0 →` **`12.2 s`**, `qwen4-gsq` `13.4 →` **`12.7 s`**, `qwen4-q4` `12.3 →` **`11.8 s`**, `qwen4-fp8` `15.9 →` **`15.1 s`**, `qwen38` `24.2 →` **`23.3 s`**).
+- **Docs & charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/*.png`):** updated benchmark tables and regenerated light/dark charts.
+
 ## [0.29.2]: `osmos35b` Q2_0-QAT pack
 
 - **New pack `osmos35b` (`tools/install/packs.json`, `tools/install/test_install.py`):**

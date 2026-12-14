@@ -41,6 +41,7 @@ typedef struct Q4xBuf
   uint32_t *xg, *yg, *xd, *yd;
   const void **ptr;                                /* Q4X_GROUP_TENSORS tables of entries */
   void *x16, *xe16;                                /* mm's f16 activations: a matrix's, the experts' tiles */
+  uint64_t x16_bytes, xe16_bytes;                  /* allocated bytes of b.x16 and b.xe16 */
   void *x16b; /* a small step's mixer's down's silu as f16 for its up (mm_run_silu: x16 still read), MM_SILU_MAX_TOKENS rows */
   int32_t *overflow;                               /* an activation past f16's: the step refused */
   /* a decode's int8 experts (q8_experts; resident experts, q8_enabled): route_tok's tables over the step's picks, x
@@ -152,6 +153,7 @@ struct Q4xForward
   hipEvent_t e_ix;         /* a small step's QSA indexer on s2 (its keys and picks): done */
   bool inj_side;           /* an inject on s2 not yet waited for (q4x_inj_wait) */
   bool moe_side;           /* a shared expert on s2 not yet waited for (q4x_moe) */
+  bool sh_x16_ready;       /* fused shared expert preserved b.x16 (b.mixed's f16) for q4x_moe at n <= MM_MAX_TOKENS */
   hipEvent_t pin_free; /* the pinned buffers' last copy to the GPU done (q4x_pin_wait, q4x_pin_sent) */
   void *wait_ev;       /* spin-wait on decode/draft steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
   /* stream_ngram: the n-gram table's file and readers, a step's rows read into ple_stage (pinned) at its embed, copied
