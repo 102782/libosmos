@@ -246,7 +246,8 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
        hy4_engram_reader(f, fds, err) && hy4_bufs_make(f, o->kv_tokens, err);
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err));
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + hy4_dfly_bytes(f);
+    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + hy4_dfly_bytes(f) +
+                     rowread_cache_bytes(f->eg_read);
   const uint64_t bufs_before = f->bufs.bytes;
   ok = ok && hy4_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   ok = ok && hy4_stream_bufs_make(f, err);

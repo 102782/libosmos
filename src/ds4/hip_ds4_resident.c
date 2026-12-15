@@ -166,7 +166,8 @@ bool fwd_dense(Forward *f, char *err)
 
 static uint64_t built(const Forward *f)
 {
-  return f->bufs.bytes + resident_bytes(f->res) + fwd_drafter_bytes(f->drafter) + recur_device_bytes(f->recur);
+  return f->bufs.bytes + resident_bytes(f->res) + fwd_drafter_bytes(f->drafter) + recur_device_bytes(f->recur) +
+         rowread_cache_bytes(f->eg_read);
 }
 
 uint64_t fwd_guess_router_bytes(const Forward *f)
