@@ -9,7 +9,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <vector>
 
 extern "C" {
@@ -948,7 +947,7 @@ static void test_q4x_ix_runs() {
         (void) hipFree(pool_c), (void) hipFree(pool_p);
   }
   // 4) 512K -> 1M QSA indexer cliff regression: piece stays 32 up to 1M (0 extra VRAM), sub-32 n (9, 17, 31) and
-  //    516K/1M full pieces stay 0-ULP bit-exact vs naive and avoid the 10x plain fallback cliff
+  //    516K/1M full pieces stay 0-ULP bit-exact vs naive (the speed: qxbench's, never a test's clock)
   {
     constexpr uint32_t R4 = 4, BLK = 512, MAX1M = 1048576u, NB1M = MAX1M / R4;
     const uint64_t sf1m = q4x_ix_scratch(MAX1M, R4);
@@ -964,33 +963,16 @@ static void test_q4x_ix_runs() {
     float *dq = dev_up(qh), *dp = dev_up(ph), *ds = dev_zero<float>(sf1m);
     int32_t *s_ref = dev_zero<int32_t>((size_t) NQ * BLK), *s_got = dev_zero<int32_t>((size_t) NQ * BLK);
     int32_t *n_ref = dev_zero<int32_t>(NQ), *n_got = dev_zero<int32_t>(NQ);
-    auto mono_ms = []() {
-      struct timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
-      return (double) ts.tv_sec * 1e3 + (double) ts.tv_nsec * 1e-6;
-    };
     for (uint32_t P : {528384u, 1048576u}) {
       for (uint32_t nq : {9u, 17u, 31u, 64u}) {
         const int32_t p0 = (int32_t) (P - nq);
         q4x_ix_score_naive(true);
         CHECK(q4x_ix_pick(dq, dp, nq, HEADS, p0, R4, BLK, ds, sf1m, s_ref, n_ref, nullptr));
-        CHECK(hipDeviceSynchronize() == hipSuccess);
-        const double t0 = mono_ms();
-        CHECK(q4x_ix_pick(dq, dp, nq, HEADS, p0, R4, BLK, ds, sf1m, s_ref, n_ref, nullptr));
-        CHECK(hipDeviceSynchronize() == hipSuccess);
-        const double ms_naive = mono_ms() - t0;
-
         q4x_ix_score_naive(false);
         CHECK(q4x_ix_pick(dq, dp, nq, HEADS, p0, R4, BLK, ds, sf1m, s_got, n_got, nullptr));
         CHECK(hipDeviceSynchronize() == hipSuccess);
-        const double t1 = mono_ms();
-        CHECK(q4x_ix_pick(dq, dp, nq, HEADS, p0, R4, BLK, ds, sf1m, s_got, n_got, nullptr));
-        CHECK(hipDeviceSynchronize() == hipSuccess);
-        const double ms_def = mono_ms() - t1;
-
         CHECK(dev_down(n_ref, nq) == dev_down(n_got, nq));
         CHECK(dev_down(s_ref, (size_t) nq * BLK) == dev_down(s_got, (size_t) nq * BLK));
-        if (nq == 64u) CHECK(ms_naive / ms_def >= 3.0);
       }
     }
     q4x_ix_score_naive(false);
