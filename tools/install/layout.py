@@ -4,8 +4,9 @@ projector if asked (--vision: osmos.json's vision.mmproj), the DFlash2 drafter i
 (--dflash2: osmos.json's drafter), osmos.json. each file the user's (found by userfiles) or
 fetched at its pinned commit (`fetch(entry) -> path`); ours not yet published and not found: refused.
 
-a table's stamp: one the installer fetched is stamped in place; a user's of another stamp than the slot is copied
-(a reflink where the filesystem has them) under <models>/engram/ and the copy stamped - never a user's file written."""
+a table's stamp: when the file's stamp matches the pack's slot it is linked directly; otherwise a copy (a reflink
+where the filesystem has them) is made under <models>/engram/ and stamped - never mutating a user's file or the shared
+download cache in place (so 5-shard and 6-shard packs sharing one Engram coexist cleanly)."""
 import json
 import shutil
 import tarfile
@@ -136,19 +137,16 @@ def _table(m, pack, models, have, trust_size, fetch, first, found):
     names = _SHARD.search(first)
     if not names or int(names.group(2)) != count:
         raise LayoutError(f"the table's slot {no} of {count} is not the shards' ({first})")
-    src, ours = _resolve(m, t["file"], have, trust_size, fetch, found)
+    src, _ = _resolve(m, t["file"], have, trust_size, fetch, found)
     if stamp.read(src) != (no, count):
-        if ours:
-            stamp.write(src, no, count)
-        else:
-            os.makedirs(os.path.join(models, "engram"), exist_ok=True)
-            base = os.path.basename(m["files"][t["file"]]["path"]).split(".gguf")[0]
-            copy = os.path.join(models, "engram", f"{base}-{no}of{count}.gguf")
-            if not (os.path.exists(copy) and stamp.read(copy) == (no, count) and
-                    userfiles.matches(copy, m["files"][t["file"]], trust_size)):
-                subprocess.run(["cp", "--reflink=auto", src, copy], check=True)
-                stamp.write(copy, no, count)
-            src = copy
+        os.makedirs(os.path.join(models, "engram"), exist_ok=True)
+        base = os.path.basename(m["files"][t["file"]]["path"]).split(".gguf")[0]
+        copy = os.path.join(models, "engram", f"{base}-{no}of{count}.gguf")
+        if not (os.path.exists(copy) and stamp.read(copy) == (no, count) and
+                userfiles.matches(copy, m["files"][t["file"]], trust_size)):
+            subprocess.run(["cp", "--reflink=auto", src, copy], check=True)
+            stamp.write(copy, no, count)
+        src = copy
     return src, _SHARD.sub(f"-{no:05d}-of-{count:05d}", first)
 
 

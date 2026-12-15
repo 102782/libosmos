@@ -69,7 +69,7 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
@@ -101,7 +101,8 @@ class Manifest(unittest.TestCase):
         # generation_config.json) where greedy looped on the stuck session's replay - Mini and Small (entered it),
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
-        release = {"osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
+        release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None),
+                   "osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
                    "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
@@ -217,8 +218,26 @@ class Manifest(unittest.TestCase):
         self.assertEqual({m["files"][p]["repo"] for p in parts}, {"mrsirg97-rgb/osmos-evo-hy4"})
         self.assertTrue(all(m["files"][p]["bytes"] < 50 * 10 ** 9 for p in parts))  # (the hub's 50 GB a file)
         self.assertEqual(m["files"][eh["shards"][1]]["sha256"], m["files"][h["shards"][1]]["sha256"])  # (shard 2: the base's)
-        self.assertEqual(manifest.pack_id(m, "osmos-evo-a"), "osmos-evo-1017")  # 0.7.6's old name, and 0.7.6's own
-        self.assertEqual(manifest.pack_id(m, "osmos-evo"), "osmos-evo-1017")    # (0.8.0: osmos-evo-<model>)
+        self.assertEqual(manifest.pack_id(m, "osmos-evo-a"), "osmos-evo-1017")  # 0.7.6's old name
+        self.assertNotIn("osmos-evo", m.get("aliases", {}))  # 0.30.0: removed (1017 & 1214 are distinct models)
+        e12 = m["packs"]["osmos-evo-1214"]  # 0.30.0: DeepSeek-V4.1-Flash-1214 standalone (zero 1-bit + MXFP8 Engram + DSpark)
+        self.assertEqual((e12["shards"], e12["gpu_gib"], e12["table"], e12["picks"], e12["drafter"], e12["overlay"], e12["npu"]),
+                         (["evo-1214-1", "evo-1214-2", "evo-1214-3", "evo-1214-4", "evo-1214-5"], 28,
+                          {"file": "engram-1214-mxfp8", "slot": [6, 6]}, "picks-evo-1214",
+                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+        self.assertEqual(e12["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
+                                           "temperature": 1.0, "top_p": 1.0})
+        self.assertEqual((e12["rig"]["id"], e12["rig"]["efforts"], e12["rig"]["effort"], e12["rig"]["aliases"]),
+                         ("deepseek-1214-evo", ["low", "high", "max"], "max", ["ds-evo-1214", "ds1214"]))
+        s12 = m["packs"]["osmos-evo-1214-s"]  # 0.30.0: Strix Halo 128 GB edition (all 384 experts, IQ1_S/IQ2_XXS)
+        self.assertEqual((s12["shards"], s12["gpu_gib"], s12["table"], s12["picks"], s12["drafter"], s12["overlay"], s12["npu"]),
+                         (["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], 26,
+                          {"file": "engram-1214-mxfp8", "slot": [5, 5]}, "picks-evo-1214-s",
+                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+        self.assertEqual(s12["settings"], e12["settings"])
+        self.assertEqual((s12["rig"]["id"], s12["rig"]["efforts"], s12["rig"]["effort"], s12["rig"]["aliases"]),
+                         ("deepseek-1214-evo-s", e12["rig"]["efforts"], e12["rig"]["effort"],
+                          ["ds-evo-1214-s", "ds1214-s"]))
         evo = m["packs"]["osmos-evo-1017"]  # osmos's own: evo-A's shards with evo-A2's patch in, evo-A UD-IQ1_M's + its delta
         self.assertEqual({m["files"][f]["derive"]["with"] for f in evo["shards"]}, {"gguf_assemble"})
         a = [f"evo-a-{k}" for k in range(1, 5)]
@@ -520,6 +539,108 @@ class Fetch(unittest.TestCase):
             self.assertEqual((got, s.asked), ([p], []))  # found there and right: no request of its own
 
 
+class FetchParallel(unittest.TestCase):
+    """parallel HTTP Range streaming for >50 GB files (0.30.0): bounded sliding window, strictly sequential .part
+    appends (zero sparse holes on interrupt), 200 fallback, transient retry, and clean resume after hard abort"""
+    BODY = bytes(((i * 73 + 19) & 0xFF) for i in range(40000))
+
+    class RangeServer:
+        def __init__(self, body, honour=True, fail_once=None, fail_always=None):
+            import threading
+            self.body, self.honour = body, honour
+            self.fail_once = set(fail_once or ())
+            self.fail_always = set(fail_always or ())
+            self.asked = []
+            self.lock = threading.Lock()
+
+        def __call__(self, req, timeout=None):
+            import io
+            rng = req.get_header("Range")
+            with self.lock:
+                self.asked.append((req.full_url, rng))
+                if rng in self.fail_once:
+                    self.fail_once.remove(rng)
+                    raise OSError(f"transient {rng}")
+                if rng in self.fail_always:
+                    raise OSError(f"permanent {rng}")
+            if not rng or not self.honour:
+                r = io.BytesIO(self.body)
+                r.status = 200
+                r.geturl = lambda: req.full_url
+                return r
+            lo_s, hi_s = rng.split("=")[1].split("-")
+            lo = int(lo_s)
+            hi = int(hi_s) if hi_s else len(self.body) - 1
+            r = io.BytesIO(self.body[lo:hi + 1])
+            r.status = 206
+            r.geturl = lambda: req.full_url
+            return r
+
+    def entry(self, body=None):
+        body = self.BODY if body is None else body
+        return {"repo": "o/r", "revision": "b" * 40, "path": "engram/big.gguf_file", "bytes": len(self.BODY),
+                "sha256": hashlib.sha256(body).hexdigest()}
+
+    def run_par(self, d, server, entry=None):
+        import fetch
+        with mock.patch.object(fetch, "HF_CLI_MAX", 100), \
+                mock.patch.object(fetch, "PARALLEL_CHUNK", 4096), \
+                mock.patch.object(fetch, "PARALLEL_MIN", 8192), \
+                mock.patch.object(fetch, "PARALLEL_WORKERS", 4), \
+                mock.patch.object(fetch, "PARALLEL_INFLIGHT", 6), \
+                mock.patch("shutil.which", return_value=None):
+            return fetch.fetcher(d, opener=server)(entry or self.entry())
+
+    def test_parallel_fetch_and_resume(self):
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            s = self.RangeServer(self.BODY)
+            p = self.run_par(d, s)
+            self.assertEqual(open(p, "rb").read(), self.BODY)
+            self.assertGreaterEqual(len(s.asked), 10)
+            self.assertEqual(s.asked[0][1], "bytes=0-4095")
+            # Resume mid-file in parallel mode
+            os.remove(p)
+            part = p + ".part"
+            open(part, "wb").write(self.BODY[:9000])
+            s2 = self.RangeServer(self.BODY)
+            self.assertEqual(open(self.run_par(d, s2), "rb").read(), self.BODY)
+            self.assertEqual(s2.asked[0][1], "bytes=9000-13095")
+
+    def test_parallel_200_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.RangeServer(self.BODY, honour=False)
+            p = self.run_par(d, s)
+            self.assertEqual(open(p, "rb").read(), self.BODY)
+            self.assertEqual(len(s.asked), 1)  # single request fell back cleanly to streaming the 200 body
+
+    def test_parallel_transient_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            s = self.RangeServer(self.BODY, fail_once={"bytes=8192-12287", "bytes=20480-24575"})
+            p = self.run_par(d, s)
+            self.assertEqual(open(p, "rb").read(), self.BODY)
+
+    def test_parallel_hard_failure_keeps_contiguous_part_and_resumes(self):
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            bad = "bytes=12288-16383"
+            s = self.RangeServer(self.BODY, fail_always={bad})
+            with self.assertRaisesRegex(fetch.FetchError, "resume"):
+                self.run_par(d, s)
+            p = os.path.join(fetch.cache(d, self.entry()), "engram", "big.gguf_file")
+            part = p + ".part"
+            self.assertFalse(os.path.exists(p))
+            # Sequential writer never skips past the failed chunk -> .part is exact contiguous prefix (<= 12288)
+            got = open(part, "rb").read()
+            self.assertLessEqual(len(got), 12288)
+            self.assertGreaterEqual(len(got), 4096)
+            self.assertEqual(got, self.BODY[:len(got)])
+            # Next run resumes cleanly from len(got) and verifies SHA-256
+            s2 = self.RangeServer(self.BODY)
+            self.assertEqual(open(self.run_par(d, s2), "rb").read(), self.BODY)
+            self.assertEqual(s2.asked[0][1], f"bytes={len(got)}-{len(got) + 4095}")
+
+
 class Layout(unittest.TestCase):
     def test_pack_from_user_files(self):
         with tempfile.TemporaryDirectory() as d:
@@ -801,6 +922,41 @@ class Layout(unittest.TestCase):
             self.assertEqual(stamp.read(t6), (6, 6))
             self.assertEqual(os.path.realpath(t6), os.path.realpath(table))
             self.assertFalse(os.path.exists(os.path.join(models, "engram")))
+
+    def test_shared_fetched_table_two_slots(self):
+        with tempfile.TemporaryDirectory() as d:  # 6-shard and 5-shard packs sharing one fetched Engram
+            cache, models = os.path.join(d, "cache"), os.path.join(d, "models")
+            os.makedirs(cache)
+            s6 = [os.path.join(cache, f"A-0000{i}-of-00006.gguf") for i in (1, 2, 3, 4, 5)]
+            s5 = [os.path.join(cache, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
+            for i, p in enumerate(s6, 1):
+                gguf(p, i, 6, b"a%d" % i * 400)
+            for i, p in enumerate(s5, 1):
+                gguf(p, i, 5, b"b%d" % i * 400)
+            table = os.path.join(cache, "engram.gguf_file")
+            gguf(table, 6, 6, b"e" * 3000)
+            tab_sha = sha(table)
+            files = {f"a{i}": entry(p) for i, p in enumerate(s6, 1)}
+            files.update({f"b{i}": entry(p) for i, p in enumerate(s5, 1)})
+            files["tab"] = entry(table, stamp=[6, 6])
+            m = {"version": 1, "rig": RIG_PIN, "files": files, "packs": {
+                "p6": {"title": "p6", "shards": [f"a{i}" for i in (1, 2, 3, 4, 5)],
+                       "table": {"file": "tab", "slot": [6, 6]}, "picks": None, "drafter": [],
+                       "overlay": None, "rig": ROW, "settings": {"max_context": 1048576}},
+                "p5": {"title": "p5", "shards": [f"b{i}" for i in (1, 2, 3, 4)],
+                       "table": {"file": "tab", "slot": [5, 5]}, "picks": None, "drafter": [],
+                       "overlay": None, "rig": dict(ROW, id="t5"), "settings": {"max_context": 1048576}}}}
+            manifest.check(m)
+            fetch = lambda e: os.path.join(cache, os.path.basename(e["path"]))
+            layout.lay(m, "p6", models, [], trust_size=False, abliterated=False, fetch=fetch)
+            layout.lay(m, "p5", models, [], trust_size=False, abliterated=False, fetch=fetch)
+            t6 = os.path.join(models, "p6", "A-00006-of-00006.gguf")
+            t5 = os.path.join(models, "p5", "B-00005-of-00005.gguf")
+            self.assertEqual(stamp.read(t6), (6, 6))
+            self.assertEqual(stamp.read(t5), (5, 5))
+            self.assertEqual(stamp.read(table), (6, 6))       # shared cache preserved untouched
+            self.assertEqual(sha(table), tab_sha)
+            self.assertEqual(stamp.canonical_sha256(t5, (6, 6)), tab_sha)
 
     def test_missing_unpublished_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1996,7 +2152,8 @@ class Rig(unittest.TestCase):
 
     def test_each_packs_id(self):                        # rig's names: the model, its date, the quant's size
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
-        self.assertEqual(ids, {"osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
+        self.assertEqual(ids, {"osmos-evo-1214": "deepseek-1214-evo", "osmos-evo-1214-s": "deepseek-1214-evo-s",
+                               "osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
                                "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",
                                "ud-iq2_xxs": "deepseek-1017-ud-l", "gsq-rco-coder": "deepseek-1017-coder",
