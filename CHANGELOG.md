@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.30.0]: DeepSeek-V4.1-Flash-1214 flagship packs (`osmos-evo-1214`, `osmos-evo-1214-s`), parallel installer, and 0-ULP DS4 kernel acceleration
+
+Day-0/Day-1 support for **DeepSeek-V4.1-Flash-1214** (768B, 1M context) on AMD Strix Halo 128 GB with two SHA-256-pinned packs, a 16-stream resumable parallel HTTPS Range downloader with shared-Engram CoW reflink isolation, and strictly **0-ULP bit-exact** DS4/shared-kernel optimizations across decode and prompt prefill. On Strix Halo (`gfx1151`, `performance` mode), **`osmos-evo-1214-s`** (all 384 experts intact, 124.7 GB) reaches **45.8 tok/s** single-stream session decode (**66.1 s** wall), **73.5 tok/s** drafted at `S=8` with SSD slot swaps (+21.3% over `osmos-evo-1017`), **330.7 s** on `4×8` concurrent coding agents (−68.8 s vs `osmos-evo-1017`), and **658 tok/s** prompt prefill through 128K; and full zero-1-bit **`osmos-evo-1214`** reaches **41.3 tok/s** single-stream session decode with **151/164 (92.1%)** HumanEval-164 and **97/100 (97.0%)** GSM8K-100.
+
+### New DeepSeek-V4.1-Flash-1214 Packs (`tools/install/packs.json`, `tools/install/test_install.py`)
+
+- **`osmos-evo-1214` (quality flagship, zero 1-bit):** pinned `mrsirg97-rgb/osmos-evo-1214` @`8866d945` (`154.85 GB` across 5 shards: `IQ2_XXS`/`IQ2_XS`/`Q2_K` routed experts + `Q8_0`/`Q6_K` dense, `wiki_kld: 0.1601`, `agent_kld: 0.0244`, `gpu_gib: 28`, 1M context, `osmos-picks.bin`, `IQ2_XS` DSpark drafter, shared `202.8 GB` MXFP8 Engram at `[6, 6]`, XDNA 2 NPU support).
+- **`osmos-evo-1214-s` (Strix Halo 128 GB edition):** pinned `mrsirg97-rgb/osmos-evo-1214` @`7af1e957` (`124.69 GB` across 4 shards: all 384 experts intact, 82 `IQ1_S` + 38 `IQ2_XXS` routed experts + `Q8_0`/`Q6_K` dense, zero `IQ1_M`, `wiki_kld: 0.2926`, `agent_kld: 0.0354`, `gpu_gib: 26`, 1M context, `osmos-picks.bin`, shares DSpark & MXFP8 Engram at `[5, 5]` with `osmos-evo-1214`).
+- Removed the ambiguous `osmos-evo` alias (`osmos-evo-1017` and `osmos-evo-1214` are distinct models; `osmos-evo-a` remains aliased to `osmos-evo-1017`).
+
+### Parallel Installer & Shared-Engram CoW Fix (`tools/install/fetch.py`, `tools/install/layout.py`)
+
+- **16-stream parallel HTTPS Range fetcher (`fetch.py`):** added a bounded-memory sliding-window (`192 MiB`) parallel Range downloader with crash-safe sequential `.part` resume, automatic signed CDN URL refresh, and live MB/s + ETA reporting; lowered `HF_CLI_MAX` to `256 MiB` so multi-gigabyte shards bypass stalled Xet transfers and stream reliably over parallel HTTP Range.
+- **Shared-Engram multi-slot isolation (`layout.py`):** fixed installing two packs that share one cached `.hf` Engram table under different shard-count slots (e.g. `osmos-evo-1214` `[6, 6]` and `osmos-evo-1214-s` `[5, 5]`): whenever `stamp.read(src) != (no, count)`, `layout.py` now always creates an isolated CoW reflink copy under `<models>/engram/<base>-<no>of<count>.gguf` instead of mutating the shared cache file in place (`test_shared_fetched_table_two_slots`; 104/104 installer tests passing).
+
+### Strictly 0-ULP DS4 & Shared GPU Kernel Optimizations
+
+- **Vectorized `decode_h` / `decode_hn` & `kRuns` (`kernels/quant_f16.h`, `kernels/mm.h`, `kernels/mm.hip`, `kernels/mm_group.h`, `include/osmos/gpu/mm.h`):**
+  - Added vectorized 2×/4× F16 dequantizers for `kQ6_K`, `kQ2_K` (4-entry f16 LUT + `osmos_perm`), `kIQ1_M`, and `kIQ1_S`, and enabled `mm::kRuns` for all four types.
+  - Added `GroupPlan<T>::kGemm` (`kIQ2_XXS`, `kIQ2_XS`, `kIQ1_M`) and `kGemmMid` (keeping 4-wave `group_ct`/`group_rm` for `n <= 64` while dispatching `group_gemm<2,2,2,4>` above `n > 64`), sequenced `wg`/`wu` in `group_swiglu_kernel` (cutting 64 VGPRs to 0 spills at `CT=2/4`), added `kQ5_KR` to `MM_DENSE_SWIGLU_TYPES`, and exported `mm_group_runs_swiglu`.
+- **Single-launch `Q2_K` & full-range `L=32` fused `q8_experts` (`kernels/q8_launch.h`, `kernels/q8.h`, `kernels/q8.hip`, `kernels/q8_experts.hip`):**
+  - Added `kQ2_K` to `kFused16` / `is_fused_type` for single-launch `group_tok_multi_16_kernel` on DS4 `exp_down`.
+  - Added `gate_up_fused_body_32_seq` + `gate_up_multi_32_kernel<T, MAX_NT, WAVES_EU>` (`MAX_NT = 4, 8, 16`) with 0 VGPR spills across all DS4/DSpark types, lifting the `max_cnt <= 2` cap on `L=32` (`D=5120`) fused `gate+up+LDS-round` while keeping `cm <= 1..2` on the 95-VGPR 16-wave kernels when `by_count` splits are active.
+- **DS4 FFN fusion (`src/ds4/ds4_impl.h`, `src/ds4/hip_ds4_make.c`, `src/ds4/hip_ds4_ffn.c`):**
+  - Fused `shared_on` on prompt steps (`n > MM_BATCH_TOKENS`) via `mm_tokens_swiglu_x16` + `mm_tokens_x16`.
+  - Enabled fused `mm_group_tile_runs_swiglu` / `mm_group_runs_swiglu` on prompt steps gated on `P > E_live * (4 * MM_TILE)` (verified bit-exact vs `v0.29.3`: `gsq-rco-coder` 16K prefill `519.4 → 564.1 tok/s` `+8.6%`, `osmos-evo-1017` `440.2 → 441.0 tok/s`, 0 hash diffs).
+- **Regression tests (`tests/gpu/test_mm_gpu.hip`, `tests/gpu/test_q8_experts_gpu.hip`):** added synthetic 0-ULP coverage for `Q6_K`, `Q2_K`, `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `IQ1_S` `mm_group_swiglu` and `L=32` `q8_experts_round_fused` (`1..32` tokens, 650/650 bit-exact).
+
+### Benchmarks & Quality (AMD Strix Halo 128 GB, `performance` mode, 0 hash diffs)
+
+- **Context-depth prefill (`0 → D`, `4K / 16K / 32K / 64K / 128K / 256K`) & plain decode (`4K → 128K`, `256K`):**
+  - `osmos-evo-1214-s`: prefill `196* /` **`460 / 575 / 658 / 658 / 579 tok/s`** (+9.3% vs `1017` at 128K); plain decode **`16.8 → 16.6`** (−1.0%, `15.6` @ 256K).
+  - `osmos-evo-1214`: prefill `184* /` **`443 / 562 / 621 / 599 / 552 tok/s`**; plain decode **`14.7 → 14.3`** (−3.1%, `12.7` @ 256K).
+- **Multi-stream decode (`decode_bench.py`, `ctx=32K`, `S=1/2/4/8`, 0 hash diffs):**
+  - `osmos-evo-1214-s`: plain **`17.5 / 29.6 / 46.2 / 62.5 tok/s`**, drafted **`26.0 / 38.5 / 51.6 / 66.0 tok/s`**.
+  - `osmos-evo-1214`: plain **`14.9 / 24.8 / 39.0 / 53.7 tok/s`**, drafted **`21.6 / 33.7 / 43.4 / 56.3 tok/s`**.
+- **4×8 concurrent coding agents (`agent_bench.py`, 32/32 turns):**
+  - `osmos-evo-1214-s`: **`330.7 s`** wall (−68.8 s vs `osmos-evo-1017`), TTFT **`4.56 / 36.13 s`**, turn done **`37.19 / 74.26 s`**.
+  - `osmos-evo-1214`: **`448.3 s`** wall, TTFT **`7.49 / 44.33 s`**, turn done **`48.23 / 102.59 s`**.
+- **SSD-slot throughput (`throughput_bench.py`, `S=1/2/4/8`, 32/32 identical):**
+  - `osmos-evo-1214-s`: drafted **`28.4 / 45.1 / 56.3 / 73.5 tok/s`** (+21.3% vs `1017` at `S=8`, 95% draft acceptance), plain **`17.3 / 29.5 / 38.1 / 51.0 tok/s`**, **`380.6 s`** S=8 wall (−66.2 s vs `1017`).
+  - `osmos-evo-1214`: drafted **`28.4 / 39.1 / 50.3 / 56.7 tok/s`**, plain **`15.5 / 25.7 / 34.0 / 42.9 tok/s`**, **`494.2 s`** S=8 wall.
+- **Coding session replay (`session_bench.py --fast --plain`, 8/8 bit-exact):**
+  - `osmos-evo-1214-s`: **`38.1`** sampled / **`45.8`** greedy vs `18.0` plain (**`69.9 s`** / **`66.1 s`** wall, `18.1 GiB`).
+  - `osmos-evo-1214`: **`29.8`** sampled / **`41.3`** greedy vs `16.4 / 16.8` plain (**`86.2 s`** / **`72.8 s`** wall, `18.1 GiB`).
+- **Quality evaluation (`ctx=16384`, `max_tokens=4096`, `effort=max`, 0 errors):**
+  - `osmos-evo-1214-s`: HumanEval-164 **`151/164 (92.1%)`** (151/151 finished passed, 13 cut at `max_tokens`), GSM8K-100 **`98/100 (98.0%)`** (100/100 finished).
+  - `osmos-evo-1214`: HumanEval-164 **`151/164 (92.1%)`**, GSM8K-100 **`97/100 (97.0%)`**.
+- **Docs & charts (`README.md`, `tools/docs/make_charts.py`, `docs/charts/*.png`):** added `osmos-evo-1214` and `osmos-evo-1214-s` across Quick Start, 23-pack catalog, benchmark/quality tables, and regenerated light/dark charts.
+
 ## [0.29.3]: Pure 0-ULP prefill acceleration across Qwen4, `osmos35b`, and Qwen3.8
 
 A strictly **0-ULP bit-exact** prefill optimization release for AMD Strix Halo (`gfx1151`), pushing all four Qwen4 packs past **2,315–2,637 tok/s** (and `osmos35b` / `qwen4-fp8` past **2,089–2,215 tok/s** even at 256K depth) while cutting `4×8` concurrent agent wall time by **4.7–8.7%**, p95 TTFT by **14.3–22.2%**, and SSD-slot `S=8` wall time by **5.2–6.9%** with **0 hash diffs vs `v0.29.0`/`v0.29.2`** (`prefill == decode`, `S=1..16`, plain == drafted).

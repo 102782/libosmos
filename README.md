@@ -40,13 +40,15 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `osmos-evo-inkling` | Inkling-2-Small | 158 GB · 512K | `python3 tools/install/osmos_install.py osmos-evo-inkling --serve` |
 | `qwen38-ud-iq3_xxs` | Qwen3.8 177B | 87 GB · 512K | `python3 tools/install/osmos_install.py qwen38-ud-iq3_xxs --serve` |
 | `hy4-flash` | Hy4-flash 220B | 157 GB · 1M | `python3 tools/install/osmos_install.py hy4-flash --serve` |
-| `osmos-evo-1017` | DeepSeek-V4.1 768B | 350 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1017 --serve` |
+| `osmos-evo-1214-s` | DeepSeek-V4.1-1214 768B *(Strix 128 GB)* | 332 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1214-s --serve` |
+| `osmos-evo-1214` | DeepSeek-V4.1-1214 768B *(Q2 floor)* | 362 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1214 --serve` |
+| `osmos-evo-1017` | DeepSeek-V4.1-1017 768B | 350 GB · 1M | `python3 tools/install/osmos_install.py osmos-evo-1017 --serve` |
 | `inkling-2-mini` | Inkling-2 26B | 20 GB · 1M | `python3 tools/install/osmos_install.py inkling-2-mini --serve` |
 | `minicpm5` | MiniCPM5-15B | 17 GB · 512K | `python3 tools/install/osmos_install.py minicpm5 --serve` |
 | `osmos1.7b` | LFM3-1.7B | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
-<summary>All 21 packs &amp; installer flags (<code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
+<summary>All 23 packs &amp; installer flags (<code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
 
 | Pack | Size | Context | Notes |
 | --- | --- | ---: | --- |
@@ -60,7 +62,9 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `minicpm5` | 16 GB + 0.86 GB DSpark | 512K | All-resident `Q8_0` 15B MoE |
 | `osmos1.7b` | 1.9 GB | 256K | Tiny fast helper (LSA); supports `--npu` |
 | `hy4-flash` | 92 GB + 63 GB Engram + 1.7 GB DFly2 | 1M | 220B MoE (`osmos-evo-hy4`: higher-precision delta) |
-| `osmos-evo-1017` | 147 GB + 203 GB Engram | 1M | 768B DeepSeek (`osmos-evo-1017-fast`: `keep=271` all-resident; `ud-iq1_s`/`iq1_m`/`iq2_xxs` stock quants) |
+| `osmos-evo-1214-s` | 124.7 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Strix Halo 128 GB flagship 768B DeepSeek-V4.1-1214 (all 384 experts: `IQ1_S`/`IQ2_XXS` routed + `Q8_0`/`Q6_K` dense) |
+| `osmos-evo-1214` | 154.8 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Quality-flagship 768B DeepSeek-V4.1-1214 (zero 1-bit: `IQ2_XXS`/`IQ2_XS`/`Q2_K` experts + `Q8_0`/`Q6_K` dense; shares Engram & DSpark with `1214-s`) |
+| `osmos-evo-1017` | 147 GB + 203 GB Engram | 1M | 768B DeepSeek-V4.1-1017 (`osmos-evo-1017-fast`: `keep=271` all-resident; `ud-iq1_s`/`iq1_m`/`iq2_xxs` stock quants) |
 | `gsq-rco-coder` | 72.1 GB + 203 GB Engram (shared) | 1M | 192-expert all-resident DeepSeek coder (`-uncensored` variant available) |
 
 Installer flags:
@@ -68,7 +72,7 @@ Installer flags:
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4 and Qwen3.8 packs.
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
 - `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; huihui-ai overlays on the DeepSeek `osmos-evo-1017`/`ud-*` and `qwen38-*` packs).
-- `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1017[-fast]`, `ud-*`, `gsq-rco-coder[-uncensored]`, `qwen38-ud-iq3_xxs`, `osmos1.7b`); needs `amdxdna` + `libxrt-dev`.
+- `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1214[-s]`, `osmos-evo-1017[-fast]`, `ud-*`, `gsq-rco-coder[-uncensored]`, `qwen38-ud-iq3_xxs`, `osmos1.7b`); needs `amdxdna` + `libxrt-dev`.
 - `--have <dir>`: reuse already-downloaded GGUFs (matched by SHA-256).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) (`--upgrade`, `--rollback`, `--versions`, `--prune`).
 
@@ -152,17 +156,19 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 30.9 / 52.2 / 67.7 (**79.8**) / **100.5 tok/s** | 48.0 / 75.3 / 92.5 (**101.8**) / **124.6 tok/s** |
 | `inkling-2-mini` | 1M | 29.2 / 42.3 / 59.0 / **82.4 tok/s** | 35.3 / 51.4 / 72.7 / **97.0 tok/s** |
 | `gsq-rco-coder` | 32K | 21.4 / 35.1 / 52.5 / **71.1 tok/s** | 31.4 / 48.5 / 64.8 / **78.3 tok/s** |
+| `osmos-evo-1214-s` | 32K | 17.5 / 29.6 / 46.2 / **62.5 tok/s** | 26.0 / 38.5 / 51.6 / **66.0 tok/s** |
 | `osmos-evo-1017` | 32K | 16.8 / 28.7 / 44.6 / **61.5 tok/s** | 25.6 / 40.2 / 48.1 / **65.8 tok/s** |
+| `osmos-evo-1214` | 32K | 14.9 / 24.8 / 39.0 / **53.7 tok/s** | 21.6 / 33.7 / 43.4 / **56.3 tok/s** |
 | `hy4-flash` | 1M | 17.6 / 19.4 / 37.9 / **48.7 tok/s** | 15.2 / 28.2 / 44.7 / **54.3 tok/s** |
 | `osmos-evo-inkling` | 512K | 10.8 / 20.8 / **28.2** / 27.4 tok/s | 13.6 / 20.1 / **28.9** / 24.7 tok/s |
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 32/32 turns)
 
-| Metric | `osmos1.7b` | `osmos35b` | `qwen4-gsq` | `qwen4-q4` | `qwen4-fp8` | `minicpm5` | `qwen38` | `inkling-2-mini` | `gsq-rco-coder` | `hy4-flash` | `osmos-evo-1017` |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (32 turns) | **56.5 s** | **83.9 s** | **87.1 s** | **93.4 s** | **98.1 s** | **99.5 s** | **142.2 s** | **144.5 s** | **294.4 s** | **321.9 s** | **399.5 s** |
-| First token, p50 / p95 | 0.27 / 3.26 s | **0.70 / 8.12 s** | 0.76 / 8.92 s | 0.95 / 9.47 s | 0.73 / 8.89 s | 0.66 / 9.23 s | 1.46 / 16.81 s | 1.26 / 16.00 s | 3.95 / 48.03 s | 2.99 / 47.56 s | 7.63 / 51.04 s |
-| Turn done, p50 / p95 | 4.11 / 7.24 s | **5.81 / 15.30 s** | 6.54 / 16.71 s | 7.55 / 16.99 s | 7.57 / 17.94 s | 7.86 / 20.41 s | 10.00 / 35.11 s | 9.53 / 28.98 s | 27.82 / 64.53 s | 31.70 / 74.16 s | 39.02 / 84.03 s |
+| Metric | `osmos1.7b` | `osmos35b` | `qwen4-gsq` | `qwen4-q4` | `qwen4-fp8` | `minicpm5` | `qwen38` | `inkling-2-mini` | `gsq-rco-coder` | `hy4-flash` | `1214-s` | `osmos-evo-1017` | `1214` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wall time (32 turns) | **56.5 s** | **83.9 s** | **87.1 s** | **93.4 s** | **98.1 s** | **99.5 s** | **142.2 s** | **144.5 s** | **294.4 s** | **321.9 s** | **330.7 s** | **399.5 s** | **448.3 s** |
+| First token, p50 / p95 | 0.27 / 3.26 s | **0.70 / 8.12 s** | 0.76 / 8.92 s | 0.95 / 9.47 s | 0.73 / 8.89 s | 0.66 / 9.23 s | 1.46 / 16.81 s | 1.26 / 16.00 s | 3.95 / 48.03 s | 2.99 / 47.56 s | **4.56 / 36.13 s** | 7.63 / 51.04 s | 7.49 / 44.33 s |
+| Turn done, p50 / p95 | 4.11 / 7.24 s | **5.81 / 15.30 s** | 6.54 / 16.71 s | 7.55 / 16.99 s | 7.57 / 17.94 s | 7.86 / 20.41 s | 10.00 / 35.11 s | 9.53 / 28.98 s | 27.82 / 64.53 s | 31.70 / 74.16 s | **37.19 / 74.26 s** | 39.02 / 84.03 s | 48.23 / 102.59 s |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
@@ -177,7 +183,9 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen38-ud-iq3_xxs` | 70.9 / 92.4 / 109.2 / **123.9 tok/s** | 31.1 / 45.7 / 61.5 / **85.2 tok/s** | **155.4 s** |
 | `inkling-2-mini` | 37.4 / 44.9 / 69.5 / **81.5 tok/s** | 28.9 / 36.2 / 53.8 / **65.8 tok/s** | **174.0 s** |
 | `gsq-rco-coder` | 45.1 / 59.8 / 70.8 / **78.0 tok/s** | 21.4 / 34.1 / 44.8 / **57.0 tok/s** | **342.9 s** |
+| `osmos-evo-1214-s` | 28.4 / 45.1 / 56.3 / **73.5 tok/s** | 17.3 / 29.5 / 38.1 / **51.0 tok/s** | **380.6 s** |
 | `osmos-evo-1017` | 32.1 / 44.7 / 50.4 / **60.6 tok/s** | 17.9 / 28.2 / 37.0 / **46.9 tok/s** | **446.8 s** |
+| `osmos-evo-1214` | 28.4 / 39.1 / 50.3 / **56.7 tok/s** | 15.5 / 25.7 / 34.0 / **42.9 tok/s** | **494.2 s** |
 | `hy4-flash` | 29.6 / 40.4 / 47.2 / **54.6 tok/s** | 18.6 / 24.9 / 31.7 / **41.1 tok/s** | **311.8 s** |
 | `osmos-evo-inkling` (1/2/4) | 22.7 / 26.8 / **32.5 tok/s** | 16.3 / 21.6 / **26.7 tok/s** | **256.6 s** (S=4) |
 
@@ -237,7 +245,9 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `inkling-2-mini` | **1,506** | **1,506** | **1,436** | **1,295** | **1,085** | **809** @ 256K · **523** @ 512K |
 | `qwen38-ud-iq3_xxs` | **1,320** | **1,312** | **1,298** | **1,273** | **1,231** | **639** @ 508K |
 | `gsq-rco-coder` | 259\* | **557** | **682** | **740** | **697** | — |
+| `osmos-evo-1214-s` | 196\* | **460** | **575** | **658** | **658** | **579** @ 256K |
 | `hy4-flash` | **658** | **643** | **646** | **635** | **613** | **407** @ 1,014K |
+| `osmos-evo-1214` | 184\* | **443** | **562** | **621** | **599** | **552** @ 256K |
 | `osmos-evo-1017` | 191\* | **426** | **557** | **615** | **602** | **285** @ 1,013K |
 | `osmos-evo-inkling` | **388** | **393** | **384** | **365** | **318** | **267** @ 256K |
 
@@ -259,6 +269,8 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `gsq-rco-coder` | **21.3** | **21.1** | **21.1** | **20.7** | **20.6** | — | −3.2% |
 | `osmos-evo-1017` | **20.3** | **20.0** | **19.8** | **19.7** | **19.5** | — | −3.6% |
 | `hy4-flash` | **18.6** | **18.5** | **18.2** | **18.2** | **17.9** | — | −3.5% |
+| `osmos-evo-1214-s` | **16.8** | **16.1** | **16.4** | **16.7** | **16.6** | **15.6** | −1.0% |
+| `osmos-evo-1214` | **14.7** | **13.7** | **14.3** | **14.5** | **14.3** | **12.7** | −3.1% |
 
 </details>
 
@@ -284,7 +296,9 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `minicpm5` | **76.1** / 64.8 | **14.2 s** | **12.0 GiB** |
 | `qwen38-ud-iq3_xxs` | **72.9** / 31.3 | **23.3 s** | **49.6 GiB** |
 | `gsq-rco-coder` | **49.9** / 21.6 (`52.6` greedy) | **52.3 s** | **16.6 GiB** *(77.1 total)* |
+| `osmos-evo-1214-s` | **38.1** / 18.0 (**45.8** greedy) | **69.9 s** (`66.1 s` greedy) | **18.1 GiB** |
 | `osmos-evo-1017` | **41.6** / **42.5** greedy | **72.1 s** | **17.3 GiB** |
+| `osmos-evo-1214` | **29.8** / 16.4 (**41.3** greedy) | **86.2 s** (`72.8 s` greedy) | **18.1 GiB** |
 | `hy4-flash` | **36.0** / 19.1 | **37.2 s** | **22.7 GiB** |
 | `osmos-evo-inkling` | **36.0** / 16.7 | **86.8 s** | **21.4 GiB** |
 
@@ -310,6 +324,8 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `qwen4-35b-a3b-fp8` | **153/164 (93.3%)** | **99/100 (99.0%)** | — |
 | `hy4-flash` | **153/164 (93.3%)** | **98/100 (98.0%)** | **19/20 (95.0%)** |
 | `inkling-2-mini` | **151/164 (92.1%)** | **96/100 (96.0%)** | **16/20 (80.0%)** |
+| `osmos-evo-1214-s` | **151/164 (92.1%)** | **98/100 (98.0%)** | — |
+| `osmos-evo-1214` | **151/164 (92.1%)** | **97/100 (97.0%)** | — |
 | `osmos-evo-1017` | **149/164 (90.9%)** | **99/100 (99.0%)** | **17/20 (85.0%)** |
 | `qwen38-ud-iq3_xxs` | **148/164 (90.2%)** | **97/100 (97.0%)** | **17/20 (85.0%)** |
 | `osmos1.7b` | **110/164 (67.1%)** | **94/100 (94.0%)** | **14/20 (70.0%)** |
