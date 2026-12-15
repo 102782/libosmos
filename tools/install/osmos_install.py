@@ -33,6 +33,7 @@ import host  # noqa: E402
 import layout  # noqa: E402
 import manifest  # noqa: E402
 import rig  # noqa: E402
+import stamp
 import userfiles  # noqa: E402
 import versions  # noqa: E402
 
@@ -138,6 +139,58 @@ def plan(m, ids, have, trust_size):
 def fetch_bytes(m, fetch_ids, models):
     """the bytes the files to fetch still need on disk: each one's past what the cache holds (fetch.on_disk)"""
     return sum(m["files"][f]["bytes"] - fetch.on_disk(models, m["files"][f]) for f in fetch_ids)
+
+
+def table_copy_bytes(m, packs, models, found, trust_size=False, reflink=None):
+    """extra disk bytes needed for non-reflink Engram table copies under <models>/engram/ (0 when stamped in place or
+    when the filesystem supports CoW reflinks)."""
+    state = {}  # fid -> [src, ours, pub, cur, claimed_by_batch]
+    copies = set()  # (fid, slot) already accounted for
+    need = 0
+    engram_dir = os.path.join(models, "engram")
+    for pid in packs:
+        t = m["packs"][pid].get("table")
+        if not t:
+            continue
+        fid = t["file"]
+        want = tuple(t["slot"])
+        e = m["files"][fid]
+        if fid not in state:
+            ours = fid not in found
+            src = found[fid] if not ours else os.path.join(fetch.cache(models, e), e["path"])
+            pub = tuple(e["stamp"]) if "stamp" in e else None
+            if os.path.exists(src):
+                try:
+                    cur = stamp.read(src)
+                except (stamp.StampError, OSError):
+                    cur = None
+            else:
+                cur = pub
+            state[fid] = [src, ours, pub, cur, False]
+        src, ours, pub, cur, batch_claimed = state[fid]
+        if cur == want:
+            state[fid][4] = True
+            continue
+        claimed = batch_claimed or (os.path.exists(src) and layout.table_claimed(models, src, exclude=(pid,)))
+        if ours and pub is not None and cur == pub and not claimed:
+            state[fid][3] = want
+            state[fid][4] = True
+            continue
+        if (fid, want) in copies:
+            continue
+        copy = layout.table_copy_path(models, e, want)
+        if os.path.exists(copy):
+            try:
+                if stamp.read(copy) == want and userfiles.matches(copy, e, trust_size):
+                    copies.add((fid, want))
+                    continue
+            except (stamp.StampError, OSError):
+                pass
+        copies.add((fid, want))
+        is_reflink = host.can_reflink(src, engram_dir) if reflink is None else reflink
+        if not is_reflink:
+            need += e["bytes"]
+    return need
 
 
 def gpu_need(m, packs):
@@ -427,7 +480,8 @@ def run():
     for pid in a.packs if recur is not None else []:
         ck, _, passes, cd, split, _ = manifest.recur_choice(m, m["packs"][pid], recur)
         print(f"  recur  {pid}: {ck}, {passes} passes, LoopCD omega {cd:g}{', Prompt-Split' if split else ''}")
-    if not check(host.disk(a.models, fetch_bytes(m, fetch_ids, a.models))):
+    copy_b = table_copy_bytes(m, a.packs, a.models, found, a.trust_size)
+    if not check(host.disk(a.models, fetch_bytes(m, fetch_ids, a.models), copy_b)):
         raise SystemExit("not enough disk")
     if not check(host.tools(bool(fetch_ids), not a.no_build)):
         raise SystemExit("a tool missing: the line above says which")

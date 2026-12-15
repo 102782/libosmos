@@ -87,6 +87,12 @@ static void check(const char* name, std::initializer_list<int> f16_at) {
       if (i % 11 == 0) f = (uint16_t) ((f & 0x8000) | 0x7BFF);
       b[o] = (uint8_t) f, b[o + 1] = (uint8_t) (f >> 8);
     }
+    if (T == quant::kIQ1_M) {  // d finite: its f16 the scale words' top nibbles (bytes 48..55), s3's its bits 12..15
+      constexpr int kS3 = 54;
+      constexpr uint16_t kExpTop = 1u << 14;  // s3's bit 14: d's exponent's top bit, so never all ones
+      const uint16_t s3 = (uint16_t) ((b[kS3] | b[kS3 + 1] << 8) & ~kExpTop);
+      b[kS3] = (uint8_t) s3, b[kS3 + 1] = (uint8_t) (s3 >> 8);
+    }
     if (T == quant::kQ4_K && i % 13 == 0)
       for (int o = 4; o < 16; o++) b[o] = 0xFF;  // every scale and min 63
     if (T == quant::kFP8_128) {
@@ -131,6 +137,10 @@ int main() {
   check<quant::kFP8_128>("FP8_128", {});  // random F32 scales + random E4M3 codes (NaNs, subnormals, extremes)
   check<quant::kBF16>("BF16", {});        // random BF16 words (subnormals, extremes, Inf, NaN)
   check<quant::kNVFP4>("NVFP4", {});
+  check<quant::kQ6_K>("Q6_K", {208});      // d
+  check<quant::kQ2_K>("Q2_K", {80, 82});   // d, dmin
+  check<quant::kIQ1_S>("IQ1_S", {0});      // d
+  check<quant::kIQ1_M>("IQ1_M", {});       // d split across the scale words (kept finite above)
   std::printf("[test_decode_run_gpu] ok\n");
   return 0;
 }

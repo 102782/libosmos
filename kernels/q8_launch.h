@@ -19,20 +19,20 @@ namespace q8 {
 
 // L=16 / L=32 single-launch multi-count fused gate+up+LDS-round (collapses up to 11 launches and skips e->h DRAM)
 template <quant::Type T>
-constexpr bool kFused16 = T == quant::kQ8_0 || T == quant::kQ4_K || T == quant::kQ3_K || T == quant::kIQ4_XS ||
-                          T == quant::kIQ3_S || T == quant::kIQ3_XXS || T == quant::kIQ2_S || T == quant::kIQ2_XXS ||
-                          T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kMXFP4 ||
-                          T == quant::kNVFP4 || T == quant::kQ2_0;
+constexpr bool kFused16 = T == quant::kQ8_0 || T == quant::kQ4_K || T == quant::kQ3_K || T == quant::kQ2_K ||
+                          T == quant::kIQ4_XS || T == quant::kIQ3_S || T == quant::kIQ3_XXS || T == quant::kIQ2_S ||
+                          T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
+                          T == quant::kMXFP4 || T == quant::kNVFP4 || T == quant::kQ2_0;
 
 template <quant::Type T>
 constexpr bool kFused32 = kFused16<T>;
 
 // Single source of truth for L=16 / L=32 fused-round eligibility across q8.hip and q8_experts.hip
 inline bool is_fused_type(uint32_t type) {
-  return type == quant::kQ8_0 || type == quant::kQ4_K || type == quant::kQ3_K || type == quant::kIQ4_XS ||
-         type == quant::kIQ3_S || type == quant::kIQ3_XXS || type == quant::kIQ2_S || type == quant::kIQ2_XXS ||
-         type == quant::kIQ2_XS || type == quant::kIQ1_M || type == quant::kIQ1_S || type == quant::kMXFP4 ||
-         type == quant::kNVFP4 || type == quant::kQ2_0;
+  return type == quant::kQ8_0 || type == quant::kQ4_K || type == quant::kQ3_K || type == quant::kQ2_K ||
+         type == quant::kIQ4_XS || type == quant::kIQ3_S || type == quant::kIQ3_XXS || type == quant::kIQ2_S ||
+         type == quant::kIQ2_XXS || type == quant::kIQ2_XS || type == quant::kIQ1_M || type == quant::kIQ1_S ||
+         type == quant::kMXFP4 || type == quant::kNVFP4 || type == quant::kQ2_0;
 }
 
 inline bool l16_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act) {
@@ -40,9 +40,9 @@ inline bool l16_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, ui
          LANE_Q8_LANES(d) == 16 && ff && !(ff % LANE_Q8_VALUES);
 }
 
-inline bool l32_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act, uint32_t max_cnt) {
-  return max_cnt <= 2 && (act == Q8_ACT_LANE || act == Q8_ACT_INK2) && gate_type == up_type &&
-         is_fused_type(gate_type) && LANE_Q8_LANES(d) == 32 && ff && !(ff % LANE_Q8_VALUES);
+inline bool l32_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act) {
+  return gate_type == up_type && (act == Q8_ACT_LANE || act == Q8_ACT_INK2) && is_fused_type(gate_type) &&
+         LANE_Q8_LANES(d) == 32 && ff && !(ff % LANE_Q8_VALUES);
 }
 
 // a fused gate + up's tables and its activation (q8.h's activate); when hq/hqd are non-NULL (l16/l32 fused),

@@ -236,8 +236,14 @@ struct GroupPlan {
   static constexpr bool kGemm = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_1 || T == quant::kQ6_K ||
                                 T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_0 || T == quant::kQ2_0 ||
                                 T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ2_K || T == quant::kQ3_K ||
-                                T == quant::kIQ2_S || T == quant::kIQ1_S || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                                T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
+                                T == quant::kIQ1_S || T == quant::kMXFP8 || T == quant::kFP8_128 ||
                                 T == quant::kQ8_0;
+  // At n <= 64, 4-wave group_ct / group_rm avoid cross-wave K-loop barriers and double occupancy vs 32KB group_gemm
+  // for SL=128 codebook types and Q2_K, while group_gemm<2,2,2,4> wins decisively at n > 64.
+  static constexpr bool kGemmMid =
+      kGemm && !(T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
+                 T == quant::kQ2_K);
 };
 constexpr int kGroupRm = 2, kGroupGemmRm = 2, kGroupGemmRn = 2, kGroupGemmWr = 2, kGroupGemmWc = 4;
 
@@ -332,10 +338,12 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
   if constexpr (GroupPlan<T>::kGemm) {
     if (gemm && max_cnt > 4 * mm::kTile)
       return group_gemm<T, S, 2, 2, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-    if (gemm && max_cnt > 2 * mm::kTile)
-      return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-    if (gemm && max_cnt > mm::kTile)
-      return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    if constexpr (GroupPlan<T>::kGemmMid) {
+      if (gemm && max_cnt > 2 * mm::kTile)
+        return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      if (gemm && max_cnt > mm::kTile)
+        return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+    }
   }
   switch (col_tiles<T>(max_cnt)) {
     case 1:
@@ -987,8 +995,8 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
     constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 1 * 4;
     mm::group_gemm_swiglu_kernel<T, S, 2, 1, 2, 4, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
-            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-            scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff,
+            gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
   const uint32_t ct = col_tiles<T>(max_cnt);
@@ -1028,7 +1036,7 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
 }
 #endif
 
-#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
+#define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
 
 constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
 

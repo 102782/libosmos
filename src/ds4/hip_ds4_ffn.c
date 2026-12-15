@@ -63,6 +63,12 @@ static Rest rest_entries(MoeStage *c, uint32_t nd, const int32_t *cnt_j, const u
   return r;
 }
 
+static inline bool xf_x16_fits(const Forward *f, uint32_t n)
+{
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  return n <= MM_X16_ROWS_MAX && n16 * (uint64_t)f->g->n_embd * 2u <= f->x16_bytes;
+}
+
 /* the shared expert, batched, into its own buffers: queued before the router's result is read, so the GPU has it to
    do while the host pins the routed ones (or on side stream s2 overlapped with GPU-routed whole decode) */
 static bool shared_on(Forward *f, int l, void *stream)
@@ -71,20 +77,39 @@ static bool shared_on(Forward *f, int l, void *stream)
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, FF = g->expert_ff, n = f->n;
+  const uint32_t shg_ty = fwd_type(f, L->sh_gate), shu_ty = fwd_type(f, L->sh_up), shd_ty = fwd_type(f, L->sh_down);
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  /* Prompt-sized shared expert: fuse sh_gate + sh_up + SwiGLU directly from tiled x16(b->xf) into b->xe16 (free
+     before routed experts run), avoiding F32 b->sga/b->sup round-trips and leaving b->x16 intact for routed experts */
+  if (!stream && !f->probe && n > MM_BATCH_TOKENS && xf_x16_fits(f, n) && n16 * FF * 2u <= f->xe16_bytes &&
+      !fwd_lora_on(f, DS4_SITE_SH_GATE) && !fwd_lora_on(f, DS4_SITE_SH_UP) && !fwd_lora_on(f, DS4_SITE_SH_DOWN) &&
+      shg_ty == shu_ty && mm_swiglu_x16_ok(shg_ty, FF, D) && mm_known(shd_ty))
+  {
+    const bool ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
+                    mm_tokens_swiglu_x16(shg_ty, fwd_dev(f, L->sh_gate), fwd_dev(f, L->sh_up), FF, D, b->x16, n,
+                                         g->clamp_shexp[l], b->xe16, f->ovf_dev, NULL) &&
+                    mm_tokens_x16(shd_ty, fwd_dev(f, L->sh_down), D, b->sye, D, NULL, 0, NULL, 0, FF, b->xe16, n, NULL);
+    if (ok)
+      f->xf_x16 = true;
+    return ok;
+  }
   const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
-  const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && mm_known(fwd_type(f, L->sh_down));
+  const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && mm_known(shd_ty);
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf). a looped visit's adapter (fwd_lora_at: nothing on a stock one) onto w1's and w3's before
      the SwiGLU, w2's onto the output */
-  return fwd_mat2_on(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
-                     FF, D, b->xf, D, n, f->xf_x16, stream) &&
-         fwd_lora_at(f, DS4_SITE_SH_GATE, b->xf, D, NULL, n, b->sga, FF, stream) &&
-         fwd_lora_at(f, DS4_SITE_SH_UP, b->xf, D, NULL, n, b->sup, FF, stream) &&
-         (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, drop_shh ? NULL : b->shh, b->x16,
-                                f->ovf_dev, stream)
-               : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
-         fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits, stream) &&
-         fwd_lora_at(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D, stream);
+  const bool ok = fwd_mat2_on(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF,
+                              b->sup, FF, D, b->xf, D, n, f->xf_x16, stream) &&
+                  fwd_lora_at(f, DS4_SITE_SH_GATE, b->xf, D, NULL, n, b->sga, FF, stream) &&
+                  fwd_lora_at(f, DS4_SITE_SH_UP, b->xf, D, NULL, n, b->sup, FF, stream) &&
+                  (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, drop_shh ? NULL : b->shh,
+                                         b->x16, f->ovf_dev, stream)
+                        : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
+                  fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits,
+                                   stream) &&
+                  fwd_lora_at(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D, stream);
+  f->xf_x16 = false; /* fallback overwrites b->x16 with shh's f16 (or partial chunks of xf) */
+  return ok;
 }
 
 static bool shared(Forward *f, int l) { return shared_on(f, l, NULL); }
@@ -189,21 +214,43 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
   et.fault = f->ovf_dev + 1;
   et.picks = f->picks_d + (uint64_t)l * E;
   et.max_live = f->keep;
-  const bool ok =
-      shared_on(f, l, NULL) &&
-      fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E) &&
-      ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n, b->ridx, b->rw, NULL) &&
-      q4x_expert_tiles(b->ridx, P, K, E, D, FF, &et, NULL) &&
-      hy4_scatter_f32(b->rwp, b->rw, et.where, P, NULL) &&
-      mm_x16_rows(b->xf, D, et.gidx, bd.slots, D, b->xe16, f->ovf_dev, NULL) &&
-      mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
-                         et.xg, b->ga, et.yg, NULL) &&
-      mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
-                         et.xg, b->upr, et.yg, NULL) &&
-      ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, et.hidx, bd.slots, b->xe16, f->ovf_dev, NULL) &&
-      mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, D, FF, b->xe16,
-                         et.xd, b->ye, et.yd, NULL) &&
-      ops_gather_sum_add_asc(b->moe, b->ye, et.where, K, n, D, b->sye, NULL);
+  bool ok = shared_on(f, l, NULL);
+  const uint32_t r_ty = fwd_type(f, L->router);
+  if (ok)
+  {
+    if (f->xf_x16 && mm_known(r_ty))
+      ok = mm_tokens_x16(r_ty, fwd_dev(f, L->router), E, b->logits, E, NULL, 0, NULL, 0, D, b->x16, n, NULL);
+    else
+    {
+      ok = fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
+      if (mm_known(r_ty))
+        f->xf_x16 = false;
+    }
+  }
+  ok = ok &&
+       ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n, b->ridx, b->rw, NULL) &&
+       q4x_expert_tiles(b->ridx, P, K, E, D, FF, &et, NULL) &&
+       hy4_scatter_f32(b->rwp, b->rw, et.where, P, NULL);
+  /* Fused group_gemm_swiglu<2,2,2,4> wins decisively once experts average > 64 tokens (n > 4*MM_TILE); below that
+     crossover (e.g. E=384 at 4K or E=252 at 2K), unfused 4-wave group_ct<4> on contiguous xe16 is faster */
+  const bool fused_gu = !f->probe && P > E_live * (4u * MM_TILE) && xf_x16_fits(f, n) &&
+                        L->exp_gate->type == L->exp_up->type && mm_group_swiglu_ok(L->exp_gate->type, FF, D);
+  if (ok && fused_gu)
+    ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
+         mm_group_tile_runs_swiglu(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS,
+                                   n, FF, D, b->x16, et.xg, et.gidx, b->rwp, et.yg, g->clamp_exp[l], b->xe16,
+                                   f->ovf_dev, NULL);
+  else if (ok)
+    ok = mm_x16_rows(b->xf, D, et.gidx, bd.slots, D, b->xe16, f->ovf_dev, NULL) &&
+         mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, FF, D, b->xe16,
+                            et.xg, b->ga, et.yg, NULL) &&
+         mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, FF, D, b->xe16,
+                            et.xg, b->upr, et.yg, NULL) &&
+         ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, et.hidx, bd.slots, b->xe16, f->ovf_dev, NULL);
+  ok = ok &&
+       mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, D, FF, b->xe16,
+                          et.xd, b->ye, et.yd, NULL) &&
+       ops_gather_sum_add_asc(b->moe, b->ye, et.where, K, n, D, b->sye, NULL);
   return ok || osmos_fail(err, "a GPU call failed (the whole-resident prompt experts)");
 }
 
@@ -235,6 +282,10 @@ bool fwd_moe(Forward *f, int l, char *err)
     fwd_probe(f, "router_logits", l, f->at, b->logits, (uint64_t)n * E, false);
   /* the picks to the host and marked, then the shared expert queued: the GPU runs it while the host waits. the router
      writes them into the host's mapped r_ids (the routing event covers the kernel); a probe's into ridx, copied */
+  /* a quantized router or guess router running fwd_mat on n > MM_MAX_TOKENS overwrites b->x16 with partial chunks */
+  const bool router_clobbers =
+      mm_known(fwd_type(f, L->router)) ||
+      (!membrane_whole(f->mem) && f->next < f->n_layers && mm_known(fwd_type(f, f->w->layer[f->next].router)));
   ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n,
                         f->probe ? b->ridx : f->r_ids_dev, b->rw, NULL) &&
        (!f->probe ||
@@ -243,8 +294,10 @@ bool fwd_moe(Forward *f, int l, char *err)
         (hipMemcpyAsync(f->cpu_xf, b->xf, (uint64_t)n * D * sizeof(float), hipMemcpyDeviceToHost, NULL) ==
              hipSuccess &&
          hipMemcpyAsync(f->cpu_rw, b->rw, P * sizeof(float), hipMemcpyDeviceToHost, NULL) == hipSuccess)) &&
-       fwd_guess_queue(f, l) && hipEventRecord(f->routed, NULL) == hipSuccess && shared(f, l) &&
-       fwd_wait(f, f->routed);
+       fwd_guess_queue(f, l) && hipEventRecord(f->routed, NULL) == hipSuccess;
+  if (router_clobbers)
+    f->xf_x16 = false;
+  ok = ok && shared(f, l) && fwd_wait(f, f->routed);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the router, the shared expert)");
   /* the stream is past the last layer's experts (the router came after them): the visit ends their holds */
@@ -351,17 +404,27 @@ bool fwd_moe(Forward *f, int l, char *err)
   if (ok && (!gu.cnt || !dn.cnt)) /* a table not staged: refused, never its entries skipped */
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const bool gu_on = parts && npu_gu, dn_on = parts && npu_dn;
-  ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL) &&
-       (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, cnt_j, nd, base, slot0, gidx, ex_g, ex_u)) &&
-       mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, f->ovf_dev, NULL) &&
-       mm_group_runs(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF, NULL) &&
-       mm_group_runs(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy, FF, NULL) &&
-       (!gu_on || fwd_npu_run(f, NPU_GATE_UP, l, parts, err)) &&
-       (dn_on ? ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
-                    fwd_npu_pack(f, NPU_DOWN, parts, nq, cnt_j, nd, base, slot0, gidx, ex_d, NULL) &&
-                    mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, f->ovf_dev, NULL)
-              : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, f->ovf_dev,
-                                    NULL)) &&
+  const bool fused_gu = !f->probe && !gu_on && !dn_on && P > E * (4u * MM_TILE) && xf_x16_fits(f, n) &&
+                        L->exp_gate->type == L->exp_up->type && mm_group_swiglu_ok(L->exp_gate->type, FF, D);
+  ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL);
+  if (ok && fused_gu)
+    ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
+         mm_group_runs_swiglu(L->exp_gate->type, gu.dtab, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->x16, gu.dx,
+                              dgidx, b->rwp, gu.dy, g->clamp_exp[l], b->xe16, f->ovf_dev, NULL);
+  else if (ok)
+    ok = (!gu_on || fwd_npu_pack(f, NPU_GATE_UP, parts, nq, cnt_j, nd, base, slot0, gidx, ex_g, ex_u)) &&
+         mm_x16_rows(b->xf, D, dgidx, slots, D, b->xe16, f->ovf_dev, NULL) &&
+         mm_group_runs(L->exp_gate->type, gu.dtab, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->ga, gu.dy, FF,
+                       NULL) &&
+         mm_group_runs(L->exp_up->type, gu.dtab + gu.n, gu.cnt, gu.dcnt, gu.n, FF, D, b->xe16, gu.dx, b->upr, gu.dy,
+                       FF, NULL) &&
+         (!gu_on || fwd_npu_run(f, NPU_GATE_UP, l, parts, err)) &&
+         (dn_on ? ops_swiglu(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, P, b->hh, NULL) &&
+                      fwd_npu_pack(f, NPU_DOWN, parts, nq, cnt_j, nd, base, slot0, gidx, ex_d, NULL) &&
+                      mm_x16_rows(b->hh, FF, dhidx, slots, FF, b->xe16, f->ovf_dev, NULL)
+                : ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, dhidx, slots, b->xe16, f->ovf_dev,
+                                      NULL));
+  ok = ok &&
        mm_group_runs(L->exp_down->type, dn.dtab, dn.cnt, dn.dcnt, dn.n, D, FF, b->xe16, dn.dx, b->ye, dn.dy, D, NULL) &&
        (!dn_on || fwd_npu_run(f, NPU_DOWN, l, parts, err)) &&
        ops_gather_sum_add_asc(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);

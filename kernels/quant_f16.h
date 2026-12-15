@@ -399,6 +399,76 @@ __device__ inline Iq1Halves iq2_mags(float db) {
 }
 __device__ inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
 
+// Q2_K's 4 exact f16 values per 16-value sub-group, looked up via byte permutes (0-ULP identical to decode<kQ2_K>)
+__device__ inline void q2k_lut_h(float dl, float ml, uint32_t& lut_lo, uint32_t& lut_hi) {
+  uint16_t h[4];
+#pragma unroll
+  for (int q = 0; q < 4; q++) {
+    float v = __fsub_rn(mul(dl, (float) q), ml);
+    osmos_keep(v);
+    h[q] = __builtin_bit_cast(uint16_t, (_Float16) v);
+  }
+  lut_lo = (uint32_t) (h[0] & 0xFFu) | ((uint32_t) (h[1] & 0xFFu) << 8) |
+           ((uint32_t) (h[2] & 0xFFu) << 16) | ((uint32_t) (h[3] & 0xFFu) << 24);
+  lut_hi = (uint32_t) (h[0] >> 8) | ((uint32_t) (h[1] >> 8) << 8) |
+           ((uint32_t) (h[2] >> 8) << 16) | ((uint32_t) (h[3] >> 8) << 24);
+}
+__device__ inline h8 q2k_chunk_h(uint32_t q0, uint32_t q1, int shift, uint32_t lut_lo, uint32_t lut_hi) {
+  u4 o;
+#pragma unroll
+  for (int w = 0; w < 2; w++) {
+    const uint32_t c = ((w ? q1 : q0) >> shift) & 0x03030303u;
+    const uint32_t lo = osmos_perm(0, lut_lo, c);
+    const uint32_t hi = osmos_perm(0, lut_hi, c);
+    o[2 * w] = osmos_perm(hi, lo, 0x05010400u);
+    o[2 * w + 1] = osmos_perm(hi, lo, 0x07030602u);
+  }
+  return __builtin_bit_cast(h8, o);
+}
+
+template <> __device__ inline h8 decode_h<kQ2_K>(const uint8_t* b, int k) {
+  const int g = k / 2, l0 = (k % 4) * kChunk, shift = 2 * ((k % 16) / 4);
+  uint32_t lut_lo, lut_hi;
+  q2k_lut_h(mul(f16(ld16(b + 80)), (float) (b[g] & 0x0F)),
+            mul(f16(ld16(b + 82)), (float) (b[g] >> 4)), lut_lo, lut_hi);
+  uint32_t qw[2];
+  __builtin_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
+  return q2k_chunk_h(qw[0], qw[1], shift, lut_lo, lut_hi);
+}
+
+template <> __device__ inline h8 decode_h<kQ6_K>(const uint8_t* b, int k) {
+  const int g = k / 4, h = g / 4, r = g % 4, l0 = (k % 4) * kChunk;
+  const float d = mul(f16(ld16(b + 208)), (float) ((const int8_t*) (b + 192))[(g * 32 + l0) / 16]);
+  const uint32_t sh_l = 4 * (r / 2), sh_h = 2 * r;
+  uint32_t qlw[2], qhw[2];
+  __builtin_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
+  __builtin_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
+  h8 out;
+#pragma unroll
+  for (int w = 0; w < 2; w++) {
+    const uint32_t q = ((qlw[w] >> sh_l) & 0x0F0F0F0Fu) | (((qhw[w] >> sh_h) & 0x03030303u) << 4);
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      float v = mul(d, (float) ((int) ((q >> (8 * j)) & 0xFFu) - 32));
+      osmos_keep(v);
+      out[4 * w + j] = (_Float16) v;
+    }
+  }
+  return out;
+}
+
+template <> __device__ inline h8 decode_h<kIQ1_M>(const uint8_t* b, int k) {
+  const uint64_t sc = *(const uint64_t*) (b + 48);
+  const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
+  const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
+  const float d = f16((s0 >> 12) | ((s1 >> 8) & 0x00F0) | ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
+  const int s = (int) ((sc >> (16 * (k / 8) + 3 * ((k / 2) % 4))) & 0x07);
+  const float dl = mul(d, (float) (2 * s + 1));
+  const uint32_t h = (b[32 + k / 2] >> (4 * (k % 2))) & 0x0Fu;
+  const Iq1Halves v = iq1_halves(dl, h & 0x08u ? -kIq1Delta : kIq1Delta);
+  return iq1_pick(kIq1sGrid[b[k] | (h & 0x07u) << 8], v);
+}
+
 // N chunks k .. k + N - 1 of one block as f16 (decode_h's each): one at a time, but Q4_K's group's scales once
 // (N chunks of one 32-value group: k a multiple of N, k % 4 + N <= 4)
 template <Type T, int N>
@@ -593,6 +663,74 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       o[0] = lo0, o[1] = hi0, o[2] = lo1, o[3] = hi1;
       out[i] = __builtin_bit_cast(h8, o);
     }
+  } else if constexpr (T == kQ6_K && N > 1) {  // a group's d0, scales, ql and qh loaded once via wide memcpy (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const int g = k / 4, h = g / 4, r = g % 4, l0 = (k % 4) * kChunk;
+    const float d0 = f16(ld16(b + 208));
+    const int8_t* sc = (const int8_t*) (b + 192);
+    const float d_lo = mul(d0, (float) sc[2 * g + (k % 4) / 2]);
+    const float d_hi = N == 4 ? mul(d0, (float) sc[2 * g + 1]) : d_lo;
+    const uint32_t sh_l = 4 * (r / 2), sh_h = 2 * r;
+    uint32_t qlw[2 * N], qhw[2 * N];
+    __builtin_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
+    __builtin_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+      const float d = i < 2 ? d_lo : d_hi;
+      h8 hi;
+#pragma unroll
+      for (int w = 0; w < 2; w++) {
+        const uint32_t q = ((qlw[2 * i + w] >> sh_l) & 0x0F0F0F0Fu) | (((qhw[2 * i + w] >> sh_h) & 0x03030303u) << 4);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          float v = mul(d, (float) ((int) ((q >> (8 * j)) & 0xFFu) - 32));
+          osmos_keep(v);
+          hi[4 * w + j] = (_Float16) v;
+        }
+      }
+      out[i] = hi;
+    }
+  } else if constexpr (T == kQ2_K && N > 1) {  // a 32-value span's d/dmin once + 4-entry f16 LUT permute (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one 32-value span");
+    const int g = k / 2, l0 = (k % 4) * kChunk, shift = 2 * ((k % 16) / 4);
+    const float d = f16(ld16(b + 80)), dmin = f16(ld16(b + 82));
+    uint32_t lo0, hi0, lo1, hi1;
+    q2k_lut_h(mul(d, (float) (b[g] & 0x0F)), mul(dmin, (float) (b[g] >> 4)), lo0, hi0);
+    if constexpr (N == 4)
+      q2k_lut_h(mul(d, (float) (b[g + 1] & 0x0F)), mul(dmin, (float) (b[g + 1] >> 4)), lo1, hi1);
+    else
+      lo1 = lo0, hi1 = hi0;
+    uint32_t qw[2 * N];
+    __builtin_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
+#pragma unroll
+    for (int i = 0; i < N; i++)
+      out[i] = q2k_chunk_h(qw[2 * i], qw[2 * i + 1], shift, i < 2 ? lo0 : lo1, i < 2 ? hi0 : hi1);
+  } else if constexpr (T == kIQ1_M && N > 1) {  // a block's 8-byte scale word once + iq1_pick permute (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one 32-value group");
+    const uint64_t sc = *(const uint64_t*) (b + 48);
+    const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
+    const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
+    const float d = f16((s0 >> 12) | ((s1 >> 8) & 0x00F0) | ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
+    const float dl0 = mul(d, (float) (2 * (int) ((sc >> (16 * (k / 8) + 3 * ((k / 2) % 4))) & 0x07) + 1));
+    const float dl1 = N == 4 ? mul(d, (float) (2 * (int) ((sc >> (16 * (k / 8) + 3 * (((k + 2) / 2) % 4))) & 0x07) + 1)) : dl0;
+    const uint32_t qs = N == 4 ? ld32(b + k) : ld16(b + k);
+    const uint32_t qh = N == 4 ? ld16(b + 32 + k / 2) : b[32 + k / 2];
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+      const uint32_t h = (qh >> (4 * i)) & 0x0Fu;
+      const Iq1Halves v = iq1_halves(i < 2 ? dl0 : dl1, h & 0x08u ? -kIq1Delta : kIq1Delta);
+      out[i] = iq1_pick(kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | (h & 0x07u) << 8], v);
+    }
+  } else if constexpr (T == kIQ1_S && N > 1) {  // a 32-value group's d, qh, and 3-entry f16 LUT once (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one 32-value group");
+    const uint32_t h = ld16(b + 34 + 2 * (k / 4));
+    const float dl = mul(f16(ld16(b)), (float) (2 * ((h >> 12) & 0x07) + 1));
+    const Iq1Halves v = iq1_halves(dl, h & 0x8000 ? -kIq1Delta : kIq1Delta);
+    const uint32_t qs = N == 4 ? ld32(b + 2 + k) : ld16(b + 2 + k);
+    const int c0 = k % 4;
+#pragma unroll
+    for (int i = 0; i < N; i++)
+      out[i] = iq1_pick(kIq1sGrid[((qs >> (8 * i)) & 0xFFu) | ((h >> (3 * (c0 + i))) & 0x07u) << 8], v);
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);
