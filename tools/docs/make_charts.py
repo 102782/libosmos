@@ -146,9 +146,9 @@ def make_multi_stream(mode):
         "Hy4-flash\n220B · 1M",
         "Ink2-Small\n512K q8",
     ]
-    s1_f = [146.4, 100.9, 100.8, 97.9, 63.5, 48.0, 35.3, 31.4, 26.0, 25.6, 21.6, 15.2, 13.6]
-    s4_f = [271.8, 245.1, 218.8, 192.5, 158.6, 92.5, 72.7, 64.8, 51.6, 48.1, 43.4, 44.7, 28.9]
-    s8_f = [352.4, 326.8, 290.9, 253.8, 211.8, 124.6, 97.0, 78.3, 66.0, 65.8, 56.3, 54.3, 24.7]
+    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 48.0, 35.2, 30.5, 25.8, 25.7, 20.8, 15.2, 13.6]
+    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 92.5, 73.9, 61.5, 51.6, 49.4, 41.6, 44.7, 28.9]
+    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 124.6, 99.4, 74.4, 66.0, 63.4, 55.4, 54.3, 24.7]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -175,9 +175,9 @@ def make_multi_stream(mode):
     # Compact helper (osmos1.7b plain decode_bench.py)
     x2 = np.array([0.0])
     w2 = 0.255
-    c1 = ax2.bar(x2 - w2, [106.7], width=w2, color=t["s1"], zorder=3)
-    c4 = ax2.bar(x2,      [378.8], width=w2, color=t["s4"], zorder=3)
-    c8 = ax2.bar(x2 + w2, [606.8], width=w2, color=t["s8"], zorder=3)
+    c1 = ax2.bar(x2 - w2, [108.0], width=w2, color=t["s1"], zorder=3)
+    c4 = ax2.bar(x2,      [375.4], width=w2, color=t["s4"], zorder=3)
+    c8 = ax2.bar(x2 + w2, [599.5], width=w2, color=t["s8"], zorder=3)
 
     style_ax(ax2, t, "y")
     ax2.set_xticks([0.0])
@@ -207,7 +207,7 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.30.0 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
+        "AMD Strix Halo 128 GB (performance) · osmos v0.30.1 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
         "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small peaks at S=4; see DFlash2 chart below for opt-in --dflash2",
         ha="center", va="bottom", fontsize=7.4, color=t["muted"],
     )
@@ -224,61 +224,62 @@ def make_depth_scaling(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    # Uniform v0.29.x depth sweep across all 11 charted packs (performance mode)
+    # Uniform v0.30.1 depth sweep across all installed packs (performance mode; Qwen3.8/Hy4/Ink2-Small from v0.29.x)
     d_base = [4, 16, 32, 64, 128]  # K tokens
 
     pp_v22 = {
-        "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [8547.5, 7374.6, 7074.4, 6692.4, 6201.5, 5856.6]),
-        "MiniCPM5":   (d_base, [4363.3, 3347.0, 2510.9, 1668.2, 991.9]),
-        "osmos35b":   (d_base, [2621.5, 2637.3, 2599.2, 2546.5, 2422.7]),
-        "Qwen4-FP8":  (d_base, [2440.8, 2426.4, 2393.1, 2347.4, 2260.8]),
-        "Qwen4-GSQ":  (d_base, [2364.5, 2343.3, 2312.8, 2268.4, 2175.9]),
-        "Qwen4-Q4":   (d_base, [2315.9, 2294.8, 2264.2, 2217.1, 2136.9]),
-        "Ink2-Mini":  (d_base, [1505.7, 1505.6, 1435.9, 1295.1, 1084.9]),
+        "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [8428.4, 7263.5, 6767.7, 6540.4, 6138.1, 5754.1]),
+        "MiniCPM5":   (d_base, [4440.4, 3358.2, 2523.0, 1668.2, 973.9]),
+        "osmos35b":   (d_base, [2630.2, 2599.2, 2575.8, 2508.1, 2405.1]),
+        "Qwen4-FP8":  (d_base, [2410.1, 2411.8, 2380.3, 2329.3, 2238.5]),
+        "Qwen4-GSQ":  (d_base, [2351.9, 2316.4, 2297.3, 2250.3, 2150.3]),
+        "Qwen4-Q4":   (d_base, [2301.9, 2277.5, 2247.4, 2204.4, 2120.7]),
+        "Ink2-Mini":  (d_base, [1516.4, 1548.4, 1476.9, 1336.0, 1094.8]),
         "Qwen3.8":    (d_base, [1320.2, 1312.2, 1297.9, 1273.1, 1230.7]),
         "Hy4-flash":  (d_base, [657.5,  643.0,  646.2,  635.4,  612.7]),
-        "DS-1214-s":  (d_base, [195.5,  459.7,  575.0,  658.2,  658.0]),
-        "DeepSeek":   (d_base, [190.6,  426.3,  556.6,  615.4,  602.1]),
+        "DS-1214-s":  (d_base, [189.0,  465.4,  595.1,  649.3,  655.3]),
+        "DeepSeek":   (d_base, [159.0,  402.5,  531.0,  609.8,  591.9]),
         "Ink2-Small": (d_base, [388.2,  392.5,  383.7,  365.4,  318.1]),
     }
 
-    # Measured full-prompt 0->D endpoints (256K v0.29.x-v0.30.0; 508K-1M prior endpoints)
+    # Measured full-prompt 0->D endpoints (Qwen4 256K/512K/1M v0.30.1; 508K-1M prior endpoints)
     pp_ext = {
-        "MiniCPM5":   ([128, 256],      [991.9,  536.5]),
-        "osmos35b":   ([128, 256],      [2422.7, 2215.0]),
-        "Qwen4-FP8":  ([128, 256],      [2260.8, 2089.0]),
-        "Qwen4-GSQ":  ([128, 256],      [2175.9, 1994.6]),
-        "Qwen4-Q4":   ([128, 256],      [2136.9, 1948.7]),
-        "Ink2-Mini":  ([128, 256, 512], [1084.9, 808.7, 522.9]),
-        "Qwen3.8":    ([128, 508],      [1230.7, 639.4]),
-        "DS-1214-s":  ([128, 256],      [658.0,  579.1]),
-        "Hy4-flash":  ([128, 1014],     [612.7,  406.6]),
-        "DeepSeek":   ([128, 1013],     [602.1,  285.4]),
-        "Ink2-Small": ([128, 256],      [318.1,  266.8]),
+        "MiniCPM5":   ([128, 256],            [973.9,  532.5]),
+        "osmos35b":   ([128, 256, 512, 1024], [2405.1, 2153.8, 1846.6, 1433.1]),
+        "Qwen4-FP8":  ([128, 256, 512, 1024], [2238.5, 2053.1, 1760.2, 1379.4]),
+        "Qwen4-GSQ":  ([128, 256, 512, 1024], [2150.3, 1952.2, 1699.5, 1340.5]),
+        "Qwen4-Q4":   ([128, 256, 512, 1024], [2120.7, 1929.4, 1701.8, 1333.6]),
+        "Ink2-Mini":  ([128, 256, 512],       [1094.8, 811.9,  522.9]),
+        "Qwen3.8":    ([128, 508],            [1230.7, 639.4]),
+        "DS-1214-s":  ([128, 256],            [655.3,  573.5]),
+        "Hy4-flash":  ([128, 1014],           [612.7,  406.6]),
+        "DeepSeek":   ([128, 1013],           [591.9,  285.4]),
+        "Ink2-Small": ([128, 256],            [318.1,  266.8]),
     }
 
     # Uniform plain single-stream decode vs depth (zero draft-text acceptance noise)
     dec_v22 = {
-        "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [105.58, 102.31, 101.77, 100.90, 99.07, 96.92]),
-        "MiniCPM5":   (d_base, [67.93, 62.76, 57.90, 49.40, 37.47]),
-        "Qwen4-GSQ":  (d_base, [53.55, 54.52, 54.89, 53.38, 50.74]),
-        "osmos35b":   (d_base, [51.09, 51.38, 50.90, 49.71, 47.06]),
-        "Qwen4-Q4":   (d_base, [47.27, 47.07, 47.10, 46.44, 44.58]),
-        "Qwen4-FP8":  (d_base, [29.73, 29.70, 29.39, 29.25, 28.35]),
+        "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [104.96, 102.16, 101.77, 100.79, 98.99, 96.57]),
+        "MiniCPM5":   (d_base, [68.40, 63.23, 58.33, 49.63, 37.69]),
+        "Qwen4-GSQ":  (d_base, [54.83, 54.02, 54.86, 53.36, 50.47]),
+        "osmos35b":   (d_base, [51.13, 50.52, 50.76, 49.47, 47.14]),
+        "Qwen4-Q4":   (d_base, [47.25, 47.27, 47.08, 46.47, 44.53]),
+        "Qwen4-FP8":  (d_base, [29.84, 29.59, 29.57, 29.23, 28.50]),
         "Qwen3.8":    (d_base, [31.05, 30.86, 30.57, 30.20, 28.91]),
-        "Ink2-Mini":  (d_base, [28.86, 27.64, 26.17, 23.65, 19.78]),
+        "Ink2-Mini":  (d_base, [28.85, 27.59, 26.24, 23.68, 19.76]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
         "DeepSeek":   (d_base, [20.25, 19.96, 19.83, 19.66, 19.52]),
         "Hy4-flash":  (d_base, [18.60, 18.50, 18.15, 18.16, 17.94]),
-        "DS-1214-s":  (d_base, [16.75, 16.13, 16.35, 16.67, 16.58]),
+        "DS-1214-s":  (d_base, [16.62, 16.15, 16.49, 16.67, 16.53]),
     }
     dec_ext = {
-        "MiniCPM5":   ([128, 256], [37.47, 26.36]),
-        "Qwen4-GSQ":  ([128, 256], [50.74, 46.93]),
-        "osmos35b":   ([128, 256], [47.06, 44.04]),
-        "Qwen4-Q4":   ([128, 256], [44.58, 42.11]),
-        "Qwen4-FP8":  ([128, 256], [28.35, 27.25]),
-        "DS-1214-s":  ([128, 256], [16.58, 15.61]),
+        "MiniCPM5":   ([128, 256],            [37.69, 26.46]),
+        "Qwen4-GSQ":  ([128, 256, 512, 1024], [50.47, 46.89, 41.81, 35.72]),
+        "osmos35b":   ([128, 256, 512, 1024], [47.14, 43.89, 39.33, 33.94]),
+        "Qwen4-Q4":   ([128, 256, 512, 1024], [44.53, 42.12, 38.44, 33.63]),
+        "Qwen4-FP8":  ([128, 256, 512, 1024], [28.50, 27.27, 25.52, 23.09]),
+        "Ink2-Mini":  ([128, 256],            [19.76, 14.91]),
+        "DS-1214-s":  ([128, 256],            [16.53, 15.51]),
     }
 
     fig = plt.figure(figsize=(15.0, 6.2), dpi=200)
@@ -319,13 +320,13 @@ def make_depth_scaling(mode):
 
     # End-of-line value tags on left panel (hand-tuned offsets for zero collisions)
     pp_tags = {
-        "osmos1.7b":  (250,  5856.6, "5,857",            (6, 2)),
-        "MiniCPM5":   (256,  536.5,  "537",              (6, -7)),
-        "DS-1214-s":  (256,  579.1,  "579",              (6, 5)),
-        "osmos35b":   (256,  2215.0, "2,215 (osmos35b)", (7, 13)),
-        "Qwen4-FP8":  (256,  2089.0, "2,089 (FP8)",      (7, 4)),
-        "Qwen4-GSQ":  (256,  1994.6, "1,995 (GSQ)",      (7, -5)),
-        "Qwen4-Q4":   (256,  1948.7, "1,949 (Q4)",       (7, -14)),
+        "osmos1.7b":  (250,  5754.1, "5,754",            (6, 2)),
+        "MiniCPM5":   (256,  532.5,  "533",              (6, -7)),
+        "DS-1214-s":  (256,  573.5,  "574",              (6, 5)),
+        "osmos35b":   (1024, 1433.1, "1,433 (osmos35b)", (6, 13)),
+        "Qwen4-FP8":  (1024, 1379.4, "1,379 (FP8)",      (6, 4)),
+        "Qwen4-GSQ":  (1024, 1340.5, "1,341 (GSQ)",      (6, -5)),
+        "Qwen4-Q4":   (1024, 1333.6, "1,334 (Q4)",       (6, -14)),
         "Ink2-Mini":  (512,  522.9,  "523",              (6, -2)),
         "Qwen3.8":    (508,  639.4,  "639",              (6, 2)),
         "Hy4-flash":  (1014, 406.6,  "407",              (6, 0)),
@@ -341,7 +342,7 @@ def make_depth_scaling(mode):
     ax_pp.set_xticks([4, 16, 32, 64, 128, 256, 512, 1024])
     ax_pp.set_xticklabels(["4K", "16K", "32K", "64K", "128K", "256K", "512K", "1M"], fontsize=8.8)
     ax_pp.xaxis.set_minor_locator(ticker.NullLocator())
-    ax_pp.set_xlim(3.3, 1850)
+    ax_pp.set_xlim(3.3, 4200)
 
     yt = [150, 250, 400, 600, 1000, 2000, 4000, 8000]
     ax_pp.set_yticks(yt)
@@ -379,73 +380,71 @@ def make_depth_scaling(mode):
                 markerfacecolor=t["panel"], markeredgewidth=1.7, zorder=4,
             )
 
-    # Clean non-overlapping value tags on right panel
+    # Clean non-overlapping value tags on right panel (4K -> 1M)
     ax_dec.annotate(
-        "105.6", xy=(4, 105.58), xytext=(0, 7), textcoords="offset points",
+        "105.0", xy=(4, 104.96), xytext=(0, 7), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["osmos1.7b"], ha="center",
     )
     ax_dec.annotate(
-        "96.9", xy=(250, 96.92), xytext=(6, 0), textcoords="offset points",
+        "96.6 @ 250K", xy=(250, 96.57), xytext=(6, 0), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["osmos1.7b"], va="center",
     )
     ax_dec.annotate(
-        "67.9", xy=(4, 67.93), xytext=(0, 7), textcoords="offset points",
+        "68.4", xy=(4, 68.40), xytext=(0, 7), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="center",
     )
     ax_dec.annotate(
-        "53.6", xy=(4, 53.55), xytext=(-2, 7), textcoords="offset points",
+        "54.8", xy=(4, 54.83), xytext=(-2, 7), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], ha="center",
     )
     ax_dec.annotate(
-        "46.9 @ 256K", xy=(256, 46.93), xytext=(6, 7), textcoords="offset points",
+        "35.7 @ 1M (GSQ)", xy=(1024, 35.72), xytext=(6, 13), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], va="center",
     )
     ax_dec.annotate(
-        "44.0 @ 256K", xy=(256, 44.04), xytext=(6, 0), textcoords="offset points",
+        "33.9 @ 1M (o35b)", xy=(1024, 33.94), xytext=(6, 1), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["osmos35b"], va="center",
     )
     ax_dec.annotate(
-        "47.3", xy=(4, 47.27), xytext=(0, -12), textcoords="offset points",
+        "47.3", xy=(4, 47.25), xytext=(0, -12), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-Q4"], ha="center",
     )
     ax_dec.annotate(
-        "42.1 @ 256K", xy=(256, 42.11), xytext=(6, -7), textcoords="offset points",
+        "33.6 @ 1M (Q4)", xy=(1024, 33.63), xytext=(6, -12), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-Q4"], va="center",
     )
     ax_dec.annotate(
-        "37.5", xy=(128, 37.47), xytext=(8, 4), textcoords="offset points",
-        fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="left", va="center",
-    )
-    ax_dec.annotate(
-        "27.3 @ 256K", xy=(256, 27.25), xytext=(6, 5), textcoords="offset points",
+        "23.1 @ 1M (FP8)", xy=(1024, 23.09), xytext=(6, 0), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-FP8"], va="center",
     )
     ax_dec.annotate(
-        "26.4 @ 256K", xy=(256, 26.36), xytext=(6, -6), textcoords="offset points",
-        fontsize=8.0, fontweight="semibold", color=t["models"]["MiniCPM5"], va="center",
+        "26.5 @ 256K", xy=(256, 26.46), xytext=(10, 14), textcoords="offset points",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], va="center",
+        arrowprops=dict(arrowstyle="-", color=t["models"]["MiniCPM5"], lw=0.7, alpha=0.65, shrinkA=2, shrinkB=3),
     )
     ax_dec.annotate(
         "28.9 (−7%)", xy=(128, 28.91), xytext=(-4, 9), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen3.8"], ha="right", va="bottom",
     )
-    # Evenly spaced callouts for the 4 closely-clustered 128K endpoints + DS-1214-s @ 256K
-    dec_cluster = [
-        ("Ink2-Mini",  19.78, 23.8, "19.8 (−31%)"),
-        ("DeepSeek",   19.52, 21.6, "19.5 (−4%)"),
-        ("Hy4-flash",  17.94, 19.5, "17.9 (−4%)"),
-        ("Ink2-Small", 17.23, 17.5, "17.2 (−24%)"),
-    ]
-    for name, py, ty, txt in dec_cluster:
-        col = t["models"][name]
-        ax_dec.annotate(
-            txt, xy=(128, py), xytext=(155, ty), textcoords="data",
-            fontsize=7.9, fontweight="semibold", color=col, va="center", ha="left",
-            arrowprops=dict(arrowstyle="-", color=col, lw=0.8, alpha=0.65, shrinkA=2, shrinkB=3),
-        )
     ax_dec.annotate(
-        "15.6 @ 256K", xy=(256, 15.61), xytext=(282, 13.7), textcoords="data",
-        fontsize=7.9, fontweight="semibold", color=t["models"]["DS-1214-s"], va="center", ha="left",
+        "19.5 (−4%)", xy=(128, 19.52), xytext=(155, 20.8), textcoords="data",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["DeepSeek"], va="center", ha="left",
+        arrowprops=dict(arrowstyle="-", color=t["models"]["DeepSeek"], lw=0.8, alpha=0.65, shrinkA=2, shrinkB=3),
+    )
+    ax_dec.annotate(
+        "17.9 (−4%)", xy=(128, 17.94), xytext=(155, 18.4), textcoords="data",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["Hy4-flash"], va="center", ha="left",
+        arrowprops=dict(arrowstyle="-", color=t["models"]["Hy4-flash"], lw=0.8, alpha=0.65, shrinkA=2, shrinkB=3),
+    )
+    ax_dec.annotate(
+        "15.5 @ 256K (DS-1214-s)", xy=(256, 15.51), xytext=(320, 15.8), textcoords="data",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["DS-1214-s"], va="center", ha="left",
         arrowprops=dict(arrowstyle="-", color=t["models"]["DS-1214-s"], lw=0.8, alpha=0.75, shrinkA=2, shrinkB=3),
+    )
+    ax_dec.annotate(
+        "14.9 @ 256K (Ink2-Mini)", xy=(256, 14.91), xytext=(320, 13.4), textcoords="data",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["Ink2-Mini"], va="center", ha="left",
+        arrowprops=dict(arrowstyle="-", color=t["models"]["Ink2-Mini"], lw=0.8, alpha=0.75, shrinkA=2, shrinkB=3),
     )
 
     yt_dec = [15, 20, 25, 30, 40, 60, 80, 100]
@@ -453,10 +452,10 @@ def make_depth_scaling(mode):
     ax_dec.set_yticklabels(["15", "20", "25", "30", "40", "60", "80", "100"], fontsize=8.8)
     ax_dec.yaxis.set_minor_locator(ticker.NullLocator())
     ax_dec.set_ylim(11.8, 128)
-    ax_dec.set_xticks([4, 16, 32, 64, 128, 256])
-    ax_dec.set_xticklabels(["4K", "16K", "32K", "64K", "128K", "256K"], fontsize=8.8)
+    ax_dec.set_xticks([4, 16, 32, 64, 128, 256, 512, 1024])
+    ax_dec.set_xticklabels(["4K", "16K", "32K", "64K", "128K", "256K", "512K", "1M"], fontsize=8.8)
     ax_dec.xaxis.set_minor_locator(ticker.NullLocator())
-    ax_dec.set_xlim(3.3, 720)
+    ax_dec.set_xlim(3.3, 4500)
     ax_dec.set_xlabel("Context Depth (tokens)", fontsize=9.8, fontweight="semibold", labelpad=6)
     ax_dec.set_ylabel("Plain Decode Speed (tok/s, log scale)", fontsize=9.8, fontweight="semibold", labelpad=6)
     ax_dec.set_title("Single-Stream Plain Decode vs Context Depth", fontsize=10.8, fontweight="semibold", pad=10)
@@ -472,8 +471,8 @@ def make_depth_scaling(mode):
     )
     fig.text(
         0.5, 0.014,
-        "Solid lines: uniform osmos v0.29.0–v0.30.0 sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; performance mode)  ·  "
-        "Dashed: 256K & 508K–1M endpoints\n"
+        "Solid lines: uniform osmos v0.30.1 sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; performance mode)  ·  "
+        "Dashed: 256K–1M endpoints (Qwen4 512K & 1,048K v0.30.1)\n"
         "Plain decode isolates per-architecture KV scaling without draft acceptance variance (see table below for drafted decode)",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"], linespacing=1.4,
     )
@@ -495,18 +494,18 @@ def make_session_speed(mode):
 
     # (label, color_key, speed, dflash2_speed_or_None, note)
     rows = [
-        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 135.0, 96.0, "135.0 tok/s  ·  1M · inline MTP (150.4 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
-        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  123.9, 77.4, "123.9 tok/s  ·  1M · inline MTP (128.1 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
-        ("osmos35b (35B)",   "osmos35b",  110.7, 86.8, "110.7 tok/s  ·  1M · Q2 QAT · MTP (131.3 greedy)  |  --dflash2: 86.8 (−1.5 GiB)"),
-        ("osmos1.7b (1.7B)", "osmos1.7b", 103.8, None, "103.8 tok/s  ·  256K · plain (LSA, 104.5 greedy)"),
-        ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.3 greedy) · q8 KV · drafted"),
-        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  81.0, 53.5, "81.0 tok/s   ·  1M · lossless FP8 · inline MTP  |  --dflash2: 53.5 (−1.5 GiB)"),
-        ("MiniCPM5 (15B)",   "MiniCPM5",   76.1, None, "76.1 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
+        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 135.7, 96.0, "135.7 tok/s  ·  1M · inline MTP (150.8 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
+        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  124.2, 77.4, "124.2 tok/s  ·  1M · inline MTP (124.2 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
+        ("osmos35b (35B)",   "osmos35b",  112.2, 86.8, "112.2 tok/s  ·  1M · Q2 QAT · MTP (132.4 greedy)  |  --dflash2: 86.8 (−1.5 GiB)"),
+        ("osmos1.7b (1.7B)", "osmos1.7b", 103.7, None, "103.7 tok/s  ·  256K · plain (LSA, 104.7 greedy)"),
+        ("Ink2-Mini (26B)",  "Ink2-Mini",  81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.4 greedy) · q8 KV · drafted"),
+        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  81.0, 53.5, "81.0 tok/s   ·  1M · lossless FP8 · inline MTP (86.3 greedy)  |  --dflash2: 53.5"),
+        ("MiniCPM5 (15B)",   "MiniCPM5",   76.3, None, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
         ("Qwen3.8 (177B)",   "Qwen3.8",    72.9, None, "72.9 tok/s   ·  512K · 100% resident · MTP"),
-        ("DS-GSQ (Coder)",   "DS-GSQ",     49.9, None, "49.9 tok/s   ·  1M · 192e all-resident (52.6 greedy) · DSpark"),
-        ("DS-1214-s (768B)", "DS-1214-s",  45.8, None, "45.8 tok/s   ·  1M · greedy (38.1 sampled) · 125 GB · DSpark"),
-        ("DS-1017 (768B)",   "DeepSeek",   42.5, None, "42.5 tok/s   ·  1M · greedy (41.6 sampled) · DSpark"),
-        ("DS-1214 (768B)",   "DS-1214",    41.3, None, "41.3 tok/s   ·  1M · Q2 floor · greedy (29.8 sampled) · DSpark"),
+        ("DS-GSQ (Coder)",   "DS-GSQ",     48.3, None, "48.3 tok/s   ·  1M · 192e all-resident (50.5 greedy) · DSpark"),
+        ("DS-1214-s (768B)", "DS-1214-s",  45.7, None, "45.7 tok/s   ·  1M · greedy (38.0 sampled) · 125 GB · DSpark"),
+        ("DS-1017 (768B)",   "DeepSeek",   41.5, None, "41.5 tok/s   ·  1M · greedy (40.4 sampled) · DSpark"),
+        ("DS-1214 (768B)",   "DS-1214",    39.5, None, "39.5 tok/s   ·  1M · Q2 floor · greedy (30.0 sampled) · DSpark"),
         ("Hy4-flash (220B)", "Hy4-flash",  36.0, None, "36.0 tok/s   ·  1M · DFly2 drafter"),
         ("Ink2-Small (512K)","Ink2-Small", 36.0, None, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
     ]
@@ -549,7 +548,7 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "osmos v0.30.0 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        "osmos v0.30.1 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 

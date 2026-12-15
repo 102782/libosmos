@@ -13,20 +13,23 @@
 static char dir[] = "/tmp/test_rowread_XXXXXX";
 
 static uint8_t byte_at(uint64_t i) { return (uint8_t)((i * 31 + 7) & 255); }
+static uint8_t byte_at_b(uint64_t i) { return (uint8_t)((i * 17 + 193) & 255); }
 
-static int file(const char *name)
+static int file_with(const char *name, uint8_t (*fn)(uint64_t), uint64_t bytes)
 {
   char path[512];
   snprintf(path, sizeof path, "%s/%s", dir, name);
   FILE *f = fopen(path, "wb");
   assert(f);
-  for (uint64_t i = 0; i < FILE_BYTES; i++)
-    fputc(byte_at(i), f);
+  for (uint64_t i = 0; i < bytes; i++)
+    fputc(fn(i), f);
   fclose(f);
   const int fd = open(path, O_RDONLY);
   assert(fd >= 0);
   return fd;
 }
+
+static int file(const char *name) { return file_with(name, byte_at, FILE_BYTES); }
 
 static void test_refusals(int fd)
 {
@@ -172,6 +175,198 @@ static void test_take(void)
          ROWREAD_TAKE, ROWREAD_TAKE);
 }
 
+static void test_cache_refusals(void)
+{
+  assert(!rowread_create_cached(0, 264, 1ull << 20));
+  assert(!rowread_create_cached(ROWREAD_MAX_THREADS + 1, 264, 1ull << 20));
+  assert(!rowread_create_cached(4, 0, 1ull << 20)); /* cache requested with 0 row_bytes */
+  assert(!rowread_create_cached(4, 264, 128));      /* too small for even 1 set */
+  assert(rowread_cache_bytes(NULL) == 0);
+  RowreadStats st = {99, 99, 99};
+  rowread_stats(NULL, &st);
+  assert(st.hits == 0 && st.misses == 0 && st.coalesced == 0);
+  Rowread *unc = rowread_create(4);
+  assert(unc && rowread_cache_bytes(unc) == 0);
+  rowread_stats(unc, &st);
+  assert(st.hits == 0 && st.misses == 0 && st.coalesced == 0);
+  rowread_destroy(unc);
+  Rowread *c = rowread_create_cached(4, 264, 2ull << 20);
+  assert(c && rowread_cache_bytes(c) > 0 && rowread_cache_bytes(c) <= (2ull << 20));
+  rowread_destroy(c);
+  printf("  cache refusals: invalid threads/row_bytes/tiny budget rejected; alloc_bytes bounded\n");
+}
+
+static void test_cache_hits_and_eviction(int fd)
+{
+  enum { BYTES = 264, K = 512, EVICT_N = 8000 };
+  static uint64_t off[EVICT_N];
+  static uint8_t dst[EVICT_N * BYTES];
+  /* 2 MiB cache holds > 7000 rows: K = 512 rows fit easily with 0 evictions */
+  Rowread *r = rowread_create_cached(8, BYTES, 2ull << 20);
+  assert(r);
+  for (uint32_t i = 0; i < K; i++)
+    off[i] = (uint64_t)i * 4099 % (FILE_BYTES - BYTES);
+  memset(dst, 0, (size_t)K * BYTES);
+  assert(rowread(r, fd, off, K, BYTES, dst));
+  for (uint32_t i = 0; i < K; i++)
+    for (uint32_t b = 0; b < BYTES; b += 11)
+      assert(dst[(uint64_t)i * BYTES + b] == byte_at(off[i] + b));
+  RowreadStats s1;
+  rowread_stats(r, &s1);
+  assert(s1.misses == K && s1.hits == 0 && s1.coalesced == 0);
+
+  /* Warm pass over exact same K offsets: 100% cache hits, 0 new misses */
+  memset(dst, 0, (size_t)K * BYTES);
+  assert(rowread(r, fd, off, K, BYTES, dst));
+  for (uint32_t i = 0; i < K; i++)
+    for (uint32_t b = 0; b < BYTES; b += 11)
+      assert(dst[(uint64_t)i * BYTES + b] == byte_at(off[i] + b));
+  RowreadStats s2;
+  rowread_stats(r, &s2);
+  assert(s2.misses == K && s2.hits == K && s2.coalesced == 0);
+  rowread_destroy(r);
+
+  /* Bounded-memory eviction: small 256 KiB cache (~900 slots) streamed with 8000 unique offsets */
+  Rowread *small = rowread_create_cached(16, BYTES, 256ull << 10);
+  assert(small && rowread_cache_bytes(small) <= (256ull << 10));
+  for (uint32_t i = 0; i < EVICT_N; i++)
+    off[i] = (uint64_t)i * 499 % (FILE_BYTES - BYTES);
+  memset(dst, 0, sizeof dst);
+  assert(rowread(small, fd, off, EVICT_N, BYTES, dst));
+  for (uint32_t i = 0; i < EVICT_N; i++)
+    assert(dst[(uint64_t)i * BYTES] == byte_at(off[i]) &&
+           dst[(uint64_t)i * BYTES + BYTES - 1] == byte_at(off[i] + BYTES - 1));
+  rowread_destroy(small);
+  printf("  cache hits & eviction: 512/512 warm hits, 8000-row overflow byte-exact within 256 KiB\n");
+}
+
+/* 4096 rows requesting only 16 distinct offsets across 64 workers: single-flight dedup must issue only 16 misses */
+static void test_cache_dedup(int fd)
+{
+  enum { BYTES = 256, N = 4096, UNIQ = 16 };
+  static uint64_t off[N];
+  static uint8_t dst[N * BYTES];
+  Rowread *r = rowread_create_cached(64, BYTES, 4ull << 20);
+  assert(r);
+  for (uint32_t i = 0; i < N; i++)
+    off[i] = ((uint64_t)(i % UNIQ) * 65537 + 123) % (FILE_BYTES - BYTES);
+  memset(dst, 0, sizeof dst);
+  assert(rowread(r, fd, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    for (uint32_t b = 0; b < BYTES; b += 17)
+      assert(dst[(uint64_t)i * BYTES + b] == byte_at(off[i] + b));
+  RowreadStats st;
+  rowread_stats(r, &st);
+  assert(st.misses == UNIQ && st.hits + st.coalesced == N - UNIQ);
+  rowread_destroy(r);
+  printf("  cache dedup: %d rows / %d unique across 64 workers -> %llu misses, %llu hits, %llu coalesced\n", N, UNIQ,
+         (unsigned long long)st.misses, (unsigned long long)st.hits, (unsigned long long)st.coalesced);
+}
+
+/* closed fd fails closed even on warm cache; different file / modified file never serves stale bytes; mismatched
+   bytes bypasses cleanly; short/EOF read never pollutes cache */
+static void test_cache_safety(int fd)
+{
+  enum { BYTES = 144, N = 64 };
+  uint64_t off[N];
+  uint8_t dst[N * BYTES];
+  for (uint32_t i = 0; i < N; i++)
+    off[i] = (uint64_t)i * 1009;
+  Rowread *r = rowread_create_cached(8, BYTES, 1ull << 20);
+  assert(r && rowread(r, fd, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst[i * BYTES] == byte_at(off[i]));
+
+  /* 1. Closed fd MUST fail even though all N offsets are warm in cache */
+  const int dup_fd = dup(fd);
+  assert(dup_fd >= 0);
+  close(dup_fd);
+  assert(!rowread(r, dup_fd, off, N, BYTES, dst));
+
+  /* 2. Different file at exact same offsets MUST return fd2's bytes */
+  const int fd2 = file_with("f2.bin", byte_at_b, FILE_BYTES);
+  memset(dst, 0, sizeof dst);
+  assert(rowread(r, fd2, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst[i * BYTES] == byte_at_b(off[i]) && dst[i * BYTES + BYTES - 1] == byte_at_b(off[i] + BYTES - 1));
+  close(fd2);
+
+  /* 3. Modified file (size change) at same inode/fd MUST invalidate cache */
+  char mpath[512];
+  snprintf(mpath, sizeof mpath, "%s/mut.bin", dir);
+  {
+    FILE *mf = fopen(mpath, "wb");
+    assert(mf);
+    for (uint64_t i = 0; i < 128000; i++)
+      fputc(byte_at(i), mf);
+    fclose(mf);
+  }
+  const int mfd = open(mpath, O_RDONLY);
+  assert(mfd >= 0 && rowread(r, mfd, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst[i * BYTES] == byte_at(off[i]));
+  {
+    FILE *mf = fopen(mpath, "r+b"); /* overwrite in place (same inode) and grow size */
+    assert(mf);
+    for (uint64_t i = 0; i < 131072; i++)
+      fputc(byte_at_b(i), mf);
+    fclose(mf);
+  }
+  memset(dst, 0, sizeof dst);
+  assert(rowread(r, mfd, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst[i * BYTES] == byte_at_b(off[i]));
+  close(mfd);
+
+  /* 4. Mismatched row bytes bypasses cache cleanly without corrupting subsequent cached reads */
+  uint8_t dst100[N * 100];
+  memset(dst100, 0, sizeof dst100);
+  assert(rowread(r, fd, off, N, 100, dst100));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst100[i * 100] == byte_at(off[i]) && dst100[i * 100 + 99] == byte_at(off[i] + 99));
+  assert(rowread(r, fd, off, N, BYTES, dst));
+  for (uint32_t i = 0; i < N; i++)
+    assert(dst[i * BYTES + BYTES - 1] == byte_at(off[i] + BYTES - 1));
+
+  /* 5. Short/EOF read fails and NEVER caches partial bytes */
+  off[7] = FILE_BYTES - 10;
+  assert(!rowread(r, fd, off, N, BYTES, dst));
+  assert(!rowread(r, fd, off, N, BYTES, dst)); /* still fails on retry */
+  off[7] = 7 * 1009;
+  assert(rowread(r, fd, off, N, BYTES, dst));
+  rowread_destroy(r);
+  printf("  cache safety: closed fd, file switch, file mutation, bytes mismatch, EOF non-caching all verified\n");
+}
+
+/* 64-worker concurrent Zipf + duplicate + async stress under ASan/TSan */
+static void test_cache_stress(int fd)
+{
+  enum { BYTES = 264, N = 2048, ROUNDS = 80 };
+  static uint64_t off[N];
+  static uint8_t dst[N * BYTES];
+  Rowread *r = rowread_create_cached(64, BYTES, 256ull << 10);
+  assert(r);
+  uint64_t s = 0x517cc1b727220a95ull;
+  for (int rd = 0; rd < ROUNDS; rd++)
+  {
+    const uint32_t n = 16 + (uint32_t)((s ^= s << 13, s ^= s >> 7, s ^= s << 17) % (N - 16));
+    for (uint32_t i = 0; i < n; i++)
+    {
+      const uint64_t u = (s ^= s << 13, s ^= s >> 7, s ^= s << 17);
+      /* 70% hot Zipf-like working set of 64 rows, 30% cold across file */
+      off[i] = (u % 10 < 7) ? ((u % 64) * 5113) % (FILE_BYTES - BYTES) : (u % (FILE_BYTES - BYTES));
+    }
+    memset(dst, 0, (size_t)n * BYTES);
+    assert(rowread_start(r, fd, off, n, BYTES, dst));
+    assert(rowread_wait(r));
+    for (uint32_t i = 0; i < n; i++)
+      assert(dst[(uint64_t)i * BYTES] == byte_at(off[i]) &&
+             dst[(uint64_t)i * BYTES + BYTES - 1] == byte_at(off[i] + BYTES - 1));
+  }
+  rowread_destroy(r);
+  printf("  cache stress: %d rounds x up to %d rows (70%% hot / 30%% cold), 64 workers, byte-exact\n", ROUNDS, N);
+}
+
 int main(void)
 {
   printf("[test_rowread] start\n");
@@ -183,6 +378,11 @@ int main(void)
   test_tiny(fd);
   test_short(fd);
   test_async(fd);
+  test_cache_refusals();
+  test_cache_hits_and_eviction(fd);
+  test_cache_dedup(fd);
+  test_cache_safety(fd);
+  test_cache_stress(fd);
   close(fd);
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);

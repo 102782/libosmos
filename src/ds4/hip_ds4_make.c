@@ -313,7 +313,9 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
             !(f->eg_off = calloc((size_t)f->n_subs * f->step * f->eg_layers * (size_t)geo->engram_cols + 1,
                                  sizeof *f->eg_off))))
     ok = osmos_fail(err, "out of memory");
-  else if (f->eg_layers && !(f->eg_read = rowread_create(FWD_ROW_THREADS)))
+  else if (f->eg_layers &&
+           !(f->eg_read = rowread_create_cached(FWD_ROW_THREADS, (uint32_t)fwd_engram_row_bytes(w, n_layers),
+                                                ROWREAD_CACHE_DEFAULT)))
     ok = osmos_fail(err, "Engram's readers could not start");
   const size_t nu = (size_t)n_layers * geo->n_experts;
   ok = ok && fwd_dense(f, err) && fwd_oa_tables(f, err) &&

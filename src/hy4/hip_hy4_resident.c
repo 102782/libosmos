@@ -218,8 +218,9 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
     return osmos_fail(err, "hy4: Engram row bytes overflow uint32");
   const uint64_t one = (uint64_t)f->max_tokens * (uint64_t)cols;
   const uint64_t rows = one * (uint64_t)g->n_engram;
-  const bool ok = (f->eg_read = rowread_create(HY4_ROW_THREADS)) && (f->eg_off = malloc(rows * 8)) &&
-                  hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes);
+  const bool ok =
+      (f->eg_read = rowread_create_cached(HY4_ROW_THREADS, (uint32_t)f->eg_row_bytes, ROWREAD_CACHE_DEFAULT)) &&
+      (f->eg_off = malloc(rows * 8)) && hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes);
   f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
   if (!ok)
   {

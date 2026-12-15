@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 extern "C" {
@@ -23,6 +24,12 @@ extern "C" {
     }                                                                            \
   } while (0)
 
+static double mono_ms() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double) ts.tv_sec * 1e3 + (double) ts.tv_nsec * 1e-6;
+}
+
 static uint32_t rng = 1017;
 static float uniform() {
   rng = rng * 1664525u + 1013904223u;
@@ -30,7 +37,7 @@ static float uniform() {
 }
 
 int main() {
-  constexpr uint32_t H = 4, D = Q4X_IX_DIM, R = 4, T = 512, MAXCTX = 524288;
+  constexpr uint32_t H = 4, D = Q4X_IX_DIM, R = 4, T = 512, MAXCTX = 1048576;
   const uint32_t N = getenv("QX_N") ? (uint32_t) atoi(getenv("QX_N")) : 256;  // a step's tokens (1, 6: decode, a verify)
   const uint32_t nb_max = MAXCTX / R;
   std::vector<float> qh((size_t) N * H * D), ph((size_t) nb_max * D);
@@ -47,25 +54,21 @@ int main() {
   CHECK(hipMemcpy(pooled, ph.data(), ph.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   std::printf("qxbench: %u tokens a step, %u heads x %u, blocks of %u, top %u; scratch %llu floats\n", N, H, D, R, T,
               (unsigned long long) sf);
-  hipEvent_t a, b;
-  CHECK(hipEventCreate(&a) == hipSuccess && hipEventCreate(&b) == hipSuccess);
-  for (uint32_t P : {65536u, 262144u, 524288u - 256u}) {
+  for (uint32_t P : {65536u, 262144u, 524288u - 256u, 528384u, 1048576u}) {
     const int32_t pos0 = (int32_t) (P - N);
     const auto run = [&] { CHECK(q4x_ix_pick(q, pooled, N, H, pos0, R, T, scratch, sf, sel, npick, nullptr)); };
     const auto timed = [&] {
       run();
       CHECK(hipDeviceSynchronize() == hipSuccess);
       std::vector<double> t;
-      for (int i = 0; i < 5; i++) {
-        CHECK(hipEventRecord(a) == hipSuccess);
+      for (int i = 0; i < 3; i++) {
+        const double t0 = mono_ms();
         run();
-        CHECK(hipEventRecord(b) == hipSuccess && hipEventSynchronize(b) == hipSuccess);
-        float ms = 0;
-        CHECK(hipEventElapsedTime(&ms, a, b) == hipSuccess);
-        t.push_back(ms);
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        t.push_back(mono_ms() - t0);
       }
       std::sort(t.begin(), t.end());
-      return t[2];
+      return t[1];
     };
     std::vector<int32_t> s0((size_t) N * T), s1(s0.size());
     q4x_ix_score_naive(true);
@@ -97,25 +100,23 @@ int main() {
                 naive / blocked, N, blocked / N, s0 == s1 ? "the same" : "DIFFER", (unsigned long long) hash,
                 (unsigned long long) nsc, (unsigned long long) diff);
   }
-  // the scratch's size: a piece's tokens (the blocked kernel's tile 64 tokens) at 511K
+  // the scratch's size: a piece's tokens at 1M
   q4x_ix_score_naive(false);
   for (uint64_t toks : {32ull, 64ull, 128ull, 256ull}) {
     sf = toks * nb_max;
-    const int32_t pos0 = (int32_t) (524288u - 256u - N);
+    const int32_t pos0 = (int32_t) (MAXCTX - N);
     CHECK(q4x_ix_pick(q, pooled, N, H, pos0, R, T, scratch, sf, sel, npick, nullptr));
     CHECK(hipDeviceSynchronize() == hipSuccess);
     std::vector<double> t;
-    for (int i = 0; i < 5; i++) {
-      CHECK(hipEventRecord(a) == hipSuccess);
+    for (int i = 0; i < 3; i++) {
+      const double t0 = mono_ms();
       CHECK(q4x_ix_pick(q, pooled, N, H, pos0, R, T, scratch, sf, sel, npick, nullptr));
-      CHECK(hipEventRecord(b) == hipSuccess && hipEventSynchronize(b) == hipSuccess);
-      float ms = 0;
-      CHECK(hipEventElapsedTime(&ms, a, b) == hipSuccess);
-      t.push_back(ms);
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      t.push_back(mono_ms() - t0);
     }
     std::sort(t.begin(), t.end());
-    std::printf("  511K, scratch for %3llu tokens (%5.0f MB): %7.2f ms a step of %u\n", (unsigned long long) toks,
-                sf * 4 / 1e6, t[2], N);
+    std::printf("  1M, scratch for %3llu tokens (%5.0f MB): %7.2f ms a step of %u\n", (unsigned long long) toks,
+                sf * 4 / 1e6, t[1], N);
   }
   return 0;
 }

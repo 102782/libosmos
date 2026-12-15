@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.30.1]: Qwen4 1M QSA prefill fix (1,334–1,433 tok/s @ 1M), shared 128 MiB `Rowread` Engram cache, and `experts_plan` whole-fit fix
+
+Eliminates the `512K → 1M` Qwen4 QSA indexer cliff discovered by community benchmarking ([JohannesBertens/strix-benchmarks `audit-20261213`](https://github.com/JohannesBertens/strix-benchmarks/blob/fd5315f4e1b65f13c06d952e2b979c1eee0a6daf/results/audit-20261213/UPDATE.md)), adds a bounded 128 MiB lock-sharded hot-row cache + single-flight intra-batch deduplicator to `Rowread` across all Engram-streamed families (`DS4`, `Q4x`, `Hy4`), fixes a fixed-point local-minimum bug in `experts_plan.c` that trapped near-budget whole-resident `--keep` builds in streaming mode, and refreshes the cross-pack benchmark sweep — **0 extra GPU VRAM** and **0-ULP bit-exact** (`0` hash diffs vs `v0.29`/`v0.30.0` across all installed packs).
+
+### Qwen4 QSA `512K → 1M` Indexer Fix (`kernels/q4x_qsa.hip`, `include/osmos/gpu/q4x_ops.h`, `tools/bench/qxbench.hip`)
+
+- **Root cause:** `q4x_ix_pick` capped a piece's scores at `4M` floats (16 MiB), so a piece was `4M / nv_max` tokens: past `nv_max = 131,072` (512K context at ratio 4) a piece fell below 32 tokens - under the old `kBlockedFrom = 32` - and every piece took the 10–17× slower plain `ix_score_kernel` instead of the blocked WMMA `ix_score_blocked_kernel` (on gfx1151 `QX_N=4096`: `116.9 ms @ 512K → 1,319.1 ms @ 516K → 2,509.4 ms @ 1024K`).
+- **Fix (`q4x_ix_piece`, `kBlockedFrom = 9`, 0 extra VRAM, 0-ULP exact):**
+  - Derived the tile size empirically across `piece ∈ {32, 64, 128}` and `n ∈ [1, 4096]` on gfx1151: `piece = 32` (`16–32 MiB`, resident in Strix Halo's 32 MiB MALL) stays strictly faster than larger pieces across `512K–1M`, and `ix_score_blocked_kernel` beats `ix_score_kernel` by `5.5–15.6×` for every `n >= 9`.
+  - Added `q4x_ix_piece(n, nv_max, scratch_floats)`: a piece's cap is at least one whole `kBT` (32-token) tile (`32 * nv_max` floats, 32 MiB at 1M) within the scratch `q4x_ix_scratch` already sizes for 128 tokens at the build's context (0 extra VRAM), so pieces stay 32 tokens through 1M; and lowered `kBlockedFrom` from `32` to `9` so a step's shorter last piece takes the blocked kernel too.
+  - Microbenchmark (`QX_N=4096 ./bin/bench/qxbench`, `0` bits differ across `4,194,268` scores): `511K: 116.76 ms`, **`516K: 117.27 ms` (10.9× speedup)**, **`1024K: 222.32 ms` (11.4× speedup)**.
+- **End-to-end Qwen4 `512K → 1M` (`1,048,064` tokens, `performance` mode, 0 extra VRAM):**
+  - `osmos35b`: `512K` **`1,846.6 tok/s`** (`283.9 s`, decode `39.3`) · **`1,048K` `1,433.1 tok/s`** (`731.4 s` / `12.2 min`, decode **`33.9 tok/s`**; `512K→1M` marginal **`1,171 tok/s`**).
+  - `qwen4-35b-a3b-fp8`: `512K` **`1,760.2 tok/s`** (`297.9 s`, decode `25.5`) · **`1,048K` `1,379.4 tok/s`** (`759.8 s` / `12.7 min`, decode **`23.1 tok/s`**; marginal **`1,134 tok/s`**).
+  - `qwen4-35b-a3b-gsq-iq3xxs`: `512K` **`1,699.5 tok/s`** (`308.5 s`, decode `41.8`) · **`1,048K` `1,340.5 tok/s`** (`781.8 s` / `13.0 min`, decode **`35.7 tok/s`**; marginal **`1,107 tok/s`**).
+  - `qwen4-35b-a3b-q4`: `512K` **`1,701.8 tok/s`** (`308.1 s`, decode `38.4`) · **`1,048K` `1,333.6 tok/s`** (`785.9 s` / `13.1 min`, decode **`33.6 tok/s`**; marginal **`1,096 tok/s`**).
+
+### Shared `Rowread` 128 MiB Hot-Row Cache & Single-Flight Dedup (`include/osmos/mem/rowread.h`, `src/mem/rowread.c`, `src/{ds4,q4x,hy4}/hip_*_{make,resident}.c`)
+
+- Added `rowread_create_cached(threads, row_bytes, cache_bytes)`, `ROWREAD_CACHE_DEFAULT` (`128 MiB`, sized from empirical Zipf hit-rate knees across real DS4 & Qwen4 token corpora: `27–30%` DS4 / `52%` Qwen4 hit rate + `20–32%` intra-batch duplicate rows), `rowread_cache_bytes()`, and `rowread_stats()`.
+- Implemented a fixed-allocation, 4-way set-associative, 256-stripe lock-sharded cache (SplitMix64 + Lemire multiply-shift) with per-way `ROW_INFLIGHT` single-flight coalescing (`waiters[w]` eviction pinning), O(1) `fstat(fd)` file-identity guard (`dev/ino/size/mtim` generation invalidation + closed-fd fail-closed bypass), unlocked `pread_full`, and EOF non-caching — zero heap allocations after `_create`.
+- Wired into `DS4`, `Q4x`, and `Hy4` Engram readers and accounted honestly in host/fixed memory (`built(f)` / `f->fixed_bytes`).
+
+### `experts_plan.c` Whole-Resident Local-Minimum Fix (`src/mem/experts_plan.c`, `tests/test_experts_plan.c`)
+
+- Fixed a fixed-point convergence trap in `experts_plan()` where a build whose whole-resident footprint (`fixed + all + min(3 * largest, 2 * floor) + 4 * largest + 2 * grain`) fit inside `budget` within one layer's size (`floor`) stayed stuck at `stream_room = floor, n_warm < n_live` instead of switching to whole-resident GPU-routed mode (`whole = true`).
+
+### Full Cross-Pack Rebenchmark Sweep & Verification (`performance` mode, 0 hash diffs vs `v0.29`/`v0.30.0`)
+
+- **Multi-stream decode (`decode_bench.py`, 13/13 installed packs bit-exact):** `qwen4-gsq` `S=8` drafted **`355.3`**, `osmos35b` **`328.9`**, `qwen4-q4` **`295.3`**, `qwen4-fp8` **`213.0`**, `inkling-2-mini` (1M) **`99.4`**, `osmos-evo-1214-s` **`66.0`** tok/s.
+- **SSD-slot throughput (`throughput_bench.py`, 32/32 identical):** `qwen4-gsq` `S=8` drafted `355.4 →` **`363.6 tok/s`**, `osmos35b` `334.0 →` **`337.3 tok/s`** (`84.3 s` wall), `qwen4-fp8` `232.1 →` **`233.4 tok/s`**, `minicpm5` `215.5 →` **`217.6 tok/s`** (`90.4 s`), `inkling-2-mini` `81.5 →` **`82.6 tok/s`** (`170.7 s`), `osmos-evo-1214-s` `28.4 / 56.3 / 73.5 →` **`30.5 / 57.9 / 74.7 tok/s`** (`S=1/4/8`).
+- **4×8 concurrent agents (`agent_bench.py`, 32/32 turns):** `osmos35b` **`83.4 s`**, `qwen4-gsq` **`86.6 s`** (`6.28 s` p50 turn), `qwen4-fp8` **`98.0 s`**, `inkling-2-mini` **`143.5 s`**, `osmos-evo-1017-fast` **`324.2 s`** (vs `331 s`), `osmos-evo-1214-s` **`333.6 s`**.
+- **Coding session replay (`session_bench.py --fast --plain`, 23/23 replays 0 hash diffs):** `qwen4-gsq` **`135.7 / 150.8`**, `osmos35b` **`112.2 / 132.4`**, `qwen4-q4` **`124.2`**, `qwen4-fp8` **`81.0 / 86.3`**, `minicpm5` **`76.3`** (`14.0 s`), `osmos-evo-1214-s` **`38.0 / 45.7`** tok/s.
+- **Verification:** new unit & GPU regression tests (`test_rowread` 64-worker stress/dedup/fd-safety, `test_experts_plan` `whole_fit`, `test_multi_runs_gpu` `516K`/`1M` & `n=9..31` 0-ULP + 32-token piece through 1M), full `make tests`, `make asan` (ASan+UBSan+LSan), `make tsan` (TSan), `make api-test`, `test_install.py` (105/105), `test_drive.py`, and GPU test suite; refreshed `README.md` tables and regenerated all 10 light/dark charts (`docs/charts/*.png`).
+
 ## [0.30.0]: DeepSeek-V4.1-Flash-1214 flagship packs (`osmos-evo-1214`, `osmos-evo-1214-s`), parallel installer, and 0-ULP DS4 kernel acceleration
 
 Day-0/Day-1 support for **DeepSeek-V4.1-Flash-1214** (768B, 1M context) on AMD Strix Halo 128 GB with two SHA-256-pinned packs, a 16-stream resumable parallel HTTPS Range downloader with shared-Engram CoW reflink isolation, and strictly **0-ULP bit-exact** DS4/shared-kernel optimizations across decode and prompt prefill. On Strix Halo (`gfx1151`, `performance` mode), **`osmos-evo-1214-s`** (all 384 experts intact, 124.7 GB) reaches **45.8 tok/s** single-stream session decode (**66.1 s** wall), **73.5 tok/s** drafted at `S=8` with SSD slot swaps (+21.3% over `osmos-evo-1017`), **330.7 s** on `4×8` concurrent coding agents (−68.8 s vs `osmos-evo-1017`), and **658 tok/s** prompt prefill through 128K; and full zero-1-bit **`osmos-evo-1214`** reaches **41.3 tok/s** single-stream session decode with **151/164 (92.1%)** HumanEval-164 and **97/100 (97.0%)** GSM8K-100.

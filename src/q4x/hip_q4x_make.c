@@ -221,7 +221,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
                    gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
                    (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) + f->bufs.bytes +
-                   recur_device_bytes(f->recur);
+                   recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!q4x_experts(f, budget, o->npu != NULL, err) ||
       (o->npu && !q4x_npu_make(f, o->npu, o->npu_share, err)) ||
