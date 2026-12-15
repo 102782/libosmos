@@ -924,39 +924,110 @@ class Layout(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(models, "engram")))
 
     def test_shared_fetched_table_two_slots(self):
-        with tempfile.TemporaryDirectory() as d:  # 6-shard and 5-shard packs sharing one fetched Engram
-            cache, models = os.path.join(d, "cache"), os.path.join(d, "models")
-            os.makedirs(cache)
-            s6 = [os.path.join(cache, f"A-0000{i}-of-00006.gguf") for i in (1, 2, 3, 4, 5)]
-            s5 = [os.path.join(cache, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
-            for i, p in enumerate(s6, 1):
-                gguf(p, i, 6, b"a%d" % i * 400)
-            for i, p in enumerate(s5, 1):
-                gguf(p, i, 5, b"b%d" % i * 400)
-            table = os.path.join(cache, "engram.gguf_file")
-            gguf(table, 6, 6, b"e" * 3000)
-            tab_sha = sha(table)
-            files = {f"a{i}": entry(p) for i, p in enumerate(s6, 1)}
-            files.update({f"b{i}": entry(p) for i, p in enumerate(s5, 1)})
-            files["tab"] = entry(table, stamp=[6, 6])
-            m = {"version": 1, "rig": RIG_PIN, "files": files, "packs": {
-                "p6": {"title": "p6", "shards": [f"a{i}" for i in (1, 2, 3, 4, 5)],
-                       "table": {"file": "tab", "slot": [6, 6]}, "picks": None, "drafter": [],
-                       "overlay": None, "rig": ROW, "settings": {"max_context": 1048576}},
-                "p5": {"title": "p5", "shards": [f"b{i}" for i in (1, 2, 3, 4)],
-                       "table": {"file": "tab", "slot": [5, 5]}, "picks": None, "drafter": [],
-                       "overlay": None, "rig": dict(ROW, id="t5"), "settings": {"max_context": 1048576}}}}
-            manifest.check(m)
-            fetch = lambda e: os.path.join(cache, os.path.basename(e["path"]))
-            layout.lay(m, "p6", models, [], trust_size=False, abliterated=False, fetch=fetch)
-            layout.lay(m, "p5", models, [], trust_size=False, abliterated=False, fetch=fetch)
-            t6 = os.path.join(models, "p6", "A-00006-of-00006.gguf")
-            t5 = os.path.join(models, "p5", "B-00005-of-00005.gguf")
-            self.assertEqual(stamp.read(t6), (6, 6))
-            self.assertEqual(stamp.read(t5), (5, 5))
-            self.assertEqual(stamp.read(table), (6, 6))       # shared cache preserved untouched
-            self.assertEqual(sha(table), tab_sha)
-            self.assertEqual(stamp.canonical_sha256(t5, (6, 6)), tab_sha)
+        # 1. Single-pack fetched install re-stamps unclaimed cache file in place (zero extra disk on ext4)
+        for pub in ([1, 1], [6, 6]):
+            with tempfile.TemporaryDirectory() as d:
+                cache, models = os.path.join(d, "cache"), os.path.join(d, "models")
+                os.makedirs(cache)
+                s5 = [os.path.join(cache, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
+                for i, p in enumerate(s5, 1):
+                    gguf(p, i, 5, b"b%d" % i * 400)
+                table = os.path.join(cache, "engram.gguf_file")
+                gguf(table, pub[0], pub[1], b"e" * 3000)
+                tab_sha = sha(table)
+                files = {f"b{i}": entry(p) for i, p in enumerate(s5, 1)}
+                files["tab"] = entry(table, stamp=pub)
+                m = {"version": 1, "rig": RIG_PIN, "files": files, "packs": {
+                    "p5": {"title": "p5", "shards": [f"b{i}" for i in (1, 2, 3, 4)],
+                           "table": {"file": "tab", "slot": [5, 5]}, "picks": None, "drafter": [],
+                           "overlay": None, "rig": dict(ROW, id="t5"), "settings": {"max_context": 1048576}}}}
+                manifest.check(m)
+                fetch = lambda e: os.path.join(cache, os.path.basename(e["path"]))
+                layout.lay(m, "p5", models, [], trust_size=False, abliterated=False, fetch=fetch)
+                t5 = os.path.join(models, "p5", "B-00005-of-00005.gguf")
+                self.assertEqual(stamp.read(t5), (5, 5))
+                self.assertEqual(os.path.realpath(t5), os.path.realpath(table))   # stamped in place, no copy
+                self.assertFalse(os.path.exists(os.path.join(models, "engram")))
+                self.assertEqual(stamp.canonical_sha256(table, tuple(pub)), tab_sha)
+
+        # 2. Two-slot installs (both orders: p6 then p5, and p5 then p6) keep both packs valid
+        for order in (("p6", "p5"), ("p5", "p6")):
+            with tempfile.TemporaryDirectory() as d:
+                cache, models = os.path.join(d, "cache"), os.path.join(d, "models")
+                os.makedirs(cache)
+                s6 = [os.path.join(cache, f"A-0000{i}-of-00006.gguf") for i in (1, 2, 3, 4, 5)]
+                s5 = [os.path.join(cache, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
+                for i, p in enumerate(s6, 1):
+                    gguf(p, i, 6, b"a%d" % i * 400)
+                for i, p in enumerate(s5, 1):
+                    gguf(p, i, 5, b"b%d" % i * 400)
+                table = os.path.join(cache, "engram.gguf_file")
+                gguf(table, 6, 6, b"e" * 3000)
+                tab_sha = sha(table)
+                files = {f"a{i}": entry(p) for i, p in enumerate(s6, 1)}
+                files.update({f"b{i}": entry(p) for i, p in enumerate(s5, 1)})
+                files["tab"] = entry(table, stamp=[6, 6])
+                m = {"version": 1, "rig": RIG_PIN, "files": files, "packs": {
+                    "p6": {"title": "p6", "shards": [f"a{i}" for i in (1, 2, 3, 4, 5)],
+                           "table": {"file": "tab", "slot": [6, 6]}, "picks": None, "drafter": [],
+                           "overlay": None, "rig": ROW, "settings": {"max_context": 1048576}},
+                    "p5": {"title": "p5", "shards": [f"b{i}" for i in (1, 2, 3, 4)],
+                           "table": {"file": "tab", "slot": [5, 5]}, "picks": None, "drafter": [],
+                           "overlay": None, "rig": dict(ROW, id="t5"), "settings": {"max_context": 1048576}}}}
+                manifest.check(m)
+                fetch = lambda e: os.path.join(cache, os.path.basename(e["path"]))
+                for pid in order:
+                    layout.lay(m, pid, models, [], trust_size=False, abliterated=False, fetch=fetch)
+                t6 = os.path.join(models, "p6", "A-00006-of-00006.gguf")
+                t5 = os.path.join(models, "p5", "B-00005-of-00005.gguf")
+                self.assertEqual(stamp.read(t6), (6, 6))
+                self.assertEqual(stamp.read(t5), (5, 5))
+                self.assertEqual(stamp.canonical_sha256(t6, (6, 6)), tab_sha)
+                self.assertEqual(stamp.canonical_sha256(t5, (6, 6)), tab_sha)
+
+    def test_table_copy_disk_estimate_and_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            models = os.path.join(d, "models")
+            src = os.path.join(d, "engram.gguf_file")
+            gguf(src, 6, 6, b"e" * 3000)
+            sz = os.path.getsize(src)
+            m = {"files": {"tab": {"repo": "o/r", "revision": "a" * 40, "path": "engram.gguf_file",
+                                   "bytes": sz, "sha256": sha(src), "stamp": [6, 6]}},
+                 "packs": {
+                     "p6": {"table": {"file": "tab", "slot": [6, 6]}},
+                     "p5": {"table": {"file": "tab", "slot": [5, 5]}},
+                 }}
+            # Single-pack fetched install (even p5 on [6,6] table): in-place re-stamp -> 0 copy bytes on ext4
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p6"], models, {}, reflink=False), 0)
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p5"], models, {}, reflink=False), 0)
+            # Two conflicting slots in one run: ext4 counts the copy, btrfs (reflink=True) costs 0
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p6", "p5"], models, {}, reflink=False), sz)
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p5", "p6"], models, {}, reflink=False), sz)
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p6", "p5"], models, {}, reflink=True), 0)
+            # --have file with mismatched slot: never mutated -> counts copy on ext4
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p5"], models, {"tab": src}, reflink=False), sz)
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p6"], models, {"tab": src}, reflink=False), 0)
+            # Cached file already claimed by installed p6 -> installing p5 alone must count the copy on ext4
+            cached = os.path.join(models, ".hf", "o--r", "engram.gguf_file")
+            os.makedirs(os.path.dirname(cached), exist_ok=True)
+            shutil.copyfile(src, cached)
+            os.makedirs(os.path.join(models, "p6"), exist_ok=True)
+            os.symlink(cached, os.path.join(models, "p6", "A-00006-of-00006.gguf"))
+            self.assertEqual(osmos_install.table_copy_bytes(m, ["p5"], models, {}, reflink=False), sz)
+            # Clean LayoutError (and no partial file left) if cp fails (e.g. ENOSPC on ext4)
+            s5 = os.path.join(d, "B-00001-of-00005.gguf")
+            gguf(s5, 1, 5, b"b" * 400)
+            m2 = {"version": 1, "rig": RIG_PIN, "files": {"s1": entry(s5), "tab": m["files"]["tab"]},
+                  "packs": {"p5": {"title": "p5", "shards": ["s1"], "table": {"file": "tab", "slot": [5, 5]},
+                                   "picks": None, "drafter": [], "overlay": None, "rig": ROW, "settings": {}}}}
+            def fail_cp(cmd, **kw):
+                open(cmd[-1], "wb").write(b"partial")
+                raise subprocess.CalledProcessError(1, cmd)
+            with mock.patch.object(layout.subprocess, "run", side_effect=fail_cp):
+                with self.assertRaisesRegex(layout.LayoutError, "could not copy Engram"):
+                    layout.lay(m2, "p5", models, [], trust_size=False, abliterated=False,
+                               fetch=lambda e: cached if e["path"] == "engram.gguf_file" else s5)
+            self.assertFalse(os.path.exists(layout.table_copy_path(models, m["files"]["tab"], (5, 5))))
 
     def test_missing_unpublished_refused(self):
         with tempfile.TemporaryDirectory() as d:

@@ -2,9 +2,11 @@
 (ttm's pages_limit - reported; raising it is a system setting, the user's), the tools the build and the download run,
 free disk for what is missing. each check
 a line; a failure says why and what would fix it."""
+import fcntl
 import glob
 import os
 import shutil
+import tempfile
 
 GFX = "gfx1151"
 PAGE = 4096
@@ -63,12 +65,46 @@ def gpu_memory(need=None, path=PAGES_LIMIT):
     return True, f"the GPU may map {gib:.0f} GiB"
 
 
-def disk(path, need_bytes):
+_FICLONE = 0x40049409  # linux/fs.h: CoW reflink clone (Btrfs / XFS / bcachefs; 0 extra blocks)
+
+
+def _existing_parent(path):
+    p = os.path.abspath(path)
+    while p and not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return p
+
+
+def can_reflink(src_path, dst_dir):
+    """True when dst_dir can CoW-reflink a file from src_path (0 extra disk on btrfs/xfs; False on ext4/tmpfs/cross-fs)."""
+    try:
+        src_p = _existing_parent(src_path)
+        dst_p = _existing_parent(dst_dir)
+        if not os.path.isdir(dst_p):
+            dst_p = os.path.dirname(dst_p)
+        if os.stat(src_p).st_dev != os.stat(dst_p).st_dev:
+            return False
+        with tempfile.NamedTemporaryFile(dir=dst_p, prefix=".osmos-reflink-s-") as sf, \
+                tempfile.NamedTemporaryFile(dir=dst_p, prefix=".osmos-reflink-d-") as df:
+            sf.write(b"\0" * 4096)
+            sf.flush()
+            fcntl.ioctl(df.fileno(), _FICLONE, sf.fileno())
+            return True
+    except OSError:
+        return False
+
+
+def disk(path, need_bytes, copy_bytes=0):
     os.makedirs(path, exist_ok=True)
     free = shutil.disk_usage(path).free
-    if free < need_bytes:
-        return False, f"{path}: {free / 1e9:.0f} GB free, {need_bytes / 1e9:.0f} GB needed for the files to fetch"
-    return True, f"{path}: {free / 1e9:.0f} GB free, {need_bytes / 1e9:.0f} GB to fetch"
+    total = need_bytes + copy_bytes
+    extra = f" + {copy_bytes / 1e9:.0f} GB Engram copy" if copy_bytes else ""
+    if free < total:
+        return False, f"{path}: {free / 1e9:.0f} GB free, {total / 1e9:.0f} GB needed ({need_bytes / 1e9:.0f} GB to fetch{extra})" if copy_bytes else f"{path}: {free / 1e9:.0f} GB free, {need_bytes / 1e9:.0f} GB needed for the files to fetch"
+    return True, f"{path}: {free / 1e9:.0f} GB free, {need_bytes / 1e9:.0f} GB to fetch{extra}"
 
 
 # the build's tools (the submodule's git, make, gcc, ROCm's hipcc) and the download's (huggingface_hub's CLI); a tool
