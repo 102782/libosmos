@@ -74,6 +74,8 @@ static bool scratch(Forward *f, bool has_npu)
   if (B * (uint64_t)f->cand_words > score_floats)
     score_floats = B * (uint64_t)f->cand_words;
   f->up_cap = fwd_up_bytes(P, (uint32_t)E, has_npu);
+  f->x16_bytes = B * widest * 2;
+  f->xe16_bytes = (FWD_MAX_SLOTS(P, E) + 8 * MM_TILE) * (D > FF ? D : FF) * 2;
   const GpuWant want[] = {
       {&b->h, B * hc * D * F},
       {&b->hcp, B * ((2 + hc) * hc + 1) * OPS_HC_PARTS * F},
@@ -135,9 +137,9 @@ static bool scratch(Forward *f, bool has_npu)
       {&b->bmax, f->cand_words ? (uint64_t)f->score_rows * (((uint64_t)f->score_stride + g->cand_block - 1) / g->cand_block) * F : 0},
       {&b->sel_chunk, f->sel_chunk_bytes},
       {&b->rwp, P * F},
-      {&b->x16, B * widest * 2},
+      {&b->x16, f->x16_bytes},
       /* past the last slot, a part's tiles read whole: group_gemm_kernel loads up to 8 tiles past its own */
-      {&b->xe16, (FWD_MAX_SLOTS(P, E) + 8 * MM_TILE) * (D > FF ? D : FF) * 2},
+      {&b->xe16, f->xe16_bytes},
       {&b->oa_cnt, FWD_MAX_GROUPS * 4},
       {&b->keep, B * 4},
       {&b->back, B * 4},

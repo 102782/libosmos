@@ -225,6 +225,8 @@ struct Forward
   int32_t *r_ids_dev, *r_guess_dev;
   uint64_t ram_kept;       /* the system's RAM a build leaves free: ForwardOptions' fill, else FIT_RAM_FREE */
   uint64_t up_cap;         /* b.up and r_up capacity in bytes (fwd_up_bytes) */
+  uint64_t x16_bytes;      /* b.x16 capacity in bytes (for fused whole-step f16 reuse across shared + routed MoE) */
+  uint64_t xe16_bytes;     /* b.xe16 capacity in bytes */
   uint8_t *r_up;
   uint32_t *m_by, *m_row, *m_base, *m_slot0; /* a layer's routing (moe_route): sorted rows' pairs, pairs' rows, runs */
   int32_t *m_gidx, *m_hidx;                  /* its slots' tokens and rows (FWD_MAX_SLOTS), then carved */

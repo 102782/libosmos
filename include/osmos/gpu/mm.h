@@ -150,6 +150,24 @@ static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *p
     }
   return ok;
 }
+/* fused gate + up + SwiGLU over sorted h_cnt runs (streamed FP16 MoE) */
+static inline bool mm_group_runs_swiglu(uint32_t type, const void *const *wg, const void *const *wu,
+                                        const int32_t *h_cnt, const int32_t *cnt, uint32_t ne, uint32_t rows,
+                                        uint32_t cols, const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                        const float *scale, const uint32_t *yo, float lim, void *xe16,
+                                        int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group_swiglu(type, wg + a, wu + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a,
+                         gidx, scale, yo + a, lim, xe16, overflow, stream);
+  }
+  return ok;
+}
 /* Inkling-2 fused gate + up + softcap SwiGLU over fixed tile runs (whole-build FP16 MoE) */
 static inline bool mm_group_tile_runs_swiglu_ink2(uint32_t type, const void *const *pg, const void *const *pu,
                                                   const int32_t *cnt, const uint32_t *first, const uint32_t *count,

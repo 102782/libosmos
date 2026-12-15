@@ -179,9 +179,10 @@ int main() {
                           {"Qwen4 GSQ-RCO (IQ3_S / IQ3_S)", 2048, 512, QTYPE_IQ3_S, QTYPE_IQ3_S, true},
                           {"MC5 (Q8_0 / Q8_0)", 2048, 768, QTYPE_Q8_0, QTYPE_Q8_0, true},
                           {"MC5 Q4_K_M (Q4_K / Q4_K)", 2048, 512, QTYPE_Q4_K, QTYPE_Q4_K, true},
-                          {"DS4 (IQ1_M / IQ1_M)", 5120, 512, QTYPE_IQ1_M, QTYPE_IQ1_M, false},
-                          {"DS4 (IQ2_XXS / IQ2_XS)", 5120, 512, QTYPE_IQ2_XXS, QTYPE_IQ2_XS, false},
-                          {"DSpark (MXFP4 / MXFP4)", 5120, 512, QTYPE_MXFP4, QTYPE_MXFP4, false}};
+                          {"DS4 (IQ1_M / IQ1_M)", 5120, 512, QTYPE_IQ1_M, QTYPE_IQ1_M, true},
+                          {"DS4 (IQ2_XXS / IQ2_XS)", 5120, 512, QTYPE_IQ2_XXS, QTYPE_IQ2_XS, true},
+                          {"DS4 (IQ2_XS / Q2_K)", 5120, 512, QTYPE_IQ2_XS, QTYPE_Q2_K, true},
+                          {"DSpark (MXFP4 / MXFP4)", 5120, 512, QTYPE_MXFP4, QTYPE_MXFP4, true}};
   const uint32_t ns[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 16, 24, 32};
   std::mt19937 rng(20261126);
   uint32_t steps = 0;
@@ -265,8 +266,8 @@ int main() {
   const Shape ink2_shapes[] = {{"Ink2 Mini (NVFP4 / NVFP4)", 2304, 1152, QTYPE_NVFP4, QTYPE_NVFP4, true},
                                {"Ink2 Mini (Q2_0 / Q2_0)", 2304, 1152, QTYPE_Q2_0, QTYPE_Q2_0, true},
                                {"Ink2 Mini (Q8_0 / Q8_0)", 2304, 1152, QTYPE_Q8_0, QTYPE_Q8_0, true},
-                               {"Ink2 Small (IQ1_S / IQ1_S)", 4608, 2304, QTYPE_IQ1_S, QTYPE_IQ1_S, false},
-                               {"Ink2 Small (Q8_0 / Q8_0)", 4608, 2304, QTYPE_Q8_0, QTYPE_Q8_0, false}};
+                               {"Ink2 Small (IQ1_S / IQ1_S)", 4608, 2304, QTYPE_IQ1_S, QTYPE_IQ1_S, true},
+                               {"Ink2 Small (Q8_0 / Q8_0)", 4608, 2304, QTYPE_Q8_0, QTYPE_Q8_0, true}};
   const uint32_t ink2_ns[] = {1, 2, 4, 8, 16, 24};
   for (const Shape& S : ink2_shapes) {
     CHECK(q8_takes(S.gate_up) && q8_takes(S.down_type));

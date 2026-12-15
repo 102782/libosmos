@@ -483,7 +483,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
       osmos_fb bx[G];
       for (int g = 0; g < G; g++) bx[g] = *(const osmos_h16*) (xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
-      h16 ag[G], au[G];
+      h16 a[G];
 #pragma unroll
       for (int g = 0; g < G; g++) {
         const uint32_t k = k0 / quant::kChunk + 2 * g + half;
@@ -491,9 +491,9 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
         const h8 mine = quant::decode_h<T>(quant::at<T>(wg, row0 + col, cols, k, &kk), kk),
                  theirs = lane_other_half(mine);
         for (int j = 0; j < quant::kChunk; j++)
-          ag[g][j] = half ? theirs[j] : mine[j], ag[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
+          a[g][j] = half ? theirs[j] : mine[j], a[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
       }
-      for (int g = 0; g < G; g++) acc_g[0] = osmos_mma(ag[g], bx[g], acc_g[0]);
+      for (int g = 0; g < G; g++) acc_g[0] = osmos_mma(a[g], bx[g], acc_g[0]);
 #pragma unroll
       for (int g = 0; g < G; g++) {
         const uint32_t k = k0 / quant::kChunk + 2 * g + half;
@@ -501,14 +501,14 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
         const h8 mine = quant::decode_h<T>(quant::at<T>(wu, row0 + col, cols, k, &kk), kk),
                  theirs = lane_other_half(mine);
         for (int j = 0; j < quant::kChunk; j++)
-          au[g][j] = half ? theirs[j] : mine[j], au[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
+          a[g][j] = half ? theirs[j] : mine[j], a[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
       }
-      for (int g = 0; g < G; g++) acc_u[0] = osmos_mma(au[g], bx[g], acc_u[0]);
+      for (int g = 0; g < G; g++) acc_u[0] = osmos_mma(a[g], bx[g], acc_u[0]);
     }
   } else {
     _Float16* lds = lds_all + wave * kTile * S::kRowLds;
     constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
-    auto decode_slab = [&](const uint8_t* w, uint32_t k0, osmos_fa* a) {
+    auto run_slab = [&](const uint8_t* w, uint32_t k0, f8 (&acc)[CT]) {
 #pragma unroll
       for (int i = 0; i < S::kLane / NR; i++) {
         const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
@@ -518,21 +518,20 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
         for (int u = 0; u < NR; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
       }
       osmos_wave_barrier();
+      osmos_fa a[G];
       for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
       osmos_wave_barrier();
-    };
-    for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
-      osmos_fa ag[G], au[G];
-      decode_slab(wg, k0, ag);
-      decode_slab(wu, k0, au);
 #pragma unroll
       for (int ct = 0; ct < CT; ct++)
-        if (ct < tiles) {
+        if (CT == 1 || ct < tiles) {
           osmos_fb bx[G];
           for (int g = 0; g < G; g++) bx[g] = *(const osmos_h16*) (xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
-          for (int g = 0; g < G; g++) acc_g[ct] = osmos_mma(ag[g], bx[g], acc_g[ct]);
-          for (int g = 0; g < G; g++) acc_u[ct] = osmos_mma(au[g], bx[g], acc_u[ct]);
+          for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bx[g], acc[ct]);
         }
+    };
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
+      run_slab(wg, k0, acc_g);
+      run_slab(wu, k0, acc_u);
     }
   }
   float* part_g = (float*) lds_all;

@@ -811,6 +811,12 @@ static void group_swiglu_case() {
         {18u, 256u, 98u, 128u, 2048u, "IQ3_XXS"},
         {12u, 256u, 144u, 128u, 2048u, "Q4_K"},
         {13u, 256u, 176u, 128u, 2048u, "Q5_K"},
+        {14u, 256u, 210u, 128u, 2048u, "Q6_K"},
+        {10u, 256u, 84u, 128u, 2048u, "Q2_K"},
+        {16u, 256u, 66u, 128u, 2048u, "IQ2_XXS"},
+        {17u, 256u, 74u, 128u, 2048u, "IQ2_XS"},
+        {29u, 256u, 56u, 128u, 2048u, "IQ1_M"},
+        {19u, 256u, 50u, 128u, 2048u, "IQ1_S"},
     };
     constexpr uint32_t snmat = 2u, snx = 64u, smax_nt = 96u;
     for (const SwCase& sc : sw_cases) {
@@ -831,6 +837,21 @@ static void group_swiglu_case() {
             } else if (sc.type == 12u || sc.type == 13u) {
               std::memcpy(p, &h, 2);
               std::memcpy(p + 2, &h, 2);
+            } else if (sc.type == 14u) {
+              std::memcpy(p + 208, &h, 2);
+            } else if (sc.type == 10u) {
+              std::memcpy(p + 80, &h, 2);
+              std::memcpy(p + 82, &h, 2);
+            } else if (sc.type == 29u) {
+              /* IQ1_M stores f16 scale across top nibbles of the four 16-bit scale words at bytes 48..55 */
+              const uint16_t s0 = (uint16_t) (((h & 0x000Fu) << 12) | ((r + b) & 0x0FFFu));
+              const uint16_t s1 = (uint16_t) (((h & 0x00F0u) << 8) | ((r * 3 + b) & 0x0FFFu));
+              const uint16_t s2 = (uint16_t) (((h & 0x0F00u) << 4) | ((r * 5 + b) & 0x0FFFu));
+              const uint16_t s3 = (uint16_t) ((h & 0xF000u) | ((r * 7 + b) & 0x0FFFu));
+              std::memcpy(p + 48, &s0, 2);
+              std::memcpy(p + 50, &s1, 2);
+              std::memcpy(p + 52, &s2, 2);
+              std::memcpy(p + 54, &s3, 2);
             } else {
               std::memcpy(p, &h, 2);
             }
