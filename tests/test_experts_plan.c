@@ -47,7 +47,11 @@ static ExpertsPlan ref_plan(const PoolUnit *u, uint32_t L, uint32_t E, const uin
     const uint64_t b = pool_unit_bytes(&u[i], GRAIN);
     all += b, largest = b > largest ? b : largest;
   }
-  uint64_t stream_room = 2 * (uint64_t)E * largest, room = room0;
+  const uint64_t floor = (uint64_t)E * largest, whole_room = all > floor ? all : floor;
+  const uint64_t whole_stream = 3 * largest, whole_rest = fixed + whole_stream + 4 * largest + 2 * GRAIN;
+  if (budget && budget >= whole_rest && budget - whole_rest >= whole_room)
+    return (ExpertsPlan){whole_room, whole_stream, largest, all, n, NULL, n, false};
+  uint64_t stream_room = 2 * floor, room = room0;
   size_t n_warm = 0;
   for (int pass = 0; pass < EXPERTS_PASSES; pass++)
   {
@@ -144,7 +148,16 @@ static int test_keep(void)
     for (size_t i = 0; i < nk; i++)
       all += pool_unit_bytes(&ku[i], GRAIN);
     const uint64_t fixed = draw(8ull << 30);
-    const uint64_t budgets[] = {0, 1, fixed + all / 3, fixed + all, 2 * (fixed + all), ~0ull >> 4};
+    uint64_t largest_k = 0;
+    for (size_t i = 0; i < nk; i++)
+    {
+      const uint64_t b = pool_unit_bytes(&ku[i], GRAIN);
+      if (b > largest_k)
+        largest_k = b;
+    }
+    const uint64_t floor_k = (uint64_t)keep * largest_k;
+    const uint64_t whole_fit = fixed + (all > floor_k ? all : floor_k) + 7 * largest_k + 2 * GRAIN;
+    const uint64_t budgets[] = {0, 1, fixed + all / 3, fixed + all, whole_fit, 2 * (fixed + all), ~0ull >> 4};
     for (size_t b = 0; b < sizeof budgets / sizeof *budgets; b++)
     {
       ExpertsPlan got, want, same;
@@ -202,11 +215,18 @@ int main(void)
       const uint32_t t = order[i];
       order[i] = order[j], order[j] = t;
     }
-    uint64_t all = 0;
+    uint64_t all = 0, largest_u = 0;
     for (size_t i = 0; i < n; i++)
-      all += pool_unit_bytes(&u[i], GRAIN);
+    {
+      const uint64_t b = pool_unit_bytes(&u[i], GRAIN);
+      all += b;
+      if (b > largest_u)
+        largest_u = b;
+    }
     const uint64_t fixed = draw(8ull << 30);
-    const uint64_t budgets[] = {0, 1, fixed, fixed + all / 3, fixed + all / 2, fixed + all, 2 * (fixed + all), ~0ull >> 4};
+    const uint64_t floor_u = (uint64_t)E * largest_u;
+    const uint64_t whole_fit = fixed + (all > floor_u ? all : floor_u) + 7 * largest_u + 2 * GRAIN;
+    const uint64_t budgets[] = {0, 1, fixed, fixed + all / 3, fixed + all / 2, fixed + all, whole_fit, 2 * (fixed + all), ~0ull >> 4};
     const uint64_t rooms[] = {0, all / 4, all, 2 * all};
     for (size_t b = 0; b < sizeof budgets / sizeof *budgets; b++)
       for (size_t r = 0; r < (budgets[b] ? 1 : sizeof rooms / sizeof *rooms); r++)

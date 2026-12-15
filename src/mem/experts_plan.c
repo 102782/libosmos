@@ -130,6 +130,19 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
   if (!every || !n_live)
     return free(warm), false;
   const uint64_t given = room, floor = (uint64_t)most * largest; /* a layer's live units */
+  /* If every live expert fits whole with whole-mode stream_room (3 * largest), take the whole plan directly:
+     starting the fixed-point loop at stream_room = 2 * floor can otherwise trap builds within one layer's
+     size of `budget` in a streaming local minimum (stream_room = floor, n_warm < n_live). */
+  const uint64_t whole_room = all > floor ? all : floor;
+  const uint64_t whole_stream = 3 * largest < 2 * floor ? 3 * largest : 2 * floor;
+  const uint64_t whole_rest = fixed + whole_stream + 4 * largest + 2 * grain;
+  if (budget && budget >= whole_rest && budget - whole_rest >= whole_room)
+  {
+    free(warm);
+    *p = (ExpertsPlan){.room = whole_room, .stream_room = whole_stream, .largest = largest, .all = all,
+                       .n_warm = n_live, .live = live, .n_live = n_live};
+    return true;
+  }
   uint64_t stream_room = 2 * floor;
   size_t n_warm = 0;
   for (int pass = 0; pass < EXPERTS_PASSES; pass++)
