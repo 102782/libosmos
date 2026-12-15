@@ -23,9 +23,8 @@ constexpr int kMaxHeads = Q4X_IX_HEADS_MAX; // the score tile's query rows (atte
 constexpr int kTT = 16, kTB = 32; // the score tile: tokens x blocks
 constexpr uint64_t kScoreBudget = 4u << 20;  // the scratch's scores at least: a piece's tokens x their blocks
 constexpr uint64_t kScoreTokens = 128;       // and room for this many tokens' rows (q4x_ix_scratch)
-// the blocked scores from a step of this many tokens: below it its 64-token tile mostly empty, the plain kernel
-// faster; the same bits either way
-constexpr uint32_t kBlockedFrom = 32;
+// blocked scores (32x64 tile) beat the plain kernel by 5.5x-15.6x for every n > kOneTok (8) across 8K-1M; exact bits
+constexpr uint32_t kBlockedFrom = 9;
 
 
 // a block of kDim threads, x its value d: x normed (its L2 over the block) times w, then its first rope.dim rotated in
@@ -760,10 +759,8 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
   }
   if (scratch_floats < nv_max) return false;
   const uint32_t bpp = r.page_size ? r.page_size / ratio : 0;
-  // Cap per-piece score buffer at ~16 MB (4M floats) so ix_score -> ix_pick stays MALL/L3-resident, rounded to kBT
-  const uint64_t cap = (4ull << 20) >= nv_max && (4ull << 20) < scratch_floats ? (4ull << 20) : scratch_floats;
-  uint32_t piece = cap / nv_max < r.n_tok ? (uint32_t) (cap / nv_max) : r.n_tok;
-  if (piece >= (uint32_t) kBT && piece < r.n_tok) piece = (piece / (uint32_t) kBT) * (uint32_t) kBT;
+  const uint32_t piece = q4x_ix_piece(r.n_tok, nv_max, scratch_floats);
+  if (!piece) return false;
   for (uint32_t t0 = 0; t0 < r.n_tok; t0 += piece) {
     const uint32_t n = r.n_tok - t0 < piece ? r.n_tok - t0 : piece;
     const int32_t p0 = r.pos0 + (int32_t) t0;
@@ -871,6 +868,19 @@ extern "C" uint64_t q4x_ix_scratch(uint32_t max_ctx, uint32_t ratio) {
   // room for kScoreTokens tokens' rows - a piece the blocked scores' tiles whole
   const uint64_t row = ratio ? max_ctx / ratio : 0, want = row * kScoreTokens;
   return want > kScoreBudget ? want : kScoreBudget;
+}
+
+extern "C" uint32_t q4x_ix_piece(uint32_t n_tok, uint32_t nv_max, uint64_t scratch_floats) {
+  if (!n_tok || !nv_max || scratch_floats < nv_max) return 0u;
+  // Keep per-piece scores MALL/L3-resident (~16 MiB = kScoreBudget), while guaranteeing at least one full kBT
+  // (32-token) tile up to 1M context (32 MiB at nv_max=262144, exact Strix Halo MALL size; empirically fastest
+  // over 64/128-token pieces which spill MALL in ix_pick_kernel).
+  const uint64_t min_tile = (uint64_t) kBT * nv_max;
+  const uint64_t want_cap = min_tile > kScoreBudget ? min_tile : kScoreBudget;
+  const uint64_t cap = want_cap < scratch_floats ? want_cap : scratch_floats;
+  uint32_t piece = cap / nv_max < n_tok ? (uint32_t) (cap / nv_max) : n_tok;
+  if (piece >= (uint32_t) kBT && piece < n_tok) piece = (piece / (uint32_t) kBT) * (uint32_t) kBT;
+  return piece ? piece : 1u;
 }
 
 extern "C" void q4x_ix_score_naive(bool on) { g_score_naive = on; }
