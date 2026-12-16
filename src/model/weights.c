@@ -220,10 +220,13 @@ static bool take(Check *c, const Role *r, int l, const GgufTensor **field)
     snprintf(name, sizeof name, "blk.%d.%s", l, r->name);
   else
     snprintf(name, sizeof name, "%s", r->name);
-  const Gguf *g = r->in_engram ? c->w->engram : c->w->model;
+  const bool ext_ple = l < 0 && !strcmp(r->name, GGUF_ENGRAM_TABLE) && c->w->geo.engram_own && c->w->engram;
+  const Gguf *g = (r->in_engram || ext_ple) ? c->w->engram : c->w->model;
   const GgufTensor *t = g ? gguf_tensor(g, name) : NULL;
   const GgufTensor *o = r->in_engram ? NULL : overlaid(c->w, name); /* in its place: the model's checked, then it */
-  if (o && t)
+  if (ext_ple && o)
+    return fail(c, name, "given by both --engram and --overlay");
+  if (!ext_ple && o && t)
   {
     c->taken[0][t - g->tensors] = true;
     c->taken[2][o - c->w->ov] = true;
@@ -244,7 +247,13 @@ static bool take(Check *c, const Role *r, int l, const GgufTensor **field)
   if (r->path == EXPERTS && t->bytes % t->dims[2])
     return fail(c, name, "experts of unequal bytes");
   if (t != o)
-    c->taken[r->in_engram][t - g->tensors] = true;
+    c->taken[r->in_engram || ext_ple][t - g->tensors] = true;
+  if (ext_ple)
+  {
+    const GgufTensor *mt = gguf_tensor(c->w->model, name);
+    if (mt)
+      c->taken[0][mt - c->w->model->tensors] = true; /* shadowed by external --engram */
+  }
   if (field)
     *field = t;
   return true;
@@ -254,8 +263,8 @@ static bool take(Check *c, const Role *r, int l, const GgufTensor **field)
    their sum: its role's shape) */
 static void slices(Weights *w)
 {
-  const GgufTensor *ple = NULL;
-  for (size_t i = 0; w->overlay && i < w->overlay->n_tensors; i++)
+  const GgufTensor *ple = w->engram ? gguf_tensor(w->engram, GGUF_ENGRAM_TABLE) : NULL;
+  for (size_t i = 0; !ple && w->overlay && i < w->overlay->n_tensors; i++)
     if (!strcmp(w->ov[i].name, GGUF_ENGRAM_TABLE))
     {
       ple = &w->ov[i];

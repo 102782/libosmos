@@ -56,18 +56,9 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
-  if (files->table && !(m->table = gguf_create(files->table, err)))
+  if ((files->table && !(m->table = gguf_header(files->table, err))) ||
+      !(m->g = gguf_open_model(files->model, files->table != NULL, err)))
     return m_close(m), NULL;
-  /* with an external Engram table (--engram), the quant's own table shard (-00002-of-00002) may be absent: fall back
-     to opening the first shard alone if sibling loading failed, and let q4x_weights_create_with verify every tensor */
-  if (!(m->g = gguf_create(files->model, err)))
-  {
-    if (!m->table)
-      return m_close(m), NULL;
-    osmos_clear(err);
-    if (!(m->g = gguf_header(files->model, err)))
-      return m_close(m), NULL;
-  }
   if ((files->overlay && !(m->ov = gguf_create(files->overlay, err))) ||
       !(m->w = q4x_weights_create_with(m->g, m->table, m->ov, err)))
     return m_close(m), NULL;

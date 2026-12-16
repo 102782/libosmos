@@ -220,28 +220,31 @@ class Manifest(unittest.TestCase):
         self.assertEqual(m["files"][eh["shards"][1]]["sha256"], m["files"][h["shards"][1]]["sha256"])  # (shard 2: the base's)
         self.assertEqual(manifest.pack_id(m, "osmos-evo-a"), "osmos-evo-1017")  # 0.7.6's old name
         self.assertNotIn("osmos-evo", m.get("aliases", {}))  # 0.30.0: removed (1017 & 1214 are distinct models)
-        e12 = m["packs"]["osmos-evo-1214"]  # 0.30.0: DeepSeek-V4.1-Flash-1214 standalone (zero 1-bit + MXFP8 Engram + DSpark)
-        self.assertEqual((e12["shards"], e12["gpu_gib"], e12["table"], e12["picks"], e12["drafter"], e12["overlay"], e12["npu"]),
+        e12 = m["packs"]["osmos-evo-1214"]  # 0.30.0/0.30.3: DeepSeek-V4.1-Flash-1214 (external --engram, zero stamping)
+        self.assertEqual((e12["shards"], e12["gpu_gib"], e12["table"], e12["engram"], e12["picks"], e12["drafter"],
+                          e12["overlay"], e12["npu"]),
                          (["evo-1214-1", "evo-1214-2", "evo-1214-3", "evo-1214-4", "evo-1214-5"], 28,
-                          {"file": "engram-1214-mxfp8", "slot": [6, 6]}, "picks-evo-1214",
+                          None, "engram-1214-mxfp8", "picks-evo-1214",
                           ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
         self.assertEqual(e12["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
                                            "temperature": 1.0, "top_p": 1.0})
         self.assertEqual((e12["rig"]["id"], e12["rig"]["efforts"], e12["rig"]["effort"], e12["rig"]["aliases"]),
                          ("deepseek-1214-evo", ["low", "high", "max"], "max", ["ds-evo-1214", "ds1214"]))
-        s12 = m["packs"]["osmos-evo-1214-s"]  # 0.30.0: Strix Halo 128 GB edition (all 384 experts, IQ1_S/IQ2_XXS)
-        self.assertEqual((s12["shards"], s12["gpu_gib"], s12["table"], s12["picks"], s12["drafter"], s12["overlay"], s12["npu"]),
+        s12 = m["packs"]["osmos-evo-1214-s"]  # 0.30.0/0.30.3: Strix Halo 128 GB edition (external --engram)
+        self.assertEqual((s12["shards"], s12["gpu_gib"], s12["table"], s12["engram"], s12["picks"], s12["drafter"],
+                          s12["overlay"], s12["npu"]),
                          (["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], 26,
-                          {"file": "engram-1214-mxfp8", "slot": [5, 5]}, "picks-evo-1214-s",
+                          None, "engram-1214-mxfp8", "picks-evo-1214-s",
                           ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
         self.assertEqual(s12["settings"], e12["settings"])
         self.assertEqual((s12["rig"]["id"], s12["rig"]["efforts"], s12["rig"]["effort"], s12["rig"]["aliases"]),
                          ("deepseek-1214-evo-s", e12["rig"]["efforts"], e12["rig"]["effort"],
                           ["ds-evo-1214-s", "ds1214-s"]))
-        u12 = m["packs"]["ud-iq1_m-1214"]  # 0.30.2: Unsloth 1214 UD-IQ1_M (weights only + shared MXFP8 Engram & DSpark)
-        self.assertEqual((u12["shards"], u12["gpu_gib"], u12["table"], u12["picks"], u12["drafter"], u12["overlay"], u12["npu"]),
+        u12 = m["packs"]["ud-iq1_m-1214"]  # 0.30.2/0.30.3: Unsloth 1214 UD-IQ1_M (external --engram)
+        self.assertEqual((u12["shards"], u12["gpu_gib"], u12["table"], u12["engram"], u12["picks"], u12["drafter"],
+                          u12["overlay"], u12["npu"]),
                          (["ud-iq1_m-1214-1", "ud-iq1_m-1214-2", "ud-iq1_m-1214-3", "ud-iq1_m-1214-4"], 28,
-                          {"file": "engram-1214-mxfp8", "slot": [5, 5]}, "picks-evo-1214",
+                          None, "engram-1214-mxfp8", "picks-evo-1214",
                           ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
         self.assertEqual(u12["settings"], e12["settings"])
         self.assertEqual((u12["rig"]["id"], u12["rig"]["efforts"], u12["rig"]["effort"], u12["rig"]["aliases"]),
@@ -256,7 +259,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual({tuple(m["files"][f]["derive"]["base"]) for f in a}, {tuple(m["packs"]["ud-iq1_m"]["shards"])})
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017"], False)[:6],
                          m["packs"]["ud-iq1_m"]["shards"] + ["evo-a-delta", "evo-a2-patch"])
-        self.assertEqual((evo["table"], evo["overlay"]), (m["packs"]["ud-iq1_m"]["table"], m["packs"]["ud-iq1_m"]["overlay"]))
+        self.assertEqual((evo["table"], evo["engram"], evo["overlay"]),
+                         (None, "engram-mxfp8", m["packs"]["ud-iq1_m"]["overlay"]))
         fast = m["packs"]["osmos-evo-1017-fast"]  # 0.26.0: evo pruned (keep 271) - evo's every file, none its own
         self.assertEqual({k: v for k, v in fast.items() if k not in ("title", "rig", "settings", "quality")},
                          {k: v for k, v in evo.items() if k not in ("title", "rig", "settings", "quality")})
@@ -273,13 +277,13 @@ class Manifest(unittest.TestCase):
                          ("overlay_q4x", "qwen38-abl-patch", "qwen38-abl-key", q4["shards"], 2))
         self.assertEqual(q4["drafter"], m["packs"]["qwen38-ud-iq3_xxs"]["drafter"])
         self.assertEqual(q4["settings"], {"max_context": 524288, "max_tokens": 4096, "stream_ngram": True})
-        self.assertEqual(m["packs"]["ud-iq1_s"]["table"]["slot"], [5, 5])
+        self.assertEqual((m["packs"]["ud-iq1_s"]["table"], m["packs"]["ud-iq1_s"]["engram"]), (None, "engram-mxfp8"))
         for ds in ("ud-iq1_s", "ud-iq1_m", "osmos-evo-1017"):  # 0.6.10: 4,096-token steps in buffers of their own; 1M
             # (0.7.3: --ctx for less - a prompt cached, a long session reads a turn at a time)
             self.assertEqual(m["packs"][ds]["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
                                                        "temperature": 1.0, "top_p": 1.0})  # (0.15.2: its release's)
-        x = m["packs"]["ud-iq2_xxs"]  # six files: its own Q5_K Engram (the sixth) not fetched, the MXFP8 table 6 of 6
-        self.assertEqual(x["table"]["slot"], [6, 6])
+        x = m["packs"]["ud-iq2_xxs"]  # six-shard split: 5 weight shards + shared external MXFP8 Engram (zero stamping)
+        self.assertEqual((x["table"], x["engram"]), (None, "engram-mxfp8"))
         self.assertEqual([m["files"][f]["bytes"] for f in x["shards"]],
                          [5780923, 49955895008, 49950675200, 48971469632, 16419622240])
         self.assertEqual(x["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,  # 0.5.7: off is
@@ -288,9 +292,9 @@ class Manifest(unittest.TestCase):
         for pid, rid, alias in (("gsq-rco-coder", "deepseek-1017-coder", "ds-coder"),
                                 ("gsq-rco-coder-uncensored", "deepseek-1017-coder-uncensored",
                                  "ds-coder-uncensored")):
-            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards, every DeepSeek pack's MXFP8 Engram 6 of 6 (as ud-iq2_xxs)
+            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards + shared external MXFP8 Engram (zero stamping)
             self.assertEqual(len(g["shards"]), 5)
-            self.assertEqual(g["table"], {"file": "engram-mxfp8", "slot": [6, 6]})
+            self.assertEqual((g["table"], g["engram"]), (None, "engram-mxfp8"))
             self.assertEqual((g["picks"], g["overlay"]), (None, None))
             self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
             self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
@@ -300,6 +304,13 @@ class Manifest(unittest.TestCase):
         self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "gsq-rco-coder", "gsq-rco-coder-uncensored"],
                                               False).count("engram-mxfp8"), 1)  # fetched once for them all
+        # 0.30.3: zero ext4 copy bytes across mixed 5-shard & 6-shard DeepSeek packs (no split-stamping), while
+        # retaining published "stamp" so previously stamped .hf caches still match via canonical SHA-256
+        self.assertEqual(m["files"]["engram-mxfp8"]["stamp"], [1, 1])
+        self.assertEqual(m["files"]["engram-1214-mxfp8"]["stamp"], [6, 6])
+        self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214",
+                                                            "osmos-evo-1017", "ud-iq2_xxs", "gsq-rco-coder"],
+                                                        "/nonexistent", {}, reflink=False), 0)
         q = m["packs"]["qwen38-ud-iq3_xxs"]
         self.assertEqual(q["drafter_kind"], "mtp")                            # its MTP head: one GGUF
         self.assertEqual((q["table"], q["picks"]), (None, None))                 # resident: no table, no picks
@@ -327,7 +338,8 @@ class Manifest(unittest.TestCase):
         self.refused(lambda m: m["files"]["ud-iq1_s-2"].update(sha256="abc"), "sha256")
         self.refused(lambda m: m["files"]["ud-iq1_s-2"].pop("bytes"), "bytes")
         self.refused(lambda m: m["packs"]["ud-iq1_s"]["shards"].append("nope"), "nope")
-        self.refused(lambda m: m["packs"]["ud-iq1_s"]["table"].update(slot=[6, 5]), "slot")
+        self.refused(lambda m: m["packs"]["ud-iq1_s"].update(engram=None, table={"file": "engram-mxfp8", "slot": [6, 5]}), "slot")
+        self.refused(lambda m: m["packs"]["ud-iq1_s"].update(table={"file": "engram-mxfp8", "slot": [5, 5]}), "table and engram")
         self.refused(lambda m: m["packs"]["ud-iq1_s"].update(shards=[]), "shards")
         self.refused(lambda m: m["rig"].update(version="latest"), "rig")             # a tag, not a moving name
         self.refused(lambda m: m["rig"].update(install_sha256="abc"), "rig")
@@ -995,6 +1007,41 @@ class Layout(unittest.TestCase):
                 self.assertEqual(stamp.read(t5), (5, 5))
                 self.assertEqual(stamp.canonical_sha256(t6, (6, 6)), tab_sha)
                 self.assertEqual(stamp.canonical_sha256(t5, (6, 6)), tab_sha)
+
+    def test_ds4_external_engram_prestamped_cache(self):
+        # External "engram" on 5-shard & 6-shard packs: reuses an already-stamped cache file via canonical SHA-256
+        # without re-stamping or copying, and writes cfg["engram"] for both packs.
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            s6 = [os.path.join(have, f"A-0000{i}-of-00006.gguf") for i in (1, 2, 3, 4, 5)]
+            s5 = [os.path.join(have, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
+            for i, p in enumerate(s6, 1):
+                gguf(p, i, 6, b"a%d" % i * 400)
+            for i, p in enumerate(s5, 1):
+                gguf(p, i, 5, b"b%d" % i * 400)
+            table = os.path.join(have, "engram-MXFP8.gguf_file")
+            gguf(table, 1, 1, b"e" * 3000)
+            files = {f"a{i}": entry(p) for i, p in enumerate(s6, 1)}
+            files.update({f"b{i}": entry(p) for i, p in enumerate(s5, 1)})
+            files["tab"] = entry(table, stamp=[1, 1])  # published as [1, 1]
+            # Simulate an existing user whose v0.30.0-0.30.2 installer previously re-stamped the file to [5, 5]
+            stamp.write(table, 5, 5)
+            raw_before = sha(table)
+            m = {"version": 1, "rig": RIG_PIN, "files": files, "packs": {
+                "p6": {"title": "p6", "shards": [f"a{i}" for i in (1, 2, 3, 4, 5)],
+                       "table": None, "engram": "tab", "picks": None, "drafter": [],
+                       "overlay": None, "rig": ROW, "settings": {"max_context": 1048576}},
+                "p5": {"title": "p5", "shards": [f"b{i}" for i in (1, 2, 3, 4)],
+                       "table": None, "engram": "tab", "picks": None, "drafter": [],
+                       "overlay": None, "rig": dict(ROW, id="t5"), "settings": {"max_context": 1048576}}}}
+            manifest.check(m)
+            for pid in ("p6", "p5"):
+                cfg = layout.read_config(layout.lay(m, pid, models, [have], trust_size=False,
+                                                    abliterated=False, fetch=None))
+                self.assertEqual(os.path.realpath(cfg["engram"]), os.path.realpath(table))
+            self.assertEqual(sha(table), raw_before)  # untouched on disk
+            self.assertFalse(os.path.exists(os.path.join(models, "engram")))  # zero copies
 
     def test_table_copy_disk_estimate_and_error(self):
         with tempfile.TemporaryDirectory() as d:

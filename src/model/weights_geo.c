@@ -106,8 +106,7 @@ static bool engram(GgufMeta *m, const Gguf *file, Geometry *g)
    rows its columns' span. the columns tile the tensor: each one's offset the sizes before it, the layers in order */
 static bool ple_engram(GgufMeta *m, const Gguf *file, Geometry *g)
 {
-  if (file)
-    return meta_fail(m, ARCH ".ple.layers", "the Engram is the model's own: no Engram file");
+  (void)file;
   int64_t ids[LIST_MAX];
   size_t n_eg = 0;
   if (!meta_ints(m, ARCH ".ple.layers", 1, LIST_MAX, ids, &n_eg) ||

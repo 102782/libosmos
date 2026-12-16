@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -256,7 +257,7 @@ static bool open_file(Gguf *g, int file, const char *path, char *err, uint64_t *
   return ok;
 }
 
-static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
+static Gguf *create(const char *path, bool siblings, bool skip_missing_last, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if (!path)
@@ -310,14 +311,24 @@ static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
     for (int i = 1; i < (int)count; i++)
     {
       uint64_t c = 0, n = 0;
-      g->paths[i] = shard_path(path, i + 1, (int)count);
-      if (!g->paths[i])
+      char *sp = shard_path(path, i + 1, (int)count);
+      if (!sp)
       {
         if (err)
           osmos_fail(err, "%s: a split model's first shard is named -00001-of-%05d", path, (int)count);
         gguf_destroy(g);
         return NULL;
       }
+      if (skip_missing_last && i == (int)count - 1)
+      {
+        struct stat st;
+        if (stat(sp, &st) != 0 && errno == ENOENT)
+        {
+          free(sp);
+          break;
+        }
+      }
+      g->paths[i] = sp;
       g->n_files = i + 1;
       bool ok = open_file(g, i, g->paths[i], err, &c, &n);
       if (ok && (c != count || n != (uint64_t)i))
@@ -361,12 +372,17 @@ static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
 
 Gguf *gguf_create(const char *path, char err[OSMOS_ERR])
 {
-  return create(path, true, err);
+  return create(path, true, false, err);
+}
+
+Gguf *gguf_open_model(const char *path, bool skip_missing_last, char err[OSMOS_ERR])
+{
+  return create(path, true, skip_missing_last, err);
 }
 
 Gguf *gguf_header(const char *path, char err[OSMOS_ERR])
 {
-  return create(path, false, err);
+  return create(path, false, false, err);
 }
 
 void gguf_destroy(Gguf *g)

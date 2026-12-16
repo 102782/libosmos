@@ -11,19 +11,8 @@
 void api_models_read(Api *a, const char *model, const char *engram, const char *overlay)
 {
   char err[OSMOS_ERR] = "";
-  Gguf *e = engram[0] ? gguf_create(engram, err) : NULL;
-  Gguf *m = (!engram[0] || e) ? gguf_create(model, err) : NULL;
-  if (!m && e)
-  {
-    char herr[OSMOS_ERR] = "";
-    Gguf *h = gguf_header(model, herr);
-    const GgufKv *sc = h ? gguf_kv(h, "split.count") : NULL;
-    int64_t count = 0;
-    if (h && (!sc || (gguf_int(sc, 0, &count) && count <= 2)))
-      m = h, osmos_clear(err);
-    else
-      gguf_destroy(h);
-  }
+  Gguf *e = engram[0] ? gguf_header(engram, err) : NULL;
+  Gguf *m = (!engram[0] || e) ? gguf_open_model(model, e != NULL, err) : NULL;
   Gguf *o = m && overlay[0] ? gguf_create(overlay, err) : NULL;
   a->has_quant = m && (!engram[0] || e) && (!overlay[0] || o) && quant_report_with(m, e, o, &a->quant, err);
   gguf_destroy(o), gguf_destroy(m), gguf_destroy(e);

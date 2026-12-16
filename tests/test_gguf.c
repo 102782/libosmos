@@ -183,6 +183,70 @@ static void test_split(void)
          "first shard's name not its count's refused\n", refused);
 }
 
+/* gguf_open_model(..., skip_missing_last): 5-shard split with shards 1..4 (last shard absent ENOENT) accepted when
+   skip_missing_last is true and refused when false; missing middle shard refused; corrupt last shard refused;
+   external Engram stamped [5, 5] / [6, 6] opened via gguf_header without sibling lookup */
+static void test_open_model_split(void)
+{
+  const Spec s1[] = {{"s1.f32", 0, 1, {16}, 64}};
+  const Spec s2[] = {{"s2.f32", 0, 1, {16}, 64}};
+  const Spec s3[] = {{"s3.f32", 0, 1, {16}, 64}};
+  const Spec s4[] = {{"s4.f32", 0, 1, {16}, 64}};
+  const Spec s5[] = {{GGUF_ENGRAM_TABLE, QTYPE_Q8_0, 2, {32, 4}, 4 * 34}};
+  Buf b1 = model(s1, 1, 0, 0, 5, NULL, 0);
+  Buf b2 = model(s2, 1, 0, 1, 5, NULL, 0);
+  Buf b3 = model(s3, 1, 0, 2, 5, NULL, 0);
+  Buf b4 = model(s4, 1, 0, 3, 5, NULL, 0);
+  Buf b5 = model(s5, 1, 0, 4, 5, NULL, 0);
+  Buf b6 = model(s5, 1, 0, 5, 6, NULL, 0);
+  char p1[512], p3[512], p5[512], pe6[512], err[OSMOS_ERR] = "";
+  snprintf(p1, sizeof p1, "%s", write_file("ds-00001-of-00005.gguf", &b1));
+  write_file("ds-00002-of-00005.gguf", &b2);
+  snprintf(p3, sizeof p3, "%s", write_file("ds-00003-of-00005.gguf", &b3));
+  write_file("ds-00004-of-00005.gguf", &b4);
+  snprintf(p5, sizeof p5, "%s/ds-00005-of-00005.gguf", dir);
+  snprintf(pe6, sizeof pe6, "%s", write_file("engram-6of6.gguf_file", &b6));
+
+  /* shard 5 absent (ENOENT): skip_missing_last=false refuses, skip_missing_last=true opens shards 1..4 */
+  osmos_clear(err);
+  assert(!gguf_open_model(p1, false, err) && strstr(err, "00005"));
+  osmos_clear(err);
+  Gguf *g = gguf_open_model(p1, true, err);
+  assert(g && g->n_files == 4 && g->n_tensors == 4 && gguf_tensor(g, "s4.f32") && !gguf_tensor(g, GGUF_ENGRAM_TABLE));
+  check_whole(g);
+  gguf_destroy(g);
+
+  /* all 5 shards present: skip_missing_last=true opens all 5 */
+  write_file("ds-00005-of-00005.gguf", &b5);
+  osmos_clear(err);
+  g = gguf_open_model(p1, true, err);
+  assert(g && g->n_files == 5 && g->n_tensors == 5 && gguf_tensor(g, GGUF_ENGRAM_TABLE));
+  check_whole(g);
+  gguf_destroy(g);
+
+  /* corrupt last shard (exists on disk, truncated): MUST fail loudly even with skip_missing_last=true */
+  Buf bad5 = {b5.b, 20, 20};
+  write_file("ds-00005-of-00005.gguf", &bad5);
+  osmos_clear(err);
+  assert(!gguf_open_model(p1, true, err) && err[0]);
+  unlink(p5);
+
+  /* missing middle shard (shard 3 absent): MUST fail loudly even with skip_missing_last=true */
+  unlink(p3);
+  osmos_clear(err);
+  assert(!gguf_open_model(p1, true, err) && strstr(err, "00003"));
+
+  /* external Engram stamped [6, 6] opened via gguf_header without hunting for siblings */
+  osmos_clear(err);
+  Gguf *eg = gguf_header(pe6, err);
+  assert(eg && eg->n_files == 1 && eg->n_tensors == 1 && gguf_tensor(eg, GGUF_ENGRAM_TABLE));
+  check_whole(eg);
+  gguf_destroy(eg);
+
+  free(b1.b), free(b2.b), free(b3.b), free(b4.b), free(b5.b), free(b6.b);
+  printf("  open_model_split: 4-of-5 skips missing last; corrupt last and missing middle refused; [6,6] header ok\n");
+}
+
 /* a valid file cut at every length short of whole: refused - with a reason, nothing leaked - exactly when the cut takes
    some of a tensor's bytes; a cut in the last tensor's trailing padding leaves every tensor whole, and is accepted */
 static void test_truncated(void)
@@ -411,6 +475,7 @@ int main(void)
   assert(mkdtemp(dir));
   test_round_trip();
   test_split();
+  test_open_model_split();
   test_truncated();
   test_corrupt();
   test_mxfp8();

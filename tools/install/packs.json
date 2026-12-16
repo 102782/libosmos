@@ -515,7 +515,7 @@
     "osmos-evo-1214": {
       "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214 (zero 1-bit: IQ2_XXS/IQ2_XS/Q2_K experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1601, "agent_kld": 0.0244},
       "shards": ["evo-1214-1", "evo-1214-2", "evo-1214-3", "evo-1214-4", "evo-1214-5"], "gpu_gib": 28,
-      "table": {"file": "engram-1214-mxfp8", "slot": [6, 6]},
+      "table": null, "engram": "engram-1214-mxfp8",
       "picks": "picks-evo-1214", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
       "rig": {"id": "deepseek-1214-evo", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-evo-1214", "ds1214"]},
@@ -524,7 +524,7 @@
     "osmos-evo-1214-s": {
       "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214-s (124.7 GB, Strix Halo 128 GB edition: all 384 experts, IQ1_S/IQ2_XXS fast-path experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.2926, "agent_kld": 0.0354},
       "shards": ["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], "gpu_gib": 26,
-      "table": {"file": "engram-1214-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-1214-mxfp8",
       "picks": "picks-evo-1214-s", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
       "rig": {"id": "deepseek-1214-evo-s", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-evo-1214-s", "ds1214-s"]},
@@ -533,7 +533,7 @@
     "ud-iq1_m-1214": {
       "title": "DeepSeek-V4.1-Flash-1214 UD-IQ1_M (Unsloth, 139.8 GB: IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S experts, zero IQ1_M + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)",
       "shards": ["ud-iq1_m-1214-1", "ud-iq1_m-1214-2", "ud-iq1_m-1214-3", "ud-iq1_m-1214-4"], "gpu_gib": 28,
-      "table": {"file": "engram-1214-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-1214-mxfp8",
       "picks": "picks-evo-1214", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
       "rig": {"id": "deepseek-1214-ud-m", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds1214-m", "ds1214-ud-m"]},
@@ -543,7 +543,7 @@
       "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017: halfway from UD-IQ1_M's quality to UD-IQ2_XXS's, faster than either, 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1578, "agent_kld": 0.0422},
       "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
       "recur": "r5a",
-      "table": {"file": "engram-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-evo", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-evo", "deepseek-1017-evo-a"]},
@@ -553,7 +553,7 @@
       "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 pruned: each layer's 271 most-used experts of 384, wholly in memory on a 128 GB box - faster at depth and with many agents, weaker on general knowledge; evo's files (nothing more to fetch), 1M context (shorter: --ctx 512k)",
       "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
       "recur": "r5a",
-      "table": {"file": "engram-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-evo-fast", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-evo-fast"]},
@@ -562,7 +562,7 @@
     "ud-iq1_s": {
       "title": "DeepSeek-V4.1-Flash-1017 UD-IQ1_S (speed), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.2592, "agent_kld": 0.0664},
       "shards": ["ud-iq1_s-1", "ud-iq1_s-2", "ud-iq1_s-3", "ud-iq1_s-4"],
-      "table": {"file": "engram-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": "picks-ud-iq1_s", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_s", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-ud-s", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-s"]},
@@ -571,7 +571,7 @@
     "ud-iq1_m": {
       "title": "DeepSeek-V4.1-Flash-1017 UD-IQ1_M (quality), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1895, "agent_kld": 0.0479},
       "shards": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"], "gpu_gib": 8,
-      "table": {"file": "engram-mxfp8", "slot": [5, 5]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-ud-m", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-m"]},
@@ -580,7 +580,7 @@
     "ud-iq2_xxs": {
       "title": "DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS (slow, the closest to the model), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1255, "agent_kld": 0.0361},
       "shards": ["ud-iq2_xxs-1", "ud-iq2_xxs-2", "ud-iq2_xxs-3", "ud-iq2_xxs-4", "ud-iq2_xxs-5"],
-      "table": {"file": "engram-mxfp8", "slot": [6, 6]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq2_xxs", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-ud-l", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
               "aliases": ["ds-l"]},
@@ -589,7 +589,7 @@
     "gsq-rco-coder": {
       "title": "DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (ISTA-DASLab, 192 experts, 72.1 GB all-resident), 1M context (shorter: --ctx 512k)",
       "shards": ["gsq-coder-1", "gsq-coder-2", "gsq-coder-3", "gsq-coder-4", "gsq-coder-5"], "gpu_gib": 23,
-      "table": {"file": "engram-mxfp8", "slot": [6, 6]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-coder", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
               "aliases": ["ds-coder"]},
@@ -598,7 +598,7 @@
     "gsq-rco-coder-uncensored": {
       "title": "DeepSeek-V4.1-Flash-1017 Uncensored GSQ-RCO Coder (Abiray, 192 experts, 72.1 GB all-resident), 1M context (shorter: --ctx 512k)",
       "shards": ["gsq-coder-unc-1", "gsq-coder-unc-2", "gsq-coder-unc-3", "gsq-coder-unc-4", "gsq-coder-unc-5"], "gpu_gib": 23,
-      "table": {"file": "engram-mxfp8", "slot": [6, 6]},
+      "table": null, "engram": "engram-mxfp8",
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-coder-uncensored", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
               "aliases": ["ds-coder-uncensored"]},

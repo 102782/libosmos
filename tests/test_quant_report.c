@@ -123,7 +123,31 @@ static void test_engram(void)
   err[0] = 0;
   assert(!quant_report_with(m_no, ebad, NULL, &re, err) && strstr(err, GGUF_ENGRAM_TABLE));
   gguf_destroy(ebad), gguf_destroy(ef), gguf_destroy(m_no), gguf_destroy(m_full);
-  printf("  engram: the table apart (Q6_K), external BF16 shadows or supplies it, invalid table refused\n");
+  /* 5-shard split with shard 5 absent + external Engram stamped [6, 6] opened via gguf_open_model + gguf_header */
+  {
+    const Spec s1[] = {tensor("blk.0.attn_q.weight", QTYPE_Q6_K, 2, 16)};
+    const Spec s2[] = {tensor("blk.0.ffn_down_exps.weight", QTYPE_IQ2_XXS, 2, 16)};
+    const Spec s3[] = {tensor("blk.1.ffn_down_exps.weight", QTYPE_IQ1_S, 2, 16)};
+    const Spec s4[] = {tensor("blk.2.ffn_down_exps.weight", QTYPE_IQ1_S, 2, 16)};
+    const Spec se[] = {tensor(GGUF_ENGRAM_TABLE, QTYPE_Q8_0, 4, 64)};
+    Buf b1 = model(s1, 1, 0, 0, 5, NULL, 0), b2 = model(s2, 1, 0, 1, 5, NULL, 0);
+    Buf b3 = model(s3, 1, 0, 2, 5, NULL, 0), b4 = model(s4, 1, 0, 3, 5, NULL, 0);
+    Buf be = model(se, 1, 0, 5, 6, NULL, 0);
+    char p1[512], pe[512];
+    snprintf(p1, sizeof p1, "%s", write_file("qr-00001-of-00005.gguf", &b1));
+    write_file("qr-00002-of-00005.gguf", &b2);
+    write_file("qr-00003-of-00005.gguf", &b3);
+    write_file("qr-00004-of-00005.gguf", &b4);
+    snprintf(pe, sizeof pe, "%s", write_file("qr-engram-6of6.gguf_file", &be));
+    osmos_clear(err);
+    Gguf *ms = gguf_open_model(p1, true, err), *es = gguf_header(pe, err);
+    assert(ms && ms->n_files == 4 && es && es->n_files == 1);
+    assert(quant_report_with(ms, es, NULL, &re, err));
+    assert(!strcmp(re.weights.types, "IQ1_S+IQ2_XXS+Q6_K") && !strcmp(re.engram.types, "Q8_0"));
+    gguf_destroy(es), gguf_destroy(ms);
+    free(b1.b), free(b2.b), free(b3.b), free(b4.b), free(be.b);
+  }
+  printf("  engram: the table apart (Q6_K), external BF16 shadows or supplies it, 4-of-5 + [6,6] external ok, invalid table refused\n");
 }
 
 /* an overlay's tensors in place of the model's of their names, in either part; one that does not fit refused */
