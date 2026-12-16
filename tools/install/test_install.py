@@ -1043,6 +1043,76 @@ class Layout(unittest.TestCase):
             self.assertEqual(sha(table), raw_before)  # untouched on disk
             self.assertFalse(os.path.exists(os.path.join(models, "engram")))  # zero copies
 
+    def test_ds4_external_engram_drops_stale_table(self):
+        # 0.30.3: a pack laid out by 0.30.0-0.30.2 (the Engram stamped as its last shard slot, a copy under
+        # <models>/engram/ for a --have file) laid out again with "engram": the slot's link dropped, and the copy with it
+        # once no pack links it - unless a config frozen for an older version still reads the slot (its row runs it)
+        def setup(d):
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            s5 = [os.path.join(have, f"B-0000{i}-of-00005.gguf") for i in (1, 2, 3, 4)]
+            for i, p in enumerate(s5, 1):
+                gguf(p, i, 5, b"b%d" % i * 400)
+            table = os.path.join(have, "engram-MXFP8.gguf_file")
+            gguf(table, 1, 1, b"e" * 3000)
+            files = {f"b{i}": entry(p) for i, p in enumerate(s5, 1)}
+            files["tab"] = entry(table, stamp=[1, 1])
+            pk = {"title": "p", "shards": [f"b{i}" for i in (1, 2, 3, 4)], "picks": None, "drafter": [],
+                  "overlay": None, "rig": ROW, "settings": {}}
+            old = {"version": 1, "rig": RIG_PIN, "files": files,
+                   "packs": {"p": dict(pk, table={"file": "tab", "slot": [5, 5]}),
+                             "q": dict(pk, table={"file": "tab", "slot": [5, 5]}, rig=dict(ROW, id="q"))}}
+            new = {"version": 1, "rig": RIG_PIN, "files": files,
+                   "packs": {"p": dict(pk, table=None, engram="tab"),
+                             "q": dict(pk, table=None, engram="tab", rig=dict(ROW, id="q"))}}
+            manifest.check(old), manifest.check(new)
+            layout.lay(old, "p", models, [have], trust_size=False, abliterated=False, fetch=None)
+            slot = os.path.join(models, "p", "B-00005-of-00005.gguf")
+            copy = os.path.realpath(slot)
+            self.assertEqual(os.path.dirname(copy), os.path.realpath(os.path.join(models, "engram")))
+            return models, have, old, new, slot, copy, table
+
+        def relay(models, have, new, pid="p"):
+            return layout.read_config(layout.lay(new, pid, models, [have], trust_size=False, abliterated=False,
+                                                 fetch=None))
+
+        with tempfile.TemporaryDirectory() as d:  # the slot and its copy dropped; the user's file never touched
+            models, have, old, new, slot, copy, table = setup(d)
+            before = sha(table)
+            cfg = relay(models, have, new)
+            self.assertFalse(os.path.lexists(slot))
+            self.assertFalse(os.path.exists(copy))
+            self.assertEqual(os.path.realpath(cfg["engram"]), os.path.realpath(table))
+            self.assertEqual(sha(table), before)
+        with tempfile.TemporaryDirectory() as d:  # a row on an older version: its frozen config reads the slot
+            models, have, old, new, slot, copy, table = setup(d)
+            frozen = os.path.join(models, "p", "osmos.0.30.2.json")
+            shutil.copy(os.path.join(models, "p", "osmos.json"), frozen)
+            relay(models, have, new)
+            self.assertTrue(os.path.islink(slot))
+            self.assertTrue(os.path.exists(copy))
+            moved = dict(layout.read_config(frozen), engram="x")  # (its row moved on: its frozen config names one)
+            with open(frozen, "w", encoding="utf-8") as f:
+                json.dump(moved, f)
+            relay(models, have, new)
+            self.assertFalse(os.path.lexists(slot))
+            self.assertFalse(os.path.exists(copy))
+        with tempfile.TemporaryDirectory() as d:  # another pack still links the copy: the slot dropped, the copy kept
+            models, have, old, new, slot, copy, table = setup(d)
+            layout.lay(old, "q", models, [have], trust_size=False, abliterated=False, fetch=None)
+            self.assertEqual(os.path.realpath(os.path.join(models, "q", "B-00005-of-00005.gguf")), copy)
+            relay(models, have, new)
+            self.assertFalse(os.path.lexists(slot))
+            self.assertTrue(os.path.exists(copy))
+            relay(models, have, new, "q")
+            self.assertFalse(os.path.exists(copy))
+        with tempfile.TemporaryDirectory() as d:  # a file of the user's in the slot (no link): never removed
+            models, have, old, new, slot, copy, table = setup(d)
+            os.remove(slot)
+            put(slot, b"mine")
+            relay(models, have, new)
+            self.assertTrue(os.path.isfile(slot))
+
     def test_table_copy_disk_estimate_and_error(self):
         with tempfile.TemporaryDirectory() as d:
             models = os.path.join(d, "models")

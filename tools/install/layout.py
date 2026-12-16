@@ -197,6 +197,39 @@ def _table(m, pid, pack, models, have, trust_size, fetch, first, found):
     return src, _SHARD.sub(f"-{no:05d}-of-{count:05d}", first)
 
 
+def _drop_stale_table(models, out, first, n_shards):
+    """0.30.3: a pack laid out again with an external Engram (osmos.json's engram) - the stamped table an older
+    installer linked as its last shard slot dropped (the engine would open it still, beside --engram), and its copy
+    under <models>/engram/ with it once no pack links it. kept while a config frozen for a version in the folder has
+    no engram (osmos.<ver>.json: its row runs that version, which reads the slot) - or one unreadable. only a link:
+    a file of the user's in the slot is left as it is"""
+    g = _SHARD.search(first)
+    if not g or n_shards >= int(g.group(2)):
+        return
+    count = int(g.group(2))
+    slot = os.path.join(out, _SHARD.sub(f"-{count:05d}-of-{count:05d}", first))
+    if not os.path.islink(slot):
+        return
+    for fn in sorted(os.listdir(out)):
+        if not re.fullmatch(r"osmos\..+\.json", fn):
+            continue
+        try:
+            reads_slot = not read_config(os.path.join(out, fn)).get("engram")
+        except (OSError, ValueError):
+            reads_slot = True
+        if reads_slot:
+            print(f"  kept {slot}: {fn} reads the Engram from it (a row on that version)")
+            return
+    target = os.path.realpath(slot)
+    os.remove(slot)
+    print(f"  removed {slot}: the Engram is osmos.json's engram now")
+    copies = os.path.realpath(os.path.join(models, "engram"))
+    if os.path.dirname(target) == copies and os.path.isfile(target) and not table_claimed(models, target):
+        gb = os.path.getsize(target) / 1e9
+        os.remove(target)
+        print(f"  removed {target} ({gb:.1f} GB): an Engram copy no pack links")
+
+
 def _npu(tar, out):
     """the kernels' tarball unpacked into out (a directory a format and kind): its members plain files and directories
     under it, or refused with none of it written - no link, no absolute path, no .. """
@@ -251,6 +284,8 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["engram"], have, trust_size, fetch, found)
         cfg["engram"] = os.path.join(out, os.path.basename(m["files"][pack["engram"]]["path"]))
         _link(src, cfg["engram"])
+        if not pack.get("table"):
+            _drop_stale_table(models, out, names[0], len(names))
     if pack.get("picks"):
         src, _ = _resolve(m, pack["picks"], have, trust_size, fetch, found)
         cfg["picks"] = os.path.join(out, "osmos-picks.bin")
