@@ -74,7 +74,7 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 Installer flags:
 - `--q5k-dense`: apply the opt-in 4.25 GB `Q5_K` dense overlay (tiled `Q5_KR` attention, output head, and L27–39 shared experts) on any DeepSeek-V4.1-Flash-1214 pack (`osmos-evo-1214-s`, `ud-iq1_m-1214`, `osmos-evo-1214`) without modifying base shards (`−0.8 GiB` VRAM, `+7–10%` decode).
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
-- `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4 and Qwen3.8 packs.
+- `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4 and Qwen3.8 packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
 - `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; huihui-ai overlays on the DeepSeek `osmos-evo-1017`/`ud-*` and `qwen38-*` packs).
 - `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1214[-s]`, `osmos-evo-1017[-fast]`, `ud-*`, `gsq-rco-coder[-uncensored]`, `qwen38-ud-iq3_xxs`, `osmos1.7b`); needs `amdxdna` + `libxrt-dev`.
