@@ -488,6 +488,7 @@ static void test_walk(void)
     {
       char derr[OSMOS_ERR] = "";
       assert(membrane_drop_stale(m, derr));
+      assert(membrane_commit(m, derr));
     }
     if (!passing && RND(2))
       membrane_guess(m, next * E + RND(E));
@@ -565,6 +566,7 @@ static void test_drop_stale(void)
 {
   char err[OSMOS_ERR] = "";
   assert(!membrane_drop_stale(NULL, err) && err[0]);
+  assert(!membrane_commit(NULL, err) && err[0]);
   Membrane *m = make(2, 6, NULL, 0);
   visit(m, 0, false);
   take(m, 0);
@@ -573,6 +575,9 @@ static void test_drop_stale(void)
   visit(m, 1, false);
   take(m, E + 0); /* hit guess promoted to need 0; E+1..E+5 missed */
   assert(membrane_drop_stale(m, err));
+  assert(membrane_commit(m, err));
+  for (uint32_t e = 1; e < 6; e++)
+    assert(!membrane_in_memory(m, E + e)); /* every unneeded guess ends POOL_COLD even if finished */
   /* any dropped guess can still be cleanly held and verified later */
   visit(m, 2, false);
   take(m, 2 * E);
@@ -584,6 +589,7 @@ static void test_drop_stale(void)
   membrane_guess(m, E + 1);
   visit(m, 1, false);
   take(m, E + 1);
+  assert(membrane_commit(m, err));
   membrane_end(m);
   /* flush stream with passing visits on layer 2; E+1 must still be warm in pool */
   visit(m, 2, true);
@@ -591,8 +597,107 @@ static void test_drop_stale(void)
   membrane_end(m);
   assert(ready(m, E + 1));
   assert(!membrane_in_stream(NULL, 0) && !membrane_in_stream(m, E + 1) && !membrane_in_stream(m, L * E));
+  /* copy failure during membrane_commit refuses further calls and rolls back cleanly on membrane_end */
+  visit(m, 0, false);
+  membrane_guess(m, E + 2);
+  visit(m, 1, false);
+  take(m, E + 2);
+  copy_fails = true;
+  assert(!membrane_commit(m, err) && err[0]);
+  assert(!membrane_commit(m, err) && !membrane_drop_stale(m, err) && !membrane_hold(m, E + 3, err));
+  membrane_end(m);
+  copy_fails = false;
+  visit(m, 1, false);
+  take(m, E + 2);
+  assert(membrane_commit(m, err));
+  membrane_end(m);
   membrane_destroy(m);
-  printf("  drop_stale: unstarted wrong guesses dropped cleanly; hit and later holds intact\n");
+  printf("  drop_stale + commit: unneeded guesses cold, hits promoted in hold order, copy-fail rollback sound\n");
+}
+
+/* deterministic cache state: slow (1 reader, bounded, zero sleep -> unstarted/partial cancels and in-flight hits)
+   vs fast (8 readers, unbounded, guesses settle before next visit -> all guesses finished) must produce bit-identical
+   cache residency across all 32 units after every decode visit (both m->pool and m->stream) and identical guess stats */
+static void run_det_trace(int readers, uint64_t bound, bool settle_guesses, bool res[32][L * E], bool pool_end[L * E],
+                          MembraneStats *out_s)
+{
+  char err[OSMOS_ERR] = "";
+  uint32_t warm[4] = {0, E + 0, 2 * E + 0, 3 * E + 0};
+  MembraneOptions o = options(6, 6, warm, 4);
+  o.readers = readers, o.ahead_limit = bound;
+  Membrane *m = membrane_create(&o, err);
+  assert(m && membrane_warm(m, err));
+  uint32_t seed = 98765u;
+#define DRND(n) ((seed = seed * 1664525u + 1013904223u) >> 8) % (n)
+  for (uint32_t v = 0; v < 32; v++)
+  {
+    const uint32_t l = v % L, next = (l + 1) % L;
+    const uint32_t picks[3] = {l * E + DRND(E), l * E + DRND(E), l * E + DRND(E)};
+    const uint32_t g[4] = {next * E + DRND(E), next * E + DRND(E), next * E + DRND(E), next * E + DRND(E)};
+    visit(m, l, false);
+    for (int i = 0; i < 3; i++)
+      membrane_score(m, picks[i]);
+    for (int i = 0; i < 3; i++)
+      assert(membrane_hold(m, picks[i], err));
+    assert(membrane_drop_stale(m, err));
+    for (int i = 0; i < 3; i++)
+    {
+      const void *d[POOL_PARTS];
+      assert(membrane_wait(m, picks[i], d, err));
+      check_dev(picks[i], d);
+    }
+    assert(membrane_commit(m, err));
+    for (uint32_t u = 0; u < L * E; u++)
+      res[v][u] = membrane_in_memory(m, u);
+    for (int i = 0; i < 4; i++)
+      membrane_guess(m, g[i]);
+    if (settle_guesses)
+      usleep(4000); /* let all guesses finish POOL_PINNED before next visit */
+  }
+#undef DRND
+  membrane_end(m);
+  membrane_stats(m, out_s);
+  /* flush m->stream with a final passing visit over layer 0 to isolate and snapshot m->pool residency too */
+  visit(m, 0, true);
+  for (uint32_t e = 0; e < 6; e++)
+    take(m, e);
+  membrane_end(m);
+  for (uint32_t u = 0; u < L * E; u++)
+    pool_end[u] = ready(m, u);
+  membrane_destroy(m);
+}
+
+static void test_guess_deterministic(void)
+{
+  bool ra[32][L * E], rb[32][L * E], pa[L * E], pb[L * E];
+  MembraneStats sa, sb;
+  run_det_trace(1, 1, false, ra, pa, &sa);
+  run_det_trace(8, 0, true, rb, pb, &sb);
+  for (uint32_t v = 0; v < 32; v++)
+    for (uint32_t u = 0; u < L * E; u++)
+      assert(ra[v][u] == rb[v][u]);
+  for (uint32_t u = 0; u < L * E; u++)
+    assert(pa[u] == pb[u]);
+  assert(sa.streamed == sb.streamed && sa.guessed == sb.guessed && sa.guess_read == sb.guess_read);
+  /* prompt read-ahead (membrane_ahead during passing visits) is untouched by membrane_visit */
+  char err[OSMOS_ERR] = "";
+  Membrane *mp = make(2, 6, NULL, 0);
+  visit(mp, 0, true);
+  take(mp, 0);
+  membrane_ahead(mp, E + 1);
+  membrane_ahead(mp, E + 2);
+  visit(mp, 1, true);
+  take(mp, E + 1);
+  visit(mp, 2, true); /* must not cancel E + 2 queued by prompt membrane_ahead */
+  take(mp, 2 * E);
+  usleep(4000);
+  visit(mp, 3, true); /* pumps E + 2 completion */
+  assert(membrane_in_memory(mp, E + 2));
+  membrane_end(mp);
+  membrane_destroy(mp);
+  (void)err;
+  printf("  guess deterministic: slow (1r bounded, immediate) == fast (8r settled) across 32 visits (streamed=%llu guessed=%llu)\n",
+         (unsigned long long)sa.streamed, (unsigned long long)sa.guessed);
 }
 
 static void test_resident_frac(void)
@@ -648,6 +753,7 @@ int main(void)
     test_warm();
     test_guess_isolation();
     test_drop_stale();
+    test_guess_deterministic();
     test_resident_frac();
     test_warm_failed();
     test_drift();

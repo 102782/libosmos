@@ -46,6 +46,7 @@ void membrane_score(Membrane *m, uint32_t unit);
 void membrane_guess(Membrane *m, uint32_t unit);
 void membrane_ahead(Membrane *m, uint32_t unit);
 bool membrane_drop_stale(Membrane *m, char err[OSMOS_ERR]);
+bool membrane_commit(Membrane *m, char err[OSMOS_ERR]);
 bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR]);
 bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS]);
 bool membrane_in_stream(const Membrane *m, uint32_t unit);
@@ -104,10 +105,13 @@ membrane_guess
 membrane_ahead
   a prompt's read ahead: the unit wanted in the stream at the next visit, unless the membrane's pool has it.
 
-membrane_drop_stale
-  cancels unstarted reads ahead whose target visit is <= the current visit (after this visit's holds promoted any
-  hits to need 0) and pumps their cancellations so their stream slots return to cold immediately. a no-op during
-  passing visits or before the first visit.
+membrane_drop_stale, membrane_commit
+  deterministic speculative-guess cleanup and promotion on decode visits (a no-op during passing visits or before
+  the first visit; prompt read-ahead via membrane_ahead is untouched). drop_stale (non-blocking, right after the
+  visit's holds): cancels unstarted chunks of unneeded decode guesses and drops any that already finished. commit
+  (blocking, after the visit's waits and before queueing the next layer's guesses): drains any remaining partially
+  in-flight unneeded guesses so every unneeded guess ends cold in the stream pool regardless of SSD timing, and
+  promotes held decode-guess hits into the membrane's pool in exact membrane_hold order.
 
 membrane_hold
   the unit held until the visit's holds end; a unit already held is nothing to do. not passing, and the stream holds

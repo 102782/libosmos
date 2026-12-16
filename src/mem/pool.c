@@ -149,7 +149,8 @@ static Slot *furthest(Pool *p, Reach r, uint64_t size)
   {
     Slot *c = &p->s[p->pinned[i]];
     if (may_go(p, c, r) && (!size || c->size == size) &&
-        (!last || when(p, c) > when(p, last) || (when(p, c) == when(p, last) && c->released < last->released)))
+        (!last || when(p, c) > when(p, last) ||
+         (when(p, c) == when(p, last) && (c->released < last->released || (c->released == last->released && c < last)))))
       last = c;
   }
   return last;

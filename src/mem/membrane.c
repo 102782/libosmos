@@ -24,13 +24,19 @@ struct Membrane
   bool passing;
   uint32_t *held; /* the visit's holds, 2 a unit at most (a promotion's: the stream's copy and the membrane's) */
   Pool **held_in;
+  bool *held_from_guess; /* hold k came from a speculative guess in m->stream */
+  bool *held_promoted;   /* hold k was deterministically promoted to m->pool during membrane_commit */
   uint32_t n_held;
   bool *is_held;
+  bool *promote_pend; /* unit held from m->stream guess, pending deterministic promotion to m->pool */
   uint32_t *pend; /* membrane_begin's units still reading, and the pool each was pinned in (a failed read leaves it
                      cold there: its hold that pool's, not looked up again - else the stream's slot held for good) */
   Pool **pend_in;
   uint32_t n_pend;
-  uint64_t *guessed; /* the visit a unit was guessed for */
+  uint64_t *guessed;   /* the visit a unit was guessed for */
+  uint32_t *guess_u;   /* decode guesses placed into m->stream, cleared deterministically on next visit */
+  uint32_t n_guess;
+  bool *in_guess;      /* unit is currently tracked in guess_u */
   uint32_t *failed;  /* promotions whose copy failed: pinned in the membrane's pool, their bytes never written -
                         every call refused until membrane_end drops them */
   uint32_t n_failed;
@@ -69,7 +75,11 @@ static bool pump(Membrane *m, bool wait, char *err)
   return reads_pump(m->reads, (Pool *[READS_POOLS]){m->pool, m->stream}, wait, rerr) || osmos_fail(err, "%s", rerr);
 }
 
-static void held(Membrane *m, Pool *in, uint32_t unit) { m->held_in[m->n_held] = in, m->held[m->n_held++] = unit; }
+static void held(Membrane *m, Pool *in, uint32_t unit)
+{
+  const uint32_t k = m->n_held++;
+  m->held_in[k] = in, m->held[k] = unit, m->held_from_guess[k] = false, m->held_promoted[k] = false;
+}
 
 Membrane *membrane_create(const MembraneOptions *o, char err[OSMOS_ERR])
 {
@@ -88,10 +98,15 @@ Membrane *membrane_create(const MembraneOptions *o, char err[OSMOS_ERR])
   m->n_warm = o->n_warm;
   char perr[OSMOS_ERR] = "";
   const bool ok = (m->units = malloc(n * sizeof *m->units)) && (m->held = malloc(2 * n * sizeof *m->held)) &&
-                  (m->held_in = malloc(2 * n * sizeof *m->held_in)) && (m->is_held = calloc(n, sizeof *m->is_held)) &&
+                  (m->held_in = malloc(2 * n * sizeof *m->held_in)) &&
+                  (m->held_from_guess = calloc(2 * n, sizeof *m->held_from_guess)) &&
+                  (m->held_promoted = calloc(2 * n, sizeof *m->held_promoted)) &&
+                  (m->is_held = calloc(n, sizeof *m->is_held)) &&
+                  (m->promote_pend = calloc(n, sizeof *m->promote_pend)) &&
                   (m->pend = malloc(n * sizeof *m->pend)) &&
                   (m->pend_in = malloc(n * sizeof *m->pend_in)) && (m->failed = malloc(n * sizeof *m->failed)) &&
-                  (m->guessed = calloc(n, sizeof *m->guessed)) &&
+                  (m->guessed = calloc(n, sizeof *m->guessed)) && (m->guess_u = malloc(n * sizeof *m->guess_u)) &&
+                  (m->in_guess = calloc(n, sizeof *m->in_guess)) &&
                   (!o->n_warm || (m->warm = malloc(o->n_warm * sizeof *m->warm))) &&
                   (!o->live || (m->live = malloc(n * sizeof *m->live)));
   if (!ok)
@@ -121,8 +136,9 @@ void membrane_destroy(Membrane *m)
     return;
   reads_destroy(m->reads); /* its readers stopped before the pools they feed go */
   pool_destroy(m->pool), pool_destroy(m->stream);
-  free(m->units), free(m->held), free(m->held_in), free(m->is_held), free(m->pend), free(m->pend_in), free(m->failed),
-      free(m->guessed), free(m->warm), free(m->live);
+  free(m->units), free(m->held), free(m->held_in), free(m->held_from_guess), free(m->held_promoted), free(m->is_held),
+      free(m->promote_pend), free(m->pend), free(m->pend_in), free(m->failed), free(m->guessed), free(m->guess_u),
+      free(m->in_guess), free(m->warm), free(m->live);
   free(m);
 }
 
@@ -173,17 +189,95 @@ bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
   return ok;
 }
 
-/* the visit's holds ended */
+/* cancel unstarted chunks of decode guesses tracked in guess_u and discard every unneeded guess from m->stream.
+   with drain=true, also waits for any partially in-flight unneeded guesses to land so every unneeded guess ends
+   POOL_COLD in m->stream regardless of SSD timing */
+static bool drop_guesses(Membrane *m, bool drain, bool all, char *err)
+{
+  if (!m->n_guess)
+    return true;
+  const uint64_t cutoff = all ? UINT64_MAX : m->visits + 1;
+  if (reads_drop_before(m->reads, cutoff) && !pump(m, false, err))
+    return false;
+  uint32_t keep = 0;
+  for (uint32_t k = 0; k < m->n_guess; k++)
+  {
+    const uint32_t u = m->guess_u[k];
+    if (!all && m->guessed[u] > m->visits)
+    {
+      m->guess_u[keep++] = u;
+      continue;
+    }
+    if (m->is_held[u])
+    {
+      m->in_guess[u] = false;
+      continue;
+    }
+    if (drain)
+      while (pool_state(m->stream, u) == POOL_READING)
+        if (!pump(m, true, err))
+          return false;
+    if (pool_state(m->stream, u) == POOL_PINNED)
+      pool_drop(m->stream, u);
+    if (pool_state(m->stream, u) == POOL_COLD)
+      m->in_guess[u] = false;
+    else
+      m->guess_u[keep++] = u;
+  }
+  m->n_guess = keep;
+  return true;
+}
+
+/* promote every decode guess hit held in m->stream into m->pool in exact membrane_hold order */
+static bool promote_pending(Membrane *m, char *err)
+{
+  if (m->passing)
+    return true;
+  for (uint32_t k = 0; k < m->n_held; k++)
+  {
+    const uint32_t u = m->held[k];
+    if (!m->held_from_guess[k] || !m->promote_pend[u])
+      continue;
+    m->promote_pend[u] = false;
+    if (pool_state(m->stream, u) != POOL_PINNED || pool_state(m->pool, u) != POOL_COLD)
+      continue;
+    const void *src[POOL_PARTS], *dst[POOL_PARTS];
+    if (!pool_dev(m->stream, u, src) || pool_place(m->pool, u, dst) != POOL_OK)
+      continue;
+    m->held_promoted[k] = true;
+    for (int p = 0; p < m->units[u].n_parts; p++)
+      if (!m->copy((void *)dst[p], src[p], m->units[u].part[p].bytes, m->copy_ctx))
+        return m->failed[m->n_failed++] = u, osmos_fail(err, "an expert's copy into the membrane failed");
+  }
+  return true;
+}
+
+/* the visit's holds ended: releases m->pool holds in exact membrane_hold order and drops decode-guess stream copies */
 static void end_holds(Membrane *m)
 {
   membrane_settle(m);
+  const uint64_t next = (m->visits ? m->visits - 1 : 0) + (uint64_t)m->n_layers;
   for (uint32_t k = 0; k < m->n_held; k++) /* the layer they came from next visited a whole round on */
   {
-    if (m->passing && m->held_in[k] == m->pool) /* a prompt's hit in the membrane: its order kept */
-      pool_pass(m->pool, m->held[k]);
+    const uint32_t u = m->held[k];
+    if (m->held_promoted[k])
+    {
+      pool_release(m->pool, u, next);
+      pool_release(m->stream, u, 0);
+      (void)pool_drop(m->stream, u);
+    }
+    else if (m->passing && m->held_in[k] == m->pool) /* a prompt's hit in the membrane: its order kept */
+      pool_pass(m->pool, u);
     else
-      pool_release(m->held_in[k], m->held[k], (m->visits ? m->visits - 1 : 0) + (uint64_t)m->n_layers);
-    m->is_held[m->held[k]] = false;
+    {
+      pool_release(m->held_in[k], u, next);
+      if (!m->passing && m->held_in[k] == m->stream && m->held_from_guess[k])
+        (void)pool_drop(m->stream, u);
+    }
+    m->held_promoted[k] = false;
+    m->held_from_guess[k] = false;
+    m->promote_pend[u] = false;
+    m->is_held[u] = false;
   }
   m->n_held = 0;
   m->layer = -1;
@@ -194,6 +288,9 @@ void membrane_end(Membrane *m)
   if (!m)
     return;
   char perr[OSMOS_ERR] = "";
+  (void)drop_guesses(m, true, true, perr);
+  if (!m->n_failed)
+    (void)promote_pending(m, perr);
   while (m->n_pend)
   {
     membrane_settle(m);
@@ -230,12 +327,16 @@ bool membrane_visit(Membrane *m, uint32_t layer, bool passing, char err[OSMOS_ER
     return false;
   if (m->layer == (int64_t)layer)
     return true;
+  if (m->n_guess && !drop_guesses(m, true, false, err))
+    return false;
+  if (!promote_pending(m, err))
+    return false;
   end_holds(m);
   m->visits++, m->layer = layer, m->passing = passing;
   const uint64_t bound = passing ? 0 : m->ahead_limit; /* a prompt's reads ahead are its reads: the SSD's whole */
   if (bound != m->ahead_now)
     reads_ahead_limit(m->reads, m->ahead_now = bound);
-  if (reads_drop_before(m->reads, m->visits) && !pump(m, false, err))
+  if (passing && m->n_guess && !drop_guesses(m, true, false, err))
     return false;
   pool_now(m->pool, m->visits), pool_now(m->stream, m->visits);
   return true;
@@ -245,8 +346,7 @@ void membrane_score(Membrane *m, uint32_t unit)
 {
   if (!m || unit >= m->n_units || dead(m, unit))
     return;
-  const Pool *in = pool_in(m, unit);
-  if (!(in && pool_state(in, unit) == POOL_PINNED))
+  if (pool_state(m->pool, unit) != POOL_PINNED)
     m->stats.streamed++, m->stats.guessed += m->guessed[unit] == m->visits;
 }
 
@@ -259,7 +359,10 @@ void membrane_guess(Membrane *m, uint32_t unit)
     return;
   const bool cold = pool_state(m->stream, unit) == POOL_COLD;
   pool_want(m->stream, unit, m->visits + 1);
-  m->stats.guess_read += cold && pool_state(m->stream, unit) != POOL_COLD;
+  const bool in_stream = pool_state(m->stream, unit) != POOL_COLD;
+  if (in_stream && !m->in_guess[unit])
+    m->in_guess[unit] = true, m->guess_u[m->n_guess++] = unit;
+  m->stats.guess_read += cold && in_stream;
 }
 
 void membrane_ahead(Membrane *m, uint32_t unit)
@@ -268,8 +371,7 @@ void membrane_ahead(Membrane *m, uint32_t unit)
     pool_want(m->stream, unit, m->visits + 1);
 }
 
-/* drop unstarted speculative reads whose target visit is <= the current visit (after this visit's holds promoted
-   any hits to need 0) and pump their cancellations so stream slots return to cold immediately */
+/* non-blocking: cancel unstarted chunks of unneeded decode guesses and drop any that already finished */
 bool membrane_drop_stale(Membrane *m, char err[OSMOS_ERR])
 {
   if (!m)
@@ -278,9 +380,20 @@ bool membrane_drop_stale(Membrane *m, char err[OSMOS_ERR])
     return osmos_fail(err, "%s", kBroken);
   if (!m->visits || m->passing)
     return true;
-  if (reads_drop_before(m->reads, m->visits + 1) && !pump(m, false, err))
-    return false;
-  return true;
+  return drop_guesses(m, false, false, err);
+}
+
+/* blocking finish: drain any remaining partially-cancelled unneeded guesses so every unneeded guess ends POOL_COLD
+   in m->stream, and promote decode guess hits into m->pool in exact membrane_hold order */
+bool membrane_commit(Membrane *m, char err[OSMOS_ERR])
+{
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
+  if (m->n_failed)
+    return osmos_fail(err, "%s", kBroken);
+  if (!m->visits || m->passing)
+    return true;
+  return drop_guesses(m, true, false, err) && promote_pending(m, err);
 }
 
 /* a decode's unit the stream holds copied into the membrane's memory, so a prompt's later reads cannot push it out:
@@ -328,7 +441,8 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
     if (!pump(m, true, err))
       return false;
   bool promoted = false;
-  if (!m->passing && pool_in(m, unit) == m->stream && !promote(m, unit, &promoted, err))
+  const bool from_guess = !m->passing && m->in_guess[unit] && pool_in(m, unit) == m->stream;
+  if (!m->passing && !from_guess && pool_in(m, unit) == m->stream && !promote(m, unit, &promoted, err))
     return false;
   if (promoted)
     return true;
@@ -340,6 +454,8 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
   if (pin == POOL_FULL)
     return osmos_fail(err, "an expert the pool cannot hold (its room, or GPU memory refused)");
   held(m, in, unit), m->is_held[unit] = true;
+  if (from_guess)
+    m->held_from_guess[m->n_held - 1] = true, m->promote_pend[unit] = true;
   return true;
 }
 
@@ -380,19 +496,6 @@ bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char
   }
   if (!p || !pool_dev(p, unit, dev))
     return osmos_fail(err, "an expert's read from its file failed");
-  if (!m->passing && p == m->stream && m->is_held[unit])
-  {
-    const void *dst[POOL_PARTS];
-    if (pool_place(m->pool, unit, dst) == POOL_OK)
-    {
-      held(m, m->pool, unit);
-      for (int k = 0; k < m->units[unit].n_parts; k++)
-        if (!m->copy((void *)dst[k], dev[k], m->units[unit].part[k].bytes, m->copy_ctx))
-          return m->failed[m->n_failed++] = unit, osmos_fail(err, "an expert's copy into the membrane failed");
-      for (int k = 0; k < m->units[unit].n_parts; k++)
-        dev[k] = dst[k];
-    }
-  }
   return true;
 }
 

@@ -332,13 +332,15 @@ bool fwd_moe(Forward *f, int l, char *err)
   }
   if (P < E && !membrane_drop_stale(f->mem, err))
     return false;
-  fwd_guess_want(f, l);
   prefetch(f, l, P);
   if (fwd_small(f, P)) /* the lane's small step: every expert in the matvec's order (hip_ds4_lane.c) */
   {
     if (!fwd_lane_experts(f, l, ids, P, err))
       return false;
     membrane_settle(f->mem);
+    if (!membrane_commit(f->mem, err))
+      return false;
+    fwd_guess_want(f, l);
     fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
     return true;
   }
@@ -387,6 +389,12 @@ bool fwd_moe(Forward *f, int l, char *err)
     const void *ex[POOL_PARTS];
     ok = membrane_wait(f->mem, unit_of[j], ex, err);
     ex_g[j] = ex[0], ex_u[j] = ex[1], ex_d[j] = ex[2];
+  }
+  if (ok && P < E)
+  {
+    ok = membrane_commit(f->mem, err);
+    if (ok)
+      fwd_guess_want(f, l);
   }
   for (uint32_t p = 0; ok && p < ne; p++)
   {
