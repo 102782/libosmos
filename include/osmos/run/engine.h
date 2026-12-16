@@ -166,6 +166,7 @@ typedef struct OsmosStats
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
   uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
                                     none are pruned */
+  float resident_frac;           /* expert cache pool room / live expert bytes (0..1; 1.0 when whole/non-streaming) */
   char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
 } OsmosStats;
 

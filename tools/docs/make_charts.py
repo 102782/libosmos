@@ -57,6 +57,7 @@ THEMES = {
             "DeepSeek":   "#EA580C",  # Orange (DeepSeek-1017)
             "Hy4-flash":  "#DB2777",  # Rose
             "Ink2-Small": "#4F46E5",  # Indigo
+            "DS-Lossless": "#9333EA", # Royal Purple (502 GB Lossless DeepSeek-1214)
         },
     },
     "dark": {
@@ -88,6 +89,7 @@ THEMES = {
             "DeepSeek":   "#FB923C",  # Bright Orange (DeepSeek-1017)
             "Hy4-flash":  "#F472B6",  # Bright Rose
             "Ink2-Small": "#818CF8",  # Soft Indigo
+            "DS-Lossless": "#A855F7", # Bright Purple (502 GB Lossless DeepSeek-1214)
         },
     },
 }
@@ -127,8 +129,8 @@ def make_multi_stream(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig = plt.figure(figsize=(19.8, 5.45), dpi=200)
-    gs = gridspec.GridSpec(1, 2, width_ratios=[12.0, 1.3], wspace=0.10)
+    fig = plt.figure(figsize=(21.0, 5.55), dpi=200)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[13.0, 1.3], wspace=0.10)
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1])
 
@@ -147,11 +149,12 @@ def make_multi_stream(mode):
         "DS-1017\n768B · 32K",
         "DS-1214\n768B Q2 · 32K",
         "Hy4-flash\n220B · 1M",
-        "Ink2-Small\n512K q8",
+        "Ink2-Small\n512K q8*",
+        "DS-1214\n502GB Lossless*",
     ]
-    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 48.0, 35.2, 30.5, 30.1, 27.3, 25.7, 20.8, 15.2, 13.6]
-    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 92.5, 73.9, 61.5, 53.2, 48.5, 49.4, 41.6, 44.7, 28.9]
-    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 124.6, 99.4, 74.4, 70.1, 64.3, 63.4, 55.4, 54.3, 24.7]
+    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 48.0, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 13.6, 7.8]
+    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 92.5, 73.9, 61.5, 53.6, 48.8, 49.4, 41.6, 44.7, 28.9, 11.8]
+    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 124.6, 99.4, 74.4, 70.3, 65.1, 63.4, 55.4, 54.3, 24.7, 8.3]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -210,8 +213,8 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.30.2 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
-        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small peaks at S=4; see DFlash2 chart below for opt-in --dflash2",
+        "AMD Strix Halo 128 GB (performance) · osmos v0.31.0 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
+        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small & DS-1214 Lossless peak at S=4; see DFlash2 chart below for opt-in --dflash2",
         ha="center", va="bottom", fontsize=7.4, color=t["muted"],
     )
 
@@ -492,7 +495,7 @@ def make_session_speed(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig, ax = plt.subplots(figsize=(12.8, 7.35), dpi=200)
+    fig, ax = plt.subplots(figsize=(13.4, 7.85), dpi=200)
     style_ax(ax, t, "x")
 
     # (label, color_key, speed, dflash2_speed_or_None, note)
@@ -501,17 +504,18 @@ def make_session_speed(mode):
         ("Qwen4-Q4 (35B)",    "Qwen4-Q4",   124.2, 77.4, "124.2 tok/s  ·  1M · inline MTP (124.2 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
         ("osmos35b (35B)",    "osmos35b",   112.2, 86.8, "112.2 tok/s  ·  1M · Q2 QAT · MTP (132.4 greedy)  |  --dflash2: 86.8 (−1.5 GiB)"),
         ("osmos1.7b (1.7B)",  "osmos1.7b",  103.7, None, "103.7 tok/s  ·  256K · plain (LSA, 104.7 greedy)"),
-        ("Ink2-Mini (26B)",   "Ink2-Mini",   81.5, None, "81.5 tok/s   ·  1M · T=1.0 (87.4 greedy) · q8 KV · drafted"),
+        ("Ink2-Mini (26B)",   "Ink2-Mini",   90.9, None, "90.9 tok/s   ·  1M · T=1.0 (91.0 greedy) · 23.3 s · q8 KV · drafted"),
         ("Qwen4-FP8 (35B)",   "Qwen4-FP8",   81.0, 53.5, "81.0 tok/s   ·  1M · lossless FP8 · inline MTP (86.3 greedy)  |  --dflash2: 53.5"),
         ("MiniCPM5 (15B)",    "MiniCPM5",    76.3, None, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
         ("Qwen3.8 (177B)",    "Qwen3.8",     72.9, None, "72.9 tok/s   ·  512K · 100% resident · MTP"),
         ("DS-GSQ (Coder)",    "DS-GSQ",      48.3, None, "48.3 tok/s   ·  1M · 192e all-resident (50.5 greedy) · DSpark"),
-        ("DS-1214-s Q5 (768B)","DS-1214-s",  47.6, None, "47.6 tok/s   ·  1M · --q5k-dense · greedy (38.8 sampled) · 17.3 GiB · DSpark"),
-        ("DS-1214-UD (768B)", "DS-1214-UD",  42.2, None, "42.2 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (38.3 sampled; 44.1 Q5) · DSpark"),
+        ("DS-1214-s Q5 (768B)","DS-1214-s",  48.1, None, "48.1 tok/s   ·  1M · --q5k-dense · greedy (36.3 sampled; 62.0 s) · 17.3 GiB · DSpark"),
+        ("DS-1214-UD (768B)", "DS-1214-UD",  42.8, None, "42.8 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled; 44.4 Q5) · DSpark"),
         ("DS-1017 (768B)",    "DeepSeek",    41.5, None, "41.5 tok/s   ·  1M · greedy (40.4 sampled) · DSpark"),
         ("DS-1214 (768B)",    "DS-1214",     39.5, None, "39.5 tok/s   ·  1M · Q2 floor · greedy (30.0 sampled; 35.9 Q5) · DSpark"),
         ("Hy4-flash (220B)",  "Hy4-flash",   36.0, None, "36.0 tok/s   ·  1M · DFly2 drafter"),
         ("Ink2-Small (512K)", "Ink2-Small",  36.0, None, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
+        ("DS-1214 Lossless",  "DS-Lossless", 12.5, None, "12.5 tok/s   ·  1M · 502 GB MXFP4+MXFP8 · greedy (10.1 T=1.0 / 12.1 T=0.6; 14.6 Q5) · DSpark"),
     ]
     packs = [r[0] for r in rows]
     colors = [t["models"][r[1]] for r in rows]
@@ -533,7 +537,7 @@ def make_session_speed(mode):
 
     ax.set_yticks(y)
     ax.set_yticklabels(packs, fontsize=9.4, fontweight="semibold")
-    ax.set_xlim(0, 295)
+    ax.set_xlim(0, 310)
     ax.set_xlabel("Median Decode Speed (tok/s)", fontsize=10, fontweight="semibold", labelpad=7)
     ax.set_title(
         "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
@@ -552,11 +556,11 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "osmos v0.30.2 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        "osmos v0.31.0 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 
-    fig.subplots_adjust(left=0.16, right=0.98, top=0.88, bottom=0.17)
+    fig.subplots_adjust(left=0.165, right=0.985, top=0.88, bottom=0.16)
     fig.savefig(OUT_DIR / f"session_speed-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 

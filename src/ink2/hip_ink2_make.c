@@ -177,6 +177,10 @@ void ink2_forward_kv_shuffle(Ink2Forward *f, uint32_t seed)
 }
 
 bool ink2_forward_whole(const Ink2Forward *f) { return f && f->whole; }
+float ink2_forward_resident_frac(const Ink2Forward *f)
+{
+  return !f ? 0.0f : (f->whole || !f->mem) ? 1.0f : membrane_resident_frac(f->mem);
+}
 
 const uint64_t *ink2_forward_picks(const Ink2Forward *f)
 {

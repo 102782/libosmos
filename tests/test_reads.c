@@ -139,6 +139,20 @@ static void test_split(int fd)
   for (uint32_t i = 1; i < U; i++)
     wait_for(r, p, i), check_bytes(p, i);
   assert(reads_split(r) == 2); /* of the 15 asked together only the first, given out before the rest were asked */
+  /* with a bounded ahead_limit (decode mode), both reads ahead and demand pins split into FETCHQ_CHUNK jobs */
+  reads_ahead_limit(r, 2u << 20);
+  for (uint32_t i = 0; i < U; i++)
+    pool_release(p, i, 0);
+  const uint64_t before = reads_split(r);
+  for (uint32_t i = 0; i < 6; i++)
+    pool_drop(p, i);
+  for (uint32_t i = 0; i < 4; i++)
+    pool_want(p, i, 100 + i);
+  assert(pool_pin(p, 4, dev) == POOL_WAIT);
+  assert(pool_pin(p, 5, dev) == POOL_WAIT);
+  for (uint32_t i = 0; i < 6; i++)
+    wait_for(r, p, i), check_bytes(p, i);
+  assert(reads_split(r) == before + 6);
   reads_destroy(r);
   pool_destroy(p);
   free(u);

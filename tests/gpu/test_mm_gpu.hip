@@ -800,13 +800,15 @@ static void group_swiglu_case() {
                   (void*) xe_ref, (void*) xe_got, (void*) ovf0, (void*) ovf1, (void*) dcnt, (void*) dgidx,
                   (void*) dhidx, (void*) dxo, (void*) dyo, (void*) dwg, (void*) dwu})
     CHECK(hipFree(p) == hipSuccess);
-  // Multi-type mm_group_swiglu (SL=128 FP8_128 & IQ3_XXS, SL=64 IQ4_XS, SL=32 Q4_K & Q5_K) + mm_gemm(Q4_K, IQ4_XS)
+  // Multi-type mm_group_swiglu (SL=128 FP8_128 & IQ3_XXS & MXFP4, SL=64 IQ4_XS & MXFP8, SL=32 Q4_K & Q5_K) + mm_gemm
   {
-    CHECK(mm_gemm(12u, 128u, 2048u, 128u) && mm_gemm(23u, 128u, 2048u, 128u));
+    CHECK(mm_gemm(12u, 128u, 2048u, 128u) && mm_gemm(23u, 128u, 2048u, 128u) && mm_gemm(43u, 128u, 2048u, 128u));
     struct SwCase { uint32_t type, bval, bsz, rows, cols; const char* name; };
     const SwCase sw_cases[] = {
         {60u, 128u, 132u, 128u, 512u, "FP8_128_short"},
         {60u, 128u, 132u, 128u, 2048u, "FP8_128"},
+        {39u, 32u, 17u, 128u, 2048u, "MXFP4"},
+        {43u, 32u, 33u, 128u, 2048u, "MXFP8"},
         {23u, 256u, 136u, 128u, 2048u, "IQ4_XS"},
         {18u, 256u, 98u, 128u, 2048u, "IQ3_XXS"},
         {12u, 256u, 144u, 128u, 2048u, "Q4_K"},
@@ -833,6 +835,12 @@ static void group_swiglu_case() {
               const float fsc = ((r + b + m) % 2 ? -1.0f : 1.0f) * (0.002f + 0.004f * (float) ((r * 7 + b) % 9));
               std::memcpy(p, &fsc, 4);
               for (uint32_t j = 4; j < sc.bsz; j++)
+                if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+            } else if (sc.type == 39u) {
+              p[0] = (uint8_t) ((r == 0 && b == 0) ? 103u : (115u + ((r * 7u + b + m) % 8u)));
+            } else if (sc.type == 43u) {
+              p[0] = (uint8_t) ((r == 0 && b == 0) ? 104u : (115u + ((r * 7u + b + m) % 8u)));
+              for (uint32_t j = 1; j < sc.bsz; j++)
                 if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
             } else if (sc.type == 12u || sc.type == 13u) {
               std::memcpy(p, &h, 2);
@@ -998,8 +1006,8 @@ int main() {
   const Shape* shapes = which == TestModel::kUd ? kUdShapes : kShapes;
   const size_t n_shapes = which == TestModel::kUd ? sizeof kUdShapes / sizeof kUdShapes[0] : sizeof kShapes / sizeof kShapes[0];
   int ndev = 0;
-  if (which == TestModel::kNone || hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
-    std::printf("[test_mm_gpu] skipped: no ds1017 or UD-IQ1_M, or no GPU\n");
+  if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
+    std::printf("[test_mm_gpu] skipped: no GPU\n");
     return 77;
   }
   CHECK(!mm_known(0) && !mm_known(30) && mm_known(29));
@@ -1074,6 +1082,8 @@ int main() {
         {14u, 256u, 210u, 128u, 512u, false, "Q6_K"},
         {14u, 256u, 210u, 128u, 2048u, true, "Q6_K"},
         {23u, 256u, 136u, 128u, 2048u, true, "IQ4_XS"},
+        {39u, 32u, 17u, 128u, 2048u, true, "MXFP4"},
+        {43u, 32u, 33u, 128u, 2048u, true, "MXFP8"},
         {60u, 128u, 132u, 128u, 512u, true, "FP8_128"},
         {60u, 128u, 132u, 128u, 2048u, true, "FP8_128"},
     };
@@ -1095,7 +1105,13 @@ int main() {
             };
             if (kc.type == 12u || kc.type == 13u) { clean(p); clean(p + 2); }
             else if (kc.type == 14u) clean(p + 208);
-            else if (kc.type == 60u) {
+            else if (kc.type == 39u) {
+              p[0] = (uint8_t) ((r == 0 && b == 0) ? 103u : (r == 1 && b == 0) ? 134u : (115u + ((r * 7u + b + m) % 8u)));
+            } else if (kc.type == 43u) {
+              p[0] = (uint8_t) ((r == 0 && b == 0) ? 104u : (115u + ((r * 7u + b + m) % 8u)));
+              for (uint32_t j = 1; j < kc.bsz; j++)
+                if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+            } else if (kc.type == 60u) {
               const float sc = ((r + b) % 2 ? -1.0f : 1.0f) * (0.002f + 0.01f * (float) ((r * 7 + b) % 13));
               std::memcpy(p, &sc, 4);
               for (uint32_t j = 4; j < kc.bsz; j++)
@@ -1264,10 +1280,14 @@ int main() {
   group_swiglu_case();
   q5kr_case();
   char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
-  CHECK(g);
-  for (size_t i = 0; i < n_shapes; i++) shape(g, shapes[i]);
-  gguf_destroy(g);
+  if (which != TestModel::kNone) {
+    Gguf* g = gguf_create(path, err);
+    CHECK(g);
+    for (size_t i = 0; i < n_shapes; i++) shape(g, shapes[i]);
+    gguf_destroy(g);
+  } else {
+    std::printf("  ds1017 / UD-IQ1_M's shapes skipped: not on this machine\n");
+  }
   char qpath[512];
   std::snprintf(qpath, sizeof qpath, kQwenFirst, std::getenv("HOME") ? std::getenv("HOME") : "");
   if (Gguf* q = access(qpath, R_OK) ? nullptr : gguf_create(qpath, err)) {

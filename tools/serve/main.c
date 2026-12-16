@@ -220,6 +220,7 @@ int main(int argc, char **argv)
   {
     OsmosStats kst;
     osmos_stats(sv.e, &kst);
+    sv.resident_frac = kst.resident_frac;
     if (kst.keep)
       out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)\n", kst.keep, kst.keep_of);
     if (kst.kv_pages)

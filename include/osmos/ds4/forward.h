@@ -103,6 +103,7 @@ bool forward_greedy(Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char
 const uint64_t *forward_picks(const Forward *f);
 uint64_t forward_budget(const Forward *f);
 bool forward_whole(const Forward *f);
+float forward_resident_frac(const Forward *f);
 uint32_t forward_keep(const Forward *f);
 bool forward_room(const Forward *f, uint64_t *bytes);
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read);

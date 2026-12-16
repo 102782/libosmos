@@ -199,6 +199,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->budget = ink2_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = ink2_forward_kv_bytes(f), s->kv_pages = ink2_forward_kv_pages(f);
   s->kv_used = ink2_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  s->resident_frac = ink2_forward_resident_frac(f);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence

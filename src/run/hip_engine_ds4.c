@@ -105,6 +105,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
+  /* 6 MiB decode speculative cap: 6 of 12 readers saturate Gen4 NVMe on 1 MiB split guesses while 6 stay free for
+     zero-head-of-line demand misses; automatically lifted to 0 during passing prompt visits (membrane_visit). */
+  const uint64_t ahead_bytes = 6ull << 20;
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */
   const ForwardOptions fo = {m->w->geo.n_layers,
                              o->max_ctx,
@@ -114,7 +117,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->no_guess,
                              o->fill_set,
                              o->fill,
-                             0,
+                             ahead_bytes,
                              rows,
                              ledger,
                              true,
@@ -146,6 +149,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = forward_kv_bytes(f), s->kv_pages = forward_kv_pages(f);
   s->kv_used = forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  s->resident_frac = forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", forward_recur_line(f));
 }
 

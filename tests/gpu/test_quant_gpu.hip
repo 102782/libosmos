@@ -4,6 +4,7 @@
 // that has a file; the others named. needs a gfx1151 and at least one file; skipped (77) without them.
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -139,6 +140,117 @@ static void check_q2_0_f16_exhaustive() {
   std::printf("  Q2_0 f16 LUT exhaustive (all 65536 f16 scales, %llu values): 0-ULP ok\n", (unsigned long long) n);
 }
 
+// Exhaustive 0-ULP check of MXFP4 f16 decoder across all 256 E8M0 scales (e = 0 .. 255, covering underflow,
+// subnormals, normals, fast path 104..133, fallback, and +/-Inf) and all 16 E2M1 codes in both low & high nibbles
+// at both even and odd 17-byte block addresses.
+static void check_mxfp4_f16_exhaustive() {
+  constexpr uint32_t kBlocks = 512, kBlkVals = 32, kBlkBytes = 17;
+  const uint64_t n = (uint64_t) kBlocks * kBlkVals;
+  std::vector<uint8_t> raw((size_t) kBlocks * kBlkBytes);
+  for (uint32_t e = 0; e < 256; e++) {
+    uint8_t* p0 = raw.data() + (size_t) (2u * e) * kBlkBytes;
+    uint8_t* p1 = raw.data() + (size_t) (2u * e + 1u) * kBlkBytes;
+    p0[0] = (uint8_t) e;
+    p1[0] = (uint8_t) e;
+    for (uint32_t j = 0; j < 16; j++) {
+      p0[1 + j] = (uint8_t) (j | (((15u - j) & 0x0Fu) << 4));
+      p1[1 + j] = (uint8_t) (((j + 8u) & 0x0Fu) | (((j + 3u) & 0x0Fu) << 4));
+    }
+  }
+  uint8_t* src = nullptr;
+  float* df = nullptr;
+  _Float16* dh = nullptr;
+  CHECK(hipMalloc(&src, raw.size()) == hipSuccess && hipMalloc(&df, n * 4) == hipSuccess &&
+        hipMalloc(&dh, n * 2) == hipSuccess);
+  CHECK(hipMemcpy(src, raw.data(), raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(dh, 0xA5, n * 2) == hipSuccess);
+  CHECK(quant_dequant(QTYPE_MXFP4, src, n, df, nullptr));
+  CHECK(quant_dequant_f16(QTYPE_MXFP4, src, n, dh, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> vf(n);
+  std::vector<_Float16> vh(n);
+  CHECK(hipMemcpy(vf.data(), df, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(vh.data(), dh, n * 2, hipMemcpyDeviceToHost) == hipSuccess);
+  static constexpr int8_t kMxfp4Lut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  for (uint64_t i = 0; i < n; i++) {
+    const uint32_t blk = (uint32_t) (i / kBlkVals), j = (uint32_t) (i % kBlkVals);
+    const uint8_t* p = raw.data() + (size_t) blk * kBlkBytes;
+    const uint32_t code = (p[1 + (j & 15u)] >> (4u * (j >> 4))) & 0x0Fu;
+    const float want_f = std::ldexp(1.0f, (int) p[0] - 128) * (float) kMxfp4Lut[code];
+    uint32_t gfb = 0, wfb = 0;
+    std::memcpy(&gfb, &vf[i], 4);
+    std::memcpy(&wfb, &want_f, 4);
+    CHECK(gfb == wfb);
+    const _Float16 want = (_Float16) vf[i];
+    uint16_t gb = 0, wb = 0;
+    std::memcpy(&gb, &vh[i], 2);
+    std::memcpy(&wb, &want, 2);
+    CHECK(gb == wb);
+  }
+  CHECK(hipFree(src) == hipSuccess && hipFree(df) == hipSuccess && hipFree(dh) == hipSuccess);
+  std::printf("  MXFP4 f32+f16 exhaustive (all 256 E8M0 scales x 16 codes, %llu values): 0-ULP ok\n",
+              (unsigned long long) n);
+}
+
+// Exhaustive 0-ULP check of MXFP8 F32 (branchless e8m0_m127) and f16 fast-path + slow-path decoders across all
+// 256 E8M0 scales (e = 0 .. 255) x all 256 E4M3FN codes (including subnormals, normals, -0, NaN 0x7F/0xFF) at
+// both even and odd 33-byte block offsets (65,536 values = 2,048 blocks).
+static void check_mxfp8_f16_exhaustive() {
+  constexpr uint32_t kBlocks = 256 * 8, kBlkVals = 32, kBlkBytes = 33;
+  const uint64_t n = (uint64_t) kBlocks * kBlkVals;
+  std::vector<uint8_t> raw((size_t) kBlocks * kBlkBytes);
+  for (uint32_t e = 0; e < 256; e++) {
+    for (uint32_t g = 0; g < 8; g++) {
+      uint8_t* p = raw.data() + (size_t) (e * 8u + g) * kBlkBytes;
+      p[0] = (uint8_t) e;
+      for (uint32_t j = 0; j < 32; j++) p[1 + j] = (uint8_t) (g * 32u + j);
+    }
+  }
+  uint8_t* src = nullptr;
+  float* df = nullptr;
+  _Float16* dh = nullptr;
+  CHECK(hipMalloc(&src, raw.size()) == hipSuccess && hipMalloc(&df, n * 4) == hipSuccess &&
+        hipMalloc(&dh, n * 2) == hipSuccess);
+  CHECK(hipMemcpy(src, raw.data(), raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(dh, 0xA5, n * 2) == hipSuccess);
+  CHECK(quant_dequant(QTYPE_MXFP8, src, n, df, nullptr));
+  CHECK(quant_dequant_f16(QTYPE_MXFP8, src, n, dh, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> vf(n);
+  std::vector<_Float16> vh(n);
+  CHECK(hipMemcpy(vf.data(), df, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(vh.data(), dh, n * 2, hipMemcpyDeviceToHost) == hipSuccess);
+  auto host_e4m3 = [](uint8_t c) -> float {
+    const uint32_t s = (uint32_t) (c >> 7), exp = (uint32_t) ((c >> 3) & 0x0Fu), man = (uint32_t) (c & 0x07u);
+    if (exp == 15u && man == 7u) return std::nanf("");
+    const float v = exp == 0u ? std::ldexp((float) man, -9) : std::ldexp((float) (8u + man), (int) exp - 10);
+    return s ? -v : v;
+  };
+  for (uint64_t i = 0; i < n; i++) {
+    const uint32_t blk = (uint32_t) (i / kBlkVals), j = (uint32_t) (i % kBlkVals);
+    const uint8_t* p = raw.data() + (size_t) blk * kBlkBytes;
+    const float want_f = std::ldexp(1.0f, (int) p[0] - 127) * host_e4m3(p[1 + j]);
+    uint32_t gfb = 0, wfb = 0;
+    std::memcpy(&gfb, &vf[i], 4);
+    std::memcpy(&wfb, &want_f, 4);
+    if ((wfb & 0x7FFFFFFFu) > 0x7F800000u)
+      CHECK((gfb & 0x7FFFFFFFu) > 0x7F800000u);  // both NaN
+    else
+      CHECK(gfb == wfb);
+    const _Float16 want = (_Float16) vf[i];
+    uint16_t gb = 0, wb = 0;
+    std::memcpy(&gb, &vh[i], 2);
+    std::memcpy(&wb, &want, 2);
+    if ((wb & 0x7FFFu) > 0x7C00u)
+      CHECK((gb & 0x7FFFu) > 0x7C00u);  // both NaN
+    else
+      CHECK(gb == wb);
+  }
+  CHECK(hipFree(src) == hipSuccess && hipFree(df) == hipSuccess && hipFree(dh) == hipSuccess);
+  std::printf("  MXFP8 f32+f16 exhaustive (all 256 E8M0 scales x 256 E4M3 codes, %llu values): 0-ULP ok\n",
+              (unsigned long long) n);
+}
+
 int main() {
   std::printf("[test_quant_gpu] start\n");
   const char* home = std::getenv("HOME");
@@ -153,6 +265,8 @@ int main() {
   CHECK(!quant_dequant_f16(0, nullptr, 8, nullptr, nullptr) && !quant_dequant_f16(16, nullptr, 100, nullptr, nullptr));
   std::printf("  refusals: F32 and unknown types, values not whole blocks\n");
   check_q2_0_f16_exhaustive();
+  check_mxfp4_f16_exhaustive();
+  check_mxfp8_f16_exhaustive();
   // every type the table decodes; each with a reference file checked, the others named (a model holds some types)
   uint64_t total = 0;
   int checked = 0;

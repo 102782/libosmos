@@ -90,6 +90,7 @@ const char *q4x_forward_recur_line(const Q4xForward *f); /* the looped adapter's
 bool q4x_forward_kv_full(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
+float q4x_forward_resident_frac(const Q4xForward *f);
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us);
 /* npu_run's calls, launches and the host's time in them; the parts wanted, and those the tables' whole entries gave */
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,

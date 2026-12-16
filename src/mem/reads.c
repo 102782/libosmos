@@ -15,7 +15,7 @@ typedef struct Read
 {
   struct Reads *r;
   uint32_t unit;
-  bool out, pin; /* given to the readers (its end not yet pumped); waited on (need 0) */
+  bool out, pin, cancelled; /* given to the readers (its end not yet pumped); waited on (need 0); partially cancelled */
   int pool;      /* the pool it is out for (reads_fetcher's) */
   bool ok;       /* written by the reader before it posts the end; read by the consumer after the engine hands it over */
 } Read;
@@ -27,7 +27,7 @@ struct Reads
   Read *rd;
   uint32_t n_units;
   int out, pins; /* the reads out; of them, the pins */
-  uint64_t split;
+  uint64_t split, ahead_limit;
   Pool *pools[READS_POOLS]; /* the pump's: pool_ready's */
   struct ReadsFor
   {
@@ -60,7 +60,7 @@ static void ended(void *scope)
   Read *rd = scope;
   Reads *r = rd->r;
   r->out--, r->pins -= rd->pin;
-  rd->out = false, rd->pin = false;
+  rd->out = false, rd->pin = false, rd->cancelled = false;
   Pool *p = r->pools[rd->pool];
   if (!p) /* the pump not given the pool it was read for: fail closed */
   {
@@ -84,8 +84,11 @@ static void fetch(uint32_t unit, const PoolRange *parts, int n, void *const dst[
     return;
   }
   Read *rd = &r->rd[unit];
-  rd->out = true, rd->pin = need == 0, rd->pool = fr->pool, r->out++, r->pins += rd->pin;
-  const bool split = rd->pin ? r->pins == 1 : r->out == 1;
+  rd->out = true, rd->pin = need == 0, rd->cancelled = false, rd->pool = fr->pool, r->out++, r->pins += rd->pin;
+  /* Under a decode ahead_limit, split both demand pins and speculative reads into FETCHQ_CHUNK jobs so all workers
+     gang-read experts sequentially (eliminating low-QD tail stalls, enabling wave-as-ready GPU launches, and keeping
+     in-flight speculative bytes tightly bounded). Unbounded prompt passes (ahead_limit == 0) read whole parts. */
+  const bool split = r->ahead_limit > 0 || (rd->pin ? r->pins == 1 : r->out == 1);
   r->split += split;
   if (!fetchq_read(r->q, unit, parts, n, dst, split, need))
     post_end(unit, false, r);
@@ -166,5 +169,25 @@ uint64_t reads_split(const Reads *r) { return r ? r->split : 0; }
 void reads_ahead_limit(Reads *r, uint64_t bytes)
 {
   if (r)
+  {
+    r->ahead_limit = bytes;
     fetchq_ahead_limit(r->q, bytes);
+  }
+}
+
+static void mark_cancelled(uint32_t unit, void *arg)
+{
+  Reads *r = arg;
+  if (unit < r->n_units)
+    r->rd[unit].cancelled = true;
+}
+
+uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need, bool (*may_drop)(uint32_t unit, void *arg), void *arg)
+{
+  return r ? fetchq_drop_before(r->q, cutoff_need, may_drop, arg, mark_cancelled, r) : 0;
+}
+
+bool reads_cancelled(const Reads *r, uint32_t unit)
+{
+  return r && unit < r->n_units && r->rd[unit].cancelled;
 }

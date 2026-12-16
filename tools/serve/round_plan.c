@@ -147,7 +147,7 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
   char err[OSMOS_ERR] = "";
   const float cum_min = m->sv->draft_cum > 0.0f
                             ? m->sv->draft_cum
-                            : draft_lane_cum_min((uint32_t)n, m->sv->whole, OSMOS_DRAFT_CUM_MIN);
+                            : draft_lane_cum_min((uint32_t)n, m->sv->whole, m->sv->resident_frac, OSMOS_DRAFT_CUM_MIN);
   if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, OSMOS_DRAFT_CONF_MIN, cum_min, dr, cf, cnt, err))
   {
     if (osmos_kv_full(m->sv->e))

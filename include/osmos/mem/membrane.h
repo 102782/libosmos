@@ -45,12 +45,16 @@ bool membrane_visit(Membrane *m, uint32_t layer, bool passing, char err[OSMOS_ER
 void membrane_score(Membrane *m, uint32_t unit);
 void membrane_guess(Membrane *m, uint32_t unit);
 void membrane_ahead(Membrane *m, uint32_t unit);
+bool membrane_drop_stale(Membrane *m, char err[OSMOS_ERR]);
+bool membrane_commit(Membrane *m, char err[OSMOS_ERR]);
 bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR]);
 bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS]);
+bool membrane_in_stream(const Membrane *m, uint32_t unit);
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR]);
 void membrane_end(Membrane *m);
 
 bool membrane_whole(const Membrane *m);
+float membrane_resident_frac(const Membrane *m);
 bool membrane_pruned(const Membrane *m, uint32_t unit);
 bool membrane_in_memory(const Membrane *m, uint32_t unit);
 bool membrane_begin(Membrane *m, uint32_t unit);
@@ -94,12 +98,20 @@ membrane_score
   membrane_guess named it for this visit.
 
 membrane_guess
-  a decode's guess: the unit, of the next layer to be visited, wanted in the membrane's pool at the next visit (its
-  read begun if it is cold and room can be made from units wanted later: pool_want) and marked for that visit's
-  score. one the stream holds is marked and left where it is.
+  a decode's guess: the unit, of the next layer to be visited, wanted in the stream at the next visit (its read begun
+  if cold in both pools and room can be made in the stream from units wanted later: pool_want) and marked for that
+  visit's score. speculative guesses never evict units from the membrane's pool.
 
 membrane_ahead
   a prompt's read ahead: the unit wanted in the stream at the next visit, unless the membrane's pool has it.
+
+membrane_drop_stale, membrane_commit
+  deterministic speculative-guess cleanup and promotion on decode visits (a no-op during passing visits or before
+  the first visit; prompt read-ahead via membrane_ahead is untouched). drop_stale (non-blocking, right after the
+  visit's holds): cancels unstarted chunks of unneeded decode guesses and drops any that already finished. commit
+  (blocking, after the visit's waits and before queueing the next layer's guesses): drains any remaining partially
+  in-flight unneeded guesses so every unneeded guess ends cold in the stream pool regardless of SSD timing, and
+  promotes held decode-guess hits into the membrane's pool in exact membrane_hold order.
 
 membrane_hold
   the unit held until the visit's holds end; a unit already held is nothing to do. not passing, and the stream holds
@@ -113,10 +125,13 @@ a promotion's copy that failed
   leaves its unit pinned in the membrane's pool with bytes never written: until membrane_end, warm, visit, hold,
   ready, wait, in_memory and begin all refuse - no call reads that unit.
 
-membrane_ready, membrane_wait
-  the unit's pointers, in part order. ready: true only if it is pinned now. wait: its read waited for first (counted
-  in the stats, by whether this visit's guess named it); false with why where the read failed or the unit is in
-  neither pool.
+membrane_ready, membrane_in_stream, membrane_wait
+  the unit's pointers, in part order. ready: true only if it is pinned now. in_stream: true if it is currently reading
+  in the stream pool (a promoted speculative guess that already has an earlier queue position than new demand reads).
+  wait: its read waited for first (counted
+  in the stats, by whether this visit's guess named it); on a non-passing visit, a held stream unit that finishes
+  reading is promoted into the membrane's pool symmetrically with membrane_hold (falling back to the stream copy if
+  the pool is full); false with why where the read or promotion copy failed, or the unit is in neither pool.
 
 membrane_end
   every hold of the visit ended: released wanted again n_layers visits on, or - a passing visit's, in the membrane's
@@ -124,11 +139,12 @@ membrane_end
   hold whose copy failed, past the copies queued before it: they write the unit's memory). a failed promotion's
   unit is then dropped (pool_drop): cold, read from its file when next picked, the stream's copy where it was.
 
-membrane_whole
+membrane_whole, membrane_resident_frac
   every unit in the membrane's pool now, and its room every unit's: nothing is left to read and nothing can be
   evicted, so a unit's pointers (membrane_ready) hold for the membrane's life - a caller may keep them and never
   visit, hold or wait (a model wholly in memory: a table of its experts written once). false before the warm start
-  has read them, for a room short of a unit, or after a promotion's copy failed.
+  has read them, for a room short of a unit, or after a promotion's copy failed. resident_frac: ratio of the
+  membrane's pool room to total live expert bytes clamped to [0, 1] (0 for NULL; 1 when all live units fit).
 
 membrane_in_memory, membrane_begin, membrane_settle
   for a caller that computes a unit elsewhere while it reads (DeepSeek's CPU lane). in_memory: pinned in either pool.

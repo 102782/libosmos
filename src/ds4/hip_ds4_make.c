@@ -486,6 +486,7 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg)
 
 const float *forward_stream(const Forward *f) { return f ? f->b.h : NULL; }
 bool forward_whole(const Forward *f) { return f && f->mem && membrane_whole(f->mem); }
+float forward_resident_frac(const Forward *f) { return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem); }
 uint64_t forward_kv_bytes(const Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t forward_kv_pages(const Forward *f) { return f ? f->kv_pages : 0; }
 uint32_t forward_kv_used(const Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }

@@ -10,6 +10,8 @@
 #define FETCHQ_CHUNK (1u << 20)
 
 typedef void (*fetch_done_fn)(uint32_t unit, bool ok, void *arg);
+typedef void (*fetch_cancel_fn)(uint32_t unit, void *arg);
+typedef bool (*fetch_drop_fn)(uint32_t unit, void *arg);
 
 typedef struct Fetchq Fetchq;
 
@@ -19,6 +21,8 @@ void fetchq_destroy(Fetchq *q);
 bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *const dst[POOL_PARTS], bool split,
                  uint64_t need);
 void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need);
+uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_drop_fn may_drop, void *drop_arg,
+                            fetch_cancel_fn on_partial, void *partial_arg);
 
 typedef struct FetchqStats
 {
@@ -63,6 +67,15 @@ fetchq_read
 fetchq_need
   the unit's jobs not yet begun moved to `need` (their order among themselves kept); a unit with none queued (read,
   being read, never asked) is nothing to do.
+
+fetchq_drop_before
+  cancels every stale read ahead (0 < need <= cutoff_need) still having queued chunks - of those, only the units
+  `may_drop(unit, drop_arg)` names when given (called under the queue's lock: no locks of its own, no fetchq calls; NULL:
+  every one) - so a caller cancels its own reads ahead and never another's: remaining queued chunks are
+  removed unread and marked failed. unstarted reads call `done(unit, false, arg)` outside the lock immediately; reads
+  with chunks already in flight invoke `on_partial(unit, partial_arg)` (if non-NULL) outside the lock and finish via
+  `done(unit, false, arg)` once their in-flight chunks complete. waited reads (need 0) are never dropped. returns the
+  total number of units cancelled (fully or partially).
 
 fetchq_ahead_limit, fetchq_stats
   the most bytes of reads ahead (jobs at a need past 0) being read at once; 0 (as created): no bound. a read ahead

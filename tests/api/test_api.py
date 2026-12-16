@@ -3341,6 +3341,7 @@ class ApiKvPoolAndShutdown(Served, unittest.TestCase):
         r.read()
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class ApiShutdownLoading(unittest.TestCase):
     """0.25.0: SIGTERM while osmos-serve has not emitted READY yet exits promptly (not 120s)"""
 

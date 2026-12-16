@@ -258,6 +258,10 @@ void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed)
 }
 
 bool q4x_forward_whole(const Q4xForward *f) { return f && (!f->mem || membrane_whole(f->mem)); }
+float q4x_forward_resident_frac(const Q4xForward *f)
+{
+  return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem);
+}
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)
 {

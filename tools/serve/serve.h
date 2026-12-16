@@ -75,6 +75,7 @@ typedef struct Server
   uint32_t max_tokens, max_ctx;
   uint32_t round_tokens; /* a decode step's most tokens: osmos_round_tokens after build */
   bool whole;            /* every routed expert resident in GPU memory (osmos_whole) */
+  float resident_frac;   /* expert cache pool room / live expert bytes (0..1; 1.0 when whole) */
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
   uint32_t draft_max;    /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
   float draft_cum;       /* cumulative draft confidence floor (--draft-cum; 0: engine default) */

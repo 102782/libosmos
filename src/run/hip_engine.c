@@ -204,9 +204,11 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
     return;
   memset(s, 0, sizeof *s);
   if (e)
+  {
+    s->resident_frac = osmos_whole(e) ? 1.0f : 0.0f;
     e->fam->stats(e->impl, s);
-  if (e)
     s->held = ledger_taken(e->ledger);
+  }
 }
 
 /* a batch's step, every family's one path: the checks, the runs, the family's step; the rows the kept view reads its
