@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated|--liberated] [--vision] [--dflash2]
+                                   [--abliterated|--liberated] [--q5k-dense] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -95,7 +95,7 @@ def inputs(m, fid, made=lambda fid: False):
     return [d["patch"], d["key"]] + d["model"]
 
 
-def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False, dflash2=False):
+def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False, dflash2=False, q5k_dense=False):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
@@ -111,6 +111,8 @@ def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=Fals
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
+        if q5k_dense and p.get("dense_q5k"):
+            ids += inputs(m, p["dense_q5k"], made)
         if recur is not None:
             ids += manifest.recur_choice(m, p, recur)[1]["files"]
         if vision and p.get("mmproj"):
@@ -293,6 +295,17 @@ def dflash2_ask(m, a, recur):
                              "one or the other")
 
 
+def q5k_dense_ask(m, a):
+    """--q5k-dense refused before anything is fetched: combined with --abliterated, or a pack with no Q5_K dense overlay"""
+    if not a.q5k_dense:
+        return
+    if a.abliterated:
+        raise SystemExit("--q5k-dense --abliterated: the engine takes one --overlay - one or the other")
+    for pid in a.packs:
+        if not m["packs"][pid].get("dense_q5k"):
+            raise SystemExit(f"--q5k-dense: pack {pid} has no Q5_K dense overlay")
+
+
 def parser():
     ap = argparse.ArgumentParser(description="osmos-install: a pack from a stock Strix Halo, or from files you have")
     ap.add_argument("packs", nargs="*")
@@ -305,6 +318,8 @@ def parser():
                     help="take your large files by bytes alone (small ones are hashed still)")
     ap.add_argument("--abliterated", "--liberated", dest="abliterated", action="store_true",
                     help="the pack's liberation / abliteration overlay (opt-in: DeepSeek & Qwen3.8 huihui-ai, Qwen4 FP8 kl2)")
+    ap.add_argument("--q5k-dense", dest="q5k_dense", action="store_true",
+                    help="opt-in Q5_K dense overlay (DeepSeek-V4.1-Flash-1214: tiled Q5_KR attention, head, and L27-39 shared experts)")
     ap.add_argument("--recur", nargs="?", const="", default=None, metavar="CHECKPOINT",
                     help="the pack's looped adapter (opt-in): its checkpoint fetched and osmos.json's recur set. "
                          "DeepSeek-V4.1's R5-A (~126 MB): v41-000060, T 2, LoopCD off by default (the coda's adapters "
@@ -448,6 +463,9 @@ def run():
             if p.get("dflash2"):  # (its DFlash2 drafter, opt-in)
                 print(f"{'':12s} --dflash2: a DFlash2 block drafter ({m['files'][p['dflash2']]['path']}) in place of its "
                       f"{p.get('drafter_kind', 'dspark')} one")
+            if p.get("dense_q5k"):  # (its Q5_K dense overlay, opt-in)
+                print(f"{'':12s} --q5k-dense: a Q5_K dense overlay ({m['files'][p['dense_q5k']]['path']}, "
+                      f"{m['files'][p['dense_q5k']]['bytes'] / 1e9:.2f} GB) for faster tiled decode and lower VRAM")
             for lid in manifest.pack_adapters(p):  # (its looped adapters, opt-in)
                 l = m["recur"][lid]
                 print(f"{'':12s} --recur: a looped adapter ({l['format']}), T {l['checkpoints'][l['default']]['passes']} "
@@ -472,9 +490,11 @@ def run():
         if not m["packs"][pid].get("mmproj"):
             raise SystemExit(f"--vision: pack {pid} has no vision projector (it reads text alone)")
     dflash2_ask(m, a, recur)
+    q5k_dense_ask(m, a)
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
-    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision, dflash2=a.dflash2) +
+    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision, dflash2=a.dflash2,
+                                    q5k_dense=a.q5k_dense) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
     for pid in a.packs if recur is not None else []:
@@ -496,7 +516,7 @@ def run():
     for pid in a.packs:
         print(f"the pack {pid}:")
         cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx,
-                               recur=recur, vision=a.vision, dflash2=a.dflash2))
+                               recur=recur, vision=a.vision, dflash2=a.dflash2, q5k_dense=a.q5k_dense))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")
