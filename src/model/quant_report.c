@@ -60,6 +60,8 @@ bool quant_report_with(const Gguf *model, const Gguf *engram_file, const Gguf *o
       return osmos_fail(err, "%s: an Engram table holds %s alone",
                         engram_file->n_files && engram_file->paths[0] ? engram_file->paths[0] : "engram",
                         GGUF_ENGRAM_TABLE);
+    if (gguf_tensor(overlay, GGUF_ENGRAM_TABLE))
+      return osmos_fail(err, "%s: given by both --engram and --overlay", GGUF_ENGRAM_TABLE);
   }
   QuantReport r = {0};
   const GgufKv *ft = gguf_kv(model, "general.file_type");

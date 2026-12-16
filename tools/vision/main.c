@@ -159,7 +159,7 @@ static int image(OsmosVision *v, const Args *a, int i, const char *path)
 
 int main(int argc, char **argv)
 {
-  Args a = {{NULL, OSMOS_VISION_QWEN_MIN_PIXELS, OSMOS_VISION_QWEN_MAX_PIXELS, 0}, 3, 0, NULL, NULL, 0, 0, 0};
+  Args a = {{NULL, OSMOS_VISION_QWEN_MIN_PIXELS, OSMOS_VISION_QWEN_MAX_PIXELS, 0, false}, 3, 0, NULL, NULL, 0, 0, 0};
   int first = argc;
   for (int i = 1; i < argc; i++)
   {

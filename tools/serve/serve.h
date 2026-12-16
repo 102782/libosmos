@@ -60,7 +60,7 @@ typedef struct Images
 
 bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
 bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint64_t ram_kept, uint32_t embd,
-                    uint64_t *held, char err[OSMOS_ERR]);
+                    uint64_t *reserved, char err[OSMOS_ERR]);
 bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
                  char err[OSMOS_ERR]);
 bool images_take(Images *s, long long rid, Gen *g, char err[OSMOS_ERR]);
@@ -81,6 +81,7 @@ typedef struct Server
   uint32_t kv_pages;       /* cached immutable total KV pages (0: non-pooled) */
   uint32_t kv_page_tokens; /* cached immutable tokens per KV page */
   uint64_t ram_kept;       /* the system's RAM kept free (--fill; FIT_RAM_FREE by default) */
+  uint64_t vision_reserve; /* lazy --vision GPU/pinned bytes reserved in sizing & slots until first image */
   char fit_hint[SERVE_PATH_CAP]; /* cached auto-fit hint file path ("": none) */
   int32_t eos[SERVE_MAX_EOS];
   int n_eos;

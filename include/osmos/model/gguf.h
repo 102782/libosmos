@@ -65,6 +65,7 @@ typedef struct Gguf
 } Gguf;
 
 Gguf *gguf_create(const char *path, char err[OSMOS_ERR]);
+Gguf *gguf_open_model(const char *path, bool skip_missing_last, char err[OSMOS_ERR]);
 Gguf *gguf_header(const char *path, char err[OSMOS_ERR]);
 void gguf_destroy(Gguf *g);
 
@@ -91,6 +92,11 @@ gguf_create
   length and offset is checked against the file's size, a string or array past the end, a tensor whose bytes leave its
   file, an unknown tensor type, a duplicate name or a shard missing refuses the whole model - NULL, the reason in
   `err` (file, offset, what). everything allocated on the way is released.
+
+gguf_open_model
+  as gguf_create; when `skip_missing_last` is true (an external --engram table was given), a multi-shard split allows
+  only its final shard (shard N of N) to be absent with ENOENT. any earlier missing shard, or an existing corrupt or
+  unreadable final shard, still refuses the whole model.
 
 gguf_header
   one file alone, as gguf_create reads it: a split model's first shard without its siblings (none opened, none

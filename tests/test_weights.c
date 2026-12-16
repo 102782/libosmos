@@ -3,7 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
+#define model gw_model
+#include "gguf_writer.h"
+#undef model
 #include "osmos/err.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
@@ -442,9 +446,245 @@ static void test_overlay(void)
   gguf_destroy(ud);
 }
 
+static void wkv_str(Buf *b, uint64_t *n, const char *k, const char *v)
+{
+  str(b, k), u32(b, GGUF_STRING), str(b, v), (*n)++;
+}
+static void wkv_u32(Buf *b, uint64_t *n, const char *k, uint32_t v)
+{
+  str(b, k), u32(b, GGUF_UINT32), u32(b, v), (*n)++;
+}
+static void wkv_bool(Buf *b, uint64_t *n, const char *k, uint8_t v)
+{
+  str(b, k), u32(b, GGUF_BOOL), put(b, &v, 1), (*n)++;
+}
+static void wkv_f32(Buf *b, uint64_t *n, const char *k, float v)
+{
+  str(b, k), u32(b, GGUF_FLOAT32), put(b, &v, 4), (*n)++;
+}
+static void wkv_u32a(Buf *b, uint64_t *n, const char *k, const uint32_t *v, uint64_t cnt)
+{
+  str(b, k), u32(b, GGUF_ARRAY), u32(b, GGUF_UINT32), u64(b, cnt);
+  for (uint64_t i = 0; i < cnt; i++)
+    u32(b, v[i]);
+  (*n)++;
+}
+static void wkv_u64a(Buf *b, uint64_t *n, const char *k, const uint64_t *v, uint64_t cnt)
+{
+  str(b, k), u32(b, GGUF_ARRAY), u32(b, GGUF_UINT64), u64(b, cnt);
+  for (uint64_t i = 0; i < cnt; i++)
+    u64(b, v[i]);
+  (*n)++;
+}
+static void wkv_f32a(Buf *b, uint64_t *n, const char *k, const float *v, uint64_t cnt)
+{
+  str(b, k), u32(b, GGUF_ARRAY), u32(b, GGUF_FLOAT32), u64(b, cnt);
+  for (uint64_t i = 0; i < cnt; i++)
+    put(b, &v[i], 4);
+  (*n)++;
+}
+
+static Spec wspec(char (*names)[64], int *idx, const char *fmt, int l, uint32_t type, uint32_t nd, uint64_t d0,
+                  uint64_t d1, uint64_t d2)
+{
+  if (l >= 0)
+    snprintf(names[*idx], 64, "blk.%d.%s", l, fmt);
+  else
+    snprintf(names[*idx], 64, "%s", fmt);
+  const uint64_t vals = d0 * (nd > 1 ? d1 : 1) * (nd > 2 ? d2 : 1);
+  return (Spec){names[(*idx)++], type, nd, {d0, d1, d2, 0}, gguf_bytes(type, vals)};
+}
+
+/* synthetic 2-layer DeepSeek-V4.1 ple.* model with external --engram (stamped [6,6], no shard N): accepted, slices
+   per_layer_token_embd from external Gguf, shadows model copy if present, refuses double override with overlay,
+   refuses wrong dims/type/missing/extra tensor in external Engram */
+static void test_ple_external_engram(void)
+{
+  assert(mkdtemp(dir));
+  Buf kvs = {0};
+  uint64_t nk = 0;
+  wkv_str(&kvs, &nk, "general.architecture", "deepseek41");
+  wkv_u32(&kvs, &nk, "deepseek41.block_count", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.embedding_length", 64);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.head_count", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.head_count_kv", 1);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.key_length", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.value_length", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.rope.dimension_count", 16);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.q_lora_rank", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.output_lora_rank", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.output_group_count", 1);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.sliding_window", 16);
+  wkv_u32(&kvs, &nk, "deepseek41.expert_count", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.expert_used_count", 1);
+  wkv_u32(&kvs, &nk, "deepseek41.expert_feed_forward_length", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.expert_shared_count", 1);
+  wkv_u32(&kvs, &nk, "deepseek41.hash_layer_count", 0);
+  wkv_u32(&kvs, &nk, "deepseek41.expert_gating_func", 4);
+  wkv_bool(&kvs, &nk, "deepseek41.expert_weights_norm", 1);
+  wkv_f32(&kvs, &nk, "deepseek41.expert_weights_scale", 1.5f);
+  wkv_u32(&kvs, &nk, "deepseek41.hyper_connection.count", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.hyper_connection.sinkhorn_iterations", 4);
+  wkv_f32(&kvs, &nk, "deepseek41.hyper_connection.epsilon", 1e-6f);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.head_count", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.key_length", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.top_k", 4);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.candidate_top_k_blocks", 4);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.candidate_block_size", 4);
+  wkv_u32(&kvs, &nk, "deepseek41.attention.indexer.candidate_source_layer", 1);
+  wkv_u32a(&kvs, &nk, "deepseek41.attention.kv_source_layers", (const uint32_t[]){1}, 1);
+  wkv_u32a(&kvs, &nk, "deepseek41.attention.indexer.source_layers", (const uint32_t[]){1}, 1);
+  wkv_u32a(&kvs, &nk, "deepseek41.attention.compress_ratios", (const uint32_t[]){0, 2}, 2);
+  wkv_f32a(&kvs, &nk, "deepseek41.swiglu_clamp_exp", (const float[]){10.0f, 10.0f}, 2);
+  wkv_f32a(&kvs, &nk, "deepseek41.swiglu_clamp_shexp", (const float[]){10.0f, 10.0f}, 2);
+  wkv_f32(&kvs, &nk, "deepseek41.attention.layer_norm_rms_epsilon", 1e-6f);
+  wkv_f32(&kvs, &nk, "deepseek41.rope.freq_base", 10000.0f);
+  wkv_f32(&kvs, &nk, "deepseek41.attention.compress_rope_freq_base", 160000.0f);
+  wkv_str(&kvs, &nk, "deepseek41.rope.scaling.type", "yarn");
+  wkv_f32(&kvs, &nk, "deepseek41.rope.scaling.factor", 16.0f);
+  wkv_u32(&kvs, &nk, "deepseek41.rope.scaling.original_context_length", 65536);
+  wkv_f32(&kvs, &nk, "deepseek41.rope.scaling.yarn_beta_fast", 32.0f);
+  wkv_f32(&kvs, &nk, "deepseek41.rope.scaling.yarn_beta_slow", 1.0f);
+  wkv_u32a(&kvs, &nk, "deepseek41.ple.layers", (const uint32_t[]){1}, 1);
+  wkv_u32(&kvs, &nk, "deepseek41.ple.heads_per_ngram", 1);
+  wkv_u32(&kvs, &nk, "deepseek41.ple.ngram_size", 2);
+  wkv_u32(&kvs, &nk, "deepseek41.embedding_length_per_layer_input", 32);
+  wkv_u32(&kvs, &nk, "deepseek41.engram.pad_token_id", 0);
+  wkv_u64a(&kvs, &nk, "deepseek41.ple.head_offsets", (const uint64_t[]){0}, 1);
+  wkv_u64a(&kvs, &nk, "deepseek41.ple.head_vocab_sizes", (const uint64_t[]){8}, 1);
+
+  char names[96][64];
+  Spec ts[96];
+  int nt = 0, ni = 0;
+  ts[nt++] = wspec(names, &ni, "token_embd.weight", -1, QTYPE_Q8_0, 2, 64, 64, 0);
+  ts[nt++] = wspec(names, &ni, "output.weight", -1, QTYPE_Q8_0, 2, 64, 64, 0);
+  ts[nt++] = wspec(names, &ni, "output_norm.weight", -1, QTYPE_F32, 1, 64, 0, 0);
+  for (int l = 0; l < 2; l++)
+  {
+    ts[nt++] = wspec(names, &ni, "attn_norm.weight", l, QTYPE_F32, 1, 64, 0, 0);
+    ts[nt++] = wspec(names, &ni, "attn_q_a.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+    ts[nt++] = wspec(names, &ni, "attn_q_a_norm.weight", l, QTYPE_F32, 1, 32, 0, 0);
+    ts[nt++] = wspec(names, &ni, "attn_q_b.weight", l, QTYPE_Q8_0, 2, 32, 64, 0);
+    ts[nt++] = wspec(names, &ni, "attn_kv.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+    ts[nt++] = wspec(names, &ni, "attn_kv_a_norm.weight", l, QTYPE_F32, 1, 32, 0, 0);
+    ts[nt++] = wspec(names, &ni, "attn_output_a.weight", l, QTYPE_Q8_0, 3, 64, 32, 1);
+    ts[nt++] = wspec(names, &ni, "attn_output_b.weight", l, QTYPE_Q8_0, 2, 32, 64, 0);
+    ts[nt++] = wspec(names, &ni, "attn_sinks.weight", l, QTYPE_F32, 1, 2, 0, 0);
+    ts[nt++] = wspec(names, &ni, "hc_attn_fn.weight", l, QTYPE_F32, 2, 128, 8, 0);
+    ts[nt++] = wspec(names, &ni, "hc_attn_scale.weight", l, QTYPE_F32, 1, 3, 0, 0);
+    ts[nt++] = wspec(names, &ni, "hc_attn_base.weight", l, QTYPE_F32, 1, 8, 0, 0);
+    ts[nt++] = wspec(names, &ni, "hc_ffn_fn.weight", l, QTYPE_F32, 2, 128, 8, 0);
+    ts[nt++] = wspec(names, &ni, "hc_ffn_scale.weight", l, QTYPE_F32, 1, 3, 0, 0);
+    ts[nt++] = wspec(names, &ni, "hc_ffn_base.weight", l, QTYPE_F32, 1, 8, 0, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_norm.weight", l, QTYPE_F32, 1, 64, 0, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_gate_inp.weight", l, QTYPE_Q8_0, 2, 64, 2, 0);
+    ts[nt++] = wspec(names, &ni, "exp_probs_b.bias", l, QTYPE_F32, 1, 2, 0, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_gate_shexp.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_up_shexp.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_down_shexp.weight", l, QTYPE_Q8_0, 2, 32, 64, 0);
+    ts[nt++] = wspec(names, &ni, "ffn_gate_exps.weight", l, QTYPE_Q8_0, 3, 64, 32, 2);
+    ts[nt++] = wspec(names, &ni, "ffn_up_exps.weight", l, QTYPE_Q8_0, 3, 64, 32, 2);
+    ts[nt++] = wspec(names, &ni, "ffn_down_exps.weight", l, QTYPE_Q8_0, 3, 32, 64, 2);
+    if (l == 1)
+    {
+      ts[nt++] = wspec(names, &ni, "attn_compressor_kv.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+      ts[nt++] = wspec(names, &ni, "attn_compressor_gate.weight", l, QTYPE_Q8_0, 2, 64, 32, 0);
+      ts[nt++] = wspec(names, &ni, "attn_compressor_norm.weight", l, QTYPE_F32, 1, 32, 0, 0);
+      ts[nt++] = wspec(names, &ni, "indexer.attn_k.weight", l, QTYPE_Q8_0, 2, 32, 32, 0);
+      ts[nt++] = wspec(names, &ni, "indexer.k_norm.weight", l, QTYPE_F32, 1, 32, 0, 0);
+      ts[nt++] = wspec(names, &ni, "indexer.attn_q_b.weight", l, QTYPE_Q8_0, 2, 32, 64, 0);
+      ts[nt++] = wspec(names, &ni, "indexer.proj.weight", l, QTYPE_Q8_0, 2, 64, 2, 0);
+      ts[nt++] = wspec(names, &ni, "engram_gate.weight", l, QTYPE_F32, 2, 64, 2, 0);
+      ts[nt++] = wspec(names, &ni, "engram_kv.weight", l, QTYPE_Q8_0, 2, 32, 192, 0);
+    }
+  }
+  const Spec ple_q8 = {GGUF_ENGRAM_TABLE, QTYPE_Q8_0, 2, {32, 8, 0, 0}, gguf_bytes(QTYPE_Q8_0, 32 * 8)};
+  const Spec ple_bf16 = {GGUF_ENGRAM_TABLE, QTYPE_BF16, 2, {32, 8, 0, 0}, gguf_bytes(QTYPE_BF16, 32 * 8)};
+  const Spec ple_bad_dim = {GGUF_ENGRAM_TABLE, QTYPE_Q8_0, 2, {32, 9, 0, 0}, gguf_bytes(QTYPE_Q8_0, 32 * 9)};
+  const Spec extra_t = {"stranger.weight", QTYPE_F32, 1, {4, 0, 0, 0}, 16};
+  const Spec ext_extra[2] = {ple_q8, extra_t};
+
+  /* 3-shard split where shards 1..2 hold weights and shard 3 (the table) is absent */
+  const int mid = nt / 2;
+  Buf s1 = gw_model(ts, mid, 0, 0, 3, &kvs, nk);
+  Buf s2 = gw_model(ts + mid, nt - mid, 0, 1, 3, NULL, 0);
+  Buf s3 = gw_model(&ple_bf16, 1, 0, 2, 3, NULL, 0);
+  Buf ext6 = gw_model(&ple_q8, 1, 0, 5, 6, NULL, 0); /* stamped [6, 6] */
+  Buf ext_bad_dim = gw_model(&ple_bad_dim, 1, 0, 0, 0, NULL, 0);
+  Buf ext_two = gw_model(ext_extra, 2, 0, 0, 0, NULL, 0);
+  Buf ext_none = gw_model(&extra_t, 1, 0, 0, 0, NULL, 0);
+  Buf ov_ple = gw_model(&ple_q8, 1, 0, 0, 0, NULL, 0);
+
+  char p1[512], p3[512], pe[512], pbd[512], pt[512], pn[512], pov[512], err[OSMOS_ERR] = "";
+  snprintf(p1, sizeof p1, "%s", write_file("ple-00001-of-00003.gguf", &s1));
+  write_file("ple-00002-of-00003.gguf", &s2);
+  snprintf(p3, sizeof p3, "%s/ple-00003-of-00003.gguf", dir);
+  snprintf(pe, sizeof pe, "%s", write_file("ext-engram-6of6.gguf_file", &ext6));
+  snprintf(pbd, sizeof pbd, "%s", write_file("ext-bad-dim.gguf", &ext_bad_dim));
+  snprintf(pt, sizeof pt, "%s", write_file("ext-extra.gguf", &ext_two));
+  snprintf(pn, sizeof pn, "%s", write_file("ext-none.gguf", &ext_none));
+  snprintf(pov, sizeof pov, "%s", write_file("ov-ple.gguf", &ov_ple));
+
+  Gguf *m_no = gguf_open_model(p1, true, err);
+  Gguf *eg = gguf_header(pe, err);
+  assert(m_no && m_no->n_files == 2 && eg && eg->n_files == 1);
+
+  /* missing per_layer_token_embd without --engram refused */
+  osmos_clear(err);
+  Weights *miss = weights_create_with(&(WeightsOptions){m_no, NULL, NULL}, err);
+  if (miss || !strstr(err, GGUF_ENGRAM_TABLE))
+    fprintf(stderr, "  expected missing %s, got: %s\n", GGUF_ENGRAM_TABLE, err);
+  assert(!miss && strstr(err, GGUF_ENGRAM_TABLE));
+
+  /* external [6, 6] Engram accepted and sliced cleanly */
+  osmos_clear(err);
+  Weights *w = weights_create_with(&(WeightsOptions){m_no, eg, NULL}, err);
+  if (!w)
+    fprintf(stderr, "  ple external engram refused: %s\n", err);
+  assert(w && w->geo.engram_own && w->engram == eg);
+  const GgufTensor *ple = gguf_tensor(eg, GGUF_ENGRAM_TABLE);
+  assert(w->layer[1].eg_embd && w->layer[1].eg_embd->type == QTYPE_Q8_0 &&
+         w->layer[1].eg_embd->offset == ple->offset && w->layer[1].eg_embd->bytes == ple->bytes);
+  weights_destroy(w);
+
+  /* external Engram with wrong dims, extra tensor, or missing table all refused */
+  Gguf *gbd = gguf_header(pbd, err), *gt = gguf_header(pt, err), *gn = gguf_header(pn, err);
+  assert(gbd && gt && gn);
+  osmos_clear(err);
+  assert(!weights_create_with(&(WeightsOptions){m_no, gbd, NULL}, err) && strstr(err, GGUF_ENGRAM_TABLE));
+  osmos_clear(err);
+  assert(!weights_create_with(&(WeightsOptions){m_no, gt, NULL}, err) && strstr(err, "stranger.weight"));
+  osmos_clear(err);
+  assert(!weights_create_with(&(WeightsOptions){m_no, gn, NULL}, err) && strstr(err, GGUF_ENGRAM_TABLE));
+  gguf_destroy(gbd), gguf_destroy(gt), gguf_destroy(gn);
+
+  /* when shard 3 (BF16 table) IS also present, external Q8_0 Engram shadows it cleanly */
+  write_file("ple-00003-of-00003.gguf", &s3);
+  Gguf *m_full = gguf_open_model(p1, true, err);
+  Gguf *ov = gguf_create(pov, err);
+  assert(m_full && m_full->n_files == 3 && ov);
+  osmos_clear(err);
+  w = weights_create_with(&(WeightsOptions){m_full, eg, NULL}, err);
+  assert(w && w->engram == eg && w->layer[1].eg_embd->type == QTYPE_Q8_0);
+  weights_destroy(w);
+
+  /* ambiguous double override (both --engram and --overlay supply per_layer_token_embd): refused loudly */
+  osmos_clear(err);
+  assert(!weights_create_with(&(WeightsOptions){m_full, eg, ov}, err) && strstr(err, GGUF_ENGRAM_TABLE));
+
+  gguf_destroy(ov), gguf_destroy(m_full), gguf_destroy(eg), gguf_destroy(m_no);
+  free(kvs.b), free(s1.b), free(s2.b), free(s3.b), free(ext6.b), free(ext_bad_dim.b), free(ext_two.b), free(ext_none.b),
+      free(ov_ple.b);
+  char cmd[600];
+  snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+  assert(system(cmd) == 0);
+  printf("  ple external engram: 2-of-3 + [6,6] external ok, shadows shard 3, double-override & bad tables refused\n");
+}
+
 int main(void)
 {
   printf("[test_weights] start\n");
+  test_ple_external_engram();
   test_overlay();
   test_null();
   model = open_model("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00004.gguf");

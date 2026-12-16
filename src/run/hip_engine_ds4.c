@@ -50,7 +50,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
   char gerr[OSMOS_ERR] = "";
-  if (!(m->g = gguf_create(files->model, gerr)) || (files->table && !(m->table = gguf_create(files->table, gerr))) ||
+  if ((files->table && !(m->table = gguf_header(files->table, gerr))) ||
+      !(m->g = gguf_open_model(files->model, files->table != NULL, gerr)) ||
       (files->overlay && !(m->overlay = gguf_create(files->overlay, gerr))))
     return osmos_fail(err, "%s", gerr), m_close(m), NULL;
   const WeightsOptions wo = {m->g, m->table, m->overlay};
