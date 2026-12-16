@@ -31,6 +31,7 @@ typedef struct Job
 struct Unit
 {
   uint32_t unit;
+  uint64_t need; /* protected by q->mu: last need passed to fetchq_read / fetchq_need */
   atomic_int left;
   atomic_bool bad;
   int n_jobs, queued;
@@ -242,7 +243,7 @@ bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *
   Unit *u = malloc(sizeof *u + (size_t)chunks * sizeof(Job));
   if (!u)
     return false;
-  u->unit = unit, u->n_jobs = 0, u->queued = 0;
+  u->unit = unit, u->need = need, u->n_jobs = 0, u->queued = 0;
   atomic_init(&u->bad, false);
   for (int k = 0; k < n; k++)
     for (uint64_t off = 0; off < parts[k].bytes; off += chunk)
@@ -316,10 +317,83 @@ void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need)
   const int prio = priority(need);
   pthread_mutex_lock(&q->mu);
   Unit *u = q->queued[unit];
+  if (u)
+    u->need = need;
   for (int i = 0; u && i < u->n_jobs; i++)
     if (u->jobs[i].ev)
       queue_update(q->jobs, u->jobs[i].ev, prio);
   if (u)
     pthread_cond_broadcast(&q->cv); /* a job the bound kept queued may be a waited one now */
   pthread_mutex_unlock(&q->mu);
+}
+
+/* cancel every stale ahead read (0 < need <= cutoff_need) with remaining queued chunks: drop its queued chunks unread
+   and mark u->bad = true. fully-unstarted units (or those whose in-flight chunks already finished) invoke done(unit,
+   false) outside the lock; units with chunks still in flight invoke on_partial(unit, partial_arg) outside the lock and
+   invoke done(unit, false) once the last in-flight worker completes */
+uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_cancel_fn on_partial, void *partial_arg)
+{
+  if (!q || !cutoff_need)
+    return 0;
+  Event *keep_buf[256];
+  uint32_t drop_buf[256], part_buf[256];
+  Event **keep = keep_buf;
+  uint32_t *dropped = drop_buf, *partial = part_buf;
+  size_t n_keep = 0, n_drop = 0, n_partial = 0;
+  pthread_mutex_lock(&q->mu);
+  const size_t n = q->jobs->len;
+  if (!n)
+  {
+    pthread_mutex_unlock(&q->mu);
+    return 0;
+  }
+  if (n > 256)
+  {
+    keep = malloc(n * sizeof *keep);
+    dropped = malloc(n * sizeof *dropped);
+    partial = malloc(n * sizeof *partial);
+    if (!keep || !dropped || !partial)
+    {
+      free(keep);
+      free(dropped);
+      free(partial);
+      pthread_mutex_unlock(&q->mu);
+      return 0;
+    }
+  }
+  while (q->jobs->len)
+  {
+    Event *ev = NULL;
+    queue_pop(q->jobs, &ev);
+    Unit *u = ((Job *)ev->ctx->scope)->u;
+    if (u->need != 0 && u->need <= cutoff_need)
+    {
+      atomic_store(&u->bad, true);
+      const uint32_t unit = u->unit;
+      (void)take(q, ev);
+      const bool last_queued = u->queued == 0;
+      if (atomic_fetch_sub(&u->left, 1) == 1)
+      {
+        dropped[n_drop++] = unit;
+        free(u);
+      }
+      else if (last_queued)
+        partial[n_partial++] = unit;
+    }
+    else
+      keep[n_keep++] = ev;
+  }
+  for (size_t i = 0; i < n_keep; i++)
+    (void)queue_push(q->jobs, keep[i]);
+  if ((n_drop || n_partial) && n_keep)
+    pthread_cond_broadcast(&q->cv);
+  pthread_mutex_unlock(&q->mu);
+  if (on_partial)
+    for (size_t i = 0; i < n_partial; i++)
+      on_partial(partial[i], partial_arg);
+  for (size_t i = 0; i < n_drop; i++)
+    q->done(dropped[i], false, q->done_arg);
+  if (n > 256)
+    free(keep), free(dropped), free(partial);
+  return (uint64_t)(n_drop + n_partial);
 }

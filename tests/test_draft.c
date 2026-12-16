@@ -94,15 +94,24 @@ int main(void)
     check(draft_rank_alloc(0, NULL, NULL, NULL, 0, 5, NULL) == 0, "n 0");
   }
 
-  /* draft_lane_cum_min: S=1 untouched, whole vs streamed multi-lane floors, base floor respected */
-  check(fabsf(draft_lane_cum_min(1, true, 0.1f) - 0.1f) < 1e-6f, "S=1 whole passthrough");
-  check(fabsf(draft_lane_cum_min(1, false, 0.1f) - 0.1f) < 1e-6f, "S=1 streamed passthrough");
-  check(fabsf(draft_lane_cum_min(2, true, 0.1f) - 0.30f) < 1e-6f, "S=2 whole floor 0.30");
-  check(fabsf(draft_lane_cum_min(8, true, 0.1f) - 0.30f) < 1e-6f, "S=8 whole floor 0.30");
-  check(fabsf(draft_lane_cum_min(8, true, 0.5f) - 0.50f) < 1e-6f, "higher base preserved");
-  check(fabsf(draft_lane_cum_min(2, false, 0.1f) - 0.55f) < 1e-6f, "S=2 streamed floor 0.55");
-  check(fabsf(draft_lane_cum_min(4, false, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
-  check(fabsf(draft_lane_cum_min(8, false, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
+  /* draft_lane_cum_min: S=1 untouched when whole or near-resident (>=0.50), raised to 0.45 under heavy NVMe
+     streaming (<0.50); fail-safe on <=0 or NaN; whole vs streamed multi-lane floors and base floor respected */
+  check(fabsf(draft_lane_cum_min(1, true, 1.0f, 0.1f) - 0.1f) < 1e-6f, "S=1 whole passthrough");
+  check(fabsf(draft_lane_cum_min(1, false, 0.85f, 0.1f) - 0.1f) < 1e-6f, "S=1 near-resident (0.85) passthrough");
+  check(fabsf(draft_lane_cum_min(1, false, 0.68f, 0.1f) - 0.1f) < 1e-6f, "S=1 moderate streaming (0.68) passthrough");
+  check(fabsf(draft_lane_cum_min(1, false, 0.50f, 0.1f) - 0.1f) < 1e-6f, "S=1 boundary (0.50) passthrough");
+  check(fabsf(draft_lane_cum_min(1, false, 0.49f, 0.1f) - 0.45f) < 1e-6f, "S=1 heavy streaming (0.49) floor 0.45");
+  check(fabsf(draft_lane_cum_min(1, false, 0.33f, 0.1f) - 0.45f) < 1e-6f, "S=1 heavy streaming (0.33) floor 0.45");
+  check(fabsf(draft_lane_cum_min(1, false, 0.33f, 0.60f) - 0.60f) < 1e-6f, "S=1 heavy streaming preserves higher base");
+  check(fabsf(draft_lane_cum_min(1, false, 0.0f, 0.1f) - 0.1f) < 1e-6f, "S=1 zero residency fails safe to base");
+  check(fabsf(draft_lane_cum_min(1, false, -0.5f, 0.1f) - 0.1f) < 1e-6f, "S=1 negative residency fails safe to base");
+  check(fabsf(draft_lane_cum_min(1, false, NAN, 0.1f) - 0.1f) < 1e-6f, "S=1 NaN residency fails safe to base");
+  check(fabsf(draft_lane_cum_min(2, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "S=2 whole floor 0.30");
+  check(fabsf(draft_lane_cum_min(8, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "S=8 whole floor 0.30");
+  check(fabsf(draft_lane_cum_min(8, true, 1.0f, 0.5f) - 0.50f) < 1e-6f, "higher base preserved");
+  check(fabsf(draft_lane_cum_min(2, false, 0.33f, 0.1f) - 0.55f) < 1e-6f, "S=2 streamed floor 0.55");
+  check(fabsf(draft_lane_cum_min(4, false, 0.33f, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
+  check(fabsf(draft_lane_cum_min(8, false, 0.85f, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
 
   /* draft_depth_keep: the first draft kept iff its P raises e / c past the row it costs (e 1, c 1 + step: P > row / c);
      its step counted kept or not */

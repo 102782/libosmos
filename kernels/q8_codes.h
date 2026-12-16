@@ -285,7 +285,7 @@ template <> __device__ inline void codes<quant::kMXFP4>(const uint8_t* b, int, C
     c.w[2 * t] = table4(w0, 0, kMxfp4Tab), c.w[4 + 2 * t] = table4(w0, 4, kMxfp4Tab);
     c.w[2 * t + 1] = table4(w1, 0, kMxfp4Tab), c.w[4 + 2 * t + 1] = table4(w1, 4, kMxfp4Tab);
   }
-  const float d = ldexpf(1.0f, (int) b[0] - 128);
+  const float d = quant::e8m0_m128(b[0]);
   plain(c, d, d, 0);
 }
 // Q8_0: d code, the codes the int8s themselves

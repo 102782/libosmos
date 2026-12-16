@@ -307,7 +307,6 @@ bool fwd_moe(Forward *f, int l, char *err)
   for (uint32_t m = 0; l && P < E && m < P; m++) /* a small step's picks scored against its last layer's guess */
     if (ids[m] >= 0 && (uint32_t)ids[m] < E)
       membrane_score(f->mem, (uint32_t)l * E + (uint32_t)ids[m]);
-  fwd_guess_want(f, l);
   fwd_probe(f, "route_idx", l, f->at, b->ridx, P, true);
   fwd_probe(f, "route_w", l, f->at, b->rw, P, false);
   /* the distinct experts in ascending id (moe_route), each with its pairs (in token order: at most one a token): an
@@ -331,6 +330,9 @@ bool fwd_moe(Forward *f, int l, char *err)
     else if (!membrane_hold(f->mem, unit, err)) /* once for the sub-batches */
       return false;
   }
+  if (P < E && !membrane_drop_stale(f->mem, err))
+    return false;
+  fwd_guess_want(f, l);
   prefetch(f, l, P);
   if (fwd_small(f, P)) /* the lane's small step: every expert in the matvec's order (hip_ds4_lane.c) */
   {

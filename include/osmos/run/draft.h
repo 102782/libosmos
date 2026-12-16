@@ -113,19 +113,31 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
   return total;
 }
 
-/* deterministic multi-lane cumulative confidence floor (zero timing dependence, S=1 unchanged):
-   as active lanes grow, baseline throughput R rises so marginal break-even probability p* = R * dT rises.
-   measured peaks (real A1 prompts, seed 1):
-   - whole (resident MoE): Q4x S=8 peaks at 0.30 (110.8 vs 108.9 at 0.10, 108.8 at 0.40); Hy4 (0.45) and
-     Ink2 Mini (0.50) family floors already sit above 0.30.
-   - streamed (!whole, 7 GB/s SSD): rejected drafts trigger cold SSD expert reads; DS4 S=2 peaks at 0.55
-     (35.8 vs 33.9 at 0.10, 35.3 at 0.70), DS4 S=8 peaks at 0.70 (56.9 vs 48.8 at 0.10, 56.4 at 0.60),
-     Ink2 Small S=4 improves through 0.70 (21.8 vs 21.4 at 0.50). */
-static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float base)
+/* deterministic cumulative confidence floor by lane count & expert cache residency (zero timing dependence):
+   - S=1: untouched (base) when whole or near-resident (resident_frac >= 0.50: whole models, evo-1214-s, evo-1214);
+     under heavy NVMe streaming (resident_frac < 0.50, e.g. 502 GB lossless DeepSeek-1214 at ~0.34 residency),
+     rejected drafts trigger cold SSD expert reads (18.8 MB/expert); measured peak on real lossless coding session
+     is 0.45 (+11.9%: 10.81 vs 9.66 t/s at 0.10, 10.28 at 0.35, 10.29 at 0.55). <=0 or NaN fails safe to base.
+   - S>=2: as active lanes grow, baseline throughput R rises so marginal break-even probability p* = R * dT rises.
+     measured peaks (real A1 prompts, seed 1):
+     - whole (resident MoE): Q4x S=8 peaks at 0.30 (110.8 vs 108.9 at 0.10, 108.8 at 0.40); Hy4 (0.45) and
+       Ink2 Mini (0.50) family floors already sit above 0.30.
+     - streamed (!whole, 7 GB/s SSD): rejected drafts trigger cold SSD expert reads; DS4 S=2 peaks at 0.55
+       (35.8 vs 33.9 at 0.10, 35.3 at 0.70), DS4 S=8 peaks at 0.70 (56.9 vs 48.8 at 0.10, 56.4 at 0.60),
+       Ink2 Small S=4 improves through 0.70 (21.8 vs 21.4 at 0.50). */
+#define DRAFT_HEAVY_STREAM_FRAC 0.50f
+#define DRAFT_HEAVY_STREAM_CUM_MIN 0.45f
+
+static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float resident_frac, float base)
 {
+  float floor_ = base;
   if (lanes <= 1)
-    return base;
-  const float floor_ = whole ? 0.30f : (lanes < 4 ? 0.55f : 0.70f);
+  {
+    if (!whole && resident_frac > 0.0f && resident_frac < DRAFT_HEAVY_STREAM_FRAC)
+      floor_ = DRAFT_HEAVY_STREAM_CUM_MIN;
+  }
+  else
+    floor_ = whole ? 0.30f : (lanes < 4 ? 0.55f : 0.70f);
   return floor_ > base ? floor_ : base;
 }
 

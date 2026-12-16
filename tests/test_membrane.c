@@ -311,6 +311,30 @@ static void test_warm(void)
   printf("  the warm start: read in before the first visit, the first named the last to go\n");
 }
 
+/* speculative guesses use m->stream and never evict warm units from m->pool */
+static void test_guess_isolation(void)
+{
+  const uint32_t warm[] = {E + 5, 2 * E + 1, 3 * E + 2};
+  char err[OSMOS_ERR] = "";
+  Membrane *m = make(3, 2, warm, 3);
+  assert(membrane_warm(m, err));
+  for (uint32_t u = 0; u < 6; u++)
+  {
+    visit(m, u % L, false);
+    membrane_guess(m, ((u + 1) % L) * E + u % 5); /* wrong guesses into stream */
+  }
+  for (int i = 0; i < 3; i++)
+    assert(ready(m, warm[i])); /* zero evictions from m->pool */
+  /* a right guess lands in stream and serves cleanly on next visit */
+  visit(m, 0, false);
+  membrane_guess(m, E + 0);
+  visit(m, 1, false);
+  take(m, E + 0);
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  guess isolation: wrong speculative guesses use the stream and never evict warm pool units\n");
+}
+
 /* a warm start whose read fails (its file cut short after create): refused, and the units it did read held no longer
    - the room whole for the next request's visits (0.7.1: the pins it took stayed, every later step refused) */
 static void test_warm_failed(void)
@@ -458,10 +482,15 @@ static void test_walk(void)
     const uint32_t n = passing ? 6 : 3, first = RND(E);
     for (uint32_t i = 0; i < n; i++)
       membrane_score(m, l * E + (first + i) % E);
-    if (!passing && RND(2))
-      membrane_guess(m, next * E + RND(E));
     for (uint32_t i = 0; i < n; i++)
       take(m, l * E + (first + i) % E);
+    if (!passing)
+    {
+      char derr[OSMOS_ERR] = "";
+      assert(membrane_drop_stale(m, derr));
+    }
+    if (!passing && RND(2))
+      membrane_guess(m, next * E + RND(E));
     if (passing)
       for (uint32_t i = 0; i < 2; i++)
         membrane_ahead(m, next * E + RND(E));
@@ -531,6 +560,73 @@ static void test_promote_full(void)
   printf("  promotion on full pool: falls back to stream hold cleanly without double-pinning\n");
 }
 
+/* membrane_drop_stale: cancels unstarted wrong guesses for the current visit cleanly without breaking later holds */
+static void test_drop_stale(void)
+{
+  char err[OSMOS_ERR] = "";
+  assert(!membrane_drop_stale(NULL, err) && err[0]);
+  Membrane *m = make(2, 6, NULL, 0);
+  visit(m, 0, false);
+  take(m, 0);
+  for (uint32_t e = 0; e < 6; e++)
+    membrane_guess(m, E + e);
+  visit(m, 1, false);
+  take(m, E + 0); /* hit guess promoted to need 0; E+1..E+5 missed */
+  assert(membrane_drop_stale(m, err));
+  /* any dropped guess can still be cleanly held and verified later */
+  visit(m, 2, false);
+  take(m, 2 * E);
+  visit(m, 1, false);
+  take(m, E + 4), take(m, E + 5);
+  membrane_end(m);
+  /* a guessed unit hit during decode (whether pinned early or still reading when held) is promoted into pool */
+  visit(m, 0, false);
+  membrane_guess(m, E + 1);
+  visit(m, 1, false);
+  take(m, E + 1);
+  membrane_end(m);
+  /* flush stream with passing visits on layer 2; E+1 must still be warm in pool */
+  visit(m, 2, true);
+  take(m, 2 * E + 0), take(m, 2 * E + 1);
+  membrane_end(m);
+  assert(ready(m, E + 1));
+  assert(!membrane_in_stream(NULL, 0) && !membrane_in_stream(m, E + 1) && !membrane_in_stream(m, L * E));
+  membrane_destroy(m);
+  printf("  drop_stale: unstarted wrong guesses dropped cleanly; hit and later holds intact\n");
+}
+
+static void test_resident_frac(void)
+{
+  assert(membrane_resident_frac(NULL) == 0.0f);
+  /* 32 total units: room=8 -> 0.25, room=16 -> 0.50, room=32 -> 1.0 */
+  Membrane *q = make(L * E / 4, 2, NULL, 0);
+  const float fq = membrane_resident_frac(q);
+  assert(fq > 0.24f && fq < 0.26f);
+  membrane_destroy(q);
+
+  Membrane *h = make(L * E / 2, 2, NULL, 0);
+  const float fh = membrane_resident_frac(h);
+  assert(fh > 0.49f && fh < 0.51f);
+  membrane_destroy(h);
+
+  Membrane *w = make(L * E, 2, NULL, 0);
+  assert(membrane_resident_frac(w) == 1.0f);
+  membrane_destroy(w);
+
+  /* pruned subset: only half of units live -> room=L*E/2 covers 100% of live bytes -> 1.0 */
+  bool live[L * E];
+  for (uint32_t u = 0; u < L * E; u++)
+    live[u] = (u % 2 == 0);
+  MembraneOptions o = options(L * E / 2, 2, NULL, 0);
+  o.live = live;
+  char err[OSMOS_ERR] = "";
+  Membrane *p = membrane_create(&o, err);
+  assert(p);
+  assert(membrane_resident_frac(p) == 1.0f);
+  membrane_destroy(p);
+  printf("  resident_frac: NULL=0, quarter=0.25, half=0.50, whole/pruned-fit=1.0\n");
+}
+
 int main(void)
 {
   printf("[test_membrane] start\n");
@@ -550,6 +646,9 @@ int main(void)
     test_copy_fails();
     test_guess();
     test_warm();
+    test_guess_isolation();
+    test_drop_stale();
+    test_resident_frac();
     test_warm_failed();
     test_drift();
     test_whole();

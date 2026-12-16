@@ -237,7 +237,7 @@ struct GroupPlan {
                                 T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_0 || T == quant::kQ2_0 ||
                                 T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ2_K || T == quant::kQ3_K ||
                                 T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
-                                T == quant::kIQ1_S || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                                T == quant::kIQ1_S || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
                                 T == quant::kQ8_0;
   // At n <= 64, 4-wave group_ct / group_rm avoid cross-wave K-loop barriers and double occupancy vs 32KB group_gemm
   // for SL=128 codebook types and Q2_K, while group_gemm<2,2,2,4> wins decisively at n > 64.
@@ -407,8 +407,8 @@ struct Mats {
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
 constexpr bool kGemm = T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kNVFP4 || T == quant::kBF16 ||
-                       T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kQ5_K || T == quant::kQ5_KR ||
-                       T == quant::kQ4_K || T == quant::kIQ4_XS;
+                       T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ5_K ||
+                       T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS;
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
 template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };
@@ -633,7 +633,7 @@ extern "C" bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n)
   switch (type) {
 #define GEMM(t) \
   case quant::t: return gemm_runs<quant::t>(rows, cols, n);
-    GEMM(kQ8_0) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
+    GEMM(kQ8_0) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kMXFP8) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
 #undef GEMM
     default: return false;
   }
@@ -958,7 +958,7 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
 #if defined(__HIP__)
 #define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
   F(kQ8_0) F(kFP8_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) F(kIQ1_S)         \
-  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP8) F(kQ2_0)
+  F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP4) F(kMXFP8) F(kQ2_0)
 #define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
   F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
   F(kIQ2_S) F(kIQ1_M)

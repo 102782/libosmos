@@ -59,17 +59,20 @@ template <> __device__ inline h8 decode_h<kNVFP4>(const uint8_t* b, int k) {
   return nvfp4_h(Nvfp4Raw{b[k / 2], ld32(qs), ld32(qs + 4), k});
 }
 
-// MXFP8 as f16, decode<kMXFP8>'s bits with fewer operations: an E4M3 code's 7 low bits shifted 7 into an f16 (its
-// sign at 15) are its value times 2^-8 exactly, a subnormal code an f16 subnormal; times the block's scale as an f16,
-// 2^(e - 119), one product rounded once - decode's exact F32 product rounded to f16, the same bits. a chunk with a
-// NaN code (0x7F, 0xFF), or a scale not a normal f16 (e outside 105 .. 134), the generic's
-template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
-  const uint8_t* qs = b + 1 + k * kChunk;
-  const uint32_t q0 = ld32_u(qs), q1 = ld32_u(qs + 4), e = b[0];
-  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
-  if (nan || e < 105 || e > 134) {
+// MXFP4 as f16, decode<kMXFP4>'s bits with fewer operations: E2M1's doubled values scaled by 2^-10
+// ({0, 1, 2, 3, 4, 6, 8, 12} * 2^-10) are normal f16s whose low byte is 0; multiplying by 2^(e - 118) (a normal f16
+// for e in 104 .. 133) yields exact m * 2^(e - 128) in f16 (down to 2^-24 subnormals, up to 384, zero rounding, +0 for
+// code 8). scales outside 104 .. 133 fall back to decode<kMXFP4>
+constexpr uint32_t kMxfp4HiLo = 0x1A181400u, kMxfp4HiHi = 0x22201E1Cu;  // {0, 1, 2, 3 | 4, 6, 8, 12} * 2^-10 high bytes
+__device__ inline uint32_t mxfp4_high_bytes(uint32_t codes) {
+  const uint32_t mag = codes & 0x07070707u, nonzero = (mag + 0x7F7F7F7Fu) & 0x80808080u;
+  return osmos_perm(kMxfp4HiHi, kMxfp4HiLo, mag) | ((codes & 0x08080808u) << 4 & nonzero);
+}
+template <> __device__ inline h8 decode_h<kMXFP4>(const uint8_t* b, int k) {
+  const uint32_t e = b[0];
+  if (e < 104u || e > 133u) {
     float v[kChunk];
-    decode<kMXFP8>(b, k, v);
+    decode<kMXFP4>(b, k, v);
     h8 h;
     for (int j = 0; j < kChunk; j++) {
       osmos_keep(v[j]);
@@ -77,6 +80,75 @@ template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
     }
     return h;
   }
+  typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+  const uint8_t* qs = b + 1 + (k % 2) * kChunk;
+  const uint64_t q64 = ld64_u(qs);
+  const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32), sh = 4u * (uint32_t) (k / 2);
+  const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ((e - 103u) << 10));
+  const h2v dd = {d, d};
+  u4 out;
+  for (int w = 0; w < 2; w++) {
+    const uint32_t hb = mxfp4_high_bytes((w ? q1 : q0) >> sh);
+    const uint32_t p01 = osmos_perm(0, hb, 0x010C000Cu), p23 = osmos_perm(0, hb, 0x030C020Cu);
+    out[2 * w] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, p01) * dd);
+    out[2 * w + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, p23) * dd);
+  }
+  return __builtin_bit_cast(h8, out);
+}
+
+// MXFP8 as f16, decode<kMXFP8>'s bits with fewer operations: an E4M3 code's 7 low bits shifted 7 into an f16 (its
+// sign at 15) are its value times 2^-8 exactly, a subnormal code an f16 subnormal; times the block's scale as an f16,
+// 2^(e - 119), one product rounded once - decode's exact F32 product rounded to f16, the same bits. a chunk with a
+// NaN code (0x7F, 0xFF), or a scale not a normal f16 (e outside 105 .. 134), the generic's
+__device__ __attribute__((noinline)) inline h8 mxfp8_decode_slow(const uint8_t* b, int k) {
+  float v[kChunk];
+  decode<kMXFP8>(b, k, v);
+  h8 h;
+  for (int j = 0; j < kChunk; j++) {
+    osmos_keep(v[j]);
+    h[j] = (_Float16) v[j];
+  }
+  return h;
+}
+template <int N>
+__device__ inline void mxfp8_decode_raw(const uint8_t* b, int k, uint32_t e, const uint64_t (&qw)[N], h8* out) {
+  static_assert(N == 2 || N == 4, "a run within one block");
+  uint32_t any_nan = 0u;
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    const uint32_t q0 = (uint32_t) qw[i], q1 = (uint32_t) (qw[i] >> 32);
+    any_nan |= ((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u);
+  }
+  if (__builtin_expect((any_nan & 0x80808080u) != 0u || e < 105u || e > 134u, 0)) {
+#pragma unroll
+    for (int i = 0; i < N; i++) out[i] = mxfp8_decode_slow(b, k + i);
+    return;
+  }
+  typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+  const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ((e - 104u) << 10));
+  const h2v dd = {d, d};
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    const uint32_t q0 = (uint32_t) qw[i], q1 = (uint32_t) (qw[i] >> 32);
+    u4 o;
+    for (int w = 0; w < 2; w++) {
+      const uint32_t q = w ? q1 : q0;
+      for (int p = 0; p < 2; p++) {
+        const uint32_t u = osmos_perm(0, q, p ? 0x0C030C02u : 0x0C010C00u);
+        const uint32_t h = ((u << 8) & 0x80008000u) | ((u << 7) & 0x3F803F80u);
+        o[2 * w + p] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, h) * dd);
+      }
+    }
+    out[i] = __builtin_bit_cast(h8, o);
+  }
+}
+
+template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
+  const uint8_t* qs = b + 1 + k * kChunk;
+  const uint64_t q64 = ld64_u(qs);
+  const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32), e = b[0];
+  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
+  if (__builtin_expect(nan != 0u || e < 105u || e > 134u, 0)) return mxfp8_decode_slow(b, k);
   typedef _Float16 h2v __attribute__((ext_vector_type(2)));
   const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ((e - 104) << 10));
   const h2v dd = {d, d};
@@ -687,6 +759,38 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       out[i] = scaled_bytes_h(iq4nl_bytes((w[2 * (i % 2)] >> sh) & 0x0F0F0F0Fu),
                               iq4nl_bytes((w[2 * (i % 2) + 1] >> sh) & 0x0F0F0F0Fu), dl);
     }
+  } else if constexpr (T == kMXFP4 && N > 1) {  // a 32-value block's E8M0 scale and 16 code bytes loaded once
+    static_assert(N == 2 || N == 4, "a run within one block");
+    const uint32_t e = b[0];
+    if (e < 104u || e > 133u) {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = decode_h<kMXFP4>(b, k + i);
+      return;
+    }
+    typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+    const _Float16 d = __builtin_bit_cast(_Float16, (uint16_t) ((e - 103u) << 10));
+    const h2v dd = {d, d};
+    uint64_t qw[2];
+    __builtin_memcpy(qw, b + 1, sizeof qw);
+    const uint32_t w[4] = {(uint32_t) qw[0], (uint32_t) (qw[0] >> 32), (uint32_t) qw[1], (uint32_t) (qw[1] >> 32)};
+#pragma unroll
+    for (int i = 0; i < N; i++) {  // k even: chunk k + i's bytes w[2 (i % 2)] on, its nibble (k + i) / 2's
+      const uint32_t sh = 4u * (uint32_t) ((k + i) / 2);
+      u4 o;
+      for (int j = 0; j < 2; j++) {
+        const uint32_t hb = mxfp4_high_bytes(w[2 * (i % 2) + j] >> sh);
+        const uint32_t p01 = osmos_perm(0, hb, 0x010C000Cu), p23 = osmos_perm(0, hb, 0x030C020Cu);
+        o[2 * j] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, p01) * dd);
+        o[2 * j + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2v, p23) * dd);
+      }
+      out[i] = __builtin_bit_cast(h8, o);
+    }
+  } else if constexpr (T == kMXFP8 && N > 1) {  // a 32-value block's E8M0 scale loaded once for N chunks
+    static_assert(N == 2 || N == 4, "a run within one block");
+    const uint32_t e = b[0];
+    uint64_t qw[N];
+    __builtin_memcpy(qw, b + 1 + k * kChunk, sizeof qw);
+    mxfp8_decode_raw<N>(b, k, e, qw, out);
   } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale loaded once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
     const uint32_t du = *(const uint32_t*) b;

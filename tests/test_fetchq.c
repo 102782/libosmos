@@ -394,6 +394,118 @@ static void test_ahead_limit(int big)
   free(buf);
 }
 
+static atomic_int n_drop_ok, n_drop_bad;
+static atomic_int drop_ok[32], drop_bad[32];
+static void done_drop_held(uint32_t unit, bool ok, void *arg)
+{
+  (void)arg;
+  if (unit < 32)
+    atomic_fetch_add(ok ? &drop_ok[unit] : &drop_bad[unit], 1);
+  atomic_fetch_add(ok ? &n_drop_ok : &n_drop_bad, 1);
+  if (unit == 0 && atomic_load(&held_shut))
+  {
+    atomic_fetch_add(&n_held, 1);
+    while (atomic_load(&held_shut))
+      usleep(200);
+  }
+}
+
+/* fetchq_drop_before: unstarted ahead reads with 0 < need <= cutoff are cancelled immediately (done(..., false),
+   zero bytes read), while need == 0 pins, promoted reads, and future reads (need > cutoff) run untouched */
+static void test_drop_before(int fd)
+{
+  assert(fetchq_drop_before(NULL, 5, NULL, NULL) == 0);
+  atomic_store(&n_drop_ok, 0), atomic_store(&n_drop_bad, 0), atomic_store(&n_held, 0), atomic_store(&held_shut, true);
+  for (int i = 0; i < 32; i++)
+    atomic_store(&drop_ok[i], 0), atomic_store(&drop_bad[i], 0);
+  Fetchq *q = fetchq_create(1, 32, done_drop_held, NULL);
+  assert(q);
+  static uint8_t buf[10][2][4096];
+  memset(buf, 0xCC, sizeof buf);
+  const PoolRange r1 = {fd, 0, 4096};
+  const PoolRange r2[2] = {{fd, 4096, 4096}, {fd, 8192, 4096}};
+  assert(fetchq_read(q, 0, &r1, 1, (void *const[POOL_PARTS]){buf[0][0]}, false, 1));
+  while (atomic_load(&n_held) < 1)
+    usleep(200); /* worker 0 holds in done_drop_held while we queue units 1..6 */
+  assert(fetchq_read(q, 1, r2, 2, (void *const[POOL_PARTS]){buf[1][0], buf[1][1]}, false, 2)); /* stale 2-part */
+  assert(fetchq_read(q, 2, &r1, 1, (void *const[POOL_PARTS]){buf[2][0]}, false, 2));           /* stale 1-part */
+  assert(fetchq_read(q, 3, &r1, 1, (void *const[POOL_PARTS]){buf[3][0]}, false, 1));           /* older stale */
+  assert(fetchq_read(q, 4, r2, 2, (void *const[POOL_PARTS]){buf[4][0], buf[4][1]}, false, 2)); /* promoted to pin */
+  fetchq_need(q, 4, 0);
+  assert(fetchq_read(q, 5, &r1, 1, (void *const[POOL_PARTS]){buf[5][0]}, false, 3)); /* future: kept */
+  assert(fetchq_read(q, 6, &r1, 1, (void *const[POOL_PARTS]){buf[6][0]}, false, 0)); /* demand pin: kept */
+  assert(fetchq_drop_before(q, 0, NULL, NULL) == 0);
+  const uint64_t dropped = fetchq_drop_before(q, 2, NULL, NULL);
+  assert(dropped == 3 && atomic_load(&n_drop_bad) == 3);
+  for (int u = 1; u <= 3; u++)
+    assert(atomic_load(&drop_bad[u]) == 1 && atomic_load(&drop_ok[u]) == 0 && buf[u][0][0] == 0xCC);
+  assert(buf[1][1][0] == 0xCC);
+  atomic_store(&held_shut, false);
+  while (atomic_load(&n_drop_ok) < 4)
+    usleep(200);
+  fetchq_destroy(q);
+  assert(atomic_load(&n_drop_ok) == 4 && atomic_load(&n_drop_bad) == 3);
+  const int kept[4] = {0, 4, 5, 6};
+  for (int i = 0; i < 4; i++)
+    assert(atomic_load(&drop_ok[kept[i]]) == 1 && atomic_load(&drop_bad[kept[i]]) == 0);
+  assert(buf[4][0][0] == (uint8_t)4096 && buf[4][1][0] == (uint8_t)8192);
+  assert(buf[5][0][0] == 0 && buf[6][0][0] == 0);
+  printf("  drop_before: 3 unstarted stale ahead reads (1- and 2-part) cancelled unread; pins, promoted & future kept\n");
+}
+
+static atomic_int partial_seen[32], n_partial_cb;
+static void on_partial_cb(uint32_t unit, void *arg)
+{
+  (void)arg;
+  if (unit < 32)
+    atomic_fetch_add(&partial_seen[unit], 1);
+  atomic_fetch_add(&n_partial_cb, 1);
+}
+
+/* partial cancellation of in-flight multi-chunk split reads under ahead_limit: every cancelled unit calls done once
+   with ok=false, every kept unit completes ok=true, zero leaks or races under ASan/TSan */
+static void test_drop_partial(int big)
+{
+  enum { UNITS = 16 };
+  const uint64_t sz = CHUNKED_FILE; /* 8 MiB -> 8 split chunks per unit */
+  uint8_t *buf = malloc((size_t)UNITS * sz);
+  assert(buf);
+  int total_partial = 0;
+  for (int round = 0; round < 20 && total_partial == 0; round++)
+  {
+    atomic_store(&n_drop_ok, 0), atomic_store(&n_drop_bad, 0), atomic_store(&n_partial_cb, 0);
+    for (int i = 0; i < 32; i++)
+      atomic_store(&drop_ok[i], 0), atomic_store(&drop_bad[i], 0), atomic_store(&partial_seen[i], 0);
+    atomic_store(&held_shut, false);
+    Fetchq *q = fetchq_create(4, 32, done_drop_held, NULL);
+    assert(q);
+    fetchq_ahead_limit(q, 2 * FETCHQ_CHUNK);
+    for (uint32_t u = 0; u < UNITS; u++)
+    {
+      const PoolRange r = {big, 0, sz};
+      const uint64_t need = u < UNITS - 2 ? 2 : (u == UNITS - 2 ? 5 : 0); /* 0..13 stale, 14 future, 15 pin */
+      assert(fetchq_read(q, u, &r, 1, (void *const[POOL_PARTS]){buf + (size_t)u * sz}, true, need));
+    }
+    usleep(50);
+    (void)fetchq_drop_before(q, 2, on_partial_cb, NULL);
+    while (atomic_load(&n_drop_ok) + atomic_load(&n_drop_bad) < UNITS)
+      usleep(200);
+    fetchq_destroy(q);
+    for (uint32_t u = 0; u < UNITS; u++)
+    {
+      const int ok = atomic_load(&drop_ok[u]), bad = atomic_load(&drop_bad[u]);
+      assert(ok + bad == 1);
+      if (u >= UNITS - 2)
+        assert(ok == 1 && bad == 0 && atomic_load(&partial_seen[u]) == 0);
+      if (atomic_load(&partial_seen[u]) > 0)
+        assert(atomic_load(&partial_seen[u]) == 1 && bad == 1 && ok == 0);
+    }
+    total_partial += atomic_load(&n_partial_cb);
+  }
+  free(buf);
+  printf("  drop_partial: multi-chunk split cancellation under ahead_limit clean (partial hits=%d)\n", total_partial);
+}
+
 int main(void)
 {
   printf("[test_fetchq] start\n");
@@ -404,7 +516,9 @@ int main(void)
   const int big = file("big.bin", CHUNKED_FILE);
   test_chunks(big);
   test_ahead_limit(big);
+  test_drop_partial(big);
   close(big);
+  test_drop_before(fd);
   test_failure(fd);
   test_file_end();
   test_destroy_busy(fd);

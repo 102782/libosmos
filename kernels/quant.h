@@ -62,12 +62,26 @@ static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && 
                   Block<kQ4_K>::values == kQK && Block<kQ5_1>::values == kQ32 && Block<kNVFP4>::values == kQ64,
               "the decoders' block lengths");
 
-// every block's size is even (34, 18, 66, 74, 210 ... bytes; MXFP4's and MXFP8's odd: byte loads only) and every row
-// starts even: 16-bit loads, never wider
+// every block's size is even (34, 18, 66, 74, 210 ... bytes; MXFP4's and MXFP8's odd: unaligned-safe memcpy) and every
+// row starts even: 16-bit loads, never wider on direct derefs
 __device__ inline uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ inline uint32_t ld32(const uint8_t* p) { return ld16(p) | ld16(p + 2) << 16; }
 __device__ inline uint32_t ld32_u(const uint8_t* p) {
-  return (uint32_t) p[0] | (uint32_t) p[1] << 8 | (uint32_t) p[2] << 16 | (uint32_t) p[3] << 24;
+  uint32_t v;
+  __builtin_memcpy(&v, p, sizeof v);
+  return v;
+}
+__device__ inline uint64_t ld64_u(const uint8_t* p) {
+  uint64_t v;
+  __builtin_memcpy(&v, p, sizeof v);
+  return v;
+}
+// E8M0 power-of-two scales as exact F32 bits for all e in 0..255 (0-ULP identical to ldexpf(1.0f, e - 128 / 127))
+__device__ inline float e8m0_m128(uint32_t e) {
+  return __uint_as_float(e >= 2u ? ((e - 1u) << 23) : (1u << (21u + e)));
+}
+__device__ inline float e8m0_m127(uint32_t e) {
+  return __uint_as_float(e ? (e << 23) : (1u << 22));
 }
 __device__ inline float f16(uint32_t bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
 __device__ inline float mul(float a, float b) { return __fmul_rn(a, b); }
@@ -326,7 +340,7 @@ template <> __device__ inline void decode<kQ3_K>(const uint8_t* b, int k, float*
 // IQ4_NL lays them out (value j < 16 byte j's low nibble, 16 + j its high), worth E2M1 doubled {0, 1, 2, 3, 4, 6, 8,
 // 12} and their negatives
 template <> __device__ inline void decode<kMXFP4>(const uint8_t* b, int k, float* v) {
-  const float d = ldexpf(1.0f, (int) b[0] - 128);
+  const float d = e8m0_m128(b[0]);
   const uint8_t* qs = b + 1 + (k % 2) * kChunk;
   for (int j = 0; j < kChunk; j++) v[j] = mul(d, (float) kMxfp4Values[(qs[j] >> (4 * (k / 2))) & 0x0F]);
 }
@@ -345,7 +359,7 @@ template <> __device__ inline void decode<kNVFP4>(const uint8_t* b, int k, float
 // unsloth's Engram tables: an E8M0 scale e (2^(e - 127)), then 32 E4M3 codes, value j byte 1 + j (a code 0x7F / 0xFF
 // NaN, as torch's float8_e4m3fn); each product exact (4 significant bits, the smallest 2^-136: no rounding)
 template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float* v) {
-  const float d = ldexpf(1.0f, (int) b[0] - 127);
+  const float d = e8m0_m127(b[0]);
   for (int j = 0; j < kChunk; j++) v[j] = mul(d, rnd::e4m3_value(b[1 + k * kChunk + j]));
 }
 

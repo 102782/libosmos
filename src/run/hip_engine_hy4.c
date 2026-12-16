@@ -125,6 +125,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->budget = hy4_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = hy4_forward_kv_bytes(f), s->kv_pages = hy4_forward_kv_pages(f);
   s->kv_used = hy4_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  s->resident_frac = hy4_forward_resident_frac(f);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,

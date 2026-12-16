@@ -47,6 +47,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
 void mc5_forward_destroy(Mc5Forward *f);
 uint64_t mc5_forward_bytes(const Mc5Forward *f);
 bool mc5_forward_whole(const Mc5Forward *f);
+float mc5_forward_resident_frac(const Mc5Forward *f);
 uint64_t mc5_forward_kv_bytes(const Mc5Forward *f);
 uint32_t mc5_forward_kv_pages(const Mc5Forward *f);
 uint32_t mc5_forward_kv_used(const Mc5Forward *f);

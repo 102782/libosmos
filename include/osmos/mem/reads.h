@@ -19,6 +19,8 @@ bool reads_pump(Reads *r, Pool *const pools[READS_POOLS], bool wait, char err[OS
 int reads_out(const Reads *r);
 uint64_t reads_split(const Reads *r);
 void reads_ahead_limit(Reads *r, uint64_t bytes);
+uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need);
+bool reads_cancelled(const Reads *r, uint32_t unit);
 
 #endif
 
@@ -31,8 +33,9 @@ Reads
   - the order: each read goes to the readers at once with its need (a pin's 0, a want's next + 1), and the readers
     take the job needed soonest. a need that moves (Fetcher.need) moves the read's jobs not yet begun. no read is held
     back from the readers: holding them back leaves the SSD idle between the consumer's pumps.
-  - the batch: a pin (waited on) is split across the readers unless another pin is out; a read ahead is split only
-    alone (none other out) - reads side by side read whole keep the file's readahead.
+  - the batch: under a decode ahead_limit (> 0), every read splits into FETCHQ_CHUNK jobs so workers gang-read
+    experts sequentially and keep speculative reads tightly bounded; without a bound (prompt passes), a pin is split
+    only when alone and reads ahead read whole to preserve sequential readahead.
   - the ends: a reader's last chunk posts an event to the consumer's libevt Engine; reads_pump runs them there -
     pool_ready, in the order they ended.
 
@@ -62,4 +65,9 @@ reads_out / reads_split
 reads_ahead_limit
   fetchq_ahead_limit of the readers: the most bytes of reads ahead (a pool's wants, not its pins) being read at
   once; 0: no bound. NULL is nothing to do.
+
+reads_drop_before, reads_cancelled
+  fetchq_drop_before of the readers: cancels stale reads ahead with 0 < need <= cutoff_need (both unstarted and
+  partially in-flight). reads_cancelled is true on the consumer thread while a partially-cancelled read's in-flight
+  chunks have not yet finished and been pumped into its pool. NULL or cutoff_need 0 returns 0.
 */

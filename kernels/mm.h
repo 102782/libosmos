@@ -83,7 +83,8 @@ template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ2_K ||
                        T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kIQ2_S || T == quant::kIQ2_XXS ||
                        T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ4_NL ||
-                       T == quant::kIQ4_XS || T == quant::kFP8_128 || T == quant::kQ8_0 || T == quant::kQ2_0;
+                       T == quant::kIQ4_XS || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                       T == quant::kQ8_0 || T == quant::kQ2_0;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
@@ -155,6 +156,36 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       run(std::true_type{});
     else
       run(std::false_type{});
+  } else if constexpr (!osmos_cuda && CT == 1 && T == quant::kMXFP8 && SL == 64) {
+    // Software-pipelined MXFP8 slab loop: prefetch next slab's 33-byte block while running LDS loads + 4 WMMAs
+    // (reuses e/qw in place for zero extra VGPRs; exact same LDS layout and MMA order as generic path -> 0-ULP).
+    const int r = lane / 2, c = (lane & 1) * 4;
+    const uint8_t* p = nullptr;
+    uint32_t e = 0;
+    uint64_t qw[4] = {};
+    auto fetch = [&](uint32_t kk0) {
+      int kk;
+      p = quant::at<quant::kMXFP8>(w, row0 + r, cols, kk0 / quant::kChunk + c, &kk);
+      e = p[0];
+      __builtin_memcpy(qw, p + 1, sizeof qw);
+    };
+    uint32_t k0 = wave * SL;
+    if (k0 < cols) fetch(k0);
+    for (; k0 < cols; k0 += S::kWaves * SL) {
+      h8 hv[4];
+      quant::mxfp8_decode_raw<4>(p, 0, e, qw, hv);
+      for (int u = 0; u < 4; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+      const uint32_t k1 = k0 + S::kWaves * SL;
+      if (k1 < cols) fetch(k1);
+      osmos_wave_barrier();
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+        acc[0] = osmos_mma(ag, bg, acc[0]);
+      }
+      osmos_wave_barrier();
+    }
   } else if constexpr (CT == 1 && kRegAShape<T, S>) {  // the A operand straight from the decode (kRegA)
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
       h16 a[G];
@@ -201,7 +232,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
     }
     osmos_wave_barrier();  // the wave's LDS in order: its writes, then its reads
-    if constexpr (CT == 1 && (T == quant::kBF16R || T == quant::kFP8_128)) {
+    if constexpr (CT == 1 && (T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kMXFP8)) {
       // Stream one 16x16 fragment at a time at CT==1: cuts ~100 VGPRs (a[G]+bx[G]) for higher wave occupancy while
       // running the exact same osmos_mma chain in g = 0..G-1 order (0-ULP identical)
 #pragma unroll

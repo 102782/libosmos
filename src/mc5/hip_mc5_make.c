@@ -209,6 +209,10 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
 
 uint64_t mc5_forward_bytes(const Mc5Forward *f) { return f ? f->fixed_bytes + f->pinned_bytes : 0; }
 bool mc5_forward_whole(const Mc5Forward *f) { return f && f->whole; }
+float mc5_forward_resident_frac(const Mc5Forward *f)
+{
+  return !f ? 0.0f : (f->whole || !f->ex.mem) ? 1.0f : membrane_resident_frac(f->ex.mem);
+}
 uint64_t mc5_forward_kv_bytes(const Mc5Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t mc5_forward_kv_pages(const Mc5Forward *f) { return f ? (uint32_t)kv_pool_total(f->kv_pool) : 0; }
 uint32_t mc5_forward_kv_used(const Mc5Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }

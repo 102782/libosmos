@@ -1,5 +1,66 @@
 # Changelog
 
+## [0.31.0]: 502 GB 100% lossless DeepSeek-V4.1-Flash-1214 on Strix Halo, 0-ULP MXFP4/MXFP8 kernels, bounded split speculative prefetch, and wave-as-ready expert streaming
+
+Runs **502 GB 100% bit-exact lossless DeepSeek-V4.1-Flash-1214** (all 40 layers and all 384 routed experts in native `MXFP4`, native `MXFP8` dense matrices, `BF16` embeddings/output head, `F32` norms/routers, plus the shared 203 GB lossless `MXFP8` Engram — zero weight quantization, zero pruning) locally on a single **128 GB AMD Strix Halo** at **12.2–12.5 tok/s** drafted decode (**12.05 tok/s** sampled `T=0.6`, **14.6 tok/s** with opt-in `--q5k-dense`), **522–545 tok/s** prompt prefill, and **+91.2%** over `v0.30.3` (`guess=ON`) / **+29.1%** over `v0.30.3` (`guess=OFF`). The underlying `MXFP4`/`MXFP8` kernel acceleration, bounded split prefetch with partial cancellation, `1 MiB` split decode pins, wave-as-ready cold expert launches, and streaming-aware DSpark draft cutoff benefit the whole engine at strict **0-ULP bit-exactness** (`0` hash diffs vs `v0.30.3` across every tested pack): **`inkling-2-mini`** jumps **81.5 → 90.9 tok/s** sampled (`28.0 → 23.3 s` wall), **`osmos-evo-1214-s`** gains **+3.9%** at `S=8` drafted (`66.3 → 68.9 tok/s`), **`osmos-evo-1214-s --q5k-dense`** reaches **48.1 tok/s** greedy (`62.0 s`), and **`ud-iq1_m-1214`** improves to **42.8 tok/s** greedy (`−3.1 s` wall) / **39.1 tok/s** sampled / **65.1 tok/s** at `S=8` drafted.
+
+### Standalone Bit-Exact Lossless DeepSeek-V4.1-Flash Converter (`tools/convert/ds4_lossless_gguf.py`, `tools/convert/test_ds4_lossless_gguf.py`)
+
+- **Bit-exact repack from official safetensors:** streams `deepseek-ai/DeepSeek-V4.1-Flash-1214` safetensors (remote parallel HTTPS Range or `--local` mirror) into standalone GGUF shards (`1` dense/metadata shard + `N` expert shards, `299 GB` total; pair with the shared `203 GB` lossless `MXFP8` Engram via `--engram`):
+  - `40 × 384` routed experts repacked bit-for-bit into native `MXFP4` (`E2M1` nibbles + `E8M0/32` scale, zero rounding).
+  - FP8 dense matrices (`attn_kv`, `attn_q_a`, `attn_q_b`, `attn_output_a`, `attn_output_b`, `ffn_{gate,up,down}_shexp`, `engram_kv`, `indexer.attn_q_b`) repacked bit-for-bit from `F8_E4M3 + 32×32 E8M0` into `MXFP8` (`33 B / 32` values).
+  - `token_embd.weight` and `output.weight` preserved in native `BF16`; metadata and already-lossless `F32`/`BF16` small tensors copied from a base GGUF header, failing closed on any unreplaced quantized tensor.
+- **Zero-config serving on Strix Halo 128 GB:** auto-fits (`109.85 GiB` pool with `1.37 GiB` GPU headroom and `8.00 GiB` RAM kept free), reports `"quantization": "MXFP4+MXFP8+BF16+F32"` on `GET /v1/models`, pairs with the existing `IQ2_XS` DSpark drafter, and supports the opt-in `4.25 GB` `--q5k-dense` overlay (`−2.5 GiB` GPU memory, lossless `MXFP4` experts + `Q5_K` dense).
+- **Unit tests (`test_ds4_lossless_gguf.py`):** bit-exact verification of `repack_mxfp4` and `repack_mxfp8` against reference decoders, invalid-shape rejection, and fail-closed refusal of unreplaced quantized tensors.
+
+### Strictly 0-ULP `MXFP4` & `MXFP8` Prefill and Decode Kernel Acceleration (`kernels/{quant,q8_codes,quant_f16,mm}.h`, `kernels/mm.hip`, `tests/gpu/test_{quant,decode_run,mm}_gpu.hip`)
+
+- **Exact branchless E8M0 scaling & unaligned loads (`quant.h`, `q8_codes.h`):** replaced `ldexpf()` with exact branchless IEEE-754 E8M0 bit-shifts (`e8m0_m128` for `MXFP4` and `e8m0_m127` for `MXFP8`, bit-exact across all `256` scale codes including subnormals `e=0`/`e=1`) and `__builtin_memcpy` `ld32_u`/`ld64_u` helpers.
+- **Vectorized F16 dequantizers, tiled GEMM & software-pipelined `MXFP8` decode (`quant_f16.h`, `mm.h`, `mm.hip`):**
+  - Added `decode_h<kMXFP4>`, `decode_hn<kMXFP4>`, `decode_hn<kMXFP8>`, and `mxfp8_decode_raw<N>` (single OR'd NaN check with `noinline` `mxfp8_decode_slow` slow path).
+  - Enabled `kRuns<kMXFP4>`, `kRuns<kMXFP8>`, `GroupPlan<kMXFP4>::kGemm`, `kGemm<kMXFP8>`, `mm_gemm(kMXFP8)`, and `MM_GROUP_SWIGLU_TYPES(kMXFP4)`.
+  - Added `CT == 1` fragment streaming and in-place software-pipelined slab prefetching (`CT == 1 && T == kMXFP8 && SL == 64`, 0 extra VGPRs) for `MXFP8` decode.
+- **Microbenchmark (gfx1151, 40-layer cold-DRAM `MXFP8` dense `7.01 GB`):** `n=5` (drafted verify) **`68.14 → 37.55 ms` (+81.5%, `186.6 GB/s`)**; `n=1` (plain decode) **`60.53 → 37.35 ms` (+62.1%, `187.6 GB/s`)**; `MXFP4` `q8_experts` reaches **`204–215 GB/s`** (~98% LPDDR5X bandwidth ceiling).
+- **Exhaustive 0-ULP GPU verification:** added exhaustive `MXFP4` + `MXFP8` F32/F16 checks across all `256` E8M0 scales × all codes (`42.8M` total values in `test_quant_gpu.hip`), `MXFP4`/`MXFP8` `1M`-block coverage in `test_decode_run_gpu.hip`, and `MXFP8`/`MXFP4` `mm_group_swiglu` + `mm_run` tests in `test_mm_gpu.hip`.
+
+### Bounded Split Speculative Prefetch, Partial Cancellation, `1 MiB` Split Decode Pins & Wave-as-Ready Cold Expert Launches (`include/osmos/mem/{fetchq,reads,membrane}.h`, `src/mem/{fetchq,reads,membrane}.c`, `src/ds4/hip_ds4_{ffn,guess,lane,resident}.c`, `src/run/hip_engine_ds4.c`, `tests/test_{fetchq,reads,membrane}.c`)
+
+- **Partial stale-prefetch cancellation (`fetchq.c`, `reads.c`, `membrane.c`):** added `fetchq_drop_before(q, cutoff_need, on_partial, partial_arg)` to drop both unstarted and partially in-flight stale ahead reads (`0 < need <= cutoff_need`), marking `u->bad = true`, capturing unit state before `atomic_fetch_sub(&u->left, 1)` (zero UAF), and tracking consumer-thread `rd->cancelled` (`reads_cancelled`) so `membrane_hold`/`membrane_begin` drain dying partial reads before pinning while `membrane_guess`/`membrane_ahead` skip them.
+- **Bounded `6 MiB` split decode prefetch & `1 MiB` split decode pins (`reads.c`, `hip_engine_ds4.c`):** `reads` splits both demand pins and speculative ahead reads into `1 MiB` (`FETCHQ_CHUNK`) jobs whenever `r->ahead_limit > 0` (leaving unbounded prompt passes whole-part). `hip_engine_ds4.c` bounds decode `ahead_bytes` to `6 MiB` (6 of 12 workers saturate Gen4 NVMe on 1 MiB split guesses while 6 remain free for zero-head-of-line demand starts, lifting to `0` during prompt passes).
+- **Stream-isolated speculative guessing (`membrane.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`, `hip_ds4_resident.c`):**
+  - `membrane_guess` targets `m->stream` exclusively (wrong guesses never evict warm pool experts) with symmetric `stream → pool` promotion on `membrane_wait` hits; added `membrane_drop_stale` and `membrane_in_stream`.
+  - Demand-first FFN ordering (`membrane_hold` → `membrane_drop_stale` → `fwd_guess_want`), `ffn_norm`-rescaled `BF16` `guess_router`, rank-major top-4 (`FWD_GUESS_DECODE_K = 4`) queuing, and `!f->reading` guard in `small()` fixing short multi-turn prompt delta over-queuing.
+  - Turns `ds1214-lossless` `guess=ON` from `6.36 tok/s` (`−32.5%` regression on `v0.30.3`) into **`12.16 tok/s`** (`+91.2%` vs `v0.30.3` ON, `+29.1%` vs `v0.30.3` OFF, `+3.9%` over `v0.31.0` OFF; `5,140 / 9,690` guess hits). Quantized ~90%-resident packs retain `"no_guess": true` in `packs.json`.
+- **Wave-as-ready cold expert launches (`hip_ds4_lane.c`):** orders fused Q8 cold experts ready-first (`cnt`) → `membrane_in_stream` (promoted guesses finishing first) → remaining pool cold holds, launching each ready wave immediately on GPU while subsequent cold experts stream from NVMe (`+9.1%` on cold 4-turn lossless decode alone).
+
+### Streaming-Aware DSpark Draft Cutoff (`include/osmos/run/{draft,engine}.h`, `include/osmos/{ds4,hy4,ink2,mc5,q4x}/forward.h`, `src/{ds4,hy4,ink2,mc5,q4x}/hip_*_make.c`, `src/run/hip_engine*.c`, `tools/serve/{serve.h,main.c,round_plan.c}`, `tests/test_draft.c`)
+
+- Exported `membrane_resident_frac()` and `OsmosStats.resident_frac` across all five model families (`ds4`, `ink2`, `q4x`, `hy4`, `mc5`).
+- Added `DRAFT_HEAVY_STREAM_FRAC = 0.50f` and `DRAFT_HEAVY_STREAM_CUM_MIN = 0.45f` in `draft_lane_cum_min()`: when `!whole && resident_frac < 0.50f`, raises the `S=1` cumulative acceptance cutoff floor to `0.45f` so heavily-streamed models avoid low-probability speculative positions whose cold expert reads cost more than a rejected token saves (zero change on all-resident or high-residency packs).
+
+### Benchmarks & Verification (AMD Strix Halo 128 GB, `performance` mode, 0 hash diffs)
+
+- **502 GB 100% lossless DeepSeek-V4.1-Flash-1214 (`rig-resume-oneshot.v2`, 8 turns × 256 tok, NVMe cooled `≤58°C`, 0-ULP exact vs `v0.30.3`):**
+  - `v0.30.3` drafted (`guess=ON` / `guess=OFF`): `6.36` / `9.42 tok/s`, prefill `469.6` / `512.3 tok/s`.
+  - `v0.31.0` plain (`guess=ON`): **`8.30 tok/s`**, prefill **`544.8 tok/s`** (`163.3` cold 6,117t T1).
+  - `v0.31.0` drafted (`guess=OFF`): **`11.70 tok/s`** (**`+24.2%`** vs `v0.30.3` OFF), prefill **`532.3 tok/s`**.
+  - **`v0.31.0` drafted (default, `guess=ON`)**: **`12.16 tok/s`** (**`+91.2%`** vs `v0.30.3` ON / **`+29.1%`** vs OFF), prefill **`521.9 tok/s`** (`165.8` T1), `5,140 / 9,690` guess hits.
+  - **`v0.31.0` sampled (`T=0.6, p=0.95`, `guess=ON`)**: **`12.05 tok/s`** (`665 tok`), prefill `493.4 tok/s`, `5,951 / 11,285` guess hits.
+- **Multi-stream decode (`decode_bench.py`, `ctx=32K`, `S=1/2/4/8`, head-to-head vs `v0.30.3`, 0 hash diffs):**
+  - `osmos-evo-1214-s --q5k-dense`: plain `19.0 / 31.9 / 48.9 / 64.6 tok/s`, drafted **`30.3 / 42.8 / 53.6 / 70.3 tok/s`** (vs `30.0 / 42.7 / 53.3 / 70.2`).
+  - `osmos-evo-1214-s`: plain `17.5 / 29.6 / 46.3 / 62.1 tok/s`, drafted **`25.8 / 38.8 / 51.7 / 68.9 tok/s`** (**`+3.9%`** at `S=8` vs `66.3`).
+  - `ud-iq1_m-1214`: plain **`16.7 / 27.9 / 43.7 / 60.8 tok/s`** (vs `16.7 / 27.7 / 43.6 / 60.2`), drafted **`27.6 / 39.2 / 48.8 / 65.1 tok/s`** (vs `27.6 / 38.7 / 48.3 / 64.3`).
+  - **`ds1214-lossless` (`guess=ON`)**: plain **`6.4 / 8.8 / 10.6 / 8.5 tok/s`**, drafted **`7.8 / 9.2 / 11.8 / 8.3 tok/s`** (`74.3% / 81.2% / 90.2% / 88.5%` acc; peaks at `S=4`).
+  - `inkling-2-mini` (`ctx=32K`, `MXFP8` L20–23): plain `29.8 / 44.4 / 62.9 / 87.2 →` **`30.0 / 44.6 / 63.3 / 87.9 tok/s`**, drafted `36.2 / 53.6 / 77.3 / 101.5 →` **`36.4 / 53.9 / 77.7 / 102.0 tok/s`**.
+  - All-resident spot checks (`osmos35b`, `qwen4-35b-a3b-q4`, `osmos1.7b`): **0 hash diffs**, zero regressions (`osmos35b` drafted `73.1 → 74.5` S=1 / `227.3 → 228.1` S=8; `qwen4-q4` drafted `79.6 → 80.6` S=1 / `202.2 → 203.0` S=8).
+- **Real coding session replay (`session_bench.py --fast --plain`, 8/8 drafted == plain exact on every pack):**
+  - **`inkling-2-mini`**: **`90.9`** sampled / **`91.0`** greedy (`23.3 s` wall, vs `81.5 / 87.4` & `28.0 s`, **`+11.5%`** sampled / **`−4.7 s`**) / **`29.6`** plain (`34.7 s`), `28.0 GiB`.
+  - `osmos-evo-1214-s --q5k-dense`: **`48.1`** greedy (`62.0 s`, vs `47.6 / 63.0 s`) / `36.3` sampled (`65.0 s`) / **`19.7`** plain (`83.4 s`), `17.3 GiB`.
+  - `osmos-evo-1214-s`: **`46.0`** greedy (`65.9 s`, vs `45.7 / 67.7 s`) / **`38.2`** sampled (`69.8 s`) / **`18.0`** plain (`87.6 s`), `18.1 GiB`.
+  - `ud-iq1_m-1214`: **`42.8`** greedy (`66.3 s`, **`−3.1 s`** vs `69.4 s`) / **`39.1`** sampled (`74.4 s`, vs `38.3`) / **`17.5`** plain (`92.9 s`), `17.9 GiB` (`--q5k-dense`: **`44.4`** greedy `63.4 s`, `17.3 GiB`).
+  - **`ds1214-lossless` (502 GB 100% lossless, `guess=ON`)**: **`12.5`** greedy (`210.5 s`) / **`10.1`** sampled `T=1.0` (`241.3 s`) / **`9.2`** plain (`220.0 s`), **`22.7 GiB`** GPU; with opt-in `--q5k-dense`: **`14.6`** greedy (`207.9 s`, **`20.2 GiB`** GPU, `−2.5 GiB`).
+- **Docs & tests:** clarified `--q5k-dense` pack recommendations and added `ds1214-lossless` converter + benchmark rows in `README.md`, regenerated `docs/charts/{multi_stream_scaling,session_speed}-{light,dark}.png`, fixed missing `@unittest.skipUnless` on `ApiShutdownLoading` (`tests/api/test_api.py`), decoupled synthetic `test_mm_gpu` checks from `ds1017` presence, wired `test_ds4_lossless_gguf.py` into `.github/workflows/ci.yml`, and added unit + GPU coverage across `test_fetchq.c`, `test_reads.c`, `test_membrane.c`, `test_draft.c`, `test_ds4_lossless_gguf.py`, `test_quant_gpu.hip`, `test_decode_run_gpu.hip`, and `test_mm_gpu.hip`. Passed `make tests`, `make asan` (ASan+UBSan+LSan), `make tsan` (TSan), `make api-test` (235 tests), Python suites (`114/114` + `test_dflash2_gguf.py`), `gpu-build`, and GPU suites (`test_quant_gpu` 42.8M values including exhaustive `MXFP4` 16,384 + `MXFP8` 65,536 F32/F16, `test_decode_run_gpu`, `test_mm_gpu`, `test_q8_experts_gpu` 650 steps, `test_qtype_gpu`, `test_ds4_safety_gpu`, `test_ink2_safety_gpu`, and `test_engine_ledger_gpu` 0 byte leaks across all installed packs).
+
 ## [0.30.3]: External `--engram` on DeepSeek (zero split-stamping) and lazy `--vision` GPU upload
 
 Eliminates split-stamping and 203 GB ext4 double-copying across all 10 DeepSeek packs by supporting external `--engram` on `ds4` (100% backward-compatible with existing stamped shard-`N`-of-`N` installs and `.hf` caches), and defers `--vision` GPU weight/scratch/pinned upload (`1.09 GiB` in ledger, `~1,207 MiB` DRM GPU memory on Qwen4 `mmproj-BF16.gguf`) until the first valid image request — strictly **0-ULP bit-exact** across both features.

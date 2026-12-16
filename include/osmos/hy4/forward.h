@@ -52,6 +52,7 @@ void hy4_forward_destroy(Hy4Forward *f);
    is resident (decode's tables then the GPU's) */
 uint64_t hy4_forward_bytes(const Hy4Forward *f);
 bool hy4_forward_whole(const Hy4Forward *f);
+float hy4_forward_resident_frac(const Hy4Forward *f);
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f);
 uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32);
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f);

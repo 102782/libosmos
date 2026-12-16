@@ -9,6 +9,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/mem/arena.h"
+#include <math.h>
 #include "osmos/mem/experts.h"
 #include "osmos/mem/hip_slots.h"
 #include "osmos/mem/ledger_hip.h"
@@ -184,7 +185,9 @@ uint64_t fwd_guess_router_bytes(const Forward *f)
   return total;
 }
 
-/* A3: convert already-resident F32 routers to BF16 (nearest, ties to even) for streamed builds only, zero disk reads */
+/* A3: convert already-resident F32 routers to BF16 (nearest, ties to even) for streamed builds only, zero disk reads.
+   Fold layer l's ffn_norm / layer l-1's ffn_norm into the copy's columns so guessing layer l from layer l-1's
+   normalized FFN input matches layer l's per-channel RMSNorm scale at zero runtime cost. */
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
 {
   bool ok = true;
@@ -194,25 +197,32 @@ bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
       max_bytes = w->layer[l].router->bytes;
   if (!max_bytes)
     return true;
+  const uint32_t D = (uint32_t)f->g->n_embd;
+  float *na = malloc(D * sizeof(float));
+  float *nb = malloc(D * sizeof(float));
   float *x = malloc(max_bytes);
   uint16_t *h = malloc((max_bytes / sizeof(float)) * sizeof(uint16_t));
-  ok = x && h;
+  ok = na && nb && x && h;
   for (int l = 1; ok && l < f->n_layers; l++)
   {
     const GgufTensor *t = w->layer[l].router;
     if (t->type != QTYPE_F32)
       continue;
     const uint64_t n = t->bytes / sizeof(float);
-    ok = hipMemcpy(x, fwd_dev(f, t), t->bytes, hipMemcpyDeviceToHost) == hipSuccess;
+    ok = hipMemcpy(x, fwd_dev(f, t), t->bytes, hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(na, fwd_dev(f, w->layer[l - 1].ffn_norm), D * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+         hipMemcpy(nb, fwd_dev(f, w->layer[l].ffn_norm), D * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
     for (uint64_t i = 0; ok && i < n; i++)
     {
+      const uint32_t c = (uint32_t)(i % D);
+      const float v = fabsf(na[c]) > 1e-6f ? x[i] * (nb[c] / na[c]) : x[i];
       uint32_t u;
-      memcpy(&u, &x[i], 4);
+      memcpy(&u, &v, 4);
       h[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
     }
     ok = ok && fwd_alloc(&f->bufs, &f->guess_router[l], n * sizeof *h) && fwd_put(f->guess_router[l], h, n * sizeof *h);
   }
-  free(x), free(h);
+  free(na), free(nb), free(x), free(h);
   return ok || osmos_fail(err, "a router's copy for the guess could not be made");
 }
 
