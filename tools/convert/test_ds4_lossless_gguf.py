@@ -89,5 +89,44 @@ class TestLosslessRepack(unittest.TestCase):
                 C.write_dense_shard(os.path.join(d, "out.gguf"), rkvs, rts, {}, "o/r", "", None, 1, 1, "x")
 
 
+class TestOffline(unittest.TestCase):
+    """the public repo needs no login, and --local needs no network: the token optional, the headers from the files"""
+
+    def test_token_optional(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(C.subprocess, "run", side_effect=FileNotFoundError("hf")):
+            self.assertEqual(C.hf_token(), "")
+        err = C.subprocess.CalledProcessError(1, ["hf", "auth", "token"])
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(C.subprocess, "run", side_effect=err):
+            self.assertEqual(C.hf_token(), "")
+
+    def test_local_headers(self):
+        import json
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            local = os.path.join(d, "st")
+            os.makedirs(local)
+            for shard, name in (("model-00001-of-00002.safetensors", "a.weight"),
+                                ("model-00002-of-00002.safetensors", "b.weight")):
+                h = json.dumps({name: {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode()
+                with open(os.path.join(local, shard), "wb") as f:
+                    f.write(struct.pack("<Q", len(h)) + h + b"\x01\x02\x03\x04")
+            with open(os.path.join(local, "model.safetensors.index.json"), "w") as f:
+                json.dump({"weight_map": {"a.weight": "model-00001-of-00002.safetensors",
+                                          "b.weight": "model-00002-of-00002.safetensors"}}, f)
+            cache = os.path.join(d, "out", "headers.json")
+            with mock.patch.object(C.urllib.request, "urlopen", side_effect=AssertionError("network")):
+                hs = C.load_headers(cache, "o/r", "", local)
+            self.assertEqual(set(hs), {"model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"})
+            self.assertEqual(hs["model-00002-of-00002.safetensors"]["b.weight"]["shape"], [2])
+            first = hs["model-00001-of-00002.safetensors"]
+            self.assertEqual(first["__base__"], 8 + len(json.dumps(
+                {"a.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode()))
+            self.assertTrue(os.path.exists(cache))
+            got = C.fetch_tensors("o/r", hs, ["b.weight"], "", local)
+            self.assertEqual(got["b.weight"], b"\x01\x02\x03\x04")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -700,6 +700,45 @@ static void test_guess_deterministic(void)
          (unsigned long long)sa.streamed, (unsigned long long)sa.guessed);
 }
 
+/* a prompt's read ahead left unheld when decode begins is the prompt's: the decode guesses' cleanup cancels their reads
+   alone (membrane_drop_stale's reads_drop_before scoped to guess_u), so it is read whatever the SSD's pace - else a
+   read still queued is cancelled and one already read kept, the stream's contents timing's */
+static void test_ahead_not_guess(void)
+{
+  char err[OSMOS_ERR] = "";
+  for (int round = 0; round < 20; round++)
+  {
+    MembraneOptions o = options(4, 2 * E, NULL, 0);
+    o.readers = 1;
+    Membrane *m = membrane_create(&o, err);
+    assert(m);
+    visit(m, 0, true);
+    take(m, 0);
+    for (uint32_t e = 1; e < E; e++)
+      membrane_ahead(m, E + e); /* layer 1's reads ahead, none of them held below */
+    visit(m, 1, false);         /* decode at once: some of them likely queued still */
+    assert(membrane_hold(m, E + 0, err));
+    membrane_guess(m, 2 * E + 1);
+    assert(membrane_drop_stale(m, err));
+    const void *d[POOL_PARTS];
+    assert(membrane_wait(m, E + 0, d, err));
+    assert(membrane_commit(m, err));
+    membrane_end(m);
+    for (uint32_t e = 1; e < E; e++) /* each read through: in memory once its end is pumped */
+    {
+      for (int t = 0; t < 2000 && !membrane_in_memory(m, E + e); t++)
+      {
+        usleep(500);
+        visit(m, 2 + (uint32_t)(t % 2), false);
+        membrane_end(m);
+      }
+      assert(membrane_in_memory(m, E + e));
+    }
+    membrane_destroy(m);
+  }
+  printf("  a prompt's unheld reads ahead read through at decode's guess cleanup (20 rounds, 1 reader)\n");
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -754,6 +793,7 @@ int main(void)
     test_guess_isolation();
     test_drop_stale();
     test_guess_deterministic();
+    test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();
     test_drift();

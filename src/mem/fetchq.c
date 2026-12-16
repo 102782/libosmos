@@ -327,11 +327,13 @@ void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need)
   pthread_mutex_unlock(&q->mu);
 }
 
-/* cancel every stale ahead read (0 < need <= cutoff_need) with remaining queued chunks: drop its queued chunks unread
+/* cancel every stale ahead read (0 < need <= cutoff_need, of may_drop's units when given) with remaining queued
+   chunks: drop its queued chunks unread
    and mark u->bad = true. fully-unstarted units (or those whose in-flight chunks already finished) invoke done(unit,
    false) outside the lock; units with chunks still in flight invoke on_partial(unit, partial_arg) outside the lock and
    invoke done(unit, false) once the last in-flight worker completes */
-uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_cancel_fn on_partial, void *partial_arg)
+uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_drop_fn may_drop, void *drop_arg,
+                            fetch_cancel_fn on_partial, void *partial_arg)
 {
   if (!q || !cutoff_need)
     return 0;
@@ -366,7 +368,7 @@ uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_cancel_fn on_
     Event *ev = NULL;
     queue_pop(q->jobs, &ev);
     Unit *u = ((Job *)ev->ctx->scope)->u;
-    if (u->need != 0 && u->need <= cutoff_need)
+    if (u->need != 0 && u->need <= cutoff_need && (!may_drop || may_drop(u->unit, drop_arg)))
     {
       atomic_store(&u->bad, true);
       const uint32_t unit = u->unit;

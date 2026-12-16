@@ -410,11 +410,13 @@ static void done_drop_held(uint32_t unit, bool ok, void *arg)
   }
 }
 
+static bool only_unit_2(uint32_t unit, void *arg) { return (void)arg, unit == 2; }
+
 /* fetchq_drop_before: unstarted ahead reads with 0 < need <= cutoff are cancelled immediately (done(..., false),
    zero bytes read), while need == 0 pins, promoted reads, and future reads (need > cutoff) run untouched */
 static void test_drop_before(int fd)
 {
-  assert(fetchq_drop_before(NULL, 5, NULL, NULL) == 0);
+  assert(fetchq_drop_before(NULL, 5, NULL, NULL, NULL, NULL) == 0);
   atomic_store(&n_drop_ok, 0), atomic_store(&n_drop_bad, 0), atomic_store(&n_held, 0), atomic_store(&held_shut, true);
   for (int i = 0; i < 32; i++)
     atomic_store(&drop_ok[i], 0), atomic_store(&drop_bad[i], 0);
@@ -434,9 +436,12 @@ static void test_drop_before(int fd)
   fetchq_need(q, 4, 0);
   assert(fetchq_read(q, 5, &r1, 1, (void *const[POOL_PARTS]){buf[5][0]}, false, 3)); /* future: kept */
   assert(fetchq_read(q, 6, &r1, 1, (void *const[POOL_PARTS]){buf[6][0]}, false, 0)); /* demand pin: kept */
-  assert(fetchq_drop_before(q, 0, NULL, NULL) == 0);
-  const uint64_t dropped = fetchq_drop_before(q, 2, NULL, NULL);
-  assert(dropped == 3 && atomic_load(&n_drop_bad) == 3);
+  assert(fetchq_drop_before(q, 0, NULL, NULL, NULL, NULL) == 0);
+  /* a caller's own reads alone (may_drop): unit 2 cancelled, stale 1 and 3 left queued for the next call */
+  assert(fetchq_drop_before(q, 2, only_unit_2, NULL, NULL, NULL) == 1 && atomic_load(&n_drop_bad) == 1);
+  assert(atomic_load(&drop_bad[2]) == 1 && atomic_load(&drop_bad[1]) == 0 && atomic_load(&drop_bad[3]) == 0);
+  const uint64_t dropped = fetchq_drop_before(q, 2, NULL, NULL, NULL, NULL);
+  assert(dropped == 2 && atomic_load(&n_drop_bad) == 3);
   for (int u = 1; u <= 3; u++)
     assert(atomic_load(&drop_bad[u]) == 1 && atomic_load(&drop_ok[u]) == 0 && buf[u][0][0] == 0xCC);
   assert(buf[1][1][0] == 0xCC);
@@ -487,7 +492,7 @@ static void test_drop_partial(int big)
       assert(fetchq_read(q, u, &r, 1, (void *const[POOL_PARTS]){buf + (size_t)u * sz}, true, need));
     }
     usleep(50);
-    (void)fetchq_drop_before(q, 2, on_partial_cb, NULL);
+    (void)fetchq_drop_before(q, 2, NULL, NULL, on_partial_cb, NULL);
     while (atomic_load(&n_drop_ok) + atomic_load(&n_drop_bad) < UNITS)
       usleep(200);
     fetchq_destroy(q);

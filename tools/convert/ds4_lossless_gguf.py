@@ -64,14 +64,45 @@ def hf_token() -> str:
     t = os.environ.get("HF_TOKEN")
     if t:
         return t.strip()
-    out = subprocess.run(["hf", "auth", "token"], capture_output=True, text=True, check=True).stdout.strip()
+    try:  # (the repo is public: no token, no login - its requests go without one)
+        out = subprocess.run(["hf", "auth", "token"], capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return ""
     return out.splitlines()[-1].strip() if out else ""
 
 
-def load_headers(path: str, repo: str, tok: str) -> dict:
+def local_headers(local_dir: str) -> dict | None:
+    """--local's own headers (its index and each shard's first bytes), or None when it has no index"""
+    index = os.path.join(local_dir, "model.safetensors.index.json")
+    if not os.path.exists(index):
+        return None
+    with open(index, encoding="utf-8") as f:
+        shards = sorted(set(json.load(f)["weight_map"].values()))
+    hs = {}
+    for shard in shards:
+        with open(os.path.join(local_dir, shard), "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            h = json.loads(f.read(n))
+        h["__base__"] = 8 + n
+        hs[shard] = h
+    return hs
+
+
+def save_headers(path: str, hs: dict) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path + ".part", "w", encoding="utf-8") as f:
+        json.dump(hs, f)
+    os.replace(path + ".part", path)
+
+
+def load_headers(path: str, repo: str, tok: str, local_dir: str | None = None) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    hs = local_headers(local_dir) if local_dir else None
+    if hs is not None:  # (--local: no network)
+        save_headers(path, hs)
+        return hs
     url = f"https://huggingface.co/{repo}/resolve/main/"
 
     def get(name: str, a=None, b=None) -> bytes:
@@ -92,10 +123,7 @@ def load_headers(path: str, repo: str, tok: str) -> dict:
 
     with concurrent.futures.ThreadPoolExecutor(12) as ex:
         hs = dict(ex.map(one, shards))
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path + ".part", "w", encoding="utf-8") as f:
-        json.dump(hs, f)
-    os.replace(path + ".part", path)
+    save_headers(path, hs)
     return hs
 
 
@@ -454,7 +482,7 @@ def main():
     n_dense = sum(1 for k in base_tensors if "exps.weight" not in k)
     total_tensors = n_dense + LAYERS * len(EXP_KINDS)
     tok = hf_token()
-    hs = load_headers(a.headers or os.path.join(a.out_dir, "headers.json"), a.repo, tok)
+    hs = load_headers(a.headers or os.path.join(a.out_dir, "headers.json"), a.repo, tok, a.local)
 
     p1 = os.path.join(a.out_dir, f"{a.prefix}-00001-of-{count:05d}.gguf")
     if (not only or 1 in only) and not os.path.exists(p1):

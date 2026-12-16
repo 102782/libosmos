@@ -189,6 +189,14 @@ bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
   return ok;
 }
 
+/* a read drop_guesses may cancel: a decode guess's (guess_u), never a prompt's read ahead still queued - that one is
+   read whatever the SSD's pace, so which units the stream holds is the input's, not timing's */
+static bool guess_read(uint32_t unit, void *arg)
+{
+  const Membrane *m = arg;
+  return unit < m->n_units && m->in_guess[unit];
+}
+
 /* cancel unstarted chunks of decode guesses tracked in guess_u and discard every unneeded guess from m->stream.
    with drain=true, also waits for any partially in-flight unneeded guesses to land so every unneeded guess ends
    POOL_COLD in m->stream regardless of SSD timing */
@@ -197,7 +205,7 @@ static bool drop_guesses(Membrane *m, bool drain, bool all, char *err)
   if (!m->n_guess)
     return true;
   const uint64_t cutoff = all ? UINT64_MAX : m->visits + 1;
-  if (reads_drop_before(m->reads, cutoff) && !pump(m, false, err))
+  if (reads_drop_before(m->reads, cutoff, guess_read, m) && !pump(m, false, err))
     return false;
   uint32_t keep = 0;
   for (uint32_t k = 0; k < m->n_guess; k++)

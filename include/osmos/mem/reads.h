@@ -19,7 +19,7 @@ bool reads_pump(Reads *r, Pool *const pools[READS_POOLS], bool wait, char err[OS
 int reads_out(const Reads *r);
 uint64_t reads_split(const Reads *r);
 void reads_ahead_limit(Reads *r, uint64_t bytes);
-uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need);
+uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need, bool (*may_drop)(uint32_t unit, void *arg), void *arg);
 bool reads_cancelled(const Reads *r, uint32_t unit);
 
 #endif
@@ -68,6 +68,6 @@ reads_ahead_limit
 
 reads_drop_before, reads_cancelled
   fetchq_drop_before of the readers: cancels stale reads ahead with 0 < need <= cutoff_need (both unstarted and
-  partially in-flight). reads_cancelled is true on the consumer thread while a partially-cancelled read's in-flight
+  partially in-flight) - only the units may_drop(unit, arg) names (NULL: every one). reads_cancelled is true on the consumer thread while a partially-cancelled read's in-flight
   chunks have not yet finished and been pumped into its pool. NULL or cutoff_need 0 returns 0.
 */

@@ -182,9 +182,9 @@ static void mark_cancelled(uint32_t unit, void *arg)
     r->rd[unit].cancelled = true;
 }
 
-uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need)
+uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need, bool (*may_drop)(uint32_t unit, void *arg), void *arg)
 {
-  return r ? fetchq_drop_before(r->q, cutoff_need, mark_cancelled, r) : 0;
+  return r ? fetchq_drop_before(r->q, cutoff_need, may_drop, arg, mark_cancelled, r) : 0;
 }
 
 bool reads_cancelled(const Reads *r, uint32_t unit)
