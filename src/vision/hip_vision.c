@@ -36,6 +36,11 @@ struct OsmosVision
   OsmosLedger *ledger;
   GpuBufs bufs;
   hipStream_t stream;
+  Mmproj *m;           /* kept validated until GPU upload finishes (lazy); NULL once resident */
+  int *fds;            /* O_RDONLY | O_CLOEXEC fds opened at create (anti-TOCTOU); closed on upload/destroy */
+  int n_fds;
+  uint64_t need_bytes; /* exact GPU + pinned footprint when materialized (including GPU_BUFS_PAD) */
+  bool ready;
   uint32_t ffp, max_n, max_pos; /* n_ff padded to SLAB; patches at most; rotary positions at most */
   VitLayer *layer;
   float *patch_w, *patch_b, *pos, *post_w, *post_b, *fc1_b, *fc2_b;
@@ -49,10 +54,32 @@ struct OsmosVision
 
 static uint32_t whole(uint32_t n, uint32_t m) { return (n + m - 1) / m * m; }
 
-static bool read_at(const Gguf *g, int *fds, const GgufTensor *t, void *dst, char *err)
+static void close_fds(OsmosVision *v)
 {
-  if (fds[t->file] < 0)
-    fds[t->file] = open(g->paths[t->file], O_RDONLY | O_CLOEXEC);
+  for (int i = 0; v->fds && i < v->n_fds; i++)
+    if (v->fds[i] >= 0)
+      close(v->fds[i]);
+  free(v->fds);
+  v->fds = NULL, v->n_fds = 0;
+}
+
+static bool open_fds(OsmosVision *v, const Gguf *g, char *err)
+{
+  const int n = g->n_files;
+  v->fds = malloc((size_t)(n > 0 ? n : 1) * sizeof *v->fds);
+  if (!v->fds)
+    return osmos_fail(err, "vision: out of memory");
+  v->n_fds = n;
+  for (int i = 0; i < n; i++)
+    v->fds[i] = -1;
+  for (int i = 0; i < n; i++)
+    if ((v->fds[i] = open(g->paths[i], O_RDONLY | O_CLOEXEC)) < 0)
+      return osmos_fail(err, "%s: its file not opened", g->paths[i]);
+  return true;
+}
+
+static bool read_at(const int *fds, const GgufTensor *t, void *dst, char *err)
+{
   const int fd = fds[t->file];
   if (fd < 0)
     return osmos_fail(err, "%s: its file not opened", t->name);
@@ -67,17 +94,17 @@ static bool device(OsmosVision *v, void *p, uint64_t bytes, const char *what, ch
 }
 
 /* t's bytes as stored into new GPU memory at *p (through the host buffer tmp, the largest tensor's size) */
-static bool upload(OsmosVision *v, const Gguf *g, int *fds, const GgufTensor *t, void *p, void *tmp, char *err)
+static bool upload(OsmosVision *v, const int *fds, const GgufTensor *t, void *p, void *tmp, char *err)
 {
-  return read_at(g, fds, t, tmp, err) && device(v, p, t->bytes, t->name, err) &&
+  return read_at(fds, t, tmp, err) && device(v, p, t->bytes, t->name, err) &&
          osmos_hip(hipMemcpy(*(void **)p, tmp, t->bytes, hipMemcpyHostToDevice), err, t->name);
 }
 
 /* ffn_down's BF16 rows (n_ff values) each zero-padded to ffp */
-static bool upload_down(OsmosVision *v, const Gguf *g, int *fds, const GgufTensor *t, void *p, uint8_t *tmp, char *err)
+static bool upload_down(OsmosVision *v, const int *fds, const GgufTensor *t, void *p, uint8_t *tmp, char *err)
 {
   const uint64_t rows = v->s.n_embd, in = (uint64_t)v->s.n_ff * 2, out = (uint64_t)v->ffp * 2;
-  if (!read_at(g, fds, t, tmp, err))
+  if (!read_at(fds, t, tmp, err))
     return false;
   for (uint64_t r = rows; r-- > 0;) /* in place, the last row first: each row moves up, never over one unread */
   {
@@ -89,11 +116,11 @@ static bool upload_down(OsmosVision *v, const Gguf *g, int *fds, const GgufTenso
 }
 
 /* the two temporal slices summed: an image is its frame twice */
-static bool upload_patch(OsmosVision *v, const Mmproj *m, int *fds, float *tmp, char *err)
+static bool upload_patch(OsmosVision *v, const Mmproj *m, const int *fds, float *tmp, char *err)
 {
   const uint64_t n = gguf_values(m->patch_w0);
   float *w1 = malloc(n * F);
-  bool ok = w1 && read_at(m->g, fds, m->patch_w0, tmp, err) && read_at(m->g, fds, m->patch_w1, w1, err);
+  bool ok = w1 && read_at(fds, m->patch_w0, tmp, err) && read_at(fds, m->patch_w1, w1, err);
   if (!w1)
     osmos_fail(err, "v.patch_embd.weight: out of memory");
   for (uint64_t i = 0; ok && i < n; i++)
@@ -103,38 +130,30 @@ static bool upload_patch(OsmosVision *v, const Mmproj *m, int *fds, float *tmp, 
          osmos_hip(hipMemcpy(v->patch_w, tmp, n * F, hipMemcpyHostToDevice), err, "v.patch_embd.weight");
 }
 
-static bool weights(OsmosVision *v, const Mmproj *m, char *err)
+static bool weights(OsmosVision *v, const Mmproj *m, const int *fds, char *err)
 {
   uint64_t big = (uint64_t)v->s.n_embd * v->ffp * 2;
   for (size_t i = 0; i < m->g->n_tensors; i++)
     big = m->g->tensors[i].bytes > big ? m->g->tensors[i].bytes : big;
   uint8_t *tmp = malloc(big);
-  const Gguf *g = m->g;
-  int *fds = malloc((size_t)(g->n_files > 0 ? g->n_files : 1) * sizeof *fds);
-  if (!tmp || !fds)
-    return free(tmp), free(fds), osmos_fail(err, "the weights' host buffer: out of memory");
-  for (int i = 0; i < g->n_files; i++)
-    fds[i] = -1;
-  bool ok = upload_patch(v, m, fds, (float *)tmp, err) && upload(v, g, fds, m->patch_b, &v->patch_b, tmp, err) &&
-            upload(v, g, fds, m->pos, &v->pos, tmp, err) && upload(v, g, fds, m->post_w, &v->post_w, tmp, err) &&
-            upload(v, g, fds, m->post_b, &v->post_b, tmp, err) && upload(v, g, fds, m->fc1_w, &v->fc1_w, tmp, err) &&
-            upload(v, g, fds, m->fc1_b, &v->fc1_b, tmp, err) && upload(v, g, fds, m->fc2_w, &v->fc2_w, tmp, err) &&
-            upload(v, g, fds, m->fc2_b, &v->fc2_b, tmp, err);
+  if (!tmp)
+    return osmos_fail(err, "the weights' host buffer: out of memory");
+  bool ok = upload_patch(v, m, fds, (float *)tmp, err) && upload(v, fds, m->patch_b, &v->patch_b, tmp, err) &&
+            upload(v, fds, m->pos, &v->pos, tmp, err) && upload(v, fds, m->post_w, &v->post_w, tmp, err) &&
+            upload(v, fds, m->post_b, &v->post_b, tmp, err) && upload(v, fds, m->fc1_w, &v->fc1_w, tmp, err) &&
+            upload(v, fds, m->fc1_b, &v->fc1_b, tmp, err) && upload(v, fds, m->fc2_w, &v->fc2_w, tmp, err) &&
+            upload(v, fds, m->fc2_b, &v->fc2_b, tmp, err);
   for (uint32_t i = 0; ok && i < v->s.n_layer; i++)
   {
     const MmprojLayer *s = &m->layer[i];
     VitLayer *d = &v->layer[i];
-    ok = upload(v, g, fds, s->ln1_w, &d->ln1_w, tmp, err) && upload(v, g, fds, s->ln1_b, &d->ln1_b, tmp, err) &&
-         upload(v, g, fds, s->qkv_w, &d->qkv_w, tmp, err) && upload(v, g, fds, s->qkv_b, &d->qkv_b, tmp, err) &&
-         upload(v, g, fds, s->out_w, &d->out_w, tmp, err) && upload(v, g, fds, s->out_b, &d->out_b, tmp, err) &&
-         upload(v, g, fds, s->ln2_w, &d->ln2_w, tmp, err) && upload(v, g, fds, s->ln2_b, &d->ln2_b, tmp, err) &&
-         upload(v, g, fds, s->up_w, &d->up_w, tmp, err) && upload(v, g, fds, s->up_b, &d->up_b, tmp, err) &&
-         upload_down(v, g, fds, s->down_w, &d->down_w, tmp, err) && upload(v, g, fds, s->down_b, &d->down_b, tmp, err);
+    ok = upload(v, fds, s->ln1_w, &d->ln1_w, tmp, err) && upload(v, fds, s->ln1_b, &d->ln1_b, tmp, err) &&
+         upload(v, fds, s->qkv_w, &d->qkv_w, tmp, err) && upload(v, fds, s->qkv_b, &d->qkv_b, tmp, err) &&
+         upload(v, fds, s->out_w, &d->out_w, tmp, err) && upload(v, fds, s->out_b, &d->out_b, tmp, err) &&
+         upload(v, fds, s->ln2_w, &d->ln2_w, tmp, err) && upload(v, fds, s->ln2_b, &d->ln2_b, tmp, err) &&
+         upload(v, fds, s->up_w, &d->up_w, tmp, err) && upload(v, fds, s->up_b, &d->up_b, tmp, err) &&
+         upload_down(v, fds, s->down_w, &d->down_w, tmp, err) && upload(v, fds, s->down_b, &d->down_b, tmp, err);
   }
-  for (int i = 0; i < g->n_files; i++)
-    if (fds[i] >= 0)
-      close(fds[i]);
-  free(fds);
   free(tmp);
   return ok;
 }
@@ -157,7 +176,10 @@ static bool shapes(const OsmosVision *v, char *err)
   return true;
 }
 
-static bool scratch(OsmosVision *v, char *err)
+#define SCRATCH_BUFS 15
+
+/* shared scratch plan: one shape for both exact byte accounting (osmos_vision_bytes) and GPU allocation (scratch) */
+static void scratch_plan(OsmosVision *v, GpuWant want[SCRATCH_BUFS], uint64_t *tables_out, uint64_t *pin_out)
 {
   const MmprojShape *s = &v->s;
   const uint64_t n = v->max_n, n_pad = whole(v->max_n, VIT_QUERIES), e = s->n_embd, k = 3ull * s->patch * s->patch;
@@ -166,17 +188,53 @@ static bool scratch(OsmosVision *v, char *err)
   const uint64_t head = vit_head_bytes((uint32_t)n_pad, s->n_head, s->head_dim);
   const uint64_t tables = (uint64_t)v->max_pos * (s->head_dim / 4) * F;
   const uint64_t out = n / (s->merge * s->merge) * s->proj_dim * F;
-  const GpuWant want[] = {
+  const GpuWant w[SCRATCH_BUFS] = {
       {&v->h, n * e * F},    {&v->t, n * wide_t * F},  {&v->a, n * e * F},     {&v->px, n * k * F},
       {&v->taps, n * 4 * 4}, {&v->wts, n * 4 * F},     {&v->cos_t, tables},    {&v->sin_t, tables},
       {&v->out, out},        {&v->overflow, 4},        {&v->q16, 2 * head},    {&v->k16, 2 * head},
       {&v->vt16, head},      {&v->x16, (uint64_t)whole((uint32_t)n, VIT_TILE) * x16_cols * 2},
       {&v->x16_lo, (uint64_t)whole((uint32_t)n, VIT_TILE) * v->ffp * 2},
   };
-  v->pin_bytes = n * k * F + n * 4 * 4 + n * 4 * F;
+  memcpy(want, w, sizeof w);
+  const uint64_t in_pin = n * k * F + n * 4 * 4 + n * 4 * F;
   const uint64_t out_pin = out + 4; /* rows + trailing 4-byte D2H overflow flag */
-  v->pin_bytes = v->pin_bytes > out_pin ? v->pin_bytes : out_pin;
-  if (!gpu_bufs_alloc(&v->bufs, v->ledger, want, sizeof want / sizeof *want) ||
+  *tables_out = tables;
+  *pin_out = in_pin > out_pin ? in_pin : out_pin;
+}
+
+static uint64_t calc_bytes(OsmosVision *v, const Mmproj *m)
+{
+  uint64_t total = 0;
+  const uint64_t top[] = {gguf_values(m->patch_w0) * F, m->patch_b->bytes, m->pos->bytes, m->post_w->bytes,
+                          m->post_b->bytes, m->fc1_w->bytes, m->fc1_b->bytes, m->fc2_w->bytes, m->fc2_b->bytes};
+  for (size_t i = 0; i < sizeof top / sizeof *top; i++)
+    total += top[i] + GPU_BUFS_PAD;
+  const uint64_t down_padded = (uint64_t)v->s.n_embd * v->ffp * 2;
+  for (uint32_t i = 0; i < v->s.n_layer; i++)
+  {
+    const MmprojLayer *s = &m->layer[i];
+    const uint64_t lay[] = {s->ln1_w->bytes, s->ln1_b->bytes, s->qkv_w->bytes, s->qkv_b->bytes,
+                            s->out_w->bytes, s->out_b->bytes, s->ln2_w->bytes, s->ln2_b->bytes,
+                            s->up_w->bytes,  s->up_b->bytes,  down_padded,     s->down_b->bytes};
+    for (size_t k = 0; k < sizeof lay / sizeof *lay; k++)
+      total += lay[k] + GPU_BUFS_PAD;
+  }
+  GpuWant want[SCRATCH_BUFS];
+  uint64_t tables = 0, pin = 0;
+  scratch_plan(v, want, &tables, &pin);
+  for (size_t i = 0; i < SCRATCH_BUFS; i++)
+    total += want[i].bytes + GPU_BUFS_PAD;
+  total += pin + GPU_BUFS_PAD;
+  return total;
+}
+
+static bool scratch(OsmosVision *v, char *err)
+{
+  const MmprojShape *s = &v->s;
+  GpuWant want[SCRATCH_BUFS];
+  uint64_t tables = 0;
+  scratch_plan(v, want, &tables, &v->pin_bytes);
+  if (!gpu_bufs_alloc(&v->bufs, v->ledger, want, SCRATCH_BUFS) ||
       !gpu_bufs_host(&v->bufs, v->ledger, &v->pin, v->pin_bytes))
     return osmos_fail(err, "the scratch for %u patches: GPU memory refused%s%s", v->max_n,
                       ledger_why(v->ledger)[0] ? ": " : "", ledger_why(v->ledger));
@@ -190,6 +248,40 @@ static bool scratch(OsmosVision *v, char *err)
                    osmos_hip(hipMemcpy(v->sin_t, hsin, tables, hipMemcpyHostToDevice), err, "the rotary");
   free(rtmp);
   return rok;
+}
+
+static void unmaterialize(OsmosVision *v)
+{
+  if (v->stream)
+  {
+    (void)hipStreamSynchronize(v->stream);
+    (void)hipStreamDestroy(v->stream);
+    v->stream = NULL;
+  }
+  gpu_bufs_free(&v->bufs);
+  v->ready = false;
+}
+
+static bool ensure_loaded(OsmosVision *v, char *err)
+{
+  if (v->ready)
+    return true;
+  if (!v->m || !v->fds)
+    return osmos_fail(err, "vision: projector metadata unavailable");
+  const bool ok = (hipStreamCreateWithFlags(&v->stream, hipStreamNonBlocking) == hipSuccess ||
+                   osmos_fail(err, "vision: its stream not made")) &&
+                  weights(v, v->m, v->fds, err) && scratch(v, err);
+  if (!ok)
+  {
+    unmaterialize(v);
+    osmos_context(err, "vision");
+    return false;
+  }
+  close_fds(v);
+  mmproj_destroy(v->m);
+  v->m = NULL;
+  v->ready = true;
+  return true;
 }
 
 OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -210,7 +302,7 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
     osmos_fail(err, "vision: out of memory");
     return NULL;
   }
-  v->o = *o, v->s = m->s, v->ledger = ledger;
+  v->o = *o, v->o.mmproj = NULL, v->s = m->s, v->ledger = ledger, v->m = m;
   const uint64_t per = (uint64_t)m->s.patch * m->s.patch, unit = per * m->s.merge * m->s.merge;
   v->ffp = whole(m->s.n_ff, SLAB);
   const uint64_t max_n = o->max_pixels / unit * (unit / per);
@@ -221,11 +313,11 @@ OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, 
                              (unsigned long long)max_n, MM_X16_ROWS_MAX);
   v->max_n = ok ? (uint32_t)max_n : 0;
   v->max_pos = v->max_n < side ? v->max_n : side;
-  ok = ok && shapes(v, err) &&
-       (hipStreamCreateWithFlags(&v->stream, hipStreamNonBlocking) == hipSuccess ||
-        osmos_fail(err, "vision: its stream not made")) &&
-       weights(v, m, err) && scratch(v, err);
-  mmproj_destroy(m);
+  ok = ok && shapes(v, err) && open_fds(v, m->g, err);
+  if (ok)
+    v->need_bytes = calc_bytes(v, m);
+  if (ok && !o->lazy)
+    ok = ensure_loaded(v, err);
   if (!ok)
   {
     osmos_context(err, "vision");
@@ -239,17 +331,16 @@ void osmos_vision_destroy(OsmosVision *v)
 {
   if (!v)
     return;
-  if (v->stream)
-  {
-    (void)hipStreamSynchronize(v->stream);
-    (void)hipStreamDestroy(v->stream);
-  }
-  gpu_bufs_free(&v->bufs);
+  unmaterialize(v);
+  close_fds(v);
+  mmproj_destroy(v->m);
   free(v->layer);
   free(v);
 }
 
 uint32_t osmos_vision_n_embd(const OsmosVision *v) { return v ? v->s.proj_dim : 0; }
+uint64_t osmos_vision_bytes(const OsmosVision *v) { return v ? v->need_bytes : 0; }
+bool osmos_vision_loaded(const OsmosVision *v) { return v ? v->ready : false; }
 
 void osmos_vision_shape(const OsmosVision *v, uint32_t *patch, uint32_t *merge, uint32_t *n_embd_v, float *mean,
                         float *std)
@@ -335,6 +426,8 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
       gh > v->max_pos || gw > v->max_pos)
     return osmos_fail(err, "vision: a %ux%u patch grid (whole %u-blocks, %u patches / side %u at most)", gw, gh, mg,
                       v->max_n, v->max_pos);
+  if (!ensure_loaded(v, err))
+    return false;
   const uint32_t m = n / (mg * mg);
   const uint64_t k = 3ull * s->patch * s->patch, px = (uint64_t)n * k * F;
   float *rows = malloc((uint64_t)m * s->proj_dim * F);
@@ -410,12 +503,12 @@ bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, Osmos
   VisionImage *im = vision_image_decode(bytes, len, v->o.max_source_pixels, err), *sized = NULL;
   const uint32_t factor = v->s.patch * v->s.merge;
   uint32_t h = 0, w = 0;
-  /* write patches directly into pinned staging buffer (v->pin) to avoid a second full-image malloc + memcpy */
-  float *patches = (float *)v->pin;
+  /* validate, resize, and materialize GPU buffers before writing patches directly into v->pin (bad images allocate 0) */
   bool ok = im && qwen3vl_smart_resize(im->height, im->width, factor, v->o.min_pixels, v->o.max_pixels, &h, &w, err) &&
-            resized_fits(v, h, w, err) && (sized = vision_image_resize(im, w, h, err)) &&
-            qwen3vl_patches(sized, v->s.patch, v->s.merge, v->s.mean, v->s.std, patches, err) &&
-            osmos_vision_encode_patches(v, patches, h / v->s.patch, w / v->s.patch, NULL, out, err);
+            resized_fits(v, h, w, err) && (sized = vision_image_resize(im, w, h, err)) && ensure_loaded(v, err);
+  float *patches = ok ? (float *)v->pin : NULL;
+  ok = ok && qwen3vl_patches(sized, v->s.patch, v->s.merge, v->s.mean, v->s.std, patches, err) &&
+       osmos_vision_encode_patches(v, patches, h / v->s.patch, w / v->s.patch, NULL, out, err);
   vision_image_destroy(sized);
   vision_image_destroy(im);
   return ok;

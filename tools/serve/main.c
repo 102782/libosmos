@@ -48,7 +48,8 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint6
       return osmos_fail(err, "slots: default slot directory path is too long");
     dir = dflt;
   }
-  const uint64_t avail = fit_ram_available(), room = avail > sv->ram_kept ? avail - sv->ram_kept : 0;
+  const uint64_t kept = sv->vision_reserve <= UINT64_MAX - sv->ram_kept ? sv->ram_kept + sv->vision_reserve : UINT64_MAX;
+  const uint64_t avail = fit_ram_available(), room = avail > kept ? avail - kept : 0;
   const double cap_gb = sf->ram_gb;
   const uint64_t cap_b = cap_gb >= 0.0 && cap_gb * (double)(1ull << 30) < (double)UINT64_MAX
                              ? (uint64_t)(cap_gb * (double)(1ull << 30))
@@ -153,15 +154,17 @@ int main(int argc, char **argv)
     rc = die("the GPU could not be set to sleep on waits (hipSetDeviceFlags)");
     goto cleanup;
   }
-  uint64_t enc_held = 0;
-  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, a.vision_tokens, sv.ram_kept, fx.embd, &enc_held, err))
+  uint64_t enc_reserve = 0;
+  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
   {
     rc = die(err);
     goto cleanup;
   }
+  sv.vision_reserve = enc_reserve;
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
   const uint64_t min_auto = (uint64_t)a.lanes * KV_PAGE_TOKENS;
   const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
+  const uint64_t build_fill = enc_reserve <= UINT64_MAX - sv.ram_kept ? sv.ram_kept + enc_reserve : UINT64_MAX;
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
                           .budget = a.budget_bytes,
@@ -170,7 +173,7 @@ int main(int argc, char **argv)
                           .drafter = a.dspark,
                           .drafter_feature = a.drafter_feature,
                           .fill_set = true,
-                          .fill = sv.ram_kept,
+                          .fill = build_fill,
                           .stream_ngram = a.stream_ngram,
                           .npu = a.npu,
                           .npu_share = a.npu_share,
@@ -229,8 +232,8 @@ int main(int argc, char **argv)
   if (a.vision_rows)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, a.vision_rows);
   if (a.mmproj)
-    out("NOTE vision: the encoder from %s, rows %u wide, %u an image at most, %.2f GiB in its ledger\n", a.mmproj,
-        sv.embd, a.vision_tokens, (double)enc_held / (double)(1ull << 30));
+    out("NOTE vision: the encoder from %s, rows %u wide, %u an image at most, lazy (%.2f GiB on first image)\n",
+        a.mmproj, sv.embd, a.vision_tokens, (double)enc_reserve / (double)(1ull << 30));
   if (osmos_reads_apart(sv.e))
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   const uint64_t vid = serve_vision_id(a.mmproj, a.vision_tokens, a.vision_rows), mid = osmos_identity(sv.e);

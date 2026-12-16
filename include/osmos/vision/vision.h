@@ -26,6 +26,7 @@ typedef struct OsmosVisionOpts
   uint64_t min_pixels;         /* the resized image's pixels at least (smart_resize's) */
   uint64_t max_pixels;         /* ... at most: the scratch is sized to it at create */
   uint64_t max_source_pixels;  /* an image's own pixels at most: one past them refused before it is decoded */
+  bool lazy;                   /* true: check mmproj & shapes at create; upload GPU weights/scratch on first encode */
 } OsmosVisionOpts;
 
 typedef struct OsmosVisionEmbeds
@@ -38,11 +39,16 @@ typedef struct OsmosVisionEmbeds
 typedef struct OsmosVision OsmosVision;
 
 /* the encoder: the projector read and checked, its weights and the scratch for max_pixels in GPU memory through
-   ledger (borrowed: the engine's, or the caller's own; NULL counts nothing). NULL, why said */
+   ledger (borrowed: the engine's, or the caller's own; NULL counts nothing). when o->lazy is set, GPU upload and
+   scratch allocation wait until the first valid encode. NULL, why said */
 OsmosVision *osmos_vision_create(const OsmosVisionOpts *o, OsmosLedger *ledger, char err[OSMOS_ERR]);
 void osmos_vision_destroy(OsmosVision *v);
 /* the rows' width */
 uint32_t osmos_vision_n_embd(const OsmosVision *v);
+/* exact GPU + pinned byte footprint once materialized (known at create, even when lazy) */
+uint64_t osmos_vision_bytes(const OsmosVision *v);
+/* true once GPU weights and scratch are resident */
+bool osmos_vision_loaded(const OsmosVision *v);
 
 /* an image (PNG or JPEG bytes) to its rows (out's rows malloc'd: osmos_vision_embeds_free). false, why said: the
    format, the size, a corrupt file, an activation past f16's range (a refusal, never rows without the picture) */

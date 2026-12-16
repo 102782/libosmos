@@ -188,6 +188,55 @@ int main() {
 
   const char* ref = std::getenv("OSMOS_TEST_VISION_REF");
   if (ref) reference(v, ref);
+
+  // lazy GPU upload: 0 GPU bytes at create; invalid/oversized/bad-resize images refused with 0 GPU bytes; first valid
+  // encode materializes exact osmos_vision_bytes() and matches eager bits 0-ULP; second encode allocates 0 bytes;
+  // OOM ledger failure during lazy upload rolls back cleanly to 0 GPU bytes
+  {
+    const uint64_t want_bytes = osmos_vision_bytes(v);
+    CHECK(osmos_vision_loaded(v) && want_bytes == held);
+    const uint64_t lbase = alloc_count::held();
+    OsmosLedger* ll = ledger_create(FIT_RAM_FREE, err);
+    CHECK(ll);
+    OsmosVisionOpts lo = {path, OSMOS_VISION_QWEN_MIN_PIXELS, cap, 1ull << 26, true};
+    OsmosVision* lv = osmos_vision_create(&lo, ll, err);
+    CHECK(lv && !osmos_vision_loaded(lv) && osmos_vision_bytes(lv) == want_bytes);
+    CHECK(ledger_taken(ll) == 0 && alloc_count::held() == lbase);
+
+    // refused images MUST NOT trigger GPU upload
+    OsmosVisionEmbeds lr = {};
+    CHECK(!osmos_vision_encode(lv, (const uint8_t*) "RIFF\0\0\0\0WEBPVP8 ", 16, &lr, err) && !lr.rows);
+    CHECK(!osmos_vision_encode(lv, img.b, img.len / 2, &lr, err) && !lr.rows);
+    CHECK(!osmos_vision_encode_patches(lv, px.data(), 3, 4, nullptr, &lr, err) && !lr.rows);
+    CHECK(!osmos_vision_loaded(lv) && ledger_taken(ll) == 0 && alloc_count::held() == lbase);
+
+    // first valid encode materializes exact want_bytes and matches eager output bit-for-bit
+    OsmosVisionEmbeds le1 = {}, le2 = {};
+    CHECK(osmos_vision_encode(lv, img.b, img.len, &le1, err));
+    CHECK(osmos_vision_loaded(lv) && ledger_taken(ll) == want_bytes && alloc_count::held() - lbase == want_bytes);
+    CHECK(hash(le1) == hash(e1));
+    CHECK(osmos_vision_encode(lv, img.b, img.len, &le2, err) && hash(le2) == hash(e1));
+    CHECK(ledger_taken(ll) == want_bytes && alloc_count::held() - lbase == want_bytes);
+    osmos_vision_embeds_free(&le1), osmos_vision_embeds_free(&le2);
+    osmos_vision_destroy(lv);
+    CHECK(ledger_taken(ll) == 0 && alloc_count::held() == lbase);
+    ledger_destroy(ll);
+
+    // adversarial OOM during lazy upload: atomic rollback leaves 0 bytes in ledger and HIP
+    OsmosLedger* tight = ledger_create(UINT64_MAX / 2, err);
+    CHECK(tight);
+    OsmosVision* ov = osmos_vision_create(&lo, tight, err);
+    CHECK(ov && !osmos_vision_loaded(ov) && ledger_taken(tight) == 0 && alloc_count::held() == lbase);
+    err[0] = 0;
+    CHECK(!osmos_vision_encode(ov, img.b, img.len, &lr, err) && err[0] && !lr.rows);
+    CHECK(!osmos_vision_loaded(ov) && ledger_taken(tight) == 0 && alloc_count::held() == lbase);
+    osmos_vision_destroy(ov);
+    CHECK(ledger_taken(tight) == 0 && alloc_count::held() == lbase);
+    ledger_destroy(tight);
+    std::printf("  lazy: 0 B at create & after bad images, exact %llu B on first encode (0-ULP), atomic OOM rollback ok\n",
+                (unsigned long long) want_bytes);
+  }
+
   osmos_vision_embeds_free(&e1), osmos_vision_embeds_free(&e2);
   free(img.b);
   osmos_vision_destroy(v);

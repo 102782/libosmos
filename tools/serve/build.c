@@ -94,7 +94,7 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
   char ferr[OSMOS_ERR] = "";
   FitHint hint = {0, 0, 0, 0, false};
   uint64_t start_room = 0;
-  if (!osmos_machine_room(sv->ram_kept, &start_room))
+  if (!osmos_machine_room(o.fill_set ? o.fill : sv->ram_kept, &start_room))
     start_room = 0;
   (void)serve_fit_hint_read(sv->fit_hint, &hint);
   if (hint.budget)

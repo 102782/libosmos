@@ -169,11 +169,16 @@ static bool encoder_encode(void *ctx, const char *path, uint64_t hash, uint32_t 
                                (unsigned long long)hash);
   if (cache_get(c, hash, h2, n, embd, im, rows_out))
     return free(b), true;
+  const bool was_loaded = osmos_vision_loaded(c->v);
+  const double t0 = was_loaded ? 0.0 : now_ms();
   OsmosVisionEmbeds e = {0};
   const bool ok = osmos_vision_encode(c->v, b, n, &e, err);
   free(b);
   if (!ok)
     return false;
+  if (!was_loaded && osmos_vision_loaded(c->v))
+    out("NOTE vision: encoder loaded on first image (%.2f GiB in its ledger, %.0f ms)\n",
+        (double)ledger_taken(c->ledger) / (double)(1ull << 30), now_ms() - t0);
   if (e.n_embd != embd || !e.n_tokens || (uint64_t)e.t * e.h * e.w != e.n_tokens)
     return osmos_vision_embeds_free(&e), osmos_fail(err, "the encoder's rows: %u wide (the model's %u), or not its "
                                                          "grid's", e.n_embd, embd);
@@ -201,12 +206,12 @@ static void encoder_destroy(void *ctx)
 }
 
 bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint64_t ram_kept, uint32_t embd,
-                    uint64_t *held, char err[OSMOS_ERR])
+                    uint64_t *reserved, char err[OSMOS_ERR])
 {
   Encoder *c = calloc(1, sizeof *c);
   if (!c)
     return osmos_fail(err, "out of memory");
-  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * 1024u, IMAGE_PIXELS_MAX};
+  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * 1024u, IMAGE_PIXELS_MAX, true};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);
@@ -229,7 +234,7 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
     encoder_destroy(c);
     return false;
   }
-  *held = ledger_taken(c->ledger);
+  *reserved = osmos_vision_bytes(c->v);
   *src = (ImageSource){c, encoder_encode, encoder_destroy};
   return true;
 }
