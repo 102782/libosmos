@@ -69,7 +69,7 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
@@ -101,7 +101,7 @@ class Manifest(unittest.TestCase):
         # generation_config.json) where greedy looped on the stuck session's replay - Mini and Small (entered it),
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
-        release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None),
+        release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None), "ud-iq1_m-1214": (1.0, 1.0, None),
                    "osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
                    "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
@@ -238,6 +238,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual((s12["rig"]["id"], s12["rig"]["efforts"], s12["rig"]["effort"], s12["rig"]["aliases"]),
                          ("deepseek-1214-evo-s", e12["rig"]["efforts"], e12["rig"]["effort"],
                           ["ds-evo-1214-s", "ds1214-s"]))
+        u12 = m["packs"]["ud-iq1_m-1214"]  # 0.30.2: Unsloth 1214 UD-IQ1_M (weights only + shared MXFP8 Engram & DSpark)
+        self.assertEqual((u12["shards"], u12["gpu_gib"], u12["table"], u12["picks"], u12["drafter"], u12["overlay"], u12["npu"]),
+                         (["ud-iq1_m-1214-1", "ud-iq1_m-1214-2", "ud-iq1_m-1214-3", "ud-iq1_m-1214-4"], 28,
+                          {"file": "engram-1214-mxfp8", "slot": [5, 5]}, "picks-evo-1214",
+                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+        self.assertEqual(u12["settings"], e12["settings"])
+        self.assertEqual((u12["rig"]["id"], u12["rig"]["efforts"], u12["rig"]["effort"], u12["rig"]["aliases"]),
+                         ("deepseek-1214-ud-m", e12["rig"]["efforts"], e12["rig"]["effort"],
+                          ["ds1214-m", "ds1214-ud-m"]))
+        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214"):  # 0.30.2: shared opt-in Q5_K dense overlay
+            self.assertEqual(m["packs"][pid]["dense_q5k"], "evo-1214-dense-q5k", pid)
         evo = m["packs"]["osmos-evo-1017"]  # osmos's own: evo-A's shards with evo-A2's patch in, evo-A UD-IQ1_M's + its delta
         self.assertEqual({m["files"][f]["derive"]["with"] for f in evo["shards"]}, {"gguf_assemble"})
         a = [f"evo-a-{k}" for k in range(1, 5)]
@@ -1571,6 +1582,47 @@ class Derived(unittest.TestCase):
             with self.assertRaises(manifest.ManifestError):
                 manifest.check(mm)
 
+    def test_q5k_dense_overlay(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "m-00001-of-00001.gguf")
+            q5k = os.path.join(have, "dense-q5k.gguf")
+            abl = os.path.join(have, "abl.gguf")
+            put(shard, b"model-shard")
+            put(q5k, b"q5k-dense-overlay")
+            put(abl, b"abliterated-overlay")
+            m = {
+                "version": 1, "rig": RIG_PIN,
+                "files": {"s1": entry(shard), "dq": entry(q5k), "ab": entry(abl)},
+                "packs": {
+                    "p": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                          "overlay": "ab", "dense_q5k": "dq", "rig": ROW, "settings": {}},
+                    "plain": {"title": "t2", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                              "overlay": None, "rig": dict(ROW, id="t2"), "settings": {}},
+                },
+            }
+            manifest.check(m)
+            # needed() includes dense_q5k only when q5k_dense=True
+            self.assertEqual(osmos_install.needed(m, ["p"], False, q5k_dense=False), ["s1"])
+            self.assertEqual(osmos_install.needed(m, ["p"], False, q5k_dense=True), ["s1", "dq"])
+            # q5k_dense_ask refuses missing dense_q5k and refuses combining with --abliterated
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense"]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q5k-dense"]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--abliterated"]))
+            # layout.lay links the Q5_K overlay into cfg["overlay"]
+            cfg = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=False,
+                                                fetch=None, q5k_dense=True))
+            self.assertEqual(cfg["overlay"], os.path.join(models, "p", "dense-q5k.gguf"))
+            self.assertEqual(sha(cfg["overlay"]), sha(q5k))
+            # layout.lay refuses both flags and refuses a pack with no dense_q5k
+            with self.assertRaises(layout.LayoutError):
+                layout.lay(m, "p", models, [have], trust_size=False, abliterated=True, fetch=None, q5k_dense=True)
+            with self.assertRaises(layout.LayoutError):
+                layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False, fetch=None, q5k_dense=True)
+
 
 class DerivedSet(unittest.TestCase):
     """a pack's shards made from a published base set and a delta (gguf_assemble), each pinned by its SHA-256"""
@@ -2224,6 +2276,7 @@ class Rig(unittest.TestCase):
     def test_each_packs_id(self):                        # rig's names: the model, its date, the quant's size
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
         self.assertEqual(ids, {"osmos-evo-1214": "deepseek-1214-evo", "osmos-evo-1214-s": "deepseek-1214-evo-s",
+                               "ud-iq1_m-1214": "deepseek-1214-ud-m",
                                "osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
                                "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",

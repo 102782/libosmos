@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.30.2]: Opt-in DeepSeek-1214 `--q5k-dense` overlay, Unsloth `ud-iq1_m-1214` pack, and 0-ULP `kQ5_KR` GEMM/SwiGLU acceleration
+
+Ships a 4.25 GB opt-in `--q5k-dense` `Q5_K` dense overlay that works across all three DeepSeek-V4.1-Flash-1214 packs (`−0.8 GiB` VRAM, `+7–10%` tiled decode, **156/164 (95.1%)** HumanEval-164 and **98/100 (98.0%)** GSM8K-100 on `osmos-evo-1214-s`), adds Unsloth's official **`ud-iq1_m-1214`** pack (**159/164 (97.0%)** HumanEval-164, #1 across all packs), and accelerates `kQ5_KR` / `kQ5_K` prompt GEMM and fused SwiGLU by **+10–66%** at strict **0-ULP bit-exactness** — eliminating the `--q5k-dense` prefill drag and cutting `4×8` agent wall time by **22.8 s** with **0 hash diffs** across all installed model families.
+
+### Opt-in DeepSeek-V4.1-Flash-1214 `--q5k-dense` Overlay (`tools/install/{packs.json,manifest.py,layout.py,osmos_install.py,test_install.py}`)
+
+- **Pinned overlay (`evo-1214-dense-q5k`):** `mrsirg97-rgb/osmos-evo-1214` @`b10d2d0c` `patches/DeepSeek-V4.1-Flash-1214-dense-Q5_K.gguf` (`4,253,301,856` bytes / `4.25 GB`, SHA-256 `1b73ab35...`) — 240 dense tensors across all 40 layers (`attn_kv`, `attn_output_a`, `attn_output_b`, `attn_q_a`, `attn_q_b`), `output.weight`, and L27–39 shared experts (`ffn_{gate,up,down}_shexp`) in `Q5_K` (tiled into `Q5_KR` on load).
+- **Installer support (`--q5k-dense`):** wired into `osmos.json` `"overlay"` across **all three** DeepSeek-V4.1-Flash-1214 packs (`osmos-evo-1214-s`, `ud-iq1_m-1214`, `osmos-evo-1214`) with zero base-shard mutation and zero extra shard copies; fails closed if combined with `--abliterated` or requested on a pack without `dense_q5k` (`test_q5k_dense_overlay`).
+- **Quality vs stock `Q8_0`/`Q6_K` dense:** `osmos-evo-1214` self-KL `0.01695` (`wiki10k`, top-1 `96.70%`, `ppl 2.0272 → 2.0302`) / `0.00959 ± 0.00012` (`rig_hold0..3`, top-1 `96.02%`); `osmos-evo-1214-s --q5k-dense` `wiki10k` ΔKLD `+0.00170 ± 0.00179` (< 1 SE) / `rig_hold0..3` ΔKLD `+0.00360`, **HumanEval-164 `156/164 (95.1%)`** (156/156 finished passed, 8 cut; +5 over stock `151/164`), **GSM8K-100 `98/100 (98.0%)`** (100/100 finished).
+
+### New Pack: Unsloth `ud-iq1_m-1214` (`tools/install/packs.json`, `tools/install/test_install.py`)
+
+- **Pinned pack (`ud-iq1_m-1214`, 24 total packs):** `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` @`d84dcdef` (`UD-IQ1_M` weight shards `1..4`, `139.81 GB` total: `IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S` routed experts, zero `IQ1_M` tensors, `gpu_gib: 28`, 1M context, `rig` id `deepseek-1214-ud-m`, aliases `ds1214-m`, `ds1214-ud-m`).
+- **Shared assets:** reuses the shared `202.8 GB` MXFP8 Engram at `[5, 5]`, `IQ2_XS` DSpark drafter, `picks-evo-1214`, XDNA 2 NPU support, and opt-in `--q5k-dense`.
+- **Quality:** `wiki10k` KLD `0.22735 ± 0.00635` (top-1 `89.06%`, `ppl 2.1006` vs `osmos-evo-1214` `2.0272`), `rig_hold0..3` KLD `0.05662 ± 0.00074` (top-1 `91.10%`; with `--q5k-dense`: `0.05927`, `90.77%`), **HumanEval-164 `159/164 (97.0%)`** (159/159 finished passed, 5 cut — #1 across all packs), **GSM8K-100 `97/100 (97.0%)`** (100/100 finished).
+
+### Strictly 0-ULP `kQ5_KR` / `kQ5_K` Prompt GEMM & Fused SwiGLU Acceleration (`kernels/quant_f16.h`, `kernels/mm.h`, `tests/gpu/test_mm_gpu.hip`)
+
+- **Root cause:** `kQ5_KR` lacked specialized `decode_h` / `decode_hn` helpers, was excluded from `kRuns`, staged only `SP = 2` (`NR = 2`) in `gemm_body`, and staged `SP = 1` (`NR = 1`) in `gemm_swiglu_kernel` — incurring `2×` barriers and uncoalesced tile loads on every `Q5_KR` attention and shared-expert prompt projection.
+- **Fix (0-ULP bit-exact, 0 extra VRAM):**
+  - Added `decode_h<kQ5_KR>` (exact F32 `__fmaf_rn(d, (float)q, ndm)` + `osmos_keep`, 32-bit `qs` & 8-bit `qh` loads) and vectorized `decode_hn<kQ5_KR, 2/4>` (`N=4` loads `dd`/`sm` once per 32-value sub-block with coalesced 64-bit `qs` & 16-bit `qh` loads).
+  - Enabled `kRuns<kQ5_KR>`, generalized `gemm_stage_slabs<T, S>()` and `stage_len` to `SP = 4` (`128 / SL`) for `kQ5_KR` and `kQ5_K` (leaving `kQ4_K` at `SP = 2` and `SL >= 64` at `SP = 1`), and enabled `SP = 4` (`NR = 4`, `4×` fewer barriers) in `gemm_swiglu_kernel` for `SL == 32 && kRuns<T>` — unlocking `NR = 4`, `RUNS = 1`, and 100% coalesced 16-row tile loads with zero occupancy penalty.
+  - Added `q5kr_case()` to `tests/gpu/test_mm_gpu.hip` checking `mm_run(QUANT_Q5_KR)` and `mm_tokens_swiglu_x16(QUANT_Q5_KR)` bit-exact against `QTYPE_Q5_K` across `cols ∈ {256, 768, 1280, 2048}` (all `SP = 4` remainder tails) and `n = 1..257`.
+- **Microbenchmark (gfx1151, `n=2048` except `output_head` `n=512`):** `attn_out_b` (`5120×8192`) `8,340 → 5,023 µs` (**+66.0%**, `34.2 TF`), `attn_out_a` (`4096×8192`) `6,346 → 4,147 µs` (**+53.0%**, `33.1 TF`), `shexp_down` (`5120×2048`) `1,476 → 1,277 µs` (**+15.6%**, beats `Q6_K`), `output_head` (`129280×5120`) `20.06 → 17.45 ms` (**+15.0%**, `38.9 TF`), `attn_q_a` (`1280×5120`) `878 → 780 µs` (**+12.6%**), `attn_q_b` (`32768×1280`) `5,961 → 5,440 µs` (**+9.6%**, beats `Q6_K`; `n=1` decode `103.9 → 90.5 µs` **+14.8%**), fused `shexp_g+u` (`2048×5120`) `2,815 → 2,546 µs` (**+10.6%**; `n=512` **+14.3%**).
+
+### Benchmarks & Verification (AMD Strix Halo 128 GB, `performance` mode, 0 hash diffs)
+
+- **Context-depth prefill (`0 → D`, `4K / 16K / 32K / 64K / 128K / 256K`) & plain decode (`4K → 128K`, `256K`):**
+  - `osmos-evo-1214-s --q5k-dense`: prefill `183* /` **`464 / 595 / 652 / 637 / 571 tok/s`** (matches stock `Q8_0`/`Q6_K`); plain decode **`18.2 / 17.2 / 17.9 / 18.2 / 18.2`** (`−0.3%` 4K→128K, **`17.0`** @ 256K; **+9.6–10.0%** vs stock).
+  - `ud-iq1_m-1214`: prefill `172* /` **`398 / 537 / 651 / 636 / 557 tok/s`**; plain decode **`15.1 / 15.6 / 16.4 / 16.0 / 15.6`** (`13.2` @ 256K).
+  - `osmos-evo-1214 --q5k-dense`: prefill `133* /` **`402 / 538 / 620 / 580 / 528 tok/s`** (beats stock at 16K/64K/128K/256K); plain decode **`14.4 / 14.7 / 15.8 / 15.6 / 12.6`** (`13.5` @ 256K).
+- **Multi-stream decode (`decode_bench.py`, `ctx=32K`, `S=1/2/4/8`, 0 hash diffs):**
+  - `osmos-evo-1214-s --q5k-dense`: plain **`19.0 / 32.0 / 48.8 / 64.5 tok/s`**, drafted **`30.1 / 42.7 / 53.2 / 70.1 tok/s`**.
+  - `ud-iq1_m-1214`: plain **`16.6 / 27.8 / 43.6 / 60.3 tok/s`**, drafted **`27.3 / 38.7 / 48.5 / 64.3 tok/s`** (`--q5k-dense`: plain `18.0 / 29.4 / 45.4 / 61.9`, drafted `25.4 / 36.9 / 50.5 / 66.5`).
+  - `osmos-evo-1214 --q5k-dense`: plain **`16.8 / 26.6 / 41.2 / 55.2 tok/s`**, drafted **`23.1 / 33.5 / 45.8 / 55.5 tok/s`**.
+- **4×8 concurrent coding agents (`agent_bench.py`, 32/32 turns):**
+  - `osmos-evo-1214-s --q5k-dense`: **`334.7 s`** wall (−22.8 s vs pre-fix `357.5 s`), TTFT **`4.77 / 36.69 s`** (p95 −13.4 s vs pre-fix), turn done **`31.38 / 74.67 s`** (p50 −6.03 s vs stock `37.41 s`).
+  - `ud-iq1_m-1214`: **`380.8 s`** wall (−8.5 s vs pre-fix), TTFT **`6.57 / 47.33 s`**, turn done **`35.25 / 91.03 s`**.
+  - `osmos-evo-1214 --q5k-dense`: **`505.5 s`** wall (−16.6 s vs pre-fix), TTFT **`9.53 / 64.06 s`**, turn done **`52.35 / 119.18 s`**.
+- **SSD-slot throughput (`throughput_bench.py`, `S=1/2/4/8`, 32/32 identical):**
+  - `osmos-evo-1214-s --q5k-dense`: drafted **`34.4 / 51.6 / 63.3 / 71.6 tok/s`** (`386.8 s` S=8 wall; faster than stock at `S=1/2/4` and all `S=8` TTFT p50s), plain **`18.9 / 31.6 / 40.9 / 54.0 tok/s`** (`446.1 s`, −12.7 s vs stock).
+  - `ud-iq1_m-1214`: drafted **`31.1 / 43.3 / 52.6 / 58.1 tok/s`** (`459.2 s` S=8 wall, 93% acc), plain **`17.2 / 27.2 / 36.6 / 47.4 tok/s`**.
+  - `osmos-evo-1214 --q5k-dense`: drafted **`29.1 / 39.8 / 48.7 / 49.6 tok/s`** (`560.5 s` S=8 wall, 92% acc), plain **`17.3 / 27.3 / 35.5 / 42.7 tok/s`**.
+- **Coding session replay (`session_bench.py --fast --plain`, 8/8 bit-exact):**
+  - `osmos-evo-1214-s --q5k-dense`: **`47.6`** greedy (`63.0 s`) / **`38.8`** sampled (`64.2 s`) vs **`19.7`** plain, **`17.3 GiB`** GPU (`−0.8 GiB`).
+  - `ud-iq1_m-1214`: **`42.2`** greedy (`69.4 s`) / **`38.3`** sampled (`73.3 s`) vs `17.5` plain, `17.9 GiB` (`--q5k-dense`: **`44.1`** greedy `64.1 s` / `36.7` sampled `69.9 s`, `18.8` plain, `17.3 GiB`).
+  - `osmos-evo-1214 --q5k-dense`: **`35.9`** sampled (`84.5 s`) / `33.0` greedy (`82.2 s`) vs `17.9 / 18.2` plain, `17.3 GiB`.
+- **Cross-family 0-ULP & test verification:**
+  - Verified **0 hash diffs** and no speed regressions vs `v0.30.1` across `osmos1.7b` (`Q4_0`), `osmos35b` (`Q8_0`), `qwen4-35b-a3b-fp8` (`BF16R`), `minicpm5` (`Q8_0`), `inkling-2-mini` (`BF16`), `osmos-evo-1017` (`Q5_KR`), and `osmos-evo-1214-s --q5k-dense` (`Q5_KR`).
+  - Passed full `make tests`, `make asan` (ASan+UBSan+LSan), `make tsan` (TSan), `make api-test` (235 tests), `test_install.py` + `test_drive.py` (109 tests), and 9/9 affected GPU test suites (`test_quant_gpu` 42.8M values, `test_mm_gpu`, `test_mv_gpu`, `test_qtype_gpu`, `test_gated_mean_gpu`, `test_x16_rows_gpu`, `test_vit_ops_gpu`, `test_ds4_safety_gpu`, `test_ink2_safety_gpu`).
+  - Updated `README.md` (Quick Start leading with `osmos-evo-1214-s --q5k-dense`, all-1214 overlay note, 24-pack catalog, benchmark & quality tables), `tools/docs/make_charts.py`, and regenerated light/dark charts (`docs/charts/*.png`).
+
 ## [0.30.1]: Qwen4 1M QSA prefill fix (1,334–1,433 tok/s @ 1M), shared 128 MiB `Rowread` Engram cache, and `experts_plan` whole-fit fix
 
 Eliminates the `512K → 1M` Qwen4 QSA indexer cliff discovered by community benchmarking ([JohannesBertens/strix-benchmarks `audit-20261213`](https://github.com/JohannesBertens/strix-benchmarks/blob/fd5315f4e1b65f13c06d952e2b979c1eee0a6daf/results/audit-20261213/UPDATE.md)), adds a bounded 128 MiB lock-sharded hot-row cache + single-flight intra-batch deduplicator to `Rowread` across all Engram-streamed families (`DS4`, `Q4x`, `Hy4`), fixes a fixed-point local-minimum bug in `experts_plan.c` that trapped near-budget whole-resident `--keep` builds in streaming mode, and refreshes the cross-pack benchmark sweep — **0 extra GPU VRAM** and **0-ULP bit-exact** (`0` hash diffs vs `v0.29`/`v0.30.0` across all installed packs).

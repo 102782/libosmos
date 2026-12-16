@@ -222,6 +222,27 @@ template <> __device__ inline h8 decode_h<kQ5_K>(const uint8_t* b, int k) {
   return r;
 }
 
+// Q5_KR as f16, decode<kQ5_KR>'s bits with fewer operations: (d sc) q exact in F32 (22 bits <= 24), so one fma rounds
+// identically to mul + fsub; 32-bit qs and 8-bit qh loads (half the bytes of decode<kQ5_KR>'s 64-bit load)
+template <> __device__ inline h8 decode_h<kQ5_KR>(const uint8_t* b, int k) {
+  const int r = k / 32, c = k % 32, g = c / 4, half = c % 2, gg = (c % 4) / 2, slot = half * kQ5rRows + r;
+  const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
+  const uint32_t dd = *(const uint32_t*) (b + r * 4);
+  const uint32_t qs = *(const uint32_t*) (seg + slot * 8 + gg * 4);
+  const uint32_t qh = seg[kQ5rQh + slot * 2 + gg];
+  const uint32_t sm = ld16(seg + kQ5rSm + r * 2);
+  const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), ndm = -mul(f16(dd >> 16), (float) (sm >> 8));
+  h8 out;
+#pragma unroll
+  for (int j = 0; j < kChunk; j++) {
+    const uint32_t q = ((qs >> (4 * j)) & 0x0Fu) | (((qh >> j) & 1u) << 4);
+    float v = __fmaf_rn(d, (float) q, ndm);
+    osmos_keep(v);  // decode_h's: F32, then f16 - not one fused v_fma_mixlo_f16
+    out[j] = (_Float16) v;
+  }
+  return out;
+}
+
 // Q4_K as f16, decode<kQ4_K>'s bits with fewer operations: (d sc) q exact in F32 (an f16's 11 bits times a 6-bit
 // scale times a 4-bit code: 21 bits), so one fma rounds as the product then the difference did; a chunk's 8 codes
 // masked 4 at a time (each a byte, converted as one); the 6-bit scales from 3 words shifted by the group's byte
@@ -501,6 +522,42 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
         osmos_keep(v);  // decode_h's: F32, then f16
         out[i][j] = (_Float16) v;
       }
+  } else if constexpr (T == kQ5_KR && N > 1) {
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const int r = k / 32, c = k % 32, g = c / 4;
+    const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
+    const uint32_t dd = *(const uint32_t*) (b + r * 4);
+    const uint32_t sm = ld16(seg + kQ5rSm + r * 2);
+    const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), ndm = -mul(f16(dd >> 16), (float) (sm >> 8));
+    auto chunk_h = [&](uint32_t qs, uint32_t qh) {
+      h8 out_c;
+#pragma unroll
+      for (int j = 0; j < kChunk; j++) {
+        const uint32_t q = ((qs >> (4 * j)) & 0x0Fu) | (((qh >> j) & 1u) << 4);
+        float v = __fmaf_rn(d, (float) q, ndm);
+        osmos_keep(v);  // decode_h's: F32, then f16
+        out_c[j] = (_Float16) v;
+      }
+      return out_c;
+    };
+    if constexpr (N == 4) {
+      const uint64_t qs0 = *(const uint64_t*) (seg + r * 8);
+      const uint64_t qs1 = *(const uint64_t*) (seg + (kQ5rRows + r) * 8);
+      const uint32_t qh0 = ld16(seg + kQ5rQh + r * 2);
+      const uint32_t qh1 = ld16(seg + kQ5rQh + (kQ5rRows + r) * 2);
+      out[0] = chunk_h((uint32_t) qs0, qh0);
+      out[1] = chunk_h((uint32_t) qs1, qh1);
+      out[2] = chunk_h((uint32_t) (qs0 >> 32), qh0 >> 8);
+      out[3] = chunk_h((uint32_t) (qs1 >> 32), qh1 >> 8);
+    } else {
+      const int gg = (c % 4) / 2;
+      const uint32_t qs0 = *(const uint32_t*) (seg + r * 8 + gg * 4);
+      const uint32_t qs1 = *(const uint32_t*) (seg + (kQ5rRows + r) * 8 + gg * 4);
+      const uint32_t qh0 = seg[kQ5rQh + r * 2 + gg];
+      const uint32_t qh1 = seg[kQ5rQh + (kQ5rRows + r) * 2 + gg];
+      out[0] = chunk_h(qs0, qh0);
+      out[1] = chunk_h(qs1, qh1);
+    }
   } else if constexpr (T == kQ4_K && N > 1) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const int g = k / 4, l0 = (k % 4) * kChunk, h = 8 * (g % 4);

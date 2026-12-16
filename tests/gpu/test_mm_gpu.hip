@@ -922,6 +922,75 @@ static void group_swiglu_case() {
   std::printf("  mm_group_swiglu Q8_0 %ux%u: bit-exact (including pad rows & overflow) at 1..160 tokens\n", rows, cols);
 }
 
+// Synthetic Q5_KR dense GEMM (SP=4, NR=4) and fused SwiGLU (mm_tokens_swiglu_x16) across partition-tail widths
+// (slabs=8, 24, 40, 64 -> SP=4 tails rem=1, 3, 1, 4): bit-exact against Q5_K mm_run & ops_swiglu_x16 at n=1..257.
+static void q5kr_case() {
+  constexpr uint32_t rows = 128u, max_n = 257u;
+  const uint32_t max_n16 = (max_n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  for (uint32_t cols : {256u, 768u, 1280u, 2048u}) {
+    const uint64_t nb = (uint64_t) rows * (cols / 256u), b5 = nb * 176u, br = QUANT_Q5_KR_BYTES(rows, cols);
+    std::vector<uint8_t> wg(b5), wu(b5);
+    for (size_t i = 0; i < b5; i++) {
+      wg[i] = (uint8_t) ((i * 73u + 19u) ^ (i >> 5));
+      wu[i] = (uint8_t) ((i * 41u + 11u) ^ (i >> 4));
+    }
+    for (auto* w : {&wg, &wu})
+      for (uint64_t b = 0; b < nb; b++)
+        for (int off : {0, 2}) {
+          uint16_t h;
+          std::memcpy(&h, w->data() + b * 176u + off, 2);
+          h = (uint16_t) ((h & 0x8000u) | (0x1C00u + (h & 0x0FFFu)));
+          std::memcpy(w->data() + b * 176u + off, &h, 2);
+        }
+    std::vector<float> xh((size_t) max_n * cols);
+    for (float& v : xh) v = uniform() * 0.25f;
+    uint8_t *dg5 = nullptr, *du5 = nullptr, *dgr = nullptr, *dur = nullptr;
+    float *xd = nullptr, *yg_ref = nullptr, *yu_ref = nullptr, *yg_got = nullptr;
+    void *x16 = nullptr, *xe_ref = nullptr, *xe_got = nullptr;
+    int32_t* ovf = nullptr;
+    CHECK(hipMalloc(&dg5, b5) == hipSuccess && hipMalloc(&du5, b5) == hipSuccess &&
+          hipMalloc(&dgr, br) == hipSuccess && hipMalloc(&dur, br) == hipSuccess &&
+          hipMemcpy(dg5, wg.data(), b5, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(du5, wu.data(), b5, hipMemcpyHostToDevice) == hipSuccess &&
+          quant_repack_q5k(dg5, rows, cols, dgr, nullptr) && quant_repack_q5k(du5, rows, cols, dur, nullptr));
+    CHECK(hipMalloc(&xd, xh.size() * 4) == hipSuccess &&
+          hipMemcpy(xd, xh.data(), xh.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMalloc(&x16, (size_t) max_n16 * cols * 2) == hipSuccess &&
+          hipMalloc(&yg_ref, (size_t) max_n * rows * 4) == hipSuccess &&
+          hipMalloc(&yu_ref, (size_t) max_n * rows * 4) == hipSuccess &&
+          hipMalloc(&yg_got, (size_t) max_n * rows * 4) == hipSuccess &&
+          hipMalloc(&xe_ref, (size_t) max_n16 * rows * 2) == hipSuccess &&
+          hipMalloc(&xe_got, (size_t) max_n16 * rows * 2) == hipSuccess &&
+          hipMalloc(&ovf, 4) == hipSuccess && hipMemset(ovf, 0, 4) == hipSuccess);
+    CHECK(mm_x16(xd, cols, 1u, cols, x16, ovf, nullptr) &&
+          mm_run(13u, dg5, rows, cols, x16, 1u, yg_ref, rows, nullptr));
+    const std::vector<float> tok0_ref = host_of(yg_ref, rows);
+    for (uint32_t nt : {1u, 16u, 33u, 64u, 65u, 128u, max_n}) {
+      const uint32_t nt16 = (nt + MM_TILE - 1u) / MM_TILE * MM_TILE;
+      CHECK(mm_x16(xd, cols, nt, cols, x16, ovf, nullptr) &&
+            hipMemset(yg_ref, 0xA5, (size_t) nt * rows * 4) == hipSuccess &&
+            hipMemset(yg_got, 0x5A, (size_t) nt * rows * 4) == hipSuccess &&
+            mm_run(13u, dg5, rows, cols, x16, nt, yg_ref, rows, nullptr) &&
+            mm_run(QUANT_Q5_KR, dgr, rows, cols, x16, nt, yg_got, rows, nullptr));
+      const std::vector<float> hr = host_of(yg_ref, (size_t) nt * rows), hg = host_of(yg_got, (size_t) nt * rows);
+      CHECK(std::memcmp(hr.data(), hg.data(), hr.size() * 4) == 0 &&
+            std::memcmp(hg.data(), tok0_ref.data(), rows * 4) == 0);
+      CHECK(hipMemset(xe_ref, 0xA5, (size_t) nt16 * rows * 2) == hipSuccess &&
+            hipMemset(xe_got, 0x5A, (size_t) nt16 * rows * 2) == hipSuccess &&
+            mm_run(13u, du5, rows, cols, x16, nt, yu_ref, rows, nullptr) &&
+            ops_swiglu_x16(yg_ref, yu_ref, rows, INFINITY, nullptr, nt, nullptr, xe_ref, ovf, nullptr) &&
+            mm_tokens_swiglu_x16(QUANT_Q5_KR, dgr, dur, rows, cols, x16, nt, INFINITY, xe_got, ovf, nullptr));
+      std::vector<uint16_t> sr((size_t) nt16 * rows), sg((size_t) nt16 * rows);
+      CHECK(hipMemcpy(sr.data(), xe_ref, sr.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(sg.data(), xe_got, sg.size() * 2, hipMemcpyDeviceToHost) == hipSuccess && sr == sg);
+    }
+    for (void* p : {(void*) dg5, (void*) du5, (void*) dgr, (void*) dur, (void*) xd, x16, (void*) yg_ref,
+                    (void*) yu_ref, (void*) yg_got, xe_ref, xe_got, (void*) ovf})
+      CHECK(hipFree(p) == hipSuccess);
+  }
+  std::printf("  Q5_KR gemm + mm_tokens_swiglu_x16 (256/768/1280/2048 cols): bit-exact vs Q5_K at 1..257 tokens\n");
+}
+
 int main() {
   std::printf("[test_mm_gpu] start\n");
   char path[512];
@@ -1193,6 +1262,7 @@ int main() {
   bf16_case();
   batch_case();
   group_swiglu_case();
+  q5kr_case();
   char err[OSMOS_ERR] = "";
   Gguf* g = gguf_create(path, err);
   CHECK(g);
