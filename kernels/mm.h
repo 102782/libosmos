@@ -80,7 +80,7 @@ struct Silu {
 #define RUN_MAX 4
 #endif
 template <quant::Type T>
-constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ6_K || T == quant::kQ2_K ||
+constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ2_K ||
                        T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kIQ2_S || T == quant::kIQ2_XXS ||
                        T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ4_NL ||
                        T == quant::kIQ4_XS || T == quant::kFP8_128 || T == quant::kQ8_0 || T == quant::kQ2_0;
@@ -269,21 +269,21 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
 }
 
 // Shared prompt-GEMM K-partition body for gemm_kernel and gemm_gated_mean_kernel: double-buffered LDS, exact
-// tile()-order partition schedule (slabs p, p + W, ... summed into run[RM][RN]). For SL < 64 (Q4_K, Q5_K, Q5_KR),
-// stages SP = 64 / SL slabs of the same partition per barrier (half the __syncthreads(), and enables NR = 2 decode_hn).
-template <class S>
+// tile()-order partition schedule (slabs p, p + W, ... summed into run[RM][RN]). For SL < 64, stages SP slabs of
+// the same partition per barrier (Q5_K / Q5_KR: SP = 4 -> 128 K-vals/barrier & NR = 4 decode_hn; Q4_K: SP = 2).
+template <quant::Type T, class S>
 constexpr int gemm_stage_slabs() {
-  return S::kSlab >= 64 ? 1 : 64 / S::kSlab;
+  return S::kSlab >= 64 ? 1 : (T == quant::kQ5_KR || T == quant::kQ5_K) ? 128 / S::kSlab : 64 / S::kSlab;
 }
 template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool AllowRun4, bool PipeB = false>
 __device__ __attribute__((always_inline)) inline void gemm_body(
     const uint8_t* __restrict__ w, uint32_t row0, uint32_t row_end, uint32_t cols, const _Float16* const (&xb)[RN],
-    const bool (&live)[RN], int wr, _Float16 (*lds2)[gemm_stage_slabs<S>() * kTile * RM * WR * (S::kSlab + kPad)],
+    const bool (&live)[RN], int wr, _Float16 (*lds2)[gemm_stage_slabs<T, S>() * kTile * RM * WR * (S::kSlab + kPad)],
     f8 (&run)[RM][RN]) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR;
-  constexpr int SP = gemm_stage_slabs<S>();
-  static_assert(SP == 1 || SP == 2, "1 or 2 slabs per stage");
+  constexpr int SP = gemm_stage_slabs<T, S>();
+  static_assert(SP == 1 || SP == 2 || SP == 4, "1, 2 or 4 slabs per stage");
   constexpr int RL = SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
   constexpr int NR = (AllowRun4 && kRuns<T> && CPR % 4 == 0 && (BM * CPR * SP / 4) % 256 == 0 && T != quant::kQ4_K) ? 4
@@ -292,7 +292,11 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
   constexpr int R_SLAB = BM * CPR / NR;  // runs per single slab
   const uint32_t slabs = cols / SL;
   const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
-  auto stage_len = [&](uint32_t s) -> int { return SP == 1 ? 1 : (s + (uint32_t) W < slabs ? 2 : 1); };
+  auto stage_len = [&](uint32_t s) -> int {
+    if constexpr (SP == 1) return 1;
+    const uint32_t rem = (slabs - 1u - s) / (uint32_t) W + 1u;
+    return rem < (uint32_t) SP ? (int) rem : SP;
+  };
   auto decode_runs = [&](uint32_t s0, int step, h8 (*out)[NR]) {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
@@ -441,7 +445,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
                                                    uint32_t ys1) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
-  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<S>() * BM * RL];
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
   const uint8_t* w = blockIdx.y ? w1 : w0;
   const uint32_t rows = blockIdx.y ? rows1 : rows0, ys = blockIdx.y ? ys1 : ys0;
   float* y = blockIdx.y ? y1 : y0;
@@ -491,13 +495,15 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
                                                           _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
   static_assert(WR * WC * kWave == 256, "8 waves");
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
+  constexpr int SP = (SL == 32 && kRuns<T>) ? 4 : 1;
   constexpr bool kSwiz = !osmos_cuda && SL >= 64;
   constexpr int RL = kSwiz ? SL : SL + kPad, CPR = SL / quant::kChunk;
-  constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
-                    : CPR % 2 == 0 && (BM * CPR / 2) % 256 == 0 ? 2 : 1;
-  constexpr int RUNS = BM * CPR / NR / 256;
-  static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * CPR) % (256 * NR) == 0, "swizzled/padded slabs");
-  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
+  constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * CPR * SP / 4) % 256 == 0 && T != quant::kQ4_K ? 4
+                    : CPR % 2 == 0 && (BM * CPR * SP / 2) % 256 == 0 ? 2 : 1;
+  constexpr int RUNS = (BM * CPR * SP / NR) / 256;
+  constexpr int R_SLAB = BM * CPR / NR;
+  static_assert((SL == 128 || SL == 64 || SL == 32) && (BM * CPR * SP) % (256 * NR) == 0, "swizzled/padded slabs");
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][SP * BM * RL];
   const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.y * BN;
   if (row0 >= rows || c0 >= n) return;
   const int wave = threadIdx.x / kWave;
@@ -511,11 +517,21 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   f8 run_g[RM][RN], acc_g[RM][RN], run_u[RM][RN], acc_u[RM][RN];
   const uint32_t slabs = cols / SL;
   const int nparts = slabs < (uint32_t) W ? (int) slabs : W;
-  auto decode_w = [&](const uint8_t* w, uint32_t k0, h8 (*out)[NR]) {
+  auto stage_len = [&](uint32_t s) -> int {
+    if constexpr (SP == 1) return 1;
+    const uint32_t rem = (slabs - 1u - s) / (uint32_t) W + 1u;
+    return rem < (uint32_t) SP ? (int) rem : SP;
+  };
+  auto decode_w = [&](const uint8_t* w, uint32_t s0, int step, h8 (*out)[NR]) {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
-      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      const int idx = threadIdx.x + 256 * c;
+      const int sp = SP == 1 ? 0 : idx / R_SLAB;
+      if (SP > 1 && sp >= step) continue;
+      const int u = SP == 1 ? idx : idx % R_SLAB;
+      const int r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
       const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
+      const uint32_t k0 = (s0 + (uint32_t) sp * W) * SL;
       int kk;
       if constexpr (NR > 1)
         quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
@@ -523,18 +539,23 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
         out[c][0] = quant::decode_h<T>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
     }
   };
-  auto put_w = [&](_Float16* buf, h8 (*v)[NR]) {
+  auto put_w = [&](_Float16* buf, int step, h8 (*v)[NR]) {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
-      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      const int idx = threadIdx.x + 256 * c;
+      const int sp = SP == 1 ? 0 : idx / R_SLAB;
+      if (SP > 1 && sp >= step) continue;
+      const int u = SP == 1 ? idx : idx % R_SLAB;
+      const int r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      _Float16* dst = buf + sp * BM * RL;
 #pragma unroll
       for (int x = 0; x < NR; x++) {
         if constexpr (kSwiz) {
           const int g_tile = ((ck + x) >> 1) ^ (r & (G - 1));
           const int sub = (ck + x) & 1;
-          *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+          *(h8*) (dst + r * RL + g_tile * 16 + sub * 8) = v[c][x];
         } else {
-          *(h8*) (buf + r * RL + (ck + x) * quant::kChunk) = v[c][x];
+          *(h8*) (dst + r * RL + (ck + x) * quant::kChunk) = v[c][x];
         }
       }
     }
@@ -544,46 +565,54 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   int p = 0;
   uint32_t sl = 0;
   for (;;) {
-    const uint32_t k0 = sl * SL;
+    const int step = stage_len(sl);
     h8 vg[RUNS][NR], vu[RUNS][NR];
-    decode_w(wg, k0, vg);
-    decode_w(wu, k0, vu);
-    put_w(lds2[0], vg);
-    put_w(lds2[1], vu);
+    decode_w(wg, sl, step, vg);
+    decode_w(wu, sl, step, vu);
+    put_w(lds2[0], step, vg);
+    put_w(lds2[1], step, vu);
     __syncthreads();
-    const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
-    osmos_fb bc[RN];
-    for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
 #pragma unroll
-    for (int g = 0; g < G; g++) {
-      osmos_fb bn[RN];
-      osmos_fa ag[RM], au[RM];
-      if (g + 1 < G) {
-        const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
-        for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
-      }
-      for (int i = 0; i < RM; i++) {
-        if constexpr (kSwiz) {
-          const int lr = (wr * RM + i) * kTile + (threadIdx.x & 15);
-          const int gs = g ^ (lr & (G - 1));
-          ag[i] = *(const osmos_h16*) (lds2[0] + lr * RL + gs * 16);
-          au[i] = *(const osmos_h16*) (lds2[1] + lr * RL + gs * 16);
-        } else {
-          ag[i] = osmos_load_a(lds2[0] + (wr * RM + i) * kTile * RL + g * kTile, RL);
-          au[i] = osmos_load_a(lds2[1] + (wr * RM + i) * kTile * RL + g * kTile, RL);
+    for (int sp = 0; sp < SP; sp++) {
+      if (sp >= step) break;
+      const uint32_t k0 = (sl + (uint32_t) sp * W) * SL;
+      const _Float16* lg = lds2[0] + sp * BM * RL;
+      const _Float16* lu = lds2[1] + sp * BM * RL;
+      const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
+      osmos_fb bc[RN];
+      for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        osmos_fb bn[RN];
+        osmos_fa ag[RM], au[RM];
+        if (g + 1 < G) {
+          const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
+          for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
         }
-      }
-      for (int j = 0; j < RN; j++)
-        if (live[j]) {
-          for (int i = 0; i < RM; i++) acc_g[i][j] = osmos_mma(ag[i], bc[j], acc_g[i][j]);
-          for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(au[i], bc[j], acc_u[i][j]);
+        for (int i = 0; i < RM; i++) {
+          if constexpr (kSwiz) {
+            const int lr = (wr * RM + i) * kTile + (threadIdx.x & 15);
+            const int gs = g ^ (lr & (G - 1));
+            ag[i] = *(const osmos_h16*) (lg + lr * RL + gs * 16);
+            au[i] = *(const osmos_h16*) (lu + lr * RL + gs * 16);
+          } else {
+            ag[i] = osmos_load_a(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
+            au[i] = osmos_load_a(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          }
         }
-      if (g + 1 < G)
-        for (int j = 0; j < RN; j++) bc[j] = bn[j];
+        for (int j = 0; j < RN; j++)
+          if (live[j]) {
+            for (int i = 0; i < RM; i++) acc_g[i][j] = osmos_mma(ag[i], bc[j], acc_g[i][j]);
+            for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(au[i], bc[j], acc_u[i][j]);
+          }
+        if (g + 1 < G)
+          for (int j = 0; j < RN; j++) bc[j] = bn[j];
+      }
     }
-    const bool more_p = sl + W < slabs;
+    const uint32_t next_in_p = sl + (uint32_t) step * W;
+    const bool more_p = next_in_p < slabs;
     const int np = more_p ? p : p + 1;
-    const uint32_t nsl = more_p ? sl + W : (uint32_t) np;
+    const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
     if (!more_p) {
       for (int i = 0; i < RM; i++)
         for (int j = 0; j < RN; j++) {
@@ -756,7 +785,7 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
   constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
   constexpr int kEpiStride = kTile + 1;
   __shared__ __attribute__((aligned(32))) union {
-    _Float16 lds2[2][gemm_stage_slabs<S>() * BM * RL];
+    _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
     float epi[8][kTile][kEpiStride];
   } smem;
   const uint32_t d0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
