@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +85,7 @@ static bool parse_tok_line(const char *s, long long *rid_out, int32_t *tok_out)
   return true;
 }
 
-static void run_line(Engine *e, Run *r, const char *what, const char *l)
+static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp_log[192])
 {
   if (r->done)
     return;
@@ -115,8 +116,8 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l)
     snprintf(r->via, sizeof r->via, "%s", via);
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
-    fprintf(stderr, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
-            total, reused, via, computed, to_read, ms / 1e3);
+    snprintf(pp_log, 192, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
+             total, reused, via, computed, to_read, ms / 1e3);
   }
   else if (!strcmp(what, "DONE"))
   {
@@ -126,6 +127,8 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l)
       r->decode_ms = dms;
       if (!r->prompt_n)
         r->prompt_n = prompt;
+      if (!r->pp_seq && isfinite(pms) && pms >= 0.0)
+        r->prompt_ms = pms;
       pthread_mutex_unlock(&r->mu);
       engine_end_locked(e, r, finish, NULL);
     }
@@ -165,13 +168,20 @@ static void handle_line(Engine *e, char *l)
   }
   long long rid;
   char what[8] = "";
+  char pp_log[192] = "";
+  bool unmatched_err = false;
+  const bool has_rid = sscanf(l, "%7s %lld", what, &rid) == 2;
   pthread_mutex_lock(&e->mu);
-  Run *r = sscanf(l, "%7s %lld", what, &rid) == 2 ? engine_find_locked(e, rid) : NULL;
+  Run *r = has_rid ? engine_find_locked(e, rid) : NULL;
   if (r)
-    run_line(e, r, what, l);
+    run_line(e, r, what, l, pp_log);
   else if (!strncmp(l, "ERR ", 4) || !strncmp(l, "FATAL ", 6))
-    fprintf(stderr, "osmos-api: engine: %s\n", l);
+    unmatched_err = true;
   pthread_mutex_unlock(&e->mu);
+  if (pp_log[0])
+    fputs(pp_log, stderr);
+  else if (unmatched_err)
+    fprintf(stderr, "osmos-api: engine: %s\n", l);
 }
 
 static bool acc_grow(char **acc, size_t *cap, size_t need)

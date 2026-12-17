@@ -1,5 +1,5 @@
 /* DeepSeek's request reader (dialect.h): attaches validated top-level tools/response_format to first system message,
-   always strips client-supplied messages[*].{tools,response_format} so unvalidated values cannot bypass validation */
+   unconditionally validates client-supplied messages[*].{tools,response_format} regardless of top-level fields */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,18 +26,6 @@ static int effort_of(const Json *v, char *err)
   return e;
 }
 
-static bool obj_put(Json *o, const char *k, size_t kl, Json *v, size_t *rem, bool *budget_hit)
-{
-  if (!v)
-    return false;
-  const size_t at = o->n;
-  o->key[at] = json_dup_key(k, kl, rem, budget_hit);
-  if (!o->key[at])
-    return json_free(v), false;
-  o->klen[at] = kl, o->item[at] = v, o->n = at + 1;
-  return true;
-}
-
 /* clone message: developer->system, reasoning->reasoning_content; strips tools/response_format when overridden or
    absent on non-system messages (validated upfront in request_ds) */
 static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool keep_native_rf, size_t *rem,
@@ -46,9 +34,8 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool
   const bool take_tools = tools_io && *tools_io;
   const bool take_rf = rf_io && *rf_io;
   const Json *rv = json_get(m, "role");
-  const Json *rc = json_get(m, "reasoning_content");
-  const bool has_rc = rc && rc->type != JSON_NULL && !(rc->type == JSON_STRING && !rc->len);
-  const bool drop_rc = !has_rc && rc && json_get(m, "reasoning") != NULL;
+  bool has_rc = false, drop_rc = false;
+  json_msg_reasoning_flags(m, &has_rc, &drop_rc);
   size_t count = 1 + (take_tools ? 1 : 0) + (take_rf ? 1 : 0);
   for (size_t i = 0; i < m->n; i++)
   {
@@ -67,7 +54,7 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool
                      ? json_new_string("system", 6, rem, budget_hit)
                  : rv && rv->type == JSON_STRING ? json_new_string(rv->s, rv->len, rem, budget_hit)
                                                  : json_new_string("", 0, rem, budget_hit);
-  if (!obj_put(o, "role", 4, role_v, rem, budget_hit))
+  if (!json_obj_put(o, "role", 4, role_v, rem, budget_hit))
     return json_free(o), NULL;
   for (size_t i = 0; i < m->n; i++)
   {
@@ -79,21 +66,21 @@ static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool
       continue;
     const bool is_r = json_eq(k, kl, "reasoning");
     Json *val = json_clone_within(m->item[i], rem, budget_hit);
-    if (!obj_put(o, is_r ? "reasoning_content" : k, is_r ? 17 : kl, val, rem, budget_hit))
+    if (!json_obj_put(o, is_r ? "reasoning_content" : k, is_r ? 17 : kl, val, rem, budget_hit))
       return json_free(o), NULL;
   }
   if (take_tools)
   {
     Json *t = *tools_io;
     *tools_io = NULL;
-    if (!obj_put(o, "tools", 5, t, rem, budget_hit))
+    if (!json_obj_put(o, "tools", 5, t, rem, budget_hit))
       return json_free(o), NULL;
   }
   if (take_rf)
   {
     Json *rf = *rf_io;
     *rf_io = NULL;
-    if (!obj_put(o, "response_format", 15, rf, rem, budget_hit))
+    if (!json_obj_put(o, "response_format", 15, rf, rem, budget_hit))
       return json_free(o), NULL;
   }
   return o;
@@ -116,7 +103,7 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
   Json *tl = NULL;
   if (!request_tools(body, budget, &tl, err))
     return free(rf_buf.p), false;
-  /* validate any client-supplied messages[*].{tools,response_format} (never pass unvalidated values to chat_render) */
+  /* unconditionally validate client-supplied messages[*].{tools,response_format} even when top-level fields exist */
   for (size_t i = 0; i < msgs->n; i++)
   {
     const Json *m = msgs->item[i];
@@ -126,11 +113,16 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
       if (i > 0 || !system_role(m))
         return free(rf_buf.p), json_free(tl),
                osmos_fail(err, "messages[%zu].tools: pass top-level tools instead", i);
-      if (!tl && !request_tools(m, budget, &tl, err))
-        return free(rf_buf.p), false;
+      Json *mt_valid = NULL;
+      if (!request_tools(m, budget, &mt_valid, err))
+        return free(rf_buf.p), json_free(tl), false;
+      if (!tl)
+        tl = mt_valid;
+      else
+        json_free(mt_valid);
     }
     const Json *mrf = json_get(m, "response_format");
-    if (mrf && mrf->type != JSON_NULL && !rf_buf.n)
+    if (mrf && mrf->type != JSON_NULL)
     {
       if (i > 0 || !system_role(m) || mrf->type != JSON_OBJECT)
         return free(rf_buf.p), json_free(tl),
@@ -161,19 +153,19 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
   if (extra)
   {
     Json *sys = json_new_container(JSON_OBJECT, 2 + (tl ? 1 : 0) + (rf ? 1 : 0), &rem, &budget_hit);
-    bool ok = sys && obj_put(sys, "role", 4, json_new_string("system", 6, &rem, &budget_hit), &rem, &budget_hit) &&
-              obj_put(sys, "content", 7, json_new_string("", 0, &rem, &budget_hit), &rem, &budget_hit);
+    bool ok = sys && json_obj_put(sys, "role", 4, json_new_string("system", 6, &rem, &budget_hit), &rem, &budget_hit) &&
+              json_obj_put(sys, "content", 7, json_new_string("", 0, &rem, &budget_hit), &rem, &budget_hit);
     if (ok && tl)
     {
       Json *t = tl;
       tl = NULL;
-      ok = obj_put(sys, "tools", 5, t, &rem, &budget_hit);
+      ok = json_obj_put(sys, "tools", 5, t, &rem, &budget_hit);
     }
     if (ok && rf)
     {
       Json *f = rf;
       rf = NULL;
-      ok = obj_put(sys, "response_format", 15, f, &rem, &budget_hit);
+      ok = json_obj_put(sys, "response_format", 15, f, &rem, &budget_hit);
     }
     if (!ok)
       return json_free(sys), json_free(arr), json_free(tl), json_free(rf),

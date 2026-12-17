@@ -1,24 +1,21 @@
-/* osmos-serve child process lifecycle, request dispatch (IMG/GEN/STOP), and bounded non-blocking shutdown (api.h) */
+/* osmos-serve child process lifecycle, bounded non-blocking pipe writes, metrics, and deadlock-free shutdown */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
+#include "api_util.h"
 #include "engine_impl.h"
 #include "osmos/err.h"
-
-#define ENGINE_QUIT_WRITE_MS 1000 /* bounded write timeout for QUIT\n so a wedged child never deadlocks shutdown */
 
 static MetricFinish finish_bucket(const char *finish)
 {
@@ -59,6 +56,7 @@ void engine_end_locked(Engine *e, Run *r, const char *finish, const char *why)
     /* only count runs whose GEN was actually dispatched (not pre-GEN cancelled vision staging runs) */
     if (r->gen_sent)
     {
+      const MetricFinish fb = finish_bucket(finish);
       e->metrics.prompt_tokens_computed += r->prompt_done;
       e->metrics.prompt_tokens_cached += r->reused;
       e->metrics.generation_tokens += (uint64_t)r->n;
@@ -66,7 +64,8 @@ void engine_end_locked(Engine *e, Run *r, const char *finish, const char *why)
         e->metrics.prompt_seconds += r->prompt_ms / 1e3;
       if (r->decode_ms > 0.0 && isfinite(r->decode_ms))
         e->metrics.decode_seconds += r->decode_ms / 1e3;
-      e->metrics.requests[finish_bucket(finish)]++;
+      e->metrics.requests[fb]++;
+      r->counted = true, r->counted_bucket = fb;
       if (r->pp_seq > 0)
         e->metrics.prompt_reuse[via_bucket(r->via)]++;
     }
@@ -77,10 +76,25 @@ void engine_end_locked(Engine *e, Run *r, const char *finish, const char *why)
   pthread_mutex_unlock(&r->mu);
 }
 
-static void end(Engine *e, Run *r, const char *finish, const char *why)
+void engine_end(Engine *e, Run *r, const char *finish, const char *why)
 {
   pthread_mutex_lock(&e->mu);
   engine_end_locked(e, r, finish, why);
+  pthread_mutex_unlock(&e->mu);
+}
+
+void engine_mark_error(Engine *e, Run *r)
+{
+  pthread_mutex_lock(&e->mu);
+  pthread_mutex_lock(&r->mu);
+  if (r->counted && r->counted_bucket != METRIC_ERROR)
+  {
+    if (e->metrics.requests[r->counted_bucket] > 0)
+      e->metrics.requests[r->counted_bucket]--;
+    e->metrics.requests[METRIC_ERROR]++;
+    r->counted_bucket = METRIC_ERROR;
+  }
+  pthread_mutex_unlock(&r->mu);
   pthread_mutex_unlock(&e->mu);
 }
 
@@ -92,56 +106,70 @@ Run *engine_find_locked(Engine *e, long long rid)
   return NULL;
 }
 
-static int64_t now_ms(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
-/* write bytes to child stdin (under wmu); timeout_ms < 0 blocks until done, >= 0 bounds total wait */
-static bool send_msg(Engine *e, const char *msg, size_t w, int timeout_ms)
+/* write bytes to child stdin (under wmu); bounded by timeout_ms and woken promptly by e->quitting;
+   closes e->in_fd on any partial-write failure/timeout so a truncated line never corrupts framing */
+bool engine_send_msg(Engine *e, const char *msg, size_t w, int timeout_ms, bool allow_during_quit)
 {
   bool ok = true;
   pthread_mutex_lock(&e->wmu);
-  ok = e->in_fd >= 0;
-  const int64_t deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : 0;
-  for (size_t at = 0; ok && at < w;)
+  if (e->in_fd < 0 || (!allow_during_quit && atomic_load_explicit(&e->quitting, memory_order_acquire)))
   {
+    pthread_mutex_unlock(&e->wmu);
+    return false;
+  }
+  const int64_t deadline = timeout_ms >= 0 ? api_now_ms() + timeout_ms : 0;
+  size_t at = 0;
+  bool pipe_err = false;
+  while (ok && at < w)
+  {
+    if (!allow_during_quit && atomic_load_explicit(&e->quitting, memory_order_acquire))
+    {
+      ok = false;
+      break;
+    }
+    int slice = ENGINE_POLL_SLICE_MS;
     if (timeout_ms >= 0)
     {
-      const int64_t rem = deadline - now_ms();
+      const int64_t rem = deadline - api_now_ms();
       if (rem <= 0)
       {
         ok = false;
         break;
       }
-      struct pollfd p = {e->in_fd, POLLOUT, 0};
-      const int pr = poll(&p, 1, (int)rem);
-      if (pr <= 0)
-      {
-        if (pr < 0 && errno == EINTR)
-          continue;
-        ok = false;
-        break;
-      }
+      if (rem < slice)
+        slice = (int)rem;
+    }
+    struct pollfd p = {e->in_fd, POLLOUT, 0};
+    const int pr = poll(&p, 1, slice);
+    if (pr == 0)
+      continue;
+    if (pr < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      ok = false, pipe_err = true;
+      break;
+    }
+    if (p.revents & (POLLERR | POLLHUP | POLLNVAL))
+    {
+      ok = false, pipe_err = true;
+      break;
     }
     ssize_t k;
     do
       k = write(e->in_fd, msg + at, w - at);
     while (k < 0 && errno == EINTR);
     if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-    {
-      if (timeout_ms >= 0)
-        continue;
-      struct pollfd p = {e->in_fd, POLLOUT, 0};
-      (void)poll(&p, 1, 100);
       continue;
+    if (k <= 0)
+    {
+      ok = false, pipe_err = true;
+      break;
     }
-    ok = k > 0;
-    if (k > 0)
-      at += (size_t)k;
+    at += (size_t)k;
   }
+  if (!ok && (pipe_err || at > 0) && e->in_fd >= 0)
+    close(e->in_fd), e->in_fd = -1; /* fail closed: never leave a half-written command in the pipe */
   pthread_mutex_unlock(&e->wmu);
   return ok;
 }
@@ -150,6 +178,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
 {
   memset(e, 0, sizeof *e);
   e->in_fd = e->out_fd = -1, e->wake_fd = wake_fd;
+  atomic_init(&e->quitting, false);
   int in[2] = {-1, -1}, out[2] = {-1, -1};
   if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC))
   {
@@ -198,7 +227,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     _exit(127);
   }
   close(in[0]), close(out[1]);
-  /* non-blocking write-end so bounded poll() writes in engine_quit never deadlock on a full pipe */
+  /* non-blocking write-end so bounded poll() writes never deadlock on a full pipe */
   const int fl = fcntl(in[1], F_GETFL, 0);
   if (fl >= 0)
     (void)fcntl(in[1], F_SETFL, fl | O_NONBLOCK);
@@ -218,29 +247,38 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
   return true;
 }
 
-bool engine_ready(Engine *e, unsigned *max_ctx)
+void engine_snapshot(Engine *e, EngineSnapshot *out)
 {
   pthread_mutex_lock(&e->mu);
-  const bool ok = e->ready && !e->dead;
-  if (ok && max_ctx)
-    *max_ctx = e->max_ctx;
+  out->metrics = e->metrics;
+  out->ready = e->ready && !e->dead;
+  out->dead = e->dead;
+  out->max_ctx = out->ready ? e->max_ctx : 0;
+  out->kv_tokens = e->kv_tokens;
   pthread_mutex_unlock(&e->mu);
-  return ok;
+}
+
+bool engine_ready(Engine *e, unsigned *max_ctx)
+{
+  EngineSnapshot s;
+  engine_snapshot(e, &s);
+  if (s.ready && max_ctx)
+    *max_ctx = s.max_ctx;
+  return s.ready;
 }
 
 uint64_t engine_kv_tokens(Engine *e)
 {
-  pthread_mutex_lock(&e->mu);
-  const uint64_t kvt = e->kv_tokens;
-  pthread_mutex_unlock(&e->mu);
-  return kvt;
+  EngineSnapshot s;
+  engine_snapshot(e, &s);
+  return s.kv_tokens;
 }
 
 void engine_metrics(Engine *e, EngineMetrics *out)
 {
-  pthread_mutex_lock(&e->mu);
-  *out = e->metrics;
-  pthread_mutex_unlock(&e->mu);
+  EngineSnapshot s;
+  engine_snapshot(e, &s);
+  *out = s.metrics;
 }
 
 void engine_note_stuck(Engine *e)
@@ -250,53 +288,13 @@ void engine_note_stuck(Engine *e)
   pthread_mutex_unlock(&e->mu);
 }
 
-static bool appendf(char *buf, size_t cap, size_t *w, const char *fmt, ...)
-{
-  if (*w >= cap)
-    return false;
-  va_list ap;
-  va_start(ap, fmt);
-  const int n = vsnprintf(buf + *w, cap - *w, fmt, ap);
-  va_end(ap);
-  if (n < 0 || (size_t)n >= cap - *w)
-    return false;
-  *w += (size_t)n;
-  return true;
-}
-
-static bool append_i32(char *buf, size_t cap, size_t *w, bool comma, int32_t v)
-{
-  char tmp[16];
-  int n = 0;
-  unsigned int u = v < 0 ? 0u - (unsigned int)v : (unsigned int)v;
-  do
-    tmp[n++] = (char)('0' + u % 10), u /= 10;
-  while (u);
-  const size_t need = (size_t)n + (comma ? 1 : 0) + (v < 0 ? 1 : 0);
-  if (*w + need >= cap)
-    return false;
-  char *p = buf + *w;
-  if (comma)
-    *p++ = ',';
-  if (v < 0)
-    *p++ = '-';
-  while (n)
-    *p++ = tmp[--n];
-  *w += need;
-  return true;
-}
-
 Run *engine_open(Engine *e, char err[OSMOS_ERR])
 {
   Run *r = calloc(1, sizeof *r);
   if (!r)
     return osmos_fail(err, "out of memory"), NULL;
   pthread_mutex_init(&r->mu, NULL);
-  pthread_condattr_t cattr;
-  pthread_condattr_init(&cattr);
-  pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
-  pthread_cond_init(&r->cv, &cattr);
-  pthread_condattr_destroy(&cattr);
+  api_cond_init_monotonic(&r->cv);
   pthread_mutex_lock(&e->mu);
   if (!e->ready || e->dead)
   {
@@ -310,93 +308,6 @@ Run *engine_open(Engine *e, char err[OSMOS_ERR])
   e->metrics.running++;
   pthread_mutex_unlock(&e->mu);
   return r;
-}
-
-bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], bool *server_err,
-                  char err[OSMOS_ERR])
-{
-  if (server_err)
-    *server_err = false;
-  char msg[PATH_MAX + 96];
-  const int w = snprintf(msg, sizeof msg, "IMG rid=%lld %016llx %s\n", r->rid, (unsigned long long)hash, path);
-  pthread_mutex_lock(&r->mu);
-  const unsigned before = r->imgs;
-  pthread_mutex_unlock(&r->mu);
-  if (w <= 0 || (size_t)w >= sizeof msg || strpbrk(path, "\r\n") || !send_msg(e, msg, (size_t)w, -1))
-  {
-    if (server_err)
-      *server_err = true;
-    end(e, r, "error", "the engine's input closed (an image)");
-    return osmos_fail(err, "the engine's input closed");
-  }
-  pthread_mutex_lock(&r->mu);
-  while (r->imgs == before && !r->done)
-    pthread_cond_wait(&r->cv, &r->mu);
-  const bool ok = r->imgs > before;
-  if (ok)
-    memcpy(grid, r->img_grid, sizeof r->img_grid);
-  else
-  {
-    osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the image");
-    if (server_err && (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory")))
-      *server_err = true;
-  }
-  pthread_mutex_unlock(&r->mu);
-  return ok;
-}
-
-void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                const GenImg *img, size_t k)
-{
-  pthread_mutex_lock(&r->mu);
-  r->gen_sent = true;
-  pthread_mutex_unlock(&r->mu);
-  const size_t cap = 256 + 12 * n + 32 * k;
-  char *msg = malloc(cap);
-  if (!msg)
-    return end(e, r, "error", "out of memory");
-  size_t w = 0;
-  bool fmt_ok = appendf(msg, cap, &w, "GEN %u rid=%lld spec=%d ", max_new, r->rid, e->spec ? 1 : 0);
-  if (fmt_ok && mark)
-    fmt_ok = appendf(msg, cap, &w, "mark=%u ", mark);
-  if (fmt_ok && s && s->temperature > 0)
-  {
-    fmt_ok = appendf(msg, cap, &w, "temp=%.9g top_p=%.9g seed=%llu ", s->temperature, s->top_p, s->seed);
-    if (fmt_ok && s->top_k)
-      fmt_ok = appendf(msg, cap, &w, "top_k=%u ", s->top_k);
-  }
-  for (size_t i = 0; fmt_ok && i < k; i++)
-    fmt_ok = appendf(msg, cap, &w, "%s%u:%016llx%s", i ? "" : "img=", img[i].at, (unsigned long long)img[i].hash,
-                     i + 1 < k ? "," : " ");
-  for (size_t i = 0; fmt_ok && i < n; i++)
-    fmt_ok = append_i32(msg, cap, &w, i != 0, ids[i]);
-  fmt_ok = fmt_ok && w + 1 < cap;
-  if (fmt_ok)
-    msg[w++] = '\n';
-  const bool ok = fmt_ok && send_msg(e, msg, w, -1);
-  free(msg);
-  if (!ok)
-    end(e, r, "error", fmt_ok ? "the engine's input closed" : "GEN message buffer overflow");
-}
-
-Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                char err[OSMOS_ERR])
-{
-  Run *r = engine_open(e, err);
-  if (r)
-    engine_gen(e, r, ids, n, max_new, mark, s, NULL, 0);
-  return r;
-}
-
-void engine_stop(Engine *e, Run *r)
-{
-  char msg[64];
-  const int n = snprintf(msg, sizeof msg, "STOP %lld\n", r->rid);
-  pthread_mutex_lock(&e->mu);
-  const bool dead = e->dead;
-  pthread_mutex_unlock(&e->mu);
-  if (!dead && n > 0 && !send_msg(e, msg, (size_t)n, ENGINE_QUIT_WRITE_MS))
-    fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
 }
 
 void engine_release(Engine *e, Run *r)
@@ -431,52 +342,72 @@ static void log_child_status(int st)
   }
 }
 
-/* graceful shutdown: bounded non-blocking QUIT\n (never deadlocks if child wedged), close stdin, SIGTERM if loading,
-   then waitpid up to wait_s before SIGKILL - sooner once *stops reaches 2 (a second SIGTERM / SIGINT while waiting:
-   the operator's forced stop); returns true if child exited without SIGKILL */
-bool engine_quit(Engine *e, int wait_s, const volatile sig_atomic_t *stops)
+/* graceful shutdown: sets quitting (unblocking any blocked GEN/IMG writer within 50ms); on forced stop (wait_s <= 0)
+   SIGKILLs child immediately without waiting on wmu; otherwise sends bounded QUIT\n, closes stdin, waits up to wait_s
+   before SIGKILL (sooner if *stops reaches 2), and joins reader thread */
+bool engine_quit(Engine *e, int wait_s, const _Atomic int *stops)
 {
+  atomic_store_explicit(&e->quitting, true, memory_order_release);
   pthread_mutex_lock(&e->mu);
   const bool ready = e->ready, dead = e->dead;
   pthread_mutex_unlock(&e->mu);
-  if (ready && !dead)
-    (void)send_msg(e, "QUIT\n", 5, ENGINE_QUIT_WRITE_MS);
-  pthread_mutex_lock(&e->wmu);
-  if (e->in_fd >= 0)
-    close(e->in_fd), e->in_fd = -1;
-  pthread_mutex_unlock(&e->wmu);
-  if (!ready && !dead && e->pid > 0)
-    kill(e->pid, SIGTERM);
   bool clean = true;
-  if (e->pid > 0)
+  if (wait_s <= 0)
   {
-    const int limit = wait_s <= 0 ? 1 : (dead ? 30 : ready ? wait_s * 10 : 30);
-    bool reaped = false;
-    int st = 0;
-    for (int i = 0; i < limit && !(i && stops && *stops >= 2); i++)
-    {
-      const pid_t w = waitpid(e->pid, &st, WNOHANG);
-      if (w == e->pid)
-      {
-        reaped = true;
-        log_child_status(st);
-        break;
-      }
-      if (w < 0 && errno == ECHILD)
-      {
-        reaped = true;
-        break;
-      }
-      usleep(100 * 1000);
-    }
-    if (!reaped)
+    if (e->pid > 0)
     {
       kill(e->pid, SIGKILL);
+      int st = 0;
       while (waitpid(e->pid, &st, 0) < 0 && errno == EINTR)
         ;
+      e->pid = 0;
       clean = false;
     }
-    e->pid = 0;
+    pthread_mutex_lock(&e->wmu);
+    if (e->in_fd >= 0)
+      close(e->in_fd), e->in_fd = -1;
+    pthread_mutex_unlock(&e->wmu);
+  }
+  else
+  {
+    if (ready && !dead)
+      (void)engine_send_msg(e, "QUIT\n", 5, ENGINE_QUIT_WRITE_MS, true);
+    pthread_mutex_lock(&e->wmu);
+    if (e->in_fd >= 0)
+      close(e->in_fd), e->in_fd = -1;
+    pthread_mutex_unlock(&e->wmu);
+    if (!ready && !dead && e->pid > 0)
+      kill(e->pid, SIGTERM);
+    if (e->pid > 0)
+    {
+      const int limit = dead ? 30 : ready ? wait_s * 10 : 30;
+      bool reaped = false;
+      int st = 0;
+      for (int i = 0; i < limit && !(i && stops && atomic_load_explicit(stops, memory_order_relaxed) >= 2); i++)
+      {
+        const pid_t w = waitpid(e->pid, &st, WNOHANG);
+        if (w == e->pid)
+        {
+          reaped = true;
+          log_child_status(st);
+          break;
+        }
+        if (w < 0 && errno == ECHILD)
+        {
+          reaped = true;
+          break;
+        }
+        usleep(100 * 1000);
+      }
+      if (!reaped)
+      {
+        kill(e->pid, SIGKILL);
+        while (waitpid(e->pid, &st, 0) < 0 && errno == EINTR)
+          ;
+        clean = false;
+      }
+      e->pid = 0;
+    }
   }
   if (e->reader_started)
   {

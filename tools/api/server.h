@@ -16,4 +16,6 @@
 int server_listen(const char *host, int port, int backlog, int *port_out, bool *loopback_out, char host_out[64],
                   char err[OSMOS_ERR]);
 bool server_valid_origin(const char *origin);
+bool server_auth_ok(const Api *a, const Http *h);
+void server_handle_conn(Api *a, Http *h);
 int server_run(Api *a, int lfd);

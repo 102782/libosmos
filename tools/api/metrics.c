@@ -27,12 +27,17 @@ static void prom_label(JsonBuf *b, const char *s)
   json_puts(b, "\"");
 }
 
+static void prom_head(JsonBuf *b, const char *name, const char *help, const char *type)
+{
+  json_puts(b, "# HELP "), json_puts(b, name), json_puts(b, " "), json_puts(b, help), json_puts(b, "\n");
+  json_puts(b, "# TYPE "), json_puts(b, name), json_puts(b, " "), json_puts(b, type), json_puts(b, "\n");
+}
+
 static void prom_u64(JsonBuf *b, const char *name, const char *help, const char *type, const char *model, uint64_t val)
 {
   char num[64];
   snprintf(num, sizeof num, " %" PRIu64 "\n", val);
-  json_puts(b, "# HELP "), json_puts(b, name), json_puts(b, " "), json_puts(b, help), json_puts(b, "\n");
-  json_puts(b, "# TYPE "), json_puts(b, name), json_puts(b, " "), json_puts(b, type), json_puts(b, "\n");
+  prom_head(b, name, help, type);
   json_puts(b, name), json_puts(b, "{model_name="), prom_label(b, model), json_puts(b, "}"), json_puts(b, num);
 }
 
@@ -40,8 +45,7 @@ static void prom_f64(JsonBuf *b, const char *name, const char *help, const char 
 {
   char num[64];
   snprintf(num, sizeof num, " %.6f\n", val);
-  json_puts(b, "# HELP "), json_puts(b, name), json_puts(b, " "), json_puts(b, help), json_puts(b, "\n");
-  json_puts(b, "# TYPE "), json_puts(b, name), json_puts(b, " "), json_puts(b, type), json_puts(b, "\n");
+  prom_head(b, name, help, type);
   json_puts(b, name), json_puts(b, "{model_name="), prom_label(b, model), json_puts(b, "}"), json_puts(b, num);
 }
 
@@ -49,18 +53,18 @@ static void prom_plain_u64(JsonBuf *b, const char *name, const char *help, const
 {
   char num[64];
   snprintf(num, sizeof num, " %" PRIu64 "\n", val);
-  json_puts(b, "# HELP "), json_puts(b, name), json_puts(b, " "), json_puts(b, help), json_puts(b, "\n");
-  json_puts(b, "# TYPE "), json_puts(b, name), json_puts(b, " "), json_puts(b, type), json_puts(b, "\n");
+  prom_head(b, name, help, type);
   json_puts(b, name), json_puts(b, num);
 }
 
 void api_metrics(Api *a, Http *h, bool head_only)
 {
-  EngineMetrics m;
-  engine_metrics(&a->engine, &m);
-  unsigned ctx = 0;
-  const bool ready = engine_ready(&a->engine, &ctx);
-  const uint64_t kvt = engine_kv_tokens(&a->engine);
+  EngineSnapshot snap;
+  engine_snapshot(&a->engine, &snap);
+  const EngineMetrics m = snap.metrics;
+  const unsigned ctx = snap.max_ctx;
+  const bool ready = snap.ready;
+  const uint64_t kvt = snap.kv_tokens;
   pthread_mutex_lock(&a->conn_mu);
   const uint64_t conn_active = (uint64_t)(a->conns > 0 ? a->conns : 0);
   const uint64_t conn_rejected = a->conns_rejected;

@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <unistd.h>
 
+#include "api_util.h"
 #include "osmos/model/fnv.h"
 
 static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
@@ -36,8 +37,6 @@ static const Json *url_of(const Json *p)
   return u && u->type == JSON_STRING ? u : NULL;
 }
 
-static bool is_b64_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-
 static int b64(unsigned char c)
 {
   return c >= 'A' && c <= 'Z'   ? c - 'A'
@@ -56,7 +55,7 @@ static bool decode(const char *s, size_t n, size_t cap, uint8_t **out, size_t *l
   for (size_t i = 0; i < n; i++)
   {
     const unsigned char c = (unsigned char)s[i];
-    if (is_b64_ws(c))
+    if (api_is_ascii_ws(c))
       continue;
     last[0] = last[1], last[1] = (char)c;
     nb++;
@@ -76,7 +75,7 @@ static bool decode(const char *s, size_t n, size_t cap, uint8_t **out, size_t *l
   for (size_t i = 0; i < n; i++)
   {
     const unsigned char c = (unsigned char)s[i];
-    if (is_b64_ws(c))
+    if (api_is_ascii_ws(c))
       continue;
     const bool padded = seen >= nb - pad;
     const int v = padded ? (c == '=' ? 0 : -1) : b64(c);

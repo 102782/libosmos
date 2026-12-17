@@ -12,6 +12,18 @@ typedef enum Phase
   PHASE_DONE, /* at a calls block or the EOS: nothing more streams; the parse at DONE says the rest */
 } Phase;
 
+typedef struct AnswerMarks
+{
+  const char *marks[2 + DIALECT_REFUSED_MAX];
+  size_t mlen[2 + DIALECT_REFUSED_MAX];
+  int nm;
+  size_t max_mlen;
+  uint64_t lead_bits[4]; /* 256-bit first-byte mask of active markers */
+  int single_lead;       /* >= 0 if all markers share one lead byte, else -1 */
+  Phase built_for;
+  bool ready;
+} AnswerMarks;
+
 typedef struct Answer
 {
   int fd;
@@ -23,9 +35,12 @@ typedef struct Answer
   char id[48];
   long long created;
   JsonBuf text;       /* every piece so far, special tokens' text included (parse reads through EOS) */
-  JsonBuf shape;      /* text with plain-piece special token spellings defused: markers are matched here */
+  JsonBuf shape;      /* lazy COW copy of text when plain-piece special tokens are defused (NULL => text) */
   JsonBuf chunk_head; /* pre-formatted SSE chunk prefix built once per stream */
   JsonBuf scratch;    /* reusable per-chunk SSE buffer */
+  uint16_t *tok_lens; /* decoded byte length of each generated token (avoids re-decoding for reasoning_tokens) */
+  size_t tok_n, tok_cap;
+  AnswerMarks mc;     /* cached marker table & first-byte filter per (Dialect, Phase) */
   size_t run;         /* where shape's run of plain pieces starts (past the last special token) */
   size_t sent;        /* bytes of text streamed or passed over */
   size_t scanned;     /* marker-scan cursor in shape (>= sent; avoids O(T^2) rescanning of held whitespace) */
@@ -45,6 +60,11 @@ typedef struct Answer
   bool sampled;
   unsigned long long seed;
 } Answer;
+
+static inline const char *answer_shape_ptr(const Answer *s)
+{
+  return s->shape.p ? s->shape.p : (s->text.p ? s->text.p : "");
+}
 
 bool answer_take(Answer *s, const Tokenizer *t, int32_t id);
 bool answer_chunk(Answer *s, const char *delta_json, const char *finish, const char *extra);

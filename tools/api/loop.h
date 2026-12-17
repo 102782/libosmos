@@ -41,5 +41,18 @@ void loop_read_for(const Json *messages, bool has_tools, Loop *l);
 void loop_read(const Json *messages, Loop *l);
 /* body with each orphaned call's result put after its call: a new body's JSON into out */
 bool loop_fill(const Json *body, JsonBuf *out);
+/* shallow overlay of body with synthetic orphan tool-result messages (avoids serializing/reparsing whole body);
+   strict single-ownership: loop_fill_view_destroy frees only synthetic nodes and pointer arrays, never body's children */
+typedef struct LoopFillView
+{
+  Json body;
+  Json messages;
+  Json **body_items;
+  Json **msg_items;
+  Json **synth;
+  size_t n_synth;
+} LoopFillView;
+bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, char err[OSMOS_ERR]);
+void loop_fill_view_destroy(LoopFillView *v);
 void loop_json_obj(JsonBuf *b, const Loop *l);
 void loop_header(char *out, size_t cap, const Loop *l);

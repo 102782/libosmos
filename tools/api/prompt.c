@@ -1,5 +1,4 @@
-/* prompt defusing, rendering, tokenization, prefix-cache mark, and FNV-1a prompt retry-ring (prompt.h):
-   fail-closed defuse on tool call arguments OOM/budget error (A2), image hashes folded into prompt_hash_ids (A10) */
+/* Prompt rendering, tokenization, fast byte-diff prefix-cache mark, and FNV-1a prompt retry ring (prompt.h) */
 #define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +6,7 @@
 #include "osmos/err.h"
 #include "osmos/model/fnv.h"
 #include "prompt.h"
+#include "prompt_impl.h"
 
 static Json *copy_json(const Json *j, bool *oom)
 {
@@ -19,248 +19,85 @@ static Json *copy_json(const Json *j, bool *oom)
   return c;
 }
 
-static void collect_leaves(Json *item, bool output, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
+typedef struct RenderedPrompt
 {
-  if (!item || *oom)
-    return;
-  if (item->type == JSON_STRING)
-  {
-    if (*n == *cap)
-    {
-      const size_t nc = *cap ? *cap * 2 : 16;
-      Json **p = realloc(*leaves, nc * sizeof *p);
-      if (!p)
-      {
-        *oom = true;
-        return;
-      }
-      *leaves = p, *cap = nc;
-    }
-    (*leaves)[(*n)++] = item;
-    json_put(all, item->s, item->len);
-    return;
-  }
-  if (item->type == JSON_OBJECT)
-  {
-    Json *out = output ? (Json *)json_get(item, "output") : NULL;
-    if (out)
-    {
-      if (out->type == JSON_STRING)
-        collect_leaves(out, false, all, leaves, n, cap, oom);
-      else if (out->type == JSON_ARRAY)
-        for (size_t i = 0; i < out->n; i++)
-          collect_leaves(out->item[i], false, all, leaves, n, cap, oom);
-      return;
-    }
-    Json *txt = (Json *)json_get(item, "text");
-    if (txt && txt->type == JSON_STRING)
-      collect_leaves(txt, false, all, leaves, n, cap, oom);
-  }
+  JsonBuf text, shape;
+  size_t changed;
+} RenderedPrompt;
+
+static void rendered_free(RenderedPrompt *p)
+{
+  free(p->text.p), free(p->shape.p);
+  memset(p, 0, sizeof *p);
 }
 
-static size_t count_leaves(const Json *item, bool output, bool join_str)
+static bool render_prompt(Api *a, const Request *rq, RenderedPrompt *out, bool *oom_out, char err[OSMOS_ERR])
 {
-  if (!item)
-    return 0;
-  if (item->type == JSON_STRING)
-    return join_str ? 1 : 0;
-  if (item->type == JSON_OBJECT)
-  {
-    const Json *out = output ? json_get(item, "output") : NULL;
-    if (out)
-    {
-      if (out->type == JSON_STRING)
-        return 1;
-      if (out->type == JSON_ARRAY)
-      {
-        size_t total = 0;
-        for (size_t i = 0; i < out->n; i++)
-          total += count_leaves(out->item[i], false, true);
-        return total;
-      }
-      return 0;
-    }
-    const Json *txt = json_get(item, "text");
-    return txt && txt->type == JSON_STRING ? 1 : 0;
-  }
-  return 0;
-}
-
-static bool has_output(const Json *arr)
-{
-  for (size_t i = 0; i < arr->n; i++)
-    if (arr->item[i]->type == JSON_OBJECT && json_get(arr->item[i], "output"))
-      return true;
-  return false;
-}
-
-static size_t defuse_parts_as(Json *arr, bool output, const Tokenizer *t, bool *oom)
-{
-  JsonBuf all = {0};
-  Json **leaves = NULL;
-  size_t parts = 0, cap = 0, changed = 0;
-  for (size_t i = 0; i < arr->n; i++)
-    collect_leaves(arr->item[i], output, &all, &leaves, &parts, &cap, oom);
-  if (all.oom || *oom)
-    return free(all.p), free(leaves), *oom = true, (size_t)0;
-  if (parts > 1)
-  {
-    changed = tokenizer_defuse(t, all.p, all.n);
-    size_t at = 0;
-    for (size_t i = 0; i < parts; i++)
-      memcpy(leaves[i]->s, all.p + at, leaves[i]->len), at += leaves[i]->len;
-  }
-  free(all.p), free(leaves);
-  return changed;
-}
-
-static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
-{
-  const size_t changed = defuse_parts_as(arr, false, t, oom);
-  return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, t, oom) : 0);
-}
-
-/* defuse strings & keys in place; A2: fail closed via oom/budget_fail if arguments parse hits OOM or budget */
-static size_t defuse(Json *j, const Tokenizer *t, size_t budget, bool in_call, bool *oom, bool *budget_fail)
-{
-  size_t changed = j->type == JSON_STRING ? tokenizer_defuse(t, j->s, j->len) : 0;
-  if (j->type == JSON_ARRAY)
-    changed += defuse_parts(j, t, oom);
-  for (size_t i = 0; !*oom && !*budget_fail && i < j->n; i++)
-  {
-    Json *v = j->item[i];
-    if (in_call && j->key && json_eq(j->key[i], j->klen[i], "arguments") && v->type == JSON_STRING)
-    {
-      char jerr[OSMOS_ERR] = "";
-      Json *o = NULL;
-      for (int d = 0; d < 2 && (o ? o : v)->type == JSON_STRING; d++)
-      {
-        const Json *cur = o ? o : v;
-        Json *next = json_parse_within(cur->s, cur->len, budget, NULL, jerr);
-        if (!next)
-        {
-          if (strstr(jerr, "out of memory"))
-            *oom = true;
-          else if (strstr(jerr, "memory budget"))
-            *budget_fail = true;
-          break;
-        }
-        json_free(o), o = next;
-      }
-      if (*oom || *budget_fail)
-        return json_free(o), changed;
-      const size_t q = o && o->type == JSON_OBJECT ? defuse(o, t, budget, false, oom, budget_fail) : 0;
-      if (q && !*oom && !*budget_fail)
-        json_free(v), j->item[i] = v = o, o = NULL, changed += q;
-      json_free(o);
-      if (q)
-        continue;
-    }
-    const bool child_call =
-        j->type == JSON_ARRAY ? in_call
-                              : (j->key && (json_eq(j->key[i], j->klen[i], "tool_calls") ||
-                                            (in_call && json_eq(j->key[i], j->klen[i], "function"))));
-    changed += defuse(v, t, budget, child_call, oom, budget_fail);
-    if (j->key)
-      changed += tokenizer_defuse(t, j->key[i], j->klen[i]);
-  }
-  return changed;
-}
-
-static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool join_str)
-{
-  if (!j)
-    return false;
-  if (j->type == JSON_STRING)
-    return tokenizer_has_special(t, j->s, j->len);
-  if (j->type == JSON_ARRAY)
-  {
-    size_t parts = 0, as_output = 0;
-    for (size_t i = 0; i < j->n; i++)
-    {
-      parts += count_leaves(j->item[i], false, join_str), as_output += count_leaves(j->item[i], true, join_str);
-      if (parts > 1 || as_output > 1)
-        return true;
-    }
-  }
-  for (size_t i = 0; i < j->n; i++)
-  {
-    const Json *v = j->item[i];
-    if (j->key && tokenizer_has_special(t, j->key[i], j->klen[i]))
-      return true;
-    if (in_call && j->key && json_eq(j->key[i], j->klen[i], "arguments") && v->type == JSON_STRING &&
-        memchr(v->s, '\\', v->len))
-      return true;
-    const bool child_call =
-        j->type == JSON_ARRAY ? in_call
-                              : (j->key && (json_eq(j->key[i], j->klen[i], "tool_calls") ||
-                                            (in_call && json_eq(j->key[i], j->klen[i], "function"))));
-    const bool child_join = j->key && (json_eq(j->key[i], j->klen[i], "content") ||
-                                       json_eq(j->key[i], j->klen[i], "output") ||
-                                       json_eq(j->key[i], j->klen[i], "reasoning_content") ||
-                                       json_eq(j->key[i], j->klen[i], "reasoning"));
-    if (needs_defuse(v, t, child_call, child_join))
-      return true;
-  }
-  return false;
-}
-
-int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, bool *oom_out, char err[OSMOS_ERR])
-{
-  if (oom_out)
-    *oom_out = false;
+  memset(out, 0, sizeof *out);
   char cerr[OSMOS_ERR] = "";
-  JsonBuf text = {0}, shape = {0};
-  if (!a->d->render(a->d, rq, &text, cerr))
+  if (!a->d->render(a->d, rq, &out->text, cerr))
   {
-    if (oom_out && (text.oom || !strcmp(cerr, "out of memory")))
+    if (oom_out && (out->text.oom || !strcmp(cerr, "out of memory")))
       *oom_out = true;
-    return free(text.p), osmos_fail(err, "%s", cerr), NULL;
+    return rendered_free(out), osmos_fail(err, "%s", cerr);
   }
-  size_t changed = 0;
-  bool oom = text.oom, budget_fail = false;
-  const size_t budget = rq->tree_budget ? rq->tree_budget : API_TREE_MAX;
-  if (!oom && (needs_defuse(rq->messages, a->tok, false, false) || needs_defuse(rq->tools, a->tok, false, false)))
+  bool oom = out->text.oom, budget_fail = false;
+  size_t rem = rq->tree_budget ? rq->tree_budget : API_TREE_MAX;
+  if (!oom &&
+      (prompt_needs_defuse(rq->messages, a->tok, false, false) || prompt_needs_defuse(rq->tools, a->tok, false, false)))
   {
     Request sh = *rq;
     sh.messages = copy_json(rq->messages, &oom), sh.tools = copy_json(rq->tools, &oom);
-    sh.branch = rq->messages;
+    sh.branch = rq->messages, sh.branch_tools = rq->tools;
     if (sh.messages && !oom && !budget_fail)
-      changed += defuse(sh.messages, a->tok, budget, false, &oom, &budget_fail);
+      out->changed += prompt_defuse_json(sh.messages, a->tok, &rem, false, &oom, &budget_fail);
     if (sh.tools && !oom && !budget_fail)
-      changed += defuse(sh.tools, a->tok, budget, false, &oom, &budget_fail);
-    if (!oom && !budget_fail && changed && !a->d->render(a->d, &sh, &shape, cerr))
-      oom = false, changed = 0, shape.oom = false, free(shape.p), shape.p = NULL, shape.n = (size_t)-1;
+      out->changed += prompt_defuse_json(sh.tools, a->tok, &rem, false, &oom, &budget_fail);
+    if (!oom && !budget_fail && out->changed && !a->d->render(a->d, &sh, &out->shape, cerr))
+      oom = false, out->changed = 0, out->shape.oom = false, free(out->shape.p), out->shape.p = NULL,
+      out->shape.n = (size_t)-1;
     json_free(sh.messages), json_free(sh.tools);
   }
-  const bool is_oom = oom || (changed && shape.oom);
+  const bool is_oom = oom || (out->changed && out->shape.oom);
   const char *why = is_oom        ? "out of memory"
                     : budget_fail ? "tool_calls: a call's arguments: json: past its memory budget"
-                    : shape.n == (size_t)-1 ? "the request's strings defused, its prompt refused"
-                    : changed && shape.n != text.n
+                    : out->shape.n == (size_t)-1 ? "the request's strings defused, its prompt refused"
+                    : out->changed && out->shape.n != out->text.n
                         ? "the prompt's own special tokens could not be told from its strings' text"
                         : NULL;
-  int32_t *ids = why ? NULL : malloc((text.n + 1) * sizeof *ids);
-  const int64_t k = !ids ? -1 : changed ? tokenizer_encode_shaped(a->tok, text.p, shape.p, text.n, ids, text.n + 1)
-                                        : tokenizer_encode(a->tok, text.p, text.n, true, ids, text.n + 1);
-  free(text.p), free(shape.p);
-  if (k < 0 || (size_t)k > text.n + 1)
+  if (why)
   {
-    const bool final_oom = is_oom || (!why && !ids);
     if (oom_out)
-      *oom_out = final_oom;
-    return free(ids),
-           osmos_fail(err, "%s",
-                      why    ? why
-                      : ids  ? "the prompt's own special tokens could not be told from its strings' text"
-                             : "out of memory"),
-           NULL;
+      *oom_out = is_oom;
+    return rendered_free(out), osmos_fail(err, "%s", why);
   }
-  *n = (size_t)k;
+  return true;
+}
+
+static int32_t *encode_slice(const Tokenizer *tok, const RenderedPrompt *p, size_t off, size_t *n_out, bool *oom_out,
+                             char err[OSMOS_ERR])
+{
+  const size_t slen = p->text.n - off;
+  int32_t *ids = malloc((slen + 1) * sizeof *ids);
+  if (!ids)
+  {
+    if (oom_out)
+      *oom_out = true;
+    return osmos_fail(err, "out of memory"), NULL;
+  }
+  const char *tp = p->text.p ? p->text.p + off : "";
+  const char *sp = p->changed ? p->shape.p + off : NULL;
+  const int64_t k = sp ? tokenizer_encode_shaped(tok, tp, sp, slen, ids, slen + 1)
+                       : tokenizer_encode(tok, tp, slen, true, ids, slen + 1);
+  if (k < 0 || (size_t)k > slen + 1)
+    return free(ids), osmos_fail(err, "the prompt's own special tokens could not be told from its strings' text"), NULL;
+  *n_out = (size_t)k;
   return ids;
 }
 
-unsigned prompt_next_mark(Api *a, const Request *rq, const int32_t *ids, size_t n)
+/* compute prefix-cache rollback mark by byte-diffing rendered text/shape and tokenizing only from the last verified
+   special-token boundary strictly before (div - TOKENIZER_PIECE_MAX) */
+static unsigned compute_next_mark(Api *a, const Request *rq, const RenderedPrompt *cur, const int32_t *ids, size_t n)
 {
   if (!a->d->drops || !a->d->drops(rq) || !rq->messages || rq->messages->type != JSON_ARRAY)
     return 0;
@@ -279,16 +116,77 @@ unsigned prompt_next_mark(Api *a, const Request *rq, const int32_t *ids, size_t 
   items[mn] = &user_msg;
   Json next = {.type = JSON_ARRAY, .n = mn + 1, .item = items};
   Request nx = *rq;
-  nx.messages = &next, nx.branch = NULL;
+  nx.messages = &next, nx.branch = NULL, nx.branch_tools = NULL;
   char err[OSMOS_ERR] = "";
-  size_t m = 0;
-  int32_t *nid = prompt_ids(a, &nx, &m, NULL, err);
+  RenderedPrompt nxt;
+  const bool rok = render_prompt(a, &nx, &nxt, NULL, err);
   free(items);
-  size_t k = 0;
-  while (nid && k < m && k < n && nid[k] == ids[k])
+  if (!rok)
+    return 0;
+  size_t sync_tok = 0, sync_byte = 0;
+  if (cur)
+  {
+    const size_t min_len = cur->text.n < nxt.text.n ? cur->text.n : nxt.text.n;
+    const char *cs = cur->changed ? cur->shape.p : cur->text.p;
+    const char *ns = nxt.changed ? nxt.shape.p : nxt.text.p;
+    size_t div = 0;
+    while (div < min_len && cur->text.p[div] == nxt.text.p[div] && cs[div] == ns[div])
+      div++;
+    if (div > TOKENIZER_PIECE_MAX)
+    {
+      const size_t safe_end = div - TOKENIZER_PIECE_MAX;
+      size_t off = 0;
+      char piece[TOKENIZER_PIECE_MAX];
+      for (size_t i = 0; i < n && off < safe_end; i++)
+      {
+        const int plen = tokenizer_piece(a->tok, ids[i], true, piece);
+        if (plen < 0 || off + (size_t)plen > cur->text.n || (plen > 0 && memcmp(cur->text.p + off, piece, (size_t)plen)))
+        {
+          sync_tok = 0, sync_byte = 0;
+          break;
+        }
+        off += (size_t)plen;
+        if (off <= safe_end && tokenizer_special(a->tok, ids[i]))
+          sync_tok = i + 1, sync_byte = off;
+      }
+    }
+  }
+  size_t tail_m = 0;
+  int32_t *tail = encode_slice(a->tok, &nxt, sync_byte, &tail_m, NULL, err);
+  rendered_free(&nxt);
+  if (!tail)
+    return 0;
+  size_t k = sync_tok;
+  for (size_t j = 0; j < tail_m && k < n && tail[j] == ids[k]; j++)
     k++;
-  free(nid);
+  free(tail);
   return k + 1 < n ? (unsigned)k : 0;
+}
+
+int32_t *prompt_build(Api *a, const Request *rq, size_t *n, unsigned *mark_out, bool *oom_out, char err[OSMOS_ERR])
+{
+  if (oom_out)
+    *oom_out = false;
+  if (mark_out)
+    *mark_out = 0;
+  RenderedPrompt cur;
+  if (!render_prompt(a, rq, &cur, oom_out, err))
+    return NULL;
+  int32_t *ids = encode_slice(a->tok, &cur, 0, n, oom_out, err);
+  if (ids && mark_out)
+    *mark_out = compute_next_mark(a, rq, &cur, ids, *n);
+  rendered_free(&cur);
+  return ids;
+}
+
+int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, bool *oom_out, char err[OSMOS_ERR])
+{
+  return prompt_build(a, rq, n, NULL, oom_out, err);
+}
+
+unsigned prompt_next_mark(Api *a, const Request *rq, const int32_t *ids, size_t n)
+{
+  return compute_next_mark(a, rq, NULL, ids, n);
 }
 
 /* 64-bit FNV-1a over token IDs, image span hashes (A10), and sampling parameters (reuses osmos/model/fnv.h) */

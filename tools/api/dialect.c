@@ -15,7 +15,7 @@
 static bool ds_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
   (void)d;
-  return chat_render(r->messages, r->mode, r->effort, out, err);
+  return chat_render_with(r->messages, r->branch ? r->branch : r->messages, r->mode, r->effort, out, err);
 }
 
 static bool ds_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -83,7 +83,8 @@ static bool lfm3_parse(const Dialect *d, const Request *r, const char *text, con
 static bool ink2_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
   (void)d;
-  return ichat_render(r->messages, r->tools, r->effort_value, out, err);
+  return ichat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools,
+                           r->branch_tools ? r->branch_tools : r->tools, r->effort_value, out, err);
 }
 
 static bool ink2_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -134,7 +135,8 @@ static bool hy4_render(const Dialect *d, const Request *r, JsonBuf *out, char er
     if (!ok)
       return osmos_fail(err, "reasoning_effort error : %.64s, not one the template names", r->level);
   }
-  return hchat_render(r->messages, r->tools, hy4_effort(r), r->preserve_given ? (int)r->preserve : -1, ht, out, err);
+  return hchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, hy4_effort(r),
+                           r->preserve_given ? (int)r->preserve : -1, ht, out, err);
 }
 
 static bool hy4_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -179,6 +181,7 @@ static const Dialect *hy4_of(const char *tmpl, DialectStore *store)
       .parse = hy4_parse,
       .drops = hy4_drops,
       .answer_after = store->hy4_t.think_end,
+      .has_preserve = true,
       .hy4 = &store->hy4_t,
   };
   return refused_within_cap(&store->custom) ? &store->custom : NULL;
@@ -186,22 +189,22 @@ static const Dialect *hy4_of(const char *tmpl, DialectStore *store)
 
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render, ds_parse,
-     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false, true, NULL, NULL},
+     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false, false, true, NULL, NULL},
     {"qwen4exp", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render,
-     qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true, false, QCHAT_IMAGE_PAD, NULL},
+     qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true, true, false, QCHAT_IMAGE_PAD, NULL},
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false, false, NULL, NULL},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false, true, false, NULL, NULL},
     {"minicpm5_moe", MCHAT_EOS, QCHAT_THINK_END, "<function", true, mchat_refused, request_mc5, mc5_render, mc5_parse,
-     NULL, QCHAT_THINK_END, NULL, NULL, NULL, false, false, NULL, NULL},
+     NULL, QCHAT_THINK_END, NULL, NULL, NULL, false, false, false, NULL, NULL},
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse, NULL,
-     NULL, ink2_header, ICHAT_END, ichat_loose, false, false, NULL, NULL},
+     NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, NULL, NULL},
+     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,
                                       request_qwen4, qwen4_render, qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL,
-                                      NULL, true, false, QCHAT_IMAGE_PAD, NULL};
+                                      NULL, true, true, false, QCHAT_IMAGE_PAD, NULL};
 
 const Dialect *dialect_resolve(const char *arch, const char *pre, const char *tmpl, DialectStore *store)
 {

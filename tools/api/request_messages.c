@@ -1,13 +1,13 @@
+/* Budget-bounded JSON constructors/cloners and non-DeepSeek message canonicalization (request.h):
+   `reasoning` -> `reasoning_content`, `developer` -> `system`, JSON-string tool arguments parsed into objects */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "api.h"
+#include "api_util.h"
 #include "osmos/err.h"
 #include "request.h"
-
-/* messages canonicalized for non-DeepSeek templates (Qwen/Inkling/LFM3/Hy4/MiniCPM5): `reasoning` ->
-   `reasoning_content`, `developer` -> `system`, tool call JSON-string arguments parsed into objects within budget */
 
 static bool spend(size_t *rem, size_t n, bool *budget_hit)
 {
@@ -69,6 +69,46 @@ Json *json_new_container(JsonType type, size_t n, size_t *rem, bool *budget_hit)
   return j;
 }
 
+bool json_obj_put(Json *o, const char *k, size_t kl, Json *v, size_t *rem, bool *budget_hit)
+{
+  if (!v)
+    return false;
+  const size_t at = o->n;
+  o->key[at] = json_dup_key(k, kl, rem, budget_hit);
+  if (!o->key[at])
+    return json_free(v), false;
+  o->klen[at] = kl, o->item[at] = v, o->n = at + 1;
+  return true;
+}
+
+/* append one owned string entry to an already-constructed JSON_OBJECT (used by reply_message for call IDs) */
+bool json_obj_append_str(Json *o, const char *k, size_t kl, const char *v, size_t vl)
+{
+  if (!o || o->type != JSON_OBJECT)
+    return false;
+  Json **item = realloc(o->item, (o->n + 1) * sizeof *item);
+  if (item)
+    o->item = item;
+  char **key = realloc(o->key, (o->n + 1) * sizeof *key);
+  if (key)
+    o->key = key;
+  size_t *klen = realloc(o->klen, (o->n + 1) * sizeof *klen);
+  if (klen)
+    o->klen = klen;
+  if (!item || !key || !klen)
+    return false;
+  size_t rem = SIZE_MAX;
+  Json *val = json_new_string(v, vl, &rem, NULL);
+  return json_obj_put(o, k, kl, val, &rem, NULL);
+}
+
+void json_msg_reasoning_flags(const Json *m, bool *has_rc, bool *drop_rc)
+{
+  const Json *rc = json_get(m, "reasoning_content");
+  *has_rc = rc && rc->type != JSON_NULL && !(rc->type == JSON_STRING && !rc->len);
+  *drop_rc = !*has_rc && rc && json_get(m, "reasoning") != NULL;
+}
+
 Json *json_clone_within(const Json *j, size_t *rem, bool *budget_hit)
 {
   if (!j)
@@ -80,21 +120,18 @@ Json *json_clone_within(const Json *j, size_t *rem, bool *budget_hit)
       return NULL;
     for (size_t i = 0; i < j->n; i++)
     {
+      Json *child = json_clone_within(j->item[i], rem, budget_hit);
       if (j->type == JSON_OBJECT)
       {
-        c->key[i] = json_dup_key(j->key[i], j->klen[i], rem, budget_hit);
-        c->klen[i] = j->klen[i];
-        if (!c->key[i])
+        if (!json_obj_put(c, j->key[i], j->klen[i], child, rem, budget_hit))
           return json_free(c), NULL;
       }
-      c->item[i] = json_clone_within(j->item[i], rem, budget_hit);
-      if (!c->item[i])
+      else
       {
-        if (j->type == JSON_OBJECT)
-          free(c->key[i]), c->key[i] = NULL;
-        return json_free(c), NULL;
+        if (!child)
+          return json_free(c), NULL;
+        c->item[c->n++] = child;
       }
-      c->n = i + 1;
     }
     return c;
   }
@@ -115,22 +152,11 @@ Json *json_clone_within(const Json *j, size_t *rem, bool *budget_hit)
   return c;
 }
 
-static bool blank(const Json *s)
-{
-  for (size_t i = 0; i < s->len; i++)
-  {
-    const char c = s->s[i];
-    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
-      return false;
-  }
-  return true;
-}
-
 static Json *clone_arguments(const Json *a, size_t *rem, bool *budget_hit, char *err)
 {
   if (a->type != JSON_STRING)
     return json_clone_within(a, rem, budget_hit);
-  if (blank(a))
+  if (api_all_ascii_ws(a->s, a->len))
     return json_new_container(JSON_OBJECT, 0, rem, budget_hit);
   char jerr[OSMOS_ERR] = "";
   size_t used = 0;
@@ -152,15 +178,10 @@ static Json *clone_object_key(const Json *o, const char *key, Transform fn, size
     return NULL;
   for (size_t i = 0; i < o->n; i++)
   {
-    c->key[i] = json_dup_key(o->key[i], o->klen[i], rem, budget_hit);
-    c->klen[i] = o->klen[i];
-    if (!c->key[i])
+    Json *val = json_eq(o->key[i], o->klen[i], key) ? fn(o->item[i], rem, budget_hit, err)
+                                                    : json_clone_within(o->item[i], rem, budget_hit);
+    if (!json_obj_put(c, o->key[i], o->klen[i], val, rem, budget_hit))
       return json_free(c), NULL;
-    c->item[i] = json_eq(o->key[i], o->klen[i], key) ? fn(o->item[i], rem, budget_hit, err)
-                                                      : json_clone_within(o->item[i], rem, budget_hit);
-    if (!c->item[i])
-      return free(c->key[i]), c->key[i] = NULL, json_free(c), NULL;
-    c->n = i + 1;
   }
   return c;
 }
@@ -227,19 +248,9 @@ static Json *clone_content_part(const Json *p, size_t *rem, bool *budget_hit)
   if (!c)
     return NULL;
   for (size_t i = 0; i < p->n; i++)
-  {
-    if (drop_null_media_key(p, i))
-      continue;
-    const size_t at = c->n;
-    c->key[at] = json_dup_key(p->key[i], p->klen[i], rem, budget_hit);
-    c->klen[at] = p->klen[i];
-    if (!c->key[at])
+    if (!drop_null_media_key(p, i) &&
+        !json_obj_put(c, p->key[i], p->klen[i], json_clone_within(p->item[i], rem, budget_hit), rem, budget_hit))
       return json_free(c), NULL;
-    c->item[at] = json_clone_within(p->item[i], rem, budget_hit);
-    if (!c->item[at])
-      return free(c->key[at]), c->key[at] = NULL, json_free(c), NULL;
-    c->n = at + 1;
-  }
   return c;
 }
 
@@ -262,9 +273,8 @@ static Json *clone_content(const Json *v, size_t *rem, bool *budget_hit)
 
 static Json *clone_message(const Json *m, size_t *rem, bool *budget_hit, char *err)
 {
-  const Json *rc = json_get(m, "reasoning_content");
-  const bool has_rc = rc && rc->type != JSON_NULL && !(rc->type == JSON_STRING && !rc->len);
-  const bool drop_rc = !has_rc && rc && json_get(m, "reasoning") != NULL;
+  bool has_rc = false, drop_rc = false;
+  json_msg_reasoning_flags(m, &has_rc, &drop_rc);
   size_t count = 0;
   for (size_t i = 0; i < m->n; i++)
   {
@@ -281,25 +291,20 @@ static Json *clone_message(const Json *m, size_t *rem, bool *budget_hit, char *e
     const bool reasoning = json_eq(m->key[i], m->klen[i], "reasoning");
     if ((reasoning && has_rc) || (drop_rc && json_eq(m->key[i], m->klen[i], "reasoning_content")))
       continue;
-    const size_t at = c->n;
     const char *k = reasoning ? "reasoning_content" : m->key[i];
     const size_t kl = reasoning ? 17 : m->klen[i];
-    c->key[at] = json_dup_key(k, kl, rem, budget_hit);
-    c->klen[at] = kl;
-    if (!c->key[at])
-      return json_free(c), NULL;
+    Json *val = NULL;
     if (json_eq(m->key[i], m->klen[i], "role") && m->item[i]->type == JSON_STRING &&
         json_eq(m->item[i]->s, m->item[i]->len, "developer"))
-      c->item[at] = json_new_string("system", 6, rem, budget_hit);
+      val = json_new_string("system", 6, rem, budget_hit);
     else if (json_eq(m->key[i], m->klen[i], "tool_calls"))
-      c->item[at] = clone_calls(m->item[i], rem, budget_hit, err);
+      val = clone_calls(m->item[i], rem, budget_hit, err);
     else if (json_eq(m->key[i], m->klen[i], "content"))
-      c->item[at] = clone_content(m->item[i], rem, budget_hit);
+      val = clone_content(m->item[i], rem, budget_hit);
     else
-      c->item[at] = json_clone_within(m->item[i], rem, budget_hit);
-    if (!c->item[at])
-      return free(c->key[at]), c->key[at] = NULL, json_free(c), NULL;
-    c->n = at + 1;
+      val = json_clone_within(m->item[i], rem, budget_hit);
+    if (!json_obj_put(c, k, kl, val, rem, budget_hit))
+      return json_free(c), NULL;
   }
   return c;
 }

@@ -1,5 +1,5 @@
-/* POST /v1/chat/completions response assembly (reply.h): streaming & whole replies, safe OOM parser fallback (A1),
-   accurate SSE keep-alives + disconnect detection during tool calls (A3), reasoning_tokens usage, and typed errors */
+/* POST /v1/chat/completions response assembly (reply.h): streaming & whole replies, safe OOM parser fallback,
+   streaming OOM static error event, accurate SSE keep-alives + disconnect detection, and typed errors */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
@@ -11,6 +11,7 @@
 
 #include "answer.h"
 #include "api.h"
+#include "api_util.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_qwen.h"
 #include "reply.h"
@@ -38,20 +39,13 @@ static bool closed(int fd)
   return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
 }
 
-static int64_t now_ms(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
-}
-
-/* fetch tokens since *seen; keepalive timer advances ONLY on actual bytes flushed to s->fd (A3) */
+/* fetch tokens since *seen; keepalive timer advances ONLY on actual bytes flushed to s->fd */
 bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
 {
   if (!s->last_emit_ms)
-    s->last_emit_ms = now_ms();
+    s->last_emit_ms = api_now_ms();
   if (s->wrote_any)
-    s->last_emit_ms = now_ms(), s->wrote_any = false;
+    s->last_emit_ms = api_now_ms(), s->wrote_any = false;
   bool ping = false, pp_prog = false;
   char pp_via[16] = "none";
   unsigned pp_reused = 0, pp_done = 0, pp_total = 0;
@@ -75,7 +69,7 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     int64_t wait_ms = WAIT_MS;
     if (s->stream && !s->gone)
     {
-      const int64_t elapsed = now_ms() - s->last_emit_ms;
+      const int64_t elapsed = api_now_ms() - s->last_emit_ms;
       if (elapsed >= (int64_t)s->keepalive_ms)
       {
         ping = true;
@@ -114,7 +108,7 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     memcpy(tok, r->tok + from, count * sizeof *tok);
   const bool done = r->done && (tok || count == 0);
   pthread_mutex_unlock(&r->mu);
-  const int64_t now = now_ms();
+  const int64_t now = api_now_ms();
   /* check keepalive even when tokens are arriving (e.g. during PHASE_DONE tool calls or held whitespace) */
   if (!ping && !pp_prog && s->stream && !s->gone && now - s->last_emit_ms >= (int64_t)s->keepalive_ms)
     ping = true;
@@ -145,70 +139,66 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   return !done;
 }
 
+static Json *parse_or_err(const JsonBuf *b, size_t budget, char err[OSMOS_ERR])
+{
+  if (b->oom)
+    return osmos_fail(err, "out of memory"), NULL;
+  char jerr[OSMOS_ERR] = "";
+  Json *m = json_parse_within(b->p, b->n, budget, NULL, jerr);
+  if (!m)
+    osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory");
+  return m;
+}
+
 Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, long long rid, bool *parsed,
                     char err[OSMOS_ERR])
 {
-  char jerr[OSMOS_ERR] = "";
   JsonBuf b = {0};
   const ChatMode mode = rq->mode;
   const size_t budget = rq->tree_budget ? rq->tree_budget : API_TREE_MAX;
   const char *tag = boot_tag ? boot_tag : "";
-  if ((*parsed = s->d->parse(s->d, rq, s->text.p ? s->text.p : "", s->shape.p ? s->shape.p : "", s->text.n, &b, err)))
+  const char *tp = s->text.p ? s->text.p : "";
+  const char *sp = answer_shape_ptr(s);
+  if ((*parsed = s->d->parse(s->d, rq, tp, sp, s->text.n, &b, err)))
   {
-    Json *m = b.oom ? NULL : json_parse_within(b.p, b.n, budget, NULL, jerr);
+    Json *m = parse_or_err(&b, budget, err);
     free(b.p);
     const Json *calls = json_get(m, "tool_calls");
     for (size_t i = 0; calls && i < calls->n; i++)
     {
-      Json *c = calls->item[i];
-      Json **item = realloc(c->item, (c->n + 1) * sizeof *item);
-      char **key = realloc(c->key, (c->n + 1) * sizeof *key);
-      size_t *klen = realloc(c->klen, (c->n + 1) * sizeof *klen);
-      Json *id = calloc(1, sizeof *id);
-      if (item)
-        c->item = item;
-      if (key)
-        c->key = key;
-      if (klen)
-        c->klen = klen;
-      if (!item || !key || !klen || !id || !(id->s = malloc(48)) || !(c->key[c->n] = strdup("id")))
-        return free(id ? id->s : NULL), free(id), json_free(m), NULL;
-      const int idn = snprintf(id->s, 48, "call_%s%lld_%zu", tag, rid, i);
-      id->type = JSON_STRING;
-      id->len = idn < 0 ? 0 : (size_t)(idn >= 48 ? 47 : idn);
-      c->item[c->n] = id, c->klen[c->n] = 2, c->n++;
+      char cid[48];
+      const int idn = snprintf(cid, sizeof cid, "call_%s%lld_%zu", tag, rid, i);
+      const size_t clen = idn < 0 ? 0 : (size_t)(idn >= (int)sizeof cid ? (int)sizeof cid - 1 : idn);
+      if (!json_obj_append_str(calls->item[i], "id", 2, cid, clen))
+        return json_free(m), osmos_fail(err, "out of memory"), NULL;
     }
     return m;
   }
   free(b.p);
-  b = (JsonBuf){0}; /* A1: reset freed buffer before fallback writes */
+  b = (JsonBuf){0};
   if (s->d->loose)
   {
     JsonBuf l = {0};
-    s->d->loose(s->text.p ? s->text.p : "", s->shape.p ? s->shape.p : "", s->text.n, &l);
-    Json *m = l.oom ? NULL : json_parse_within(l.p, l.n, budget, NULL, jerr);
+    s->d->loose(tp, sp, s->text.n, &l);
+    Json *m = parse_or_err(&l, budget, err);
     free(l.p);
     return m;
   }
-  const char *p = s->text.p ? s->text.p : "", *sh = s->shape.p ? s->shape.p : "";
-  size_t n = s->text.n;
-  const char *eos_text = s->d->eos, *think_end = s->d->think_end;
-  const size_t eos = strlen(eos_text);
-  if (n >= eos && !memcmp(sh + n - eos, eos_text, eos))
-    n -= eos;
-  const char *end = mode == CHAT_THINKING ? memmem(sh, n, think_end, strlen(think_end)) : NULL;
-  size_t rn = mode != CHAT_THINKING ? 0 : end ? (size_t)(end - sh) : n;
+  size_t n = api_strip_eos(sp, s->text.n, s->d->eos);
+  const char *think_end = s->d->think_end;
+  const char *end = mode == CHAT_THINKING ? memmem(sp, n, think_end, strlen(think_end)) : NULL;
+  size_t rn = mode != CHAT_THINKING ? 0 : end ? (size_t)(end - sp) : n;
   size_t c0 = mode != CHAT_THINKING ? 0 : end ? rn + strlen(think_end) : n, r0 = 0;
   if (s->d->trims)
   {
-    r0 = qchat_space_lead(sh, rn), c0 += qchat_space_lead(sh + c0, n - c0);
+    r0 = qchat_space_lead(sp, rn), c0 += qchat_space_lead(sp + c0, n - c0);
     if (end)
-      rn -= qchat_space_trail(sh + r0, rn - r0);
+      rn -= qchat_space_trail(sp + r0, rn - r0);
   }
-  json_puts(&b, "{\"role\": \"assistant\", \"content\": "), json_dump_string(&b, p + c0, n - c0);
-  json_puts(&b, ", \"reasoning_content\": "), json_dump_string(&b, p + r0, rn - r0);
+  json_puts(&b, "{\"role\": \"assistant\", \"content\": "), json_dump_string(&b, tp + c0, n - c0);
+  json_puts(&b, ", \"reasoning_content\": "), json_dump_string(&b, tp + r0, rn - r0);
   json_puts(&b, ", \"tool_calls\": []}");
-  Json *m = b.oom ? NULL : json_parse_within(b.p, b.n, budget, NULL, jerr);
+  Json *m = parse_or_err(&b, budget, err);
   free(b.p);
   return m;
 }
@@ -217,25 +207,14 @@ void reply_fail_at(const Http *h, int status, bool stream, const char *why, cons
                    const JsonBuf *completion, const char *eos)
 {
   JsonBuf e = {0};
-  json_puts(&e, "{\"error\": {\"message\": "), json_dump_string(&e, why, strlen(why));
-  json_puts(&e, status >= 500 ? ", \"type\": \"server_error\"" : ", \"type\": \"invalid_request_error\"");
-  if (param)
-    json_puts(&e, ", \"param\": "), json_dump_string(&e, param, strlen(param));
-  if (code)
-    json_puts(&e, ", \"code\": "), json_dump_string(&e, code, strlen(code));
-  if (completion && eos)
-  {
-    size_t n = completion->n;
-    const size_t elen = strlen(eos);
-    if (n >= elen && !memcmp(completion->p + n - elen, eos, elen))
-      n -= elen;
-    json_puts(&e, ", \"completion\": "), json_dump_string(&e, n ? completion->p : "", n);
-  }
-  json_puts(&e, "}}");
+  api_error_json(&e, status, why, param, code, completion, eos);
   if (e.oom)
   {
-    if (!stream)
-      http_error_code(h, status, why, param, code);
+    if (stream)
+      http_stream_event(h->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+    else
+      http_send_h(h, 500, "application/json", API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1,
+                  completion ? "x-should-retry: false\r\n" : NULL);
   }
   else if (stream)
     http_stream_event(h->fd, e.p, e.n);
@@ -319,6 +298,7 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
     if (d.oom)
     {
       s->gone = s->oom = true;
+      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
       free(d.p);
       return;
     }
@@ -330,7 +310,10 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
     usage(&u, r, prompt_n, s->reasoning_tokens);
   osmos_json(&u, &rq->loop, r, prompt_n);
   if (u.oom)
+  {
     s->gone = s->oom = true;
+    http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+  }
   else
     answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
   free(u.p);

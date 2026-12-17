@@ -1,5 +1,5 @@
-/* POST /v1/chat/completions (api.h's api_chat): vision staging with distinct loading/OOM/server/refusal errors (A7),
-   context/KV limit enforcement before allocation (A10), immediate engine error check before SSE open (A11) */
+/* POST /v1/chat/completions (api.h's api_chat): single-snapshot dead vs loading limit check, fast prompt_build,
+   zero-redecode reasoning_tokens accounting, streaming OOM error event, and accurate error finish metrics */
 #define _GNU_SOURCE
 #include <inttypes.h>
 #include <limits.h>
@@ -11,6 +11,7 @@
 
 #include "answer.h"
 #include "api.h"
+#include "api_util.h"
 #include "osmos/err.h"
 #include "prompt.h"
 #include "reply.h"
@@ -25,17 +26,40 @@ typedef enum ImgErr
   IMG_OOM,
 } ImgErr;
 
-static uint64_t effective_limit(Engine *e, unsigned *ctx_out, uint64_t *kvt_out)
+typedef enum LimitStatus
 {
-  unsigned ctx = 0;
-  if (!engine_ready(e, &ctx))
-    return 0;
-  const uint64_t kvt = engine_kv_tokens(e);
+  LIM_OK = 0,
+  LIM_LOADING,
+  LIM_DEAD,
+  LIM_OVER,
+} LimitStatus;
+
+/* atomic check of engine readiness, death, context, and KV pool cap */
+static LimitStatus check_prompt_limit(Engine *e, size_t n, uint64_t *lim_out, unsigned *ctx_out, uint64_t *kvt_out,
+                                      char err[OSMOS_ERR])
+{
+  EngineSnapshot snap;
+  engine_snapshot(e, &snap);
+  if (snap.dead)
+    return osmos_fail(err, "the engine exited"), LIM_DEAD;
+  if (!snap.ready)
+    return osmos_fail(err, "the engine is not ready (loading)"), LIM_LOADING;
+  const uint64_t lim = snap.kv_tokens && snap.kv_tokens < snap.max_ctx ? snap.kv_tokens : (uint64_t)snap.max_ctx;
+  if (lim_out)
+    *lim_out = lim;
   if (ctx_out)
-    *ctx_out = ctx;
+    *ctx_out = snap.max_ctx;
   if (kvt_out)
-    *kvt_out = kvt;
-  return kvt && kvt < ctx ? kvt : (uint64_t)ctx;
+    *kvt_out = snap.kv_tokens;
+  if (n >= lim)
+  {
+    if (snap.kv_tokens && snap.kv_tokens < snap.max_ctx)
+      osmos_fail(err, "the prompt is %zu tokens: the KV cache pool holds %" PRIu64, n, snap.kv_tokens);
+    else
+      osmos_fail(err, "the prompt is %zu tokens: the context is %u", n, snap.max_ctx);
+    return LIM_OVER;
+  }
+  return LIM_OK;
 }
 
 static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im, Run **run, GenImg **at,
@@ -91,18 +115,11 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
   if (*n - pads > (size_t)UINT32_MAX - rows)
     return *err_kind = IMG_OVER, free(ids), osmos_fail(err, "the prompt with images exceeds maximum length"), NULL;
   const size_t total = *n - pads + rows;
-  unsigned ctx = 0;
-  uint64_t kvt = 0;
-  const uint64_t lim = effective_limit(&a->engine, &ctx, &kvt);
-  if (!lim)
-    return *err_kind = IMG_LOADING, free(ids), osmos_fail(err, "the engine is not ready (loading)"), NULL;
-  if (total >= lim)
+  const LimitStatus ls = check_prompt_limit(&a->engine, total, NULL, NULL, NULL, err);
+  if (ls != LIM_OK)
   {
-    if (kvt && kvt < ctx)
-      osmos_fail(err, "the prompt is %zu tokens: the KV cache pool holds %" PRIu64, total, kvt);
-    else
-      osmos_fail(err, "the prompt is %zu tokens: the context is %u", total, ctx);
-    return *err_kind = IMG_OVER, free(ids), NULL;
+    *err_kind = ls == LIM_LOADING ? IMG_LOADING : ls == LIM_OVER ? IMG_OVER : IMG_SERVER_ERR;
+    return free(ids), NULL;
   }
   int32_t *out = malloc(total * sizeof *out);
   *at = calloc(im->n, sizeof **at);
@@ -130,30 +147,30 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
   return out;
 }
 
-/* compute reasoning token count once at reply completion (matches reply.c's usage.completion_tokens_details) */
-static size_t compute_reasoning_tokens(const Api *a, const Answer *s, const Request *rq, const Run *r)
+/* compute reasoning token count using lengths recorded during answer_take (zero tokenizer_piece re-decodes) */
+static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
 {
-  if (!a->tok || !r || !r->n || !s->shape.p || !s->shape.n)
+  if (!s->tok_n || !s->text.p || !s->text.n)
     return 0;
+  const char *shp = answer_shape_ptr(s);
+  const size_t n = s->text.n;
   if (s->d->header)
   {
     size_t rtoks = 0, tok_i = 0, tok_off = 0, pos = 0;
-    const size_t end_n = strlen(s->d->block_end), n = s->shape.n;
-    while (pos < n && tok_i < r->n)
+    const size_t end_n = strlen(s->d->block_end);
+    while (pos < n && tok_i < s->tok_n)
     {
       DialectField field;
-      const long h = s->d->header(s->shape.p + pos, n - pos, &field);
+      const long h = s->d->header(shp + pos, n - pos, &field);
       if (h <= 0 || field == DIALECT_DONE)
         break;
       const size_t body_start = pos + (size_t)h;
-      const char *be = memmem(s->shape.p + body_start, n - body_start, s->d->block_end, end_n);
-      const size_t body_end = be ? (size_t)(be - s->shape.p) : n;
-      while (tok_i < r->n && tok_off < body_end)
+      const char *be = memmem(shp + body_start, n - body_start, s->d->block_end, end_n);
+      const size_t body_end = be ? (size_t)(be - shp) : n;
+      while (tok_i < s->tok_n && tok_off < body_end)
       {
-        char piece[TOKENIZER_PIECE_MAX];
-        const int k = tokenizer_piece(a->tok, r->tok[tok_i], true, piece);
-        const size_t next = tok_off + (k > 0 ? (size_t)k : 0);
-        if (field == DIALECT_REASONING && tok_off >= body_start && next <= body_end && k > 0)
+        const size_t next = tok_off + s->tok_lens[tok_i];
+        if (field == DIALECT_REASONING && tok_off >= body_start && next <= body_end && s->tok_lens[tok_i] > 0)
           rtoks++;
         tok_off = next, tok_i++;
       }
@@ -163,23 +180,15 @@ static size_t compute_reasoning_tokens(const Api *a, const Answer *s, const Requ
   }
   if (rq->mode != CHAT_THINKING)
     return 0;
-  size_t lim = s->shape.n;
-  const size_t eos_n = strlen(s->d->eos);
-  if (lim >= eos_n && !memcmp(s->shape.p + lim - eos_n, s->d->eos, eos_n))
-    lim -= eos_n;
-  const char *te = memmem(s->shape.p, lim, s->d->think_end, strlen(s->d->think_end));
-  const size_t r_end = te ? (size_t)(te - s->shape.p) : lim;
+  const size_t lim = api_strip_eos(shp, n, s->d->eos);
+  const char *te = memmem(shp, lim, s->d->think_end, strlen(s->d->think_end));
+  const size_t r_end = te ? (size_t)(te - shp) : lim;
   size_t rtoks = 0, off = 0;
-  for (size_t i = 0; i < r->n && off < r_end; i++)
+  for (size_t i = 0; i < s->tok_n && off < r_end; i++)
   {
-    char piece[TOKENIZER_PIECE_MAX];
-    const int k = tokenizer_piece(a->tok, r->tok[i], true, piece);
-    if (k > 0)
-    {
-      off += (size_t)k;
-      if (off <= r_end)
-        rtoks++;
-    }
+    off += s->tok_lens[i];
+    if (off <= r_end && s->tok_lens[i] > 0)
+      rtoks++;
   }
   return rtoks;
 }
@@ -216,9 +225,9 @@ void api_chat(Api *a, Http *h)
     return;
   }
   size_t n = 0;
+  unsigned mark = 0;
   bool prompt_oom = false;
-  int32_t *ids = prompt_ids(a, &rq, &n, &prompt_oom, err);
-  unsigned ctx = 0, mark = ids ? prompt_next_mark(a, &rq, ids, n) : 0;
+  int32_t *ids = prompt_build(a, &rq, &n, &mark, &prompt_oom, err);
   Run *pre = NULL;
   GenImg *spans = NULL;
   ImgErr img_err = IMG_OK;
@@ -229,17 +238,18 @@ void api_chat(Api *a, Http *h)
   const bool refused = img_err == IMG_REFUSED;
   if (ids)
   {
-    uint64_t kvt = 0;
-    const uint64_t lim = effective_limit(&a->engine, &ctx, &kvt);
-    if (!lim)
-      snprintf(err, sizeof err, "the engine is not ready (loading)"), free(ids), ids = NULL, loading = true;
-    else if (n >= lim)
+    unsigned ctx = 0;
+    uint64_t kvt = 0, lim = 0;
+    const LimitStatus ls = check_prompt_limit(&a->engine, n, &lim, &ctx, &kvt, err);
+    if (ls != LIM_OK)
     {
-      if (kvt && kvt < ctx)
-        snprintf(err, sizeof err, "the prompt is %zu tokens: the KV cache pool holds %" PRIu64, n, kvt);
+      free(ids), ids = NULL;
+      if (ls == LIM_LOADING)
+        loading = true;
+      else if (ls == LIM_OVER)
+        over = true;
       else
-        snprintf(err, sizeof err, "the prompt is %zu tokens: the context is %u", n, ctx);
-      free(ids), ids = NULL, over = true;
+        server_err = true;
     }
     else if ((rq.max_tokens && n + rq.max_tokens > lim) || (!rq.max_tokens && kvt && kvt < ctx))
       rq.max_tokens = (unsigned)(lim - n);
@@ -274,7 +284,7 @@ void api_chat(Api *a, Http *h)
     request_free(&rq);
     return;
   }
-  /* check for immediate local error from engine_gen (e.g. OOM or closed pipe) BEFORE opening 200 OK SSE (A11) */
+  /* check for immediate local error from engine_gen (e.g. OOM or closed pipe) BEFORE opening 200 OK SSE */
   pthread_mutex_lock(&r->mu);
   const bool imm_err = r->done && !strcmp(r->finish, "error");
   char imm_why[OSMOS_ERR] = "";
@@ -328,8 +338,14 @@ void api_chat(Api *a, Http *h)
     engine_stop(&a->engine, r);
     while (reply_more(a, r, &seen, &s))
       ;
-    if (s.oom && !rq.stream)
-      http_error(h, 500, "out of memory");
+    if (s.oom)
+    {
+      engine_mark_error(&a->engine, r);
+      if (rq.stream)
+        http_stream_event(h->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+      else
+        http_error(h, 500, "out of memory");
+    }
   }
   else if (!strcmp(r->finish, "error"))
   {
@@ -362,15 +378,20 @@ void api_chat(Api *a, Http *h)
     Json *m = reply_message(&s, &rq, a->boot_tag, r->rid, &parsed, perr);
     if (m && !parsed && !strcmp(r->finish, "stop"))
     {
-      const bool called = s.shape.p && memmem(s.shape.p, s.shape.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
+      engine_mark_error(&a->engine, r);
+      const char *shp = answer_shape_ptr(&s);
+      const bool called = s.text.n && memmem(shp, s.text.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
       snprintf(err, sizeof err, "the model's %s did not parse (%.200s)", called ? "tool call" : "answer", perr);
       reply_fail(h, rq.stream, err, &s.text, a->d->eos);
     }
     else if (!m)
-      reply_fail(h, rq.stream, "out of memory", NULL, NULL);
+    {
+      engine_mark_error(&a->engine, r);
+      reply_fail(h, rq.stream, perr[0] ? perr : "out of memory", NULL, NULL);
+    }
     else
     {
-      s.reasoning_tokens = compute_reasoning_tokens(a, &s, &rq, r);
+      s.reasoning_tokens = compute_reasoning_tokens(&s, &rq);
       if (rq.stream)
       {
         if (!parsed)
