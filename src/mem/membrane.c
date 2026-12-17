@@ -28,11 +28,11 @@ struct Membrane
   bool *held_promoted;   /* hold k was deterministically promoted to m->pool during membrane_commit */
   uint32_t n_held;
   bool *is_held;
-  bool *promote_pend; /* unit held from m->stream guess, pending deterministic promotion to m->pool */
-  uint32_t *pend; /* membrane_begin's units still reading, and the pool each was pinned in (a failed read leaves it
-                     cold there: its hold that pool's, not looked up again - else the stream's slot held for good) */
+  bool *promote_pend; /* unit held from m->stream, pending promotion to m->pool at commit */
+  uint32_t *pend; /* membrane_begin's non-guess units still reading, and the pool each was pinned in (a failed read
+                     leaves it cold there: its hold that pool's, not looked up again - else the stream's slot held for
+                     good). decode-guess hits go straight into held[] so promotion and release order match hold() */
   Pool **pend_in;
-  bool *pend_guess; /* pend k was a decode guess's hit at membrane_begin: promoted at commit however late it lands */
   uint32_t n_pend;
   uint64_t *guessed;   /* the visit a unit was guessed for */
   uint32_t *guess_u;   /* decode guesses placed into m->stream, cleared deterministically on next visit */
@@ -105,8 +105,7 @@ Membrane *membrane_create(const MembraneOptions *o, char err[OSMOS_ERR])
                   (m->is_held = calloc(n, sizeof *m->is_held)) &&
                   (m->promote_pend = calloc(n, sizeof *m->promote_pend)) &&
                   (m->pend = malloc(n * sizeof *m->pend)) &&
-                  (m->pend_in = malloc(n * sizeof *m->pend_in)) &&
-                  (m->pend_guess = calloc(n, sizeof *m->pend_guess)) && (m->failed = malloc(n * sizeof *m->failed)) &&
+                  (m->pend_in = malloc(n * sizeof *m->pend_in)) && (m->failed = malloc(n * sizeof *m->failed)) &&
                   (m->guessed = calloc(n, sizeof *m->guessed)) && (m->guess_u = malloc(n * sizeof *m->guess_u)) &&
                   (m->in_guess = calloc(n, sizeof *m->in_guess)) &&
                   (!o->n_warm || (m->warm = malloc(o->n_warm * sizeof *m->warm))) &&
@@ -139,7 +138,7 @@ void membrane_destroy(Membrane *m)
   reads_destroy(m->reads); /* its readers stopped before the pools they feed go */
   pool_destroy(m->pool), pool_destroy(m->stream);
   free(m->units), free(m->held), free(m->held_in), free(m->held_from_guess), free(m->held_promoted), free(m->is_held),
-      free(m->promote_pend), free(m->pend), free(m->pend_in), free(m->pend_guess), free(m->failed), free(m->guessed), free(m->guess_u),
+      free(m->promote_pend), free(m->pend), free(m->pend_in), free(m->failed), free(m->guessed), free(m->guess_u),
       free(m->in_guess), free(m->warm), free(m->live);
   free(m);
 }
@@ -238,28 +237,35 @@ static bool drop_guesses(Membrane *m, bool drain, bool all, char *err)
   return true;
 }
 
-/* promote every decode guess hit held in m->stream into m->pool in exact membrane_hold order */
-static bool promote_pending(Membrane *m, char *err)
+/* wait for every held decode-guess hit still reading (whether held via membrane_hold or membrane_begin) so promotion
+   and eviction rank never depend on SSD timing; ordinary non-guess CPU-lane reads in m->pend are never waited for */
+static bool wait_held_guesses(Membrane *m, char *err)
 {
-  if (m->passing)
-    return true;
-  for (;;) /* a guess hit begun while still reading: waited for here, so whether it is promoted is not the SSD's timing */
+  for (;;)
   {
     bool reading = false;
-    for (uint32_t k = 0; k < m->n_pend && !reading; k++)
-      reading = m->pend_guess[k] && pool_state(m->pend_in[k], m->pend[k]) == POOL_READING;
+    for (uint32_t k = 0; k < m->n_held && !reading; k++)
+      reading = m->held_from_guess[k] && pool_state(m->held_in[k], m->held[k]) == POOL_READING;
     if (!reading)
-      break;
+      return true;
     if (!reads_out(m->reads)) /* no read in flight: no end will ever wake the wait */
       return osmos_fail(err, "an expert's read from its file failed (nothing left reading to wait for)");
     if (!pump(m, true, err))
       return false;
   }
-  membrane_settle(m);
+}
+
+/* promote every pending m->stream hit into m->pool in exact hold/begin order */
+static bool promote_pending(Membrane *m, char *err)
+{
+  if (m->passing)
+    return true;
+  if (!wait_held_guesses(m, err))
+    return false;
   for (uint32_t k = 0; k < m->n_held; k++)
   {
     const uint32_t u = m->held[k];
-    if (!m->held_from_guess[k] || !m->promote_pend[u])
+    if (!m->promote_pend[u] || m->held_in[k] != m->stream)
       continue;
     m->promote_pend[u] = false;
     if (pool_state(m->stream, u) != POOL_PINNED || pool_state(m->pool, u) != POOL_COLD)
@@ -287,7 +293,8 @@ static void end_holds(Membrane *m)
     {
       pool_release(m->pool, u, next);
       pool_release(m->stream, u, 0);
-      (void)pool_drop(m->stream, u);
+      if (m->held_from_guess[k] || !m->n_failed)
+        (void)pool_drop(m->stream, u);
     }
     else if (m->passing && m->held_in[k] == m->pool) /* a prompt's hit in the membrane: its order kept */
       pool_pass(m->pool, u);
@@ -314,16 +321,19 @@ void membrane_end(Membrane *m)
   (void)drop_guesses(m, true, true, perr);
   if (!m->n_failed)
     (void)promote_pending(m, perr);
+  else
+    (void)wait_held_guesses(m, perr);
   while (m->n_pend)
   {
     membrane_settle(m);
     if (!m->n_pend)
       break;
-    if (!pump(m, true, perr))
+    if (!reads_out(m->reads) || !pump(m, true, perr))
     {
       for (uint32_t k = 0; k < m->n_pend; k++)
       {
         pool_release(m->pend_in[k], m->pend[k], 0);
+        m->promote_pend[m->pend[k]] = false;
         m->is_held[m->pend[k]] = false;
       }
       m->n_pend = 0;
@@ -637,8 +647,8 @@ bool membrane_begin(Membrane *m, uint32_t unit)
   const PoolPin pin = pool_pin(in, unit, NULL);
   if (pin == POOL_FULL)
     return false;
-  if (pin == POOL_WAIT)
-    m->pend_in[m->n_pend] = in, m->pend_guess[m->n_pend] = from_guess, m->pend[m->n_pend++] = unit;
+  if (pin == POOL_WAIT && !from_guess)
+    m->pend_in[m->n_pend] = in, m->pend[m->n_pend++] = unit;
   else
   {
     held(m, in, unit);
@@ -661,13 +671,9 @@ void membrane_settle(Membrane *m)
     const uint32_t u = m->pend[k];
     Pool *in = m->pend_in[k];
     if (pool_state(in, u) == POOL_READING)
-      m->pend_in[keep] = in, m->pend_guess[keep] = m->pend_guess[k], m->pend[keep++] = u;
+      m->pend_in[keep] = in, m->pend[keep++] = u;
     else
-    {
       held(m, in, u); /* (read or failed: its hold where it was pinned) */
-      if (m->pend_guess[k]) /* decided at membrane_begin: in_guess may be cleared since (drop_guesses) */
-        m->held_from_guess[m->n_held - 1] = true;
-    }
   }
   m->n_pend = keep;
 }
