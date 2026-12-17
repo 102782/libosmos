@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,13 +21,16 @@
 #define SERVE_LINE_Q_MAX 64u
 #define SERVE_LINE_BYTES_MAX (64u << 20)
 
-/* POSIX sigaction passes no user context; write one byte to wake poll() on SIGTERM/SIGINT */
-static volatile sig_atomic_t g_sig_wfd = -1;
+/* POSIX sigaction passes no user context; lock-free atomics are async-signal-safe and TSan-clean across threads */
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "atomic int must be lock-free for signal handler");
+static _Atomic int g_sig_wfd = -1;
+static _Atomic int g_sig_stop = 0;
 
 static void on_term_signal(int sig)
 {
   (void)sig;
-  const int fd = (int)g_sig_wfd;
+  atomic_store_explicit(&g_sig_stop, 1, memory_order_relaxed);
+  const int fd = atomic_load_explicit(&g_sig_wfd, memory_order_relaxed);
   if (fd >= 0)
   {
     const char b = 's';
@@ -35,10 +39,16 @@ static void on_term_signal(int sig)
   }
 }
 
+bool stdin_reader_sig_stopped(const StdinReader *r)
+{
+  return r && r->install_signals && atomic_load_explicit(&g_sig_stop, memory_order_relaxed) != 0;
+}
+
 typedef struct StdinBuf
 {
   int fd;
   int wake_fd;
+  bool check_sig;
   char data[SERVE_IN_CHUNK];
   size_t pos, len;
   bool eof, io_err, woken;
@@ -51,6 +61,11 @@ static ssize_t read_bounded_line(StdinBuf *in, char **buf, size_t *cap, size_t l
   size_t len = 0;
   for (;;)
   {
+    if (in->check_sig && atomic_load_explicit(&g_sig_stop, memory_order_relaxed))
+    {
+      in->woken = true;
+      break;
+    }
     if (in->pos == in->len)
     {
       if (in->eof || in->woken || in->io_err)
@@ -162,7 +177,13 @@ static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *
   LineEv *ev = calloc(1, sizeof *ev);
   Context *ctx = ev ? context_create(ev, multi_on_line) : NULL;
   if (!ctx)
+  {
+    pthread_mutex_lock(&r->mu);
+    if (!r->stopping)
+      r->oom_error = true;
+    pthread_mutex_unlock(&r->mu);
     return free(owned_line), free(ev), false;
+  }
   ev->m = m, ev->kind = kind, ev->has_rid = has_rid, ev->rid = rid, ev->line = owned_line, ev->bytes = bytes;
   pthread_mutex_lock(&r->mu);
   ev->next = r->head;
@@ -174,6 +195,10 @@ static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *
   if (!engine_add(m->evt, ctx, PRIO_LINE))
   {
     stdin_reader_release_ev(r, ev);
+    pthread_mutex_lock(&r->mu);
+    if (!r->stopping)
+      r->oom_error = true;
+    pthread_mutex_unlock(&r->mu);
     free(ev->line), free(ev), context_destroy(ctx);
     return false;
   }
@@ -196,7 +221,7 @@ static void *reader_thread(void *arg)
       engine_stop(m->evt);
     return NULL;
   }
-  in->fd = r->in_fd, in->wake_fd = r->wake_rfd;
+  in->fd = r->in_fd, in->wake_fd = r->wake_rfd, in->check_sig = r->install_signals;
   char *buf = NULL;
   size_t cap = 0;
   bool quit_sent = false, too_long = false, has_nul = false;
@@ -274,7 +299,8 @@ bool stdin_reader_init(StdinReader *r, int in_fd, bool install_signals)
   r->wake_rfd = fds[0], r->wake_wfd = fds[1];
   if (install_signals)
   {
-    g_sig_wfd = r->wake_wfd;
+    atomic_store_explicit(&g_sig_stop, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_sig_wfd, r->wake_wfd, memory_order_relaxed);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_term_signal;
@@ -334,9 +360,10 @@ void stdin_reader_join_and_destroy(StdinReader *r)
     pthread_join(r->th, NULL), r->started = false;
   if (r->install_signals)
   {
-    g_sig_wfd = -1;
+    atomic_store_explicit(&g_sig_wfd, -1, memory_order_relaxed);
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
+    atomic_store_explicit(&g_sig_stop, 0, memory_order_relaxed);
   }
   LineEv *ev = r->head;
   r->head = NULL;

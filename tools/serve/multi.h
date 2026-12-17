@@ -63,7 +63,7 @@ typedef struct StdinReader
 
 typedef struct Lane
 {
-  Conv c;
+  Conv *c; /* borrowed from serve_multi_fd's caller-owned Conv[n] array (SCOPE.md: single owner) */
   LaneState st;
   Gen g;
   uint32_t reused;
@@ -82,7 +82,7 @@ struct Multi
   Engine *evt;
   Gen *wait; /* circular deque of waiting requests in arrival order */
   int wait_head, nwait, capwait;
-  bool turn_queued, last_piece, fatal;
+  bool turn_queued, last_piece, fatal, stdout_closed;
   int short_streak; /* consecutive pieces given to a shorter READING lane ahead of the oldest READING lane */
   uint64_t clock;
   uint32_t kv_pages, kv_page_tokens;
@@ -90,7 +90,6 @@ struct Multi
 };
 
 /* proto.c framed/unframed emitters */
-void emit_tok(const Multi *m, const Lane *ln, int32_t tok);
 void emit_tok_q(const Multi *m, const Lane *ln, int32_t tok);
 void emit_err(const Multi *m, bool has_rid, long long rid, const char *why);
 void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t prompt, double pms, double dms,
@@ -98,7 +97,9 @@ void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t pro
 void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms);
 void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im);
 
-/* multi.c lane transitions & wait deque */
+/* multi.c lane transitions, fatal/flush control & wait deque */
+void multi_fatal(Multi *m, const char *why);
+bool multi_flush(Multi *m);
 void lane_finish(Multi *m, Lane *ln, const char *why);
 void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
@@ -112,6 +113,7 @@ void multi_on_line(void *scope);
 /* stdin_reader.c */
 bool stdin_reader_init(StdinReader *r, int in_fd, bool install_signals);
 bool stdin_reader_start(Multi *m);
+bool stdin_reader_sig_stopped(const StdinReader *r);
 void stdin_reader_signal_stop(StdinReader *r);
 void stdin_reader_release_ev(StdinReader *r, LineEv *ev);
 void stdin_reader_join_and_destroy(StdinReader *r);
@@ -123,6 +125,8 @@ uint32_t multi_count_state(const Multi *m, LaneState st);
 uint32_t multi_pages_reachable(const Multi *m);
 uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane);
 bool multi_preempt_reading(Multi *m, uint64_t after);
+bool multi_reclaim_any(Multi *m, bool allow_preempt, uint64_t after);
+void multi_refuse_kv_full(Multi *m, Lane *v, int lane_idx);
 bool multi_can_admit(Multi *m, const Gen *g, int lane_idx);
 uint32_t multi_piece_need(const Multi *m, const Lane *ln, uint32_t pt);
 bool multi_piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve);

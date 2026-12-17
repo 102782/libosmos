@@ -36,6 +36,7 @@ struct Osmos
   /* fault/scenario injection */
   bool fail_draft_kv_full;
   bool fail_batch_kv_full_if_drafted;
+  bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
   int32_t next_tok;
   int32_t draft_toks[2];
@@ -45,7 +46,11 @@ struct Osmos
   int32_t last_row_tok[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
   uint32_t seed_calls;
   uint32_t draft_calls;
+  uint32_t greedy_calls;
+  uint32_t sample_calls;
 };
+
+static bool g_mock_gpu_alive = true;
 
 /* engine_create wrapped (the Makefile's --wrap): a setup failure injected on demand */
 Engine *__real_engine_create(void (*idle_fn)(void *arg), void *idle_arg, int idle_ms);
@@ -63,7 +68,7 @@ struct OsmosSeq
   uint32_t reach;
 };
 
-bool gpu_alive(void) { return true; }
+bool gpu_alive(void) { return g_mock_gpu_alive; }
 bool gpu_sleep_on_waits(void) { return true; }
 bool gpu_identity(char *out, size_t cap) { return snprintf(out, cap, "mock-gpu|gfx1151|107374182400") > 0; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
@@ -209,6 +214,11 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {
   e->kv_full = false;
+  if (e->fail_batch_dead_gpu)
+  {
+    g_mock_gpu_alive = false;
+    return osmos_fail(err, "injected GPU hang");
+  }
   if (e->fail_batch_kv_full_if_drafted)
   {
     /* detect if any sequence has >1 token (drafts attached) */
@@ -235,7 +245,7 @@ bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
   return true;
 }
 
-bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
+static bool mock_pick_rows(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
   for (uint32_t i = 0; i < rows; i++)
   {
@@ -247,11 +257,18 @@ bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err
   return true;
 }
 
+bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
+{
+  e->greedy_calls++;
+  return mock_pick_rows(e, row0, rows, ids, err);
+}
+
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR])
 {
   (void)s, (void)pos0;
-  return osmos_greedy(e, row0, rows, ids, err);
+  e->sample_calls++;
+  return mock_pick_rows(e, row0, rows, ids, err);
 }
 
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
@@ -473,8 +490,25 @@ static void test_fit_hint(void)
   assert(chmod(open_dir, 0700) == 0);
   assert(serve_fit_hint_path(p2, sizeof p2, open_dir, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
 
+  /* 0.31.3: trailing-slash symlink cache dir rejected; serve_vision_id fails closed on unreadable dir */
+  char sym_dir[PATH_MAX], sym_dir_slash[PATH_MAX];
+  snprintf(sym_dir, sizeof sym_dir, "%s/sym_cache", root);
+  assert(symlink(open_dir, sym_dir) == 0);
+  snprintf(sym_dir_slash, sizeof sym_dir_slash, "%s/sym_cache/", root);
+  assert(!serve_fit_hint_path(p2, sizeof p2, sym_dir_slash, "GPU-A|gfx1151|128G", &f1, &o, 2, NULL, 0));
+  uint64_t vid = 123;
+  assert(serve_vision_id(NULL, 0, NULL, &vid) && vid == 0);
+  if (geteuid() != 0)
+  {
+    char locked_dir[PATH_MAX];
+    snprintf(locked_dir, sizeof locked_dir, "%s/locked_rows", root);
+    assert(mkdir(locked_dir, 0700) == 0 && chmod(locked_dir, 0000) == 0);
+    assert(!serve_vision_id(NULL, 0, locked_dir, &vid));
+    assert(chmod(locked_dir, 0700) == 0);
+  }
+
   rm_rf(root);
-  printf("  fit_hint: XDG cache, realpath, GPU/R5-A key, v2 checksum, corrupt/symlink/stale-tmp, folder modes ok\n");
+  printf("  fit_hint: XDG cache, realpath, GPU/R5-A key, v2 checksum, corrupt/symlink/stale-tmp, folder modes, vision_id ok\n");
 }
 
 /* ---- 3) Images .rows overflow/fstat DoS & refcounted zero-copy duplicate test (S12) ---- */
@@ -608,13 +642,19 @@ static void *pipe_driver_thread(void *arg)
   return NULL;
 }
 
-static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_bytes, size_t in_len, int want_dones,
-                         int want_errs, int *rc_out)
+static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
+                            size_t in_len, int want_dones, int want_errs, int *rc_out, uint32_t *leftover_imgs)
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
   sv.whole = true, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4;
+  if (rows_dir)
+  {
+    char ierr[OSMOS_ERR] = "";
+    sv.img.cap_max = 16;
+    assert(images_rows_dir(&sv.img.src, rows_dir, ierr));
+  }
 
   Conv *conv = calloc((size_t)lanes, sizeof *conv);
   assert(conv);
@@ -640,12 +680,20 @@ static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_byte
   pthread_join(dth, NULL);
   if (rc_out)
     *rc_out = rc;
+  if (leftover_imgs)
+    *leftover_imgs = sv.img.n;
 
   for (int i = 0; i < lanes; i++)
     conv_destroy(&conv[i]);
   free(conv);
   images_destroy(&sv.img);
   return drv.out_buf;
+}
+
+static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_bytes, size_t in_len, int want_dones,
+                         int want_errs, int *rc_out)
+{
+  return run_session_ex(eng, lanes, framed, NULL, in_bytes, in_len, want_dones, want_errs, rc_out, NULL);
 }
 
 static void test_multi_and_round(void)
@@ -701,8 +749,23 @@ static void test_multi_and_round(void)
   }
 
   /* C) S5: rejected draft row NaN must NOT kill lane (spec=1 == spec=0 0-ULP);
-        and perf win #1: finishing reads_apart lane skips oseq_seed_all! */
+        0.31.3: final-token draft cap skips drafter pass when only 1 token remains (GEN 2);
+        and finishing reads_apart lane skips oseq_seed_all! */
   {
+    /* final-token cap: GEN 2 produces token 1 at prefill, leaving 1 token (anchor alone suffices -> 0 draft calls) */
+    Osmos eng2 = {.apart = true,
+                  .block = 2,
+                  .kv_pages = 8,
+                  .kv_page_tokens = 512,
+                  .next_tok = 99,
+                  .draft_toks = {10, 20},
+                  .draft_cnt = 2};
+    const char *in_g2 = "GEN 2 rid=1 spec=1 5,6,7\n";
+    int rc = -1;
+    char *out_s = run_session(&eng2, 1, true, in_g2, strlen(in_g2), 1, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL && strstr(out_s, "DONE 1 2 3 ") != NULL && eng2.draft_calls == 0);
+    free(out_s);
+
     Osmos eng = {.apart = true,
                  .block = 2,
                  .kv_pages = 8,
@@ -711,13 +774,12 @@ static void test_multi_and_round(void)
                  .next_tok = 99, /* mismatches draft 10 on row 0; row 1 injects NaN */
                  .draft_toks = {10, 20},
                  .draft_cnt = 2};
-    const char *in_s = "GEN 2 rid=1 spec=1 5,6,7\n";
-    int rc = -1;
-    char *out_s = run_session(&eng, 1, true, in_s, strlen(in_s), 1, 0, &rc);
-    assert(rc == 0);
+    const char *in_s = "GEN 3 rid=1 spec=1 5,6,7\n";
+    out_s = run_session(&eng, 1, true, in_s, strlen(in_s), 1, 0, &rc);
+    assert(rc == 0 && eng.draft_calls == 1);
     assert(strstr(out_s, "ERR ") == NULL);
     assert(strstr(out_s, "T 1 99\n") != NULL);
-    assert(strstr(out_s, "DONE 1 2 3 ") != NULL);
+    assert(strstr(out_s, "DONE 1 3 3 ") != NULL);
     free(out_s);
 
     /* verify reads_apart finishing lane skips drafter seeding */
@@ -729,14 +791,14 @@ static void test_multi_and_round(void)
                        .draft_toks = {7, 8},
                        .draft_cnt = 1};
     out_s = run_session(&eng_apart, 1, true, in_s, strlen(in_s), 1, 0, &rc);
-    assert(rc == 0 && strstr(out_s, "DONE 1 2 3 ") != NULL && eng_apart.draft_calls == 1);
+    assert(rc == 0 && strstr(out_s, "DONE 1 3 3 ") != NULL && eng_apart.draft_calls == 1);
     const uint32_t seeds_apart = eng_apart.seed_calls;
     free(out_s);
 
     Osmos eng_same = eng_apart;
     eng_same.apart = false, eng_same.seed_calls = 0, eng_same.draft_calls = 0;
     out_s = run_session(&eng_same, 1, true, in_s, strlen(in_s), 1, 0, &rc);
-    assert(rc == 0 && strstr(out_s, "DONE 1 2 3 ") != NULL && eng_same.draft_calls == 1);
+    assert(rc == 0 && strstr(out_s, "DONE 1 3 3 ") != NULL && eng_same.draft_calls == 1);
     assert(seeds_apart + 1 == eng_same.seed_calls); /* ending reads_apart lane skipped 1 GPU drafter seed pass */
     free(out_s);
   }
@@ -852,7 +914,65 @@ static void test_multi_and_round(void)
     assert(long_finished && max_consec_other <= 4);
     free(out_s), free(mix), free(p500), free(p3500);
   }
-  printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP seed skip & SRPT prefill scheduler ok\n");
+
+  /* F) 0.31.3: unframed STOP garbage ERR, LINE_ERR staged-IMG drop, mixed greedy+sampled coalescing, dead-GPU FATAL */
+  {
+    /* F1: unframed STOP with arguments emits ERR */
+    Osmos eng = {.apart = true, .block = 0, .kv_pages = 8, .kv_page_tokens = 512, .next_tok = 1};
+    const char *u_stop = "STOP garbage\n";
+    int rc = -1;
+    char *out_s = run_session(&eng, 1, false, u_stop, strlen(u_stop), 0, 1, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR STOP takes no arguments in unframed mode") != NULL);
+    free(out_s);
+
+    /* F2: framed LINE_ERR (NUL byte) drops staged IMG for that rid (zero leaked staged images) */
+    char root[] = "/tmp/osmos-serve-test-lineerr-XXXXXX";
+    assert(mkdtemp(root));
+    char ok_rows[PATH_MAX];
+    snprintf(ok_rows, sizeof ok_rows, "%s/0000000000000002.rows", root);
+    uint32_t ok_h[7] = {0x5752534fu, 1u, 1u, 2u, 1u, 2u, 4u};
+    float data[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    FILE *f = fopen(ok_rows, "wb");
+    assert(f && fwrite(ok_h, sizeof ok_h, 1, f) == 1 && fwrite(data, sizeof data, 1, f) == 1 && fclose(f) == 0);
+    char img_nul[256];
+    size_t n = (size_t)snprintf(img_nul, sizeof img_nul, "IMG rid=7 0000000000000002 /unused\n");
+    memcpy(img_nul + n, "GEN 4 rid=7 5,6\0x\n", 18), n += 18;
+    /* follow with text-only GEN rid=7: would fail with "staged images unused" if LINE_ERR had leaked the staged IMG */
+    n += (size_t)snprintf(img_nul + n, sizeof img_nul - n, "GEN 1 rid=7 5,6,7\n");
+    uint32_t leftover = 99;
+    out_s = run_session_ex(&eng, 1, true, root, img_nul, n, 1, 1, &rc, &leftover);
+    assert(rc == 0 && leftover == 0 && strstr(out_s, "IMG 7 0000000000000002 1 2 1\n") != NULL &&
+           strstr(out_s, "ERR 7 NUL byte in command line") != NULL && strstr(out_s, "DONE 7 1 3 ") != NULL);
+    free(out_s);
+    rm_rf(root);
+
+    /* F3: mixed greedy + sampled batch coalesces contiguous greedy runs into one osmos_greedy call per run */
+    Osmos eng_mix = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    const char *mix_in =
+        "GEN 20 rid=1 5,6,7\nGEN 20 rid=2 8,9,10\nGEN 20 rid=3 11,12,13\nGEN 20 rid=4 temp=0.7 14,15,16\n";
+    out_s = run_session(&eng_mix, 4, true, mix_in, strlen(mix_in), 4, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+    /* 4 prefill calls (osmos_sample_batch) + 19 sampled decode rounds = 23 sample_calls;
+       3 greedy lanes x 19 decode rounds = 57 uncoalesced vs ~19 coalesced greedy_calls */
+    assert(eng_mix.sample_calls == 23 && eng_mix.greedy_calls <= 25);
+    free(out_s);
+
+    /* F4: conv_failed with dead GPU returns clean FATAL + rc == 1 (no exit(1), full SCOPE teardown) */
+    Osmos eng_dead = {.apart = true,
+                      .block = 0,
+                      .kv_pages = 8,
+                      .kv_page_tokens = 512,
+                      .fail_batch_dead_gpu = true,
+                      .next_tok = 7};
+    const char *dead_in = "GEN 3 rid=1 5,6,7\n";
+    g_mock_gpu_alive = true;
+    /* want_dones=1 prevents premature QUIT before FATAL closes stdout */
+    out_s = run_session(&eng_dead, 1, true, dead_in, strlen(dead_in), 1, 0, &rc);
+    g_mock_gpu_alive = true;
+    assert(rc == 1 && strstr(out_s, "FATAL ") != NULL);
+    free(out_s);
+  }
+  printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP draft-cap/seed-skip, greedy coalescing, fatal exit & SRPT ok\n");
 }
 
 /* ---- 5) signals and setup failure: SIGTERM never cuts a protocol line in or out, a failed setup leaves fd 0 ---- */

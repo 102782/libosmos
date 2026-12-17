@@ -111,13 +111,15 @@ bool conv_cancel_read(Conv *c, const Server *sv)
   return ok;
 }
 
-void conv_failed(Conv *c, const Server *sv)
+bool conv_failed(Conv *c, const Server *sv, char fatal_why[OSMOS_ERR])
 {
   const bool alive = gpu_alive();
   if (alive && conv_restart(c, sv))
-    return;
-  out("FATAL %s\n", alive ? c->err : "the GPU's state lost after an error: the engine cannot continue");
-  exit(1);
+    return true;
+  osmos_fail(fatal_why, "%s",
+             alive ? (c->err[0] ? c->err : "a conversation could not be restarted after an error")
+                   : "the GPU's state lost after an error: the engine cannot continue");
+  return false;
 }
 
 static bool conv_save(void *ctx, StateSink sink, void *sink_ctx)
@@ -254,10 +256,16 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   if (sv->slots && better_id >= 0)
     slots_pin(sv->slots, better_id);
   conv_set_aside(c, sv);
-  if (sv->slots)
-    slots_pin(sv->slots, -1);
+  int64_t id = -1;
   uint32_t len = 0;
-  const int64_t id = sv->slots ? slots_find(sv->slots, p, n - 1, 0, &len) : -1;
+  if (sv->slots)
+  {
+    if (better_id >= 0)
+      id = slots_pinned(sv->slots), len = slot_len;
+    slots_pin(sv->slots, -1);
+    if (id < 0 && local > 0)
+      id = slots_find(sv->slots, p, n - 1, 0, &len);
+  }
   c->via = "none";
   if (!conv_restart(c, sv))
     return false;

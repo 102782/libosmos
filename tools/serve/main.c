@@ -51,9 +51,7 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint6
   const uint64_t kept = sv->vision_reserve <= UINT64_MAX - sv->ram_kept ? sv->ram_kept + sv->vision_reserve : UINT64_MAX;
   const uint64_t avail = fit_ram_available(), room = avail > kept ? avail - kept : 0;
   const double cap_gb = sf->ram_gb;
-  const uint64_t cap_b = cap_gb >= 0.0 && cap_gb * (double)(1ull << 30) < (double)UINT64_MAX
-                             ? (uint64_t)(cap_gb * (double)(1ull << 30))
-                             : UINT64_MAX;
+  const uint64_t cap_b = cap_gb >= 0.0 ? serve_gib_to_bytes(cap_gb) : UINT64_MAX;
   const uint64_t ram = cap_gb >= 0.0 && cap_b < room ? cap_b : room;
   const SlotsOptions so = {dir, sf->cap, ram, sf->gb, sf->min, sf->days, identity};
   char serr[OSMOS_ERR] = "";
@@ -61,8 +59,7 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint6
     return osmos_fail(err, "%s", serr);
   out("NOTE slots: %u conversations kept from an earlier run (%s); RAM for them %.2f GiB (%.2f available, %.0f kept "
       "free)\n",
-      slots_in_dir(sv->slots), dir, ram / (double)(1ull << 30), avail / (double)(1ull << 30),
-      sv->ram_kept / (double)(1ull << 30));
+      slots_in_dir(sv->slots), dir, ram / SERVE_GIB, avail / SERVE_GIB, sv->ram_kept / SERVE_GIB);
   return true;
 }
 
@@ -237,7 +234,13 @@ int main(int argc, char **argv)
         a.mmproj, sv.embd, a.vision_tokens, (double)enc_reserve / (double)(1ull << 30));
   if (osmos_reads_apart(sv.e))
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
-  const uint64_t vid = serve_vision_id(a.mmproj, a.vision_tokens, a.vision_rows), mid = osmos_identity(sv.e);
+  uint64_t vid = 0;
+  if (!serve_vision_id(a.mmproj, a.vision_tokens, a.vision_rows, &vid))
+  {
+    rc = die("vision source identity could not be read");
+    goto cleanup;
+  }
+  const uint64_t mid = osmos_identity(sv.e);
   if (!a.no_slots && !open_slots(&sv, a.model, &a.sf, vid ? fnv(&vid, sizeof vid, mid) : mid, err))
   {
     rc = die(err);
@@ -247,8 +250,9 @@ int main(int argc, char **argv)
   if (sv.slots)
   {
     char serr[OSMOS_ERR] = "";
-    for (int i = 0; i < a.lanes; i++)
-      conv_set_aside(&conv[i], &sv);
+    if (rc == 0 && gpu_alive())
+      for (int i = 0; i < a.lanes; i++)
+        conv_set_aside(&conv[i], &sv);
     if (!slots_flush(sv.slots, serr))
       out("NOTE slots: %s\n", serr);
     slots_destroy(sv.slots);

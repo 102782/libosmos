@@ -52,7 +52,7 @@ static uint64_t hash_path_depth(uint64_t h, const char *path, int depth, bool *o
     return h;
   DIR *d = opendir(path);
   if (!d)
-    return h;
+    return *ok = false, h;
   char **names = NULL;
   size_t n = 0, cap = 0;
   for (struct dirent *de; (de = readdir(d));)
@@ -86,6 +86,8 @@ static uint64_t hash_path_depth(uint64_t h, const char *path, int depth, bool *o
     const int w = snprintf(sub, sizeof sub, "%s/%s", path, names[i]);
     if (w > 0 && (size_t)w < sizeof sub)
       h = hash_path_depth(h, sub, depth - 1, ok);
+    else
+      *ok = false;
     free(names[i]);
   }
   free(names);
@@ -110,19 +112,27 @@ static uint64_t hash_model_shards(uint64_t h, const char *first, bool *ok)
     const int w = snprintf(sib, sizeof sib, "%.*s-%05lu-of-%0*lu%s", (int)pre, first, i, digits, total, end);
     if (w > 0 && (size_t)w < sizeof sib)
       h = fnv_file(sib, h);
+    else
+      *ok = false;
   }
   return h;
 }
 
-uint64_t serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows)
+bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint64_t *id_out)
 {
+  if (!id_out)
+    return false;
+  *id_out = 0;
   if (!mmproj && !rows)
-    return 0;
+    return true;
   const char *path = mmproj ? mmproj : rows;
   bool ok = true;
   uint64_t h = mix_canon_str(mix_str(FNV_SEED, mmproj ? "mmproj" : "rows"), path);
   h = hash_path_depth(h, path, 1, &ok);
-  return mmproj ? fnv(&tokens, sizeof tokens, h) : h;
+  if (!ok)
+    return false;
+  *id_out = mmproj ? fnv(&tokens, sizeof tokens, h) : h;
+  return true;
 }
 
 static bool mkdir_p_0700(const char *dir)
@@ -131,6 +141,10 @@ static bool mkdir_p_0700(const char *dir)
   const int w = snprintf(buf, sizeof buf, "%s", dir);
   if (w <= 0 || (size_t)w >= sizeof buf)
     return false;
+  /* strip trailing slashes so O_NOFOLLOW checks the directory leaf itself rather than following a symlinked dir/ */
+  size_t len = (size_t)w;
+  while (len > 1 && buf[len - 1] == '/')
+    buf[--len] = '\0';
   for (char *p = buf + 1; *p; p++)
     if (*p == '/')
     {
@@ -142,9 +156,15 @@ static bool mkdir_p_0700(const char *dir)
   if (mkdir(buf, 0700) != 0 && errno != EEXIST)
     return false;
   /* the hints' own folder: a directory of ours no one else may write (a /tmp fallback another user made first, or
-     one group- / world-writable, could hold a planted budget - its checksum is no secret) */
+     one group- / world-writable, or a symlink, could hold a planted budget - its checksum is no secret) */
+  const int dfd = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (dfd < 0)
+    return false;
   struct stat st;
-  return lstat(buf, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & (S_IWGRP | S_IWOTH));
+  const bool good = fstat(dfd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+                    !(st.st_mode & (S_IWGRP | S_IWOTH));
+  close(dfd);
+  return good;
 }
 
 static void sweep_stale_tmp(const char *dir)

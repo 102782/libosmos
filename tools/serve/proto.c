@@ -84,14 +84,6 @@ bool server_answer(Server *sv, const OsmosSampling *samp, const Ids *held, const
   return osmos_sample_except(sv->e, row, samp, (uint64_t)held->n + n, sv->eos, (uint32_t)sv->n_eos, pick, err);
 }
 
-void emit_tok(const Multi *m, const Lane *ln, int32_t tok)
-{
-  if (m->framed)
-    out("T %lld %d\n", ln->g.rid, tok);
-  else
-    out("T %d\n", tok);
-}
-
 void emit_tok_q(const Multi *m, const Lane *ln, int32_t tok)
 {
   if (m->framed)
@@ -120,12 +112,12 @@ void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t pro
 
 void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms)
 {
-  const double rate = ms > 0.0 ? (ln->c.held.n - ln->reused) / (ms / 1e3) : 0.0;
-  const char *via = ln->c.via ? ln->c.via : "none";
+  const double rate = ms > 0.0 ? (ln->c->held.n - ln->reused) / (ms / 1e3) : 0.0;
+  const char *via = ln->c->via ? ln->c->via : "none";
   if (m->framed)
-    out("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c.held.n, n, ms, rate, ln->reused, via);
+    out("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c->held.n, n, ms, rate, ln->reused, via);
   else
-    out("PP %u %u %.1f %.1f %u %s\n", ln->c.held.n, n, ms, rate, ln->reused, via);
+    out("PP %u %u %.1f %.1f %u %s\n", ln->c->held.n, n, ms, rate, ln->reused, via);
 }
 
 void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im)

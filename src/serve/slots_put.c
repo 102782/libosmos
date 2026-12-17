@@ -25,6 +25,70 @@ static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const cha
       i++;
 }
 
+/* commit an already-written .bin entry to disk (.meta write, atomic replace, dir cap trim); cleans up on error */
+static bool commit_dir_entry(Slots *s, Entry *e, const int32_t *tokens, uint32_t n, const char *name, bool *kept,
+                             char err[OSMOS_ERR])
+{
+  if (!slots_write_meta(s, e))
+  {
+    /* .bin already renamed over any prior entry of the same name: neither left, no orphan .bin uncounted in dir_bytes */
+    slots_unlink_entry(s, e->name);
+    drop_existing(s, tokens, n, name, false);
+    free(e->tokens);
+    return slots_fail(err, "a conversation's .meta could not be written");
+  }
+  drop_existing(s, tokens, n, name, false);
+  e->state = NULL;
+  s->e[s->n++] = *e;
+  s->dir_bytes += e->bytes;
+  slots_trim_dir(s, (int64_t)(s->n - 1));
+  if (kept)
+    *kept = true;
+  return true;
+}
+
+/* evict unpinned RAM LRU entries until a new RAM entry of `bytes` fits, excluding any existing entry we will replace */
+static bool make_ram_space_before_put(Slots *s, const int32_t *tokens, uint32_t n, const char *name, uint64_t bytes,
+                                      bool *can_fit)
+{
+  *can_fit = true;
+  for (;;)
+  {
+    uint32_t dup_n = 0;
+    uint64_t dup_b = 0;
+    for (uint32_t i = 0; i < s->n; i++)
+      if (s->e[i].state && (same(&s->e[i], tokens, n) || !strcmp(s->e[i].name, name)))
+        dup_n++, dup_b += s->e[i].bytes;
+    const uint32_t after_n = s->n_ram - dup_n + 1u;
+    const uint64_t after_b = s->ram_bytes - dup_b;
+    if (after_n <= s->o.cap && bytes <= s->o.ram_bytes - after_b)
+      return true;
+    int64_t victim = -1;
+    for (uint32_t i = 0; i < s->n; i++)
+      if (s->e[i].state && (int64_t)i != s->pin && !same(&s->e[i], tokens, n) && strcmp(s->e[i].name, name) != 0 &&
+          (victim < 0 || s->e[i].used < s->e[victim].used))
+        victim = (int64_t)i;
+    if (victim < 0)
+    {
+      *can_fit = false; /* only pinned RAM entries remain: caller drops the new entry without failing */
+      return true;
+    }
+    if (!s->dir)
+    {
+      slots_drop(s, (uint32_t)victim);
+      s->evictions++;
+      continue;
+    }
+    if (!slots_to_dir(s, (uint32_t)victim))
+    {
+      slots_drop(s, (uint32_t)victim);
+      s->evictions++;
+      return false;
+    }
+    slots_trim_dir(s, victim);
+  }
+}
+
 bool slots_keeps(const Slots *s, uint32_t n) { return s && n > 0 && n >= s->o.min_tokens; }
 
 bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_t bytes, bool *kept,
@@ -50,39 +114,19 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
     free(state);
     if (!bin) /* (the tmp file's: any prior .bin of this name untouched) */
       return free(e.tokens), slots_fail(err, "a conversation could not be written to the folder");
-    if (!slots_write_meta(s, &e))
-    {
-      /* .bin already renamed over any prior entry of the same name: neither left (put_stream's rule), no orphan .bin
-         uncounted in dir_bytes until the next start's sweep */
-      slots_unlink_entry(s, e.name);
-      drop_existing(s, tokens, n, name, false);
-      return free(e.tokens), slots_fail(err, "a conversation's .meta could not be written");
-    }
-    drop_existing(s, tokens, n, name, false);
-    e.state = NULL;
-    s->e[s->n++] = e;
-    s->dir_bytes += bytes;
-    slots_trim_dir(s, (int64_t)(s->n - 1));
-    if (kept)
-      *kept = true;
-    return true;
+    return commit_dir_entry(s, &e, tokens, n, name, kept, err);
   }
+  /* trim RAM BEFORE dropping/unlinking any prior disk slot of the same name (ENOSPC preserves prior disk slot) */
+  bool can_fit = false;
+  if (!make_ram_space_before_put(s, tokens, n, name, bytes, &can_fit))
+    return free(e.tokens), free(state), slots_fail(err, "a conversation could not be written to the folder");
+  if (!can_fit)
+    return free(e.tokens), free(state), true;
   drop_existing(s, tokens, n, name, true);
   s->e[s->n++] = e;
   s->n_ram++, s->ram_bytes += bytes;
-  if (!slots_trim_ram(s))
-  {
-    for (uint32_t i = 0; i < s->n; i++)
-      if (s->e[i].state && !strcmp(s->e[i].name, e.name))
-      {
-        slots_drop(s, i);
-        break;
-      }
-    return slots_fail(err, "a conversation could not be written to the folder");
-  }
-  for (uint32_t i = 0; kept && i < s->n; i++)
-    if (!strcmp(s->e[i].name, e.name))
-      *kept = true;
+  if (kept)
+    *kept = true;
   return true;
 }
 
@@ -166,20 +210,7 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
   const bool wrote = fp.f && save(ctx, file_sink, &fp) && fp.done == bytes;
   if (!slots_commit_tmp(s, fp.f, tmp_fn, bin_fn, wrote))
     return free(e.tokens), slots_fail(err, "a conversation's state could not be written to the folder");
-  if (!slots_write_meta(s, &e))
-  {
-    /* .bin was already renamed over any prior entry of the same name: clean both */
-    slots_unlink_entry(s, e.name);
-    drop_existing(s, tokens, n, name, false);
-    return free(e.tokens), slots_fail(err, "a conversation's .meta could not be written");
-  }
-  drop_existing(s, tokens, n, name, false);
-  s->e[s->n++] = e;
-  s->dir_bytes += bytes;
-  slots_trim_dir(s, (int64_t)(s->n - 1));
-  if (kept)
-    *kept = true;
-  return true;
+  return commit_dir_entry(s, &e, tokens, n, name, kept, err);
 }
 
 bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR])

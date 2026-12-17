@@ -135,8 +135,34 @@ int main(void)
     assert(gen_line_rid(long_gen, strlen(long_gen), &rid) && rid == 77);
   }
   gen_free(&g);
+  /* 0.31.3: shared img_parse (moved from tools/serve/multi.c) */
+  {
+    ImgCmd ic;
+    char l1[] = "IMG rid=7 0123456789abcdef /tmp/my photo.png";
+    assert(img_parse(l1, &ic, why, sizeof why));
+    assert(ic.has_rid && ic.rid == 7 && ic.hash == 0x0123456789abcdefull && !strcmp(ic.hash_hex, "0123456789abcdef") &&
+           !strcmp(ic.path, "/tmp/my photo.png"));
+
+    char l2[] = "IMG 00000000000000ff   /tmp/a b/c.jpg";
+    assert(img_parse(l2, &ic, why, sizeof why));
+    assert(!ic.has_rid && ic.rid == -1 && ic.hash == 0xffull && !strcmp(ic.path, "/tmp/a b/c.jpg"));
+
+    assert(!img_parse(NULL, &ic, why, sizeof why) && why[0]);
+    char bad1[] = "IMG rid=bad 0123456789abcdef /tmp/x";
+    assert(!img_parse(bad1, &ic, why, sizeof why) && !ic.has_rid && why[0]);
+    /* valid rid= preserved on late errors so framed mode emits ERR <rid> */
+    char bad2[] = "IMG rid=9 0123456789abcdef";
+    assert(!img_parse(bad2, &ic, why, sizeof why) && ic.has_rid && ic.rid == 9 && why[0]);
+    char bad3[] = "IMG rid=10 0123456789abcdef   ";
+    assert(!img_parse(bad3, &ic, why, sizeof why) && ic.has_rid && ic.rid == 10 && why[0]);
+    char bad4[] = "IMG rid=11 0123456789ABCDEF /tmp/x";
+    assert(!img_parse(bad4, &ic, why, sizeof why) && ic.has_rid && ic.rid == 11 && why[0]);
+    char bad5[] = "IMG rid=12 0123456789abcde /tmp/x";
+    assert(!img_parse(bad5, &ic, why, sizeof why) && ic.has_rid && ic.rid == 12 && why[0]);
+  }
   printf("  img=: images' rows and hashes read, their rows keyed by image and row; %zu malformed and %zu misplaced "
-         "refused\n", sizeof bad_img / sizeof *bad_img + 1, sizeof keyless / sizeof *keyless);
+         "refused; img_parse ok\n",
+         sizeof bad_img / sizeof *bad_img + 1, sizeof keyless / sizeof *keyless);
   printf("[test_gen] ok\n");
   return 0;
 }

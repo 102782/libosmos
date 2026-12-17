@@ -123,14 +123,17 @@ def load_pack_config(config_path):
 
 
 def drop_flag(args, *flags):
-    """Return a copy of argv list with any of `flags` and their following values removed."""
+    """Return a copy of argv list with any of `flags` (both `--flag val` and `--flag=val`) removed."""
     out, skip, flag_set = [], False, set(flags)
+    prefixes = tuple(f + "=" for f in flag_set)
     for x in args:
         if skip:
             skip = False
             continue
         if x in flag_set:
             skip = True
+            continue
+        if x.startswith(prefixes):
             continue
         out.append(x)
     return out
@@ -247,10 +250,20 @@ def _parse_done(f, framed):
     }
 
 
-def _stop_proc(p, timeout=30):
+def _stop_proc(p, timeout=30, drain_stdout=True):
     if p is None:
         return None
+    drainer = None
     try:
+        if drain_stdout and p.stdout and not p.stdout.closed:
+            def _drain():
+                try:
+                    for _ in p.stdout:
+                        pass
+                except (OSError, ValueError):
+                    pass
+            drainer = threading.Thread(target=_drain, daemon=True)
+            drainer.start()
         if p.poll() is None and p.stdin and not p.stdin.closed:
             try:
                 p.stdin.write("QUIT\n")
@@ -274,6 +287,8 @@ def _stop_proc(p, timeout=30):
                     stream.close()
                 except OSError:
                     pass
+        if drainer is not None:
+            drainer.join(timeout=2)
     return p.returncode
 
 
@@ -384,6 +399,7 @@ class Multi:
         self.notes = []
         self.req = {}
         self.imgs = {}
+        self.img_errs = {}
         self.unframed_errs = []
         self.cv = threading.Condition()
         self._send_mu = threading.Lock()
@@ -454,6 +470,8 @@ class Multi:
                     r = self.req.get(rid) if rid is not None else None
                     if r is None:
                         if kind == "ERR":
+                            if rid is not None:
+                                self.img_errs[rid] = s
                             self.unframed_errs.append(s)
                         self.cv.notify_all()
                         continue
@@ -506,15 +524,23 @@ class Multi:
     def send_img(self, rid, h, path):
         line = f"IMG {'' if rid is None else f'rid={rid} '}{h} {path}\n"
         with self._send_mu:
+            if rid is not None:
+                with self.cv:
+                    self.img_errs.pop(rid, None)
             self.p.stdin.write(line)
             self.p.stdin.flush()
 
     def wait_img(self, rid, h, timeout=600):
         with self.cv:
-            if not self.cv.wait_for(lambda: (rid, h) in self.imgs or self.closed or self.fatal is not None, timeout):
+            if not self.cv.wait_for(
+                lambda: (rid, h) in self.imgs or rid in self.img_errs or self.closed or self.fatal is not None,
+                timeout,
+            ):
                 raise RuntimeError(f"IMG rid={rid} {h}: timed out after {timeout} s")
             if (rid, h) in self.imgs:
                 return self.imgs[(rid, h)]
+            if rid in self.img_errs:
+                raise RuntimeError(f"IMG rid={rid} {h}: {self.img_errs[rid]}")
             raise RuntimeError(f"IMG rid={rid} {h}: engine closed ({self.fatal})")
 
     def wait_unframed_err(self, count=1, timeout=60):
@@ -542,7 +568,7 @@ class Multi:
         if self._proc_closed:
             return self.p.returncode if self.p else 0
         self._proc_closed = True
-        rc = _stop_proc(self.p, timeout=600)
+        rc = _stop_proc(self.p, timeout=600, drain_stdout=self.t is None)
         if self.t is not None:
             self.t.join(timeout=10)
         return rc

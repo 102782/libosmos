@@ -15,6 +15,13 @@
 
 #define SERVE_MAX_EOS 16
 #define SERVE_PATH_CAP PATH_MAX
+#define SERVE_GIB ((double)(1ull << 30))
+
+static inline uint64_t serve_gib_to_bytes(double gib)
+{
+  const double b = gib * SERVE_GIB;
+  return b >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)b;
+}
 
 typedef struct Ids
 {
@@ -132,7 +139,7 @@ bool conv_create(Conv *c, const Server *sv);
 void conv_destroy(Conv *c);
 bool conv_restart(Conv *c, const Server *sv);
 bool conv_cancel_read(Conv *c, const Server *sv);
-void conv_failed(Conv *c, const Server *sv);
+bool conv_failed(Conv *c, const Server *sv, char fatal_why[OSMOS_ERR]);
 void conv_set_aside(Conv *c, const Server *sv);
 void conv_take_point(Conv *c, Point *pt, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
