@@ -12,11 +12,14 @@
 typedef void (*fetch_done_fn)(uint32_t unit, bool ok, void *arg);
 typedef void (*fetch_cancel_fn)(uint32_t unit, void *arg);
 typedef bool (*fetch_drop_fn)(uint32_t unit, void *arg);
+typedef void (*fetch_part_fn)(uint32_t unit, uint32_t mask, void *arg);
 
 typedef struct Fetchq Fetchq;
 
 Fetchq *fetchq_create(int threads, uint32_t n_units, fetch_done_fn done, void *done_arg);
 void fetchq_destroy(Fetchq *q);
+void fetchq_set_part_cb(Fetchq *q, fetch_part_fn on_part, void *part_arg);
+uint32_t fetchq_parts_ready(const Fetchq *q, uint32_t unit);
 
 bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *const dst[POOL_PARTS], bool split,
                  uint64_t need);

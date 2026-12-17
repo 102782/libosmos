@@ -38,6 +38,48 @@ typedef struct DraftRound
 
 static inline DraftRound draft_round_start(void) { return (DraftRound){1.0f, 1.0f, 1.0f}; }
 
+static inline DraftRound draft_round_start_at(float base_cost)
+{
+  return (DraftRound){1.0f, 1.0f, base_cost > 0.0f ? base_cost : 1.0f};
+}
+
+/* calibrated single-token draft acceptance probability combining raw confidence logit `cval` and top1-top2 logit gap
+   `margin` (STBLarge Eq. 5.2, fitted on DeepSeek-V4.1-Flash DSpark): p = sigmoid(wc * cval + wm * min(margin, 12) +
+   bias). fails closed (NAN) on NaN inputs or negative margin; +Inf margin clamps cleanly to 12. */
+#define DRAFT_DS4_WC 0.6607f
+#define DRAFT_DS4_WM 0.4208f
+#define DRAFT_DS4_BIAS (-0.8429f)
+
+static inline float draft_margin_prob(float cval, float margin, float wc, float wm, float bias)
+{
+  if (!(cval == cval && margin >= 0.0f && wc == wc && wm == wm && bias == bias))
+    return NAN;
+  const float m = margin > 12.0f ? 12.0f : margin;
+  return 1.0f / (1.0f + expf(-(wc * cval + wm * m + bias)));
+}
+
+/* deterministic DS4 DSpark cost-table parameters (base_cost = 1 + T_draft / T_1, row = marginal verify cost / T_1)
+   as a pure function of expert cache residency (zero wall-clock or SSD timing dependence):
+   - returns false when whole or near-resident (resident_frac >= 0.65 or invalid <=0 / NaN): in-batch extra draft
+     verification is nearly free in VRAM, so fast-skip floor-only drafting maximizes tok/s without extra verify rounds.
+   - returns true under heavy NVMe streaming (resident_frac < 0.65, e.g. ud-q2_k_xl-1214 ~0.50, 502 GB lossless ~0.34):
+     interpolates row from 0.25 (@ 0.65) to 0.55 (@ <= 0.35) and base_cost from 1.12 to 1.06. */
+#define DRAFT_DS4_DEPTH_MAX_FRAC 0.65f
+
+static inline bool draft_ds4_depth(bool whole, float resident_frac, float *base_cost, DraftDepth *out)
+{
+  if (whole || !(resident_frac > 0.0f && resident_frac < DRAFT_DS4_DEPTH_MAX_FRAC))
+    return false;
+  float t = (DRAFT_DS4_DEPTH_MAX_FRAC - resident_frac) / (DRAFT_DS4_DEPTH_MAX_FRAC - 0.35f);
+  if (t > 1.0f)
+    t = 1.0f;
+  if (base_cost)
+    *base_cost = 1.12f - t * (1.12f - 1.06f);
+  if (out)
+    *out = (DraftDepth){0.25f + t * (0.55f - 0.25f), 0.0f, 1.0f};
+  return true;
+}
+
 static inline bool draft_depth_keep(const DraftDepth *d, float conf, DraftRound *r)
 {
   r->c += d->step;

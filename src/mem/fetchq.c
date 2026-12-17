@@ -24,6 +24,7 @@ typedef struct Job
   PoolRange r;
   uint8_t *dst;
   Event *ev;
+  int part;
 } Job;
 
 /* a unit's read: its jobs, those left to read, whether any failed, those still queued - the last job's worker calls
@@ -33,7 +34,8 @@ struct Unit
   uint32_t unit;
   uint64_t need; /* protected by q->mu: last need passed to fetchq_read / fetchq_need */
   atomic_int left;
-  atomic_bool bad;
+  atomic_int part_left[POOL_PARTS];
+  atomic_bool bad, need_zero;
   int n_jobs, queued;
   Job jobs[];
 };
@@ -51,11 +53,14 @@ struct Fetchq
   pthread_cond_t cv;
   Queue *jobs;
   Unit **queued;
+  atomic_uint *part_ready; /* per-unit bitmask of parts finished during the active read (release/acquire) */
   uint32_t n_units;
   uint64_t given; /* the events' ids: the order given, a tie's order */
   bool stop;
   fetch_done_fn done;
   void *done_arg;
+  fetch_part_fn on_part;
+  void *part_arg;
   Worker w[FETCH_MAX_THREADS];
   int n_workers;
   uint64_t ahead_limit, ahead_out; /* the bound, and the reads ahead's bytes in flight (fetchq_ahead_limit) */
@@ -134,6 +139,8 @@ static void *work(void *arg)
     Event *ev = NULL;
     queue_pop(q->jobs, &ev);
     const bool ahead = ev->priority != INT_MAX; /* a read ahead: its bytes in flight until it is read */
+    const fetch_part_fn on_part = q->on_part;
+    void *const part_arg = q->part_arg;
     Job *j = take(q, ev);
     if (ahead)
     {
@@ -142,8 +149,11 @@ static void *work(void *arg)
     }
     pthread_mutex_unlock(&q->mu);
     Unit *u = j->u;
-    if (!read_part(&j->r, j->dst))
-      atomic_store(&u->bad, true);
+    const uint32_t unit = u->unit;
+    const int part = j->part;
+    const bool r_ok = read_part(&j->r, j->dst);
+    if (!r_ok)
+      atomic_store_explicit(&u->bad, true, memory_order_release);
     if (ahead)
     {
       pthread_mutex_lock(&q->mu);
@@ -152,10 +162,21 @@ static void *work(void *arg)
         pthread_cond_broadcast(&q->cv); /* a worker that left a read ahead for the bound may take it now */
       pthread_mutex_unlock(&q->mu);
     }
-    if (atomic_fetch_sub(&u->left, 1) == 1) /* the unit's last job */
+    if (r_ok && part >= 0 && part < POOL_PARTS &&
+        atomic_fetch_sub_explicit(&u->part_left[part], 1, memory_order_acq_rel) == 1 &&
+        !atomic_load_explicit(&u->bad, memory_order_acquire))
     {
-      const uint32_t unit = u->unit;
-      const bool ok = !atomic_load(&u->bad);
+      const uint32_t mask = atomic_fetch_or_explicit(&q->part_ready[unit], 1u << part, memory_order_acq_rel) |
+                            (1u << part);
+      /* wake consumer early when parts 0+1 (gate+up) finish on a pinned read while part 2 (down) is still reading */
+      if (on_part && part < 2 && (mask & 0x3u) == 0x3u &&
+          atomic_load_explicit(&u->need_zero, memory_order_acquire) &&
+          atomic_load_explicit(&u->left, memory_order_acquire) > 1)
+        on_part(unit, mask, part_arg);
+    }
+    if (atomic_fetch_sub_explicit(&u->left, 1, memory_order_acq_rel) == 1) /* the unit's last job */
+    {
+      const bool ok = !atomic_load_explicit(&u->bad, memory_order_acquire);
       free(u);
       q->done(unit, ok, q->done_arg);
     }
@@ -183,7 +204,8 @@ Fetchq *fetchq_create(int threads, uint32_t n_units, fetch_done_fn done, void *d
   pthread_mutex_init(&q->mu, NULL);
   pthread_cond_init(&q->cv, NULL);
   q->done = done, q->done_arg = done_arg, q->n_units = n_units;
-  bool ok = (q->jobs = queue_create(FETCH_QUEUE_START)) && (q->queued = calloc(n_units, sizeof *q->queued));
+  bool ok = (q->jobs = queue_create(FETCH_QUEUE_START)) && (q->queued = calloc(n_units, sizeof *q->queued)) &&
+            (q->part_ready = calloc(n_units, sizeof *q->part_ready));
   for (int i = 0; ok && i < threads; i++)
   {
     q->w[i].q = q;
@@ -213,6 +235,7 @@ void fetchq_destroy(Fetchq *q)
   }
   queue_destroy(q->jobs);
   free(q->queued);
+  free(q->part_ready);
   pthread_cond_destroy(&q->cv);
   pthread_mutex_destroy(&q->mu);
   free(q);
@@ -237,6 +260,7 @@ bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *
   }
   if (!chunks) /* nothing to read: done, ok */
   {
+    atomic_store_explicit(&q->part_ready[unit], (1u << POOL_PARTS) - 1u, memory_order_release);
     q->done(unit, true, q->done_arg);
     return true;
   }
@@ -245,12 +269,23 @@ bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *
     return false;
   u->unit = unit, u->need = need, u->n_jobs = 0, u->queued = 0;
   atomic_init(&u->bad, false);
+  atomic_init(&u->need_zero, need == 0);
+  uint32_t init_mask = 0;
+  for (int k = 0; k < POOL_PARTS; k++)
+    atomic_init(&u->part_left[k], 0);
   for (int k = 0; k < n; k++)
+  {
+    int p_cnt = 0;
     for (uint64_t off = 0; off < parts[k].bytes; off += chunk)
     {
       const uint64_t len = parts[k].bytes - off < chunk ? parts[k].bytes - off : chunk;
-      u->jobs[u->n_jobs++] = (Job){u, {parts[k].fd, parts[k].offset + off, len}, (uint8_t *)dst[k] + off, NULL};
+      u->jobs[u->n_jobs++] = (Job){u, {parts[k].fd, parts[k].offset + off, len}, (uint8_t *)dst[k] + off, NULL, k};
+      p_cnt++;
     }
+    atomic_init(&u->part_left[k], p_cnt);
+    if (!p_cnt)
+      init_mask |= 1u << k;
+  }
   const int prio = priority(need);
   pthread_mutex_lock(&q->mu);
   if (q->queued[unit]) /* a read of it queued already: the pool never asks twice - refused */
@@ -259,6 +294,7 @@ bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *
     free(u);
     return false;
   }
+  atomic_store_explicit(&q->part_ready[unit], init_mask, memory_order_release);
   for (int i = 0; i < u->n_jobs; i++)
   {
     Context *c = context_create(&u->jobs[i], NULL);
@@ -310,6 +346,20 @@ void fetchq_stats(Fetchq *q, FetchqStats *s)
   pthread_mutex_unlock(&q->mu);
 }
 
+void fetchq_set_part_cb(Fetchq *q, fetch_part_fn on_part, void *part_arg)
+{
+  if (!q)
+    return;
+  pthread_mutex_lock(&q->mu);
+  q->on_part = on_part, q->part_arg = part_arg;
+  pthread_mutex_unlock(&q->mu);
+}
+
+uint32_t fetchq_parts_ready(const Fetchq *q, uint32_t unit)
+{
+  return q && unit < q->n_units ? atomic_load_explicit(&q->part_ready[unit], memory_order_acquire) : 0u;
+}
+
 void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need)
 {
   if (!q || unit >= q->n_units)
@@ -318,7 +368,11 @@ void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need)
   pthread_mutex_lock(&q->mu);
   Unit *u = q->queued[unit];
   if (u)
+  {
     u->need = need;
+    if (need == 0)
+      atomic_store_explicit(&u->need_zero, true, memory_order_release);
+  }
   for (int i = 0; u && i < u->n_jobs; i++)
     if (u->jobs[i].ev)
       queue_update(q->jobs, u->jobs[i].ev, prio);
@@ -370,8 +424,9 @@ uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_drop_fn may_d
     Unit *u = ((Job *)ev->ctx->scope)->u;
     if (u->need != 0 && u->need <= cutoff_need && (!may_drop || may_drop(u->unit, drop_arg)))
     {
-      atomic_store(&u->bad, true);
+      atomic_store_explicit(&u->bad, true, memory_order_release);
       const uint32_t unit = u->unit;
+      atomic_store_explicit(&q->part_ready[unit], 0u, memory_order_release);
       (void)take(q, ev);
       const bool last_queued = u->queued == 0;
       if (atomic_fetch_sub(&u->left, 1) == 1)

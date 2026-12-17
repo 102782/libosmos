@@ -56,6 +56,7 @@ struct Drafter
       *sye, *hcp, *a_pre, *a_post, *a_comb, *f_pre, *f_post, *f_comb, *pre0, *att, *xc, *xn, *vocab, *mk, *cat,
       *main_x, *kvs;
   float *cval_h, *cval;       /* mapped coherent: confidence dot outputs (host / device) */
+  float *margin_h, *margin;   /* mapped coherent: top1 - top2 logit margin per lane (host / device) */
   int32_t *best_h, *best;     /* mapped coherent: argmax picks per lane (host / device) */
   int32_t *overflow_h, *overflow; /* mapped coherent: f16/route overflow flag (host / device) */
   int32_t *ridx, *sel, *n_sel, *pos_q, *pos_a, *ids, *pair, *tap_pos;

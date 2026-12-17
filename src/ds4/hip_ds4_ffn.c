@@ -126,7 +126,10 @@ static void prefetch(Forward *f, int l, uint32_t picks)
   const uint32_t next = (uint32_t)(f->next % f->n_layers) * E; /* the next visit's (the loop's: maybe its core's first) */
   bool named[OPS_MAX_EXPERTS];
   if (fwd_prompt_ahead(f, l)) /* the experts the next router picks for these tokens (fwd_guess_queue's), not all */
-    ahead_union(f->r_guess, f->n, FWD_GUESS_K, FWD_GUESS_K, E, named);
+  {
+    const uint32_t pk = (uint32_t)f->g->n_used < 6u ? (uint32_t)f->g->n_used : 6u;
+    ahead_union(f->r_guess, f->n, pk, pk, E, named);
+  }
   else /* the last layer's: the next step's first, no guess for it */
     for (uint32_t e = 0; e < E; e++)
       named[e] = true;
@@ -320,10 +323,18 @@ bool fwd_moe(Forward *f, int l, char *err)
     f->picks[(uint32_t)l * E + (uint32_t)ids[m]]++;
   const uint32_t nd = rt.runs, slots = rt.slots, *base = rt.start, *slot0 = rt.slot0, *row_of = rt.row;
   uint32_t unit_of[OPS_MAX_EXPERTS];
+  uint64_t cold_bytes = 0;
   for (uint32_t j = 0; j < nd; j++)
   {
     const uint32_t unit = (uint32_t)l * E + rt.expert[j];
     unit_of[j] = unit;
+    if (P < E)
+    {
+      const bool in_p = membrane_in_pool(f->mem, unit);
+      f->look_in_pool[rt.expert[j]] = in_p;
+      if (!in_p && !membrane_was_guessed(f->mem, unit))
+        cold_bytes += pool_unit_bytes(&f->units[unit], 0);
+    }
     if (fwd_cpu_takes(f, unit, P)) /* the lane's CPU half computes it from the files; its read into the membrane begun
                                       and held, not waited for (in memory at a later visit) */
       f->on_cpu[unit] = membrane_clock(f->mem), (void)membrane_begin(f->mem, unit);
@@ -332,15 +343,23 @@ bool fwd_moe(Forward *f, int l, char *err)
   }
   if (P < E && !membrane_drop_stale(f->mem, err))
     return false;
+  /* early guess issue: queue layer l+1's top-K guesses immediately behind layer l's INT_MAX demand reads so idle
+     NVMe workers fill tail bubbles while layer l's experts run; when unguessed cold demand bytes trigger stall-time GPU
+     lookahead, fwd_lane_experts issues refined layer l+1 guesses as soon as lookahead finishes mid-stall */
+  const bool will_look = fwd_small(f, P) && fwd_lookahead_ready(f, l, P, cold_bytes);
+  const bool early_guess = P < E && f->next != l && !will_look;
+  if (early_guess)
+    fwd_guess_want(f, l);
   prefetch(f, l, P);
   if (fwd_small(f, P)) /* the lane's small step: every expert in the matvec's order (hip_ds4_lane.c) */
   {
-    if (!fwd_lane_experts(f, l, ids, P, err))
+    if (!fwd_lane_experts(f, l, ids, P, will_look, err))
       return false;
     membrane_settle(f->mem);
     if (!membrane_commit(f->mem, err))
       return false;
-    fwd_guess_want(f, l);
+    if (!early_guess && !will_look)
+      fwd_guess_want(f, l);
     fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
     return true;
   }
@@ -393,7 +412,7 @@ bool fwd_moe(Forward *f, int l, char *err)
   if (ok && P < E)
   {
     ok = membrane_commit(f->mem, err);
-    if (ok)
+    if (ok && !early_guess)
       fwd_guess_want(f, l);
   }
   for (uint32_t p = 0; ok && p < ne; p++)

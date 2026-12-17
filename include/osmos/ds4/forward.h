@@ -54,6 +54,7 @@ typedef struct ForwardOptions
   uint32_t keep;         /* a pruned build (below: "keep"): each layer's keep most-picked experts the router's alone; 0
                             every expert */
   RecurOptions recur;    /* a recurrent-depth adapter (osmos/recur/recur.h): its path and passes - {0}: none */
+  bool no_draft_depth;   /* DSpark drafts under the floors alone, without margin-calibrated cost-table gating */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);

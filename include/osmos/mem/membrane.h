@@ -49,7 +49,13 @@ bool membrane_drop_stale(Membrane *m, char err[OSMOS_ERR]);
 bool membrane_commit(Membrane *m, char err[OSMOS_ERR]);
 bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR]);
 bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS]);
+bool membrane_reading(const Membrane *m, uint32_t unit);
+bool membrane_parts_ready(const Membrane *m, uint32_t unit, uint32_t mask, const void *dev[POOL_PARTS]);
 bool membrane_in_stream(const Membrane *m, uint32_t unit);
+bool membrane_in_pool(const Membrane *m, uint32_t unit);
+bool membrane_was_guessed(const Membrane *m, uint32_t unit);
+bool membrane_pump(Membrane *m, char err[OSMOS_ERR]);
+bool membrane_pump_wait(Membrane *m, uint32_t unit_hint, char err[OSMOS_ERR]);
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR]);
 void membrane_end(Membrane *m);
 

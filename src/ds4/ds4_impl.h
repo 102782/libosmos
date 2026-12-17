@@ -51,7 +51,8 @@
 /* a sequence's window rings at most: a layer's, and a looped core's layers' again for each pass past the first (the
    recur module's slots: osmos/recur/schedule.h) */
 #define FWD_MAX_RINGS (WEIGHTS_MAX_LAYERS * RECUR_PASSES_MAX)
-#define FWD_GUESS_K 6 /* a token's next-layer experts guessed (hip_ds4_guess.c): the router's top this many */
+#define FWD_GUESS_K 6 /* max next-layer experts guessed per token (clamped to g->n_used) */
+#define FWD_LOOK_MAX_TOK 15 /* max batch tokens for stall-time GPU lookahead (< attn_ds4::kSmallTok) */
 /* the experts' slots at most: each distinct expert's tokens padded to whole tiles */
 #define FWD_MAX_SLOTS(pairs, experts) \
   ((uint64_t)(pairs) + ((uint64_t)(pairs) < (uint64_t)(experts) ? (uint64_t)(pairs) : (uint64_t)(experts)) * (MM_TILE - 1))
@@ -223,6 +224,12 @@ struct Forward
   int32_t *r_ids;         /* mapped and coherent: the router writes the picks here (r_ids_dev) - no copy kernel */
   int32_t *r_guess;       /* mapped and coherent: the next layer's guessed experts, [token][FWD_GUESS_K] */
   int32_t *r_ids_dev, *r_guess_dev;
+  /* deterministic stall-time GPU lookahead (hip_ds4_guess.c): allocated only on streamed models (<100% resident) */
+  bool look_on; /* stall-time GPU lookahead active (partial-FFN + read-only layer l+1 attention) */
+  float *look_mid, *look_f_pre, *look_f_post, *look_f_comb, *look_xf;
+  int32_t *look_ovf, *r_guess_look, *r_guess_look_dev;
+  hipEvent_t look_ev;
+  bool look_in_pool[OPS_MAX_EXPERTS]; /* deterministic pre-hold m->pool residency snapshot for current layer */
   uint64_t ram_kept;       /* the system's RAM a build leaves free: ForwardOptions' fill, else FIT_RAM_FREE */
   uint64_t up_cap;         /* b.up and r_up capacity in bytes (fwd_up_bytes) */
   uint64_t x16_bytes;      /* b.x16 capacity in bytes (for fused whole-step f16 reuse across shared + routed MoE) */
@@ -261,6 +268,7 @@ struct Forward
   bool reading; /* forward_reading: a prompt's read - its steps the large steps' math whatever their size */
   int lane_threads;
   bool no_int8; /* the experts' int8 decode off (ForwardOptions'; the lane's CPU half its own: lane_q8_types) */
+  bool draft_depth; /* DSpark margin-calibrated cost-table depth gating (ForwardOptions' no_draft_depth off) */
   uint8_t *lane_up;
   void *lane_dev; /* lane_up's device address (mapped: the kernels read the tables where the host wrote them) */
   float *lane_x, *lane_w; /* a small step's rows' FFN inputs and weights, gathered by expert */
@@ -464,8 +472,12 @@ bool fwd_moe(Forward *f, int l, char *err);
 bool fwd_guess_queue(Forward *f, int l);
 bool fwd_prompt_ahead(const Forward *f, int l); /* a prompt's step: its read ahead the guess's union */
 void fwd_guess_want(Forward *f, int l);
+void fwd_guess_want_from(Forward *f, int l, const int32_t *r_guess, uint32_t k_max);
+void fwd_lookahead_make(Forward *f);
+bool fwd_lookahead_ready(const Forward *f, int l, uint32_t picks, uint64_t cold_bytes);
+bool fwd_lookahead_queue(Forward *f, int l, uint32_t picks, const int32_t *look_order_dev);
 /* hip_ds4_lane.c: a small step's routed experts in the matvec's order (the lane's), into b->moe (the shared one added) */
-bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, char *err);
+bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, bool lookahead, char *err);
 /* hip_ds4_cpu_lane.c: the CPU half's pool, maps and buffers (the lane's CPU half), their end; whether a small step's unit goes to
    the CPU (not in GPU memory: neither resident nor read into the pool); a unit's parts in the mapped files */
 bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err);

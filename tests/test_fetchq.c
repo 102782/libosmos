@@ -511,6 +511,54 @@ static void test_drop_partial(int big)
   printf("  drop_partial: multi-chunk split cancellation under ahead_limit clean (partial hits=%d)\n", total_partial);
 }
 
+static atomic_int part_cb_hits, part_cb_before_done;
+static atomic_uint part_cb_mask;
+static uint8_t part_buf[3][4096];
+
+static void on_part_check(uint32_t unit, uint32_t mask, void *arg)
+{
+  (void)arg;
+  if (unit == 0)
+  {
+    atomic_store(&part_cb_mask, mask);
+    atomic_fetch_add(&part_cb_hits, 1);
+    if (atomic_load(&seen[0]) == 0 && part_buf[0][0] == (uint8_t)0 && part_buf[1][0] == (uint8_t)(4096 & 255))
+      atomic_fetch_add(&part_cb_before_done, 1);
+  }
+}
+
+/* fetchq_parts_ready + fetchq_set_part_cb: 3-part pinned read wakes early once parts 0+1 finish (before part 2 & done);
+   an ahead read (need > 0) does not fire the early wake; promoting to need 0 enables it */
+static void test_parts_ready(int fd)
+{
+  assert(fetchq_parts_ready(NULL, 0) == 0);
+  fetchq_set_part_cb(NULL, on_part_check, NULL);
+  reset();
+  atomic_store(&part_cb_hits, 0), atomic_store(&part_cb_before_done, 0), atomic_store(&part_cb_mask, 0);
+  memset(part_buf, 0xAA, sizeof part_buf);
+  /* 1 worker guarantees deterministic part order: part 0 -> part 1 (early wake!) -> part 2 -> done */
+  Fetchq *q = fetchq_create(1, N, done, NULL);
+  assert(q);
+  assert(fetchq_parts_ready(q, N) == 0);
+  fetchq_set_part_cb(q, on_part_check, NULL);
+  const PoolRange r[3] = {{fd, 0, 4096}, {fd, 4096, 4096}, {fd, 8192, 4096}};
+  void *const dst[POOL_PARTS] = {part_buf[0], part_buf[1], part_buf[2]};
+  assert(fetchq_read(q, 0, r, 3, dst, false, 0));
+  while (atomic_load(&n_ok) < 1)
+    usleep(200);
+  assert(atomic_load(&part_cb_hits) == 1 && atomic_load(&part_cb_before_done) == 1);
+  assert((atomic_load(&part_cb_mask) & 0x3u) == 0x3u);
+  assert(fetchq_parts_ready(q, 0) == 0x7u);
+  /* ahead read (need = 3): completes all 3 parts, never fires early wake */
+  atomic_store(&part_cb_hits, 0);
+  assert(fetchq_read(q, 1, r, 3, dst, false, 3));
+  while (atomic_load(&n_ok) < 2)
+    usleep(200);
+  assert(atomic_load(&part_cb_hits) == 0 && fetchq_parts_ready(q, 1) == 0x7u);
+  fetchq_destroy(q);
+  printf("  parts_ready: 3-part pinned read wakes early on parts 0+1 before done; ahead read skips early wake\n");
+}
+
 int main(void)
 {
   printf("[test_fetchq] start\n");
@@ -524,6 +572,7 @@ int main(void)
   test_drop_partial(big);
   close(big);
   test_drop_before(fd);
+  test_parts_ready(fd);
   test_failure(fd);
   test_file_end();
   test_destroy_busy(fd);

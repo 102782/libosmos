@@ -739,6 +739,134 @@ static void test_ahead_not_guess(void)
   printf("  a prompt's unheld reads ahead read through at decode's guess cleanup (20 rounds, 1 reader)\n");
 }
 
+/* early guess issue (membrane_guess right after membrane_drop_stale, BEFORE membrane_wait & membrane_commit):
+   slow (1 reader, bounded, immediate) vs fast (8 readers, unbounded, settled) must produce bit-identical cache
+   residency across both roomy (stream_units=10) and tight (stream_units=6, exercising stale-drain retry) pools */
+static void run_early_det_trace(int readers, uint64_t bound, bool settle_guesses, uint32_t stream_units,
+                                bool res[32][L * E], bool pool_end[L * E], MembraneStats *out_s)
+{
+  char err[OSMOS_ERR] = "";
+  uint32_t warm[4] = {0, E + 0, 2 * E + 0, 3 * E + 0};
+  MembraneOptions o = options(6, stream_units, warm, 4);
+  o.readers = readers, o.ahead_limit = bound;
+  Membrane *m = membrane_create(&o, err);
+  assert(m && membrane_warm(m, err));
+  uint32_t seed = 24680u;
+#define ERND(n) ((seed = seed * 1664525u + 1013904223u) >> 8) % (n)
+  for (uint32_t v = 0; v < 32; v++)
+  {
+    const uint32_t l = v % L, next = (l + 1) % L;
+    const uint32_t picks[3] = {l * E + ERND(E), l * E + ERND(E), l * E + ERND(E)};
+    const uint32_t g[4] = {next * E + ERND(E), next * E + ERND(E), next * E + ERND(E), next * E + ERND(E)};
+    visit(m, l, false);
+    for (int i = 0; i < 3; i++)
+      membrane_score(m, picks[i]);
+    for (int i = 0; i < 3; i++)
+      assert(membrane_hold(m, picks[i], err));
+    assert(membrane_drop_stale(m, err));
+    for (int i = 0; i < 4; i++)
+      membrane_guess(m, g[i]); /* issued EARLY, while layer l reads are still in flight */
+    for (int i = 0; i < 3; i++)
+    {
+      const void *d[POOL_PARTS];
+      assert(membrane_wait(m, picks[i], d, err));
+      check_dev(picks[i], d);
+    }
+    assert(membrane_commit(m, err));
+    if (settle_guesses)
+      usleep(4000);
+    for (uint32_t u = 0; u < L * E; u++)
+      res[v][u] = membrane_in_memory(m, u);
+  }
+#undef ERND
+  membrane_end(m);
+  membrane_stats(m, out_s);
+  visit(m, 0, true);
+  for (uint32_t e = 0; e < 6; e++)
+    take(m, e);
+  membrane_end(m);
+  for (uint32_t u = 0; u < L * E; u++)
+    pool_end[u] = ready(m, u);
+  membrane_destroy(m);
+}
+
+static void test_early_guess_deterministic(void)
+{
+  const uint32_t rooms[2] = {10, 6};
+  for (int r = 0; r < 2; r++)
+  {
+    bool ra[32][L * E], rb[32][L * E], pa[L * E], pb[L * E];
+    MembraneStats sa, sb;
+    run_early_det_trace(1, 1, false, rooms[r], ra, pa, &sa);
+    run_early_det_trace(8, 0, true, rooms[r], rb, pb, &sb);
+    /* note: res[v][u] is snapshotted after early guesses for v+1 were queued (so stream may hold settled guesses in
+       fast mode); check m->pool residency (pa == pb) and exact stats (streamed, guessed, guess_read) across all 32
+       visits, plus post-commit residency of all units NOT belonging to the newly guessed next layer */
+    for (uint32_t v = 0; v < 32; v++)
+    {
+      const uint32_t next = (v % L + 1) % L;
+      for (uint32_t u = 0; u < L * E; u++)
+        if (u / E != next)
+          assert(ra[v][u] == rb[v][u]);
+    }
+    for (uint32_t u = 0; u < L * E; u++)
+      assert(pa[u] == pb[u]);
+    assert(sa.streamed == sb.streamed && sa.guessed == sb.guessed && sa.guess_read == sb.guess_read);
+  }
+  printf("  early guess deterministic: slow (1r bounded) == fast (8r settled) on roomy & tight stream pools\n");
+}
+
+/* membrane_parts_ready + membrane_reading + membrane_pump_wait: parts 0+1 pointers verified before/at completion */
+static void test_parts_ready(void)
+{
+  char err[OSMOS_ERR] = "";
+  const void *dev[POOL_PARTS];
+  assert(!membrane_reading(NULL, 0) && !membrane_parts_ready(NULL, 0, 0x3u, dev));
+  assert(!membrane_pump_wait(NULL, 0, err) && err[0]);
+  MembraneOptions o = options(6, 6, NULL, 0);
+  o.readers = 1;
+  Membrane *m = membrane_create(&o, err);
+  assert(m);
+  visit(m, 0, false);
+  for (uint32_t e = 0; e < 4; e++)
+    assert(membrane_hold(m, e, err));
+  bool saw_partial = false;
+  for (uint32_t rem = 4; rem > 0;)
+  {
+    rem = 0;
+    for (uint32_t e = 0; e < 4; e++)
+    {
+      if (membrane_ready(m, e, dev))
+        check_dev(e, dev);
+      else
+      {
+        rem++;
+        if (membrane_parts_ready(m, e, 0x3u, dev))
+        {
+          saw_partial = true;
+          for (int k = 0; k < 2; k++)
+          {
+            const uint8_t *b = dev[k];
+            for (uint64_t j = 0; j < part_bytes[k]; j++)
+              assert(b[j] == byte_at(part_offset(e, k) + j));
+          }
+        }
+      }
+    }
+    if (rem)
+      assert(membrane_pump_wait(m, 0, err));
+  }
+  for (uint32_t e = 0; e < 4; e++)
+  {
+    assert(membrane_ready(m, e, dev) && !membrane_reading(m, e));
+    assert(membrane_parts_ready(m, e, 0x3u, dev) && membrane_parts_ready(m, e, 0x7u, dev));
+    check_dev(e, dev);
+  }
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  parts_ready + pump_wait: 4 units pumped to ready, parts 0+1 verified (early_hits=%d)\n", saw_partial);
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -793,6 +921,8 @@ int main(void)
     test_guess_isolation();
     test_drop_stale();
     test_guess_deterministic();
+    test_early_guess_deterministic();
+    test_parts_ready();
     test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();

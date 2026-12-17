@@ -38,6 +38,16 @@ struct Reads
 };
 
 static void ended(void *scope);
+static void part_wake(void *scope) { (void)scope; }
+
+static void post_part(uint32_t unit, uint32_t mask, void *arg)
+{
+  (void)unit, (void)mask;
+  Reads *r = arg;
+  Context *ctx = context_create(NULL, part_wake);
+  if (ctx && !engine_add(r->evt, ctx, READS_PRIO))
+    context_destroy(ctx);
+}
 
 /* a reader's end (any thread): an event for the consumer. an end the engine cannot take stops it, so a consumer waiting
    in reads_pump wakes and fails closed rather than waiting for a read that never comes */
@@ -124,6 +134,8 @@ Reads *reads_create(uint32_t n_units, int threads, char err[OSMOS_ERR])
     r->fors[k] = (struct ReadsFor){r, k};
   r->evt = engine_create(NULL, NULL, 0);
   r->q = r->evt ? fetchq_create(threads, n_units, post_end, r) : NULL;
+  if (r->q)
+    fetchq_set_part_cb(r->q, post_part, r);
   if (!r->q)
   {
     osmos_fail(err, "reads: the readers (%d) or the engine could not start", threads);
@@ -190,4 +202,9 @@ uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need, bool (*may_drop)(uint
 bool reads_cancelled(const Reads *r, uint32_t unit)
 {
   return r && unit < r->n_units && r->rd[unit].cancelled;
+}
+
+uint32_t reads_parts_ready(const Reads *r, uint32_t unit)
+{
+  return r && unit < r->n_units && r->rd[unit].out && !r->rd[unit].cancelled ? fetchq_parts_ready(r->q, unit) : 0u;
 }

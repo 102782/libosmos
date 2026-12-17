@@ -27,26 +27,29 @@ extern "C" {
   } while (0)
 
 struct DraftPack {
-  const char *name, *model, *drafter, *picks;  // under $HOME (picks NULL: none)
-  bool no_guess, kv_q8, no_int8;               // its pack's settings (osmos.json)
+  const char *name, *model, *drafter, *picks, *engram;  // under $HOME (picks/engram NULL: none)
+  bool no_guess, kv_q8, no_int8;                        // its pack's settings (osmos.json)
 };
 
 static const DraftPack kPacks[] = {
     {"inkling-2-mini", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf",
-     "/Models/osmos/inkling-2-mini/ink2-mini-mtp-q8.gguf", nullptr, false, true, true},
+     "/Models/osmos/inkling-2-mini/ink2-mini-mtp-q8.gguf", nullptr, nullptr, false, true, true},
     {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
-     "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", nullptr, false, false, false},
+     "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", nullptr, nullptr, false, false, false},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf",
-     "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", nullptr, false, false, false},
+     "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", nullptr, nullptr, false, false, false},
+    {"osmos-evo-1214-s", "/Models/osmos/osmos-evo-1214-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00001-of-00005.gguf",
+     "/Models/osmos/osmos-evo-1214-s/dspark", "/Models/osmos/osmos-evo-1214-s/osmos-picks.bin",
+     "/Models/osmos/osmos-evo-1214-s/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file", true, false, false},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf",
-     "/Models/osmos/osmos-evo/dspark", "/Models/osmos/osmos-evo/osmos-picks.bin", true, false, false},
+     "/Models/osmos/osmos-evo/dspark", "/Models/osmos/osmos-evo/osmos-picks.bin", nullptr, true, false, false},
     {"osmos-evo-inkling", "/Models/osmos/osmos-evo-inkling/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf",
-     "/Models/osmos/osmos-evo-inkling/ink2-mtp-q5k.gguf", "/Models/osmos/osmos-evo-inkling/osmos-picks.bin", false,
-     false, false},
+     "/Models/osmos/osmos-evo-inkling/ink2-mtp-q5k.gguf", "/Models/osmos/osmos-evo-inkling/osmos-picks.bin", nullptr,
+     false, false, false},
     {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf",
-     "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", nullptr, false, false, false},
+     "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", nullptr, nullptr, false, false, false},
     {"osmos1.7b", "/Models/osmos1.7b/osmos1.7b-Q4_0.gguf",
-     "/Models/osmos1.7b/osmos1.7b-dflash2-Q4_0.gguf", nullptr, false, false, false},
+     "/Models/osmos1.7b/osmos1.7b-dflash2-Q4_0.gguf", nullptr, nullptr, false, false, false},
 };
 constexpr uint32_t kSeqs = 4;
 constexpr uint32_t kPrompt[kSeqs] = {37, 61, 23, 90};  // each its own prompt (a seeded draw of the vocabulary)
@@ -85,11 +88,11 @@ static OsmosSeq* prompted(Osmos* e, uint32_t i, uint32_t V, int32_t* y) {
 }
 
 static bool one(const DraftPack& p) {
-  const std::string model = home(p.model), drafter = home(p.drafter), picks = home(p.picks);
-  if (access(model.c_str(), R_OK) || access(drafter.c_str(), R_OK))
+  const std::string model = home(p.model), drafter = home(p.drafter), picks = home(p.picks), engram = home(p.engram);
+  if (access(model.c_str(), R_OK) || access(drafter.c_str(), R_OK) || (!engram.empty() && access(engram.c_str(), R_OK)))
     return std::printf("  %s: no pack or drafter, skipped\n", p.name), false;
   char err[OSMOS_ERR] = "";
-  OsmosFiles files = {model.c_str(), nullptr, nullptr, nullptr};
+  OsmosFiles files = {model.c_str(), engram.empty() ? nullptr : engram.c_str(), nullptr, nullptr};
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);
   const uint32_t V = osmos_facts(m).vocab;
