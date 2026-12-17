@@ -50,6 +50,8 @@ static void part_of(const Tally *t, QuantPart *p)
 bool quant_report_with(const Gguf *model, const Gguf *engram_file, const Gguf *overlay, QuantReport *out,
                        char err[OSMOS_ERR])
 {
+  if (!model || !out)
+    return osmos_fail(err, "quant_report: missing model or output");
   if (!gguf_overlay_fits(model, overlay, err))
     return false;
   const GgufTensor *et = NULL;
@@ -91,4 +93,4 @@ bool quant_report(const Gguf *model, const Gguf *overlay, QuantReport *out, char
   return quant_report_with(model, NULL, overlay, out, err);
 }
 
-double quant_bpw(const QuantPart *p) { return p->values ? 8.0 * (double)p->bytes / (double)p->values : 0; }
+double quant_bpw(const QuantPart *p) { return p && p->values ? 8.0 * (double)p->bytes / (double)p->values : 0; }

@@ -79,6 +79,7 @@ void hy4_seq_destroy(Hy4Seq *s)
 }
 
 int32_t hy4_seq_position(const Hy4Seq *s) { return s ? s->pos : -1; }
+bool hy4_seq_broken(const Hy4Seq *s) { return !s || s->broken; }
 uint32_t hy4_seq_pages(const Hy4Seq *s) { return s ? s->kv.n_pages : 0; }
 
 bool hy4_seq_prompt(Hy4Seq *s, uint32_t end)

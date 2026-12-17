@@ -256,8 +256,10 @@ AVX512 static __m512i hsum4(__m512i a, __m512i b, __m512i c, __m512i d)
 #define SEL_HALF1 0xDD /* lanes 1, 3: their second halves */
 
 /* a group (n 8 or 16 blocks from block s0 of the row) times tokens' x into acc[t] (float lane e: block perm(e)) */
+#define Q2K_XSUM_GROUPS 32
 AVX512 static INLINE void group(uint32_t type, const uint8_t *row, uint32_t bytes, uint32_t s0, int n, const int8_t *q,
-                         const float *d, uint32_t cols, uint32_t m, __m512 *acc)
+                                const float *d, uint32_t cols, uint32_t m, const __m512 *xsum0, const __m512 *xsum1,
+                                __m512 *acc)
 {
   const uint32_t nb = cols / LANE_Q8_VALUES;
   __m512i mag[PAIRS];
@@ -269,10 +271,11 @@ AVX512 static INLINE void group(uint32_t type, const uint8_t *row, uint32_t byte
   for (int k = 0; k < n / 2; k++)
   {
     const uint32_t s = s0 + 2 * (uint32_t)k;
-    Pair p;
+    Pair p = {0};
     DECODE(type, row + (s / PER) * bytes, (int)(s % PER), &p);
     mag[k] = p.mag, neg[k] = p.neg, s21[k] = p.s21, sd[k / (PER / 2)] = p.d;
-    m8[k] = p.m8, smin[k / (PER / 2)] = p.dmin;
+    if (type == QTYPE_Q2_K)
+      m8[k] = p.m8, smin[k / (PER / 2)] = p.dmin;
   }
   /* each float lane's d (2s + 1) / 8 for its block's two halves, in lane.h's order: (d (2s + 1)) / 8 */
   const __m512i by = _mm512_permutexvar_epi8(
@@ -311,7 +314,8 @@ AVX512 static INLINE void group(uint32_t type, const uint8_t *row, uint32_t byte
       if (k < n / 2)
       {
         const __m512i xv = _mm512_loadu_si512(x + 64 * k);
-        dot[k] = _mm512_dpbusd_epi32(zero, mag[k], _mm512_mask_sub_epi8(xv, neg[k], zero, xv));
+        const __m512i xw = type == QTYPE_Q2_K ? xv : _mm512_mask_sub_epi8(xv, neg[k], zero, xv);
+        dot[k] = _mm512_dpbusd_epi32(zero, mag[k], xw);
       }
       else
         dot[k] = zero;
@@ -321,14 +325,22 @@ AVX512 static INLINE void group(uint32_t type, const uint8_t *row, uint32_t byte
     __m512 p1 = _mm512_mul_ps(ds1, _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(lo, hi, SEL_HALF1)));
     if (type == QTYPE_Q2_K) /* each half's x sum (codes all 1: vpdpbusd's), its minimum's part subtracted */
     {
-      const __m512i ones = _mm512_set1_epi8(1);
-      __m512i sx[PAIRS];
+      if (xsum0)
+      {
+        p0 = _mm512_sub_ps(p0, _mm512_mul_ps(dm0, xsum0[t]));
+        p1 = _mm512_sub_ps(p1, _mm512_mul_ps(dm1, xsum1[t]));
+      }
+      else
+      {
+        const __m512i ones = _mm512_set1_epi8(1);
+        __m512i sx[PAIRS];
 #pragma GCC unroll 8
-      for (int k = 0; k < PAIRS; k++)
-        sx[k] = k < n / 2 ? _mm512_dpbusd_epi32(zero, ones, _mm512_loadu_si512(x + 64 * k)) : zero;
-      const __m512i slo = hsum4(sx[0], sx[1], sx[2], sx[3]), shi = hsum4(sx[4], sx[5], sx[6], sx[7]);
-      p0 = _mm512_sub_ps(p0, _mm512_mul_ps(dm0, _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF0))));
-      p1 = _mm512_sub_ps(p1, _mm512_mul_ps(dm1, _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF1))));
+        for (int k = 0; k < PAIRS; k++)
+          sx[k] = k < n / 2 ? _mm512_dpbusd_epi32(zero, ones, _mm512_loadu_si512(x + 64 * k)) : zero;
+        const __m512i slo = hsum4(sx[0], sx[1], sx[2], sx[3]), shi = hsum4(sx[4], sx[5], sx[6], sx[7]);
+        p0 = _mm512_sub_ps(p0, _mm512_mul_ps(dm0, _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF0))));
+        p1 = _mm512_sub_ps(p1, _mm512_mul_ps(dm1, _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF1))));
+      }
     }
     const __m512 xd = _mm512_permutexvar_ps(perm, _mm512_maskz_loadu_ps(live, d + (uint64_t)t * nb + s0));
     acc[t] = _mm512_mask3_fmadd_ps(xd, _mm512_add_ps(p0, p1), acc[t], live);
@@ -354,23 +366,46 @@ AVX512 static INLINE void rows(uint32_t type, uint32_t bytes, const uint8_t *w, 
                         const int8_t *q, const float *d, uint32_t m, float *y, uint32_t ys)
 {
   const uint32_t nb = cols / LANE_Q8_VALUES, lanes = LANE_Q8_LANES(cols), row_bytes = (cols / QK) * bytes;
+  const uint32_t ng = (nb + GROUP - 1) / GROUP, lg = lanes / GROUP;
+  __m512 xsum0[Q2K_XSUM_GROUPS][CPU_Q8_TOKENS], xsum1[Q2K_XSUM_GROUPS][CPU_Q8_TOKENS];
+  const bool have_xsum = type == QTYPE_Q2_K && ng <= Q2K_XSUM_GROUPS && r0 < r1;
+  if (have_xsum)
+  {
+    const __m512i zero = _mm512_setzero_si512(), ones = _mm512_set1_epi8(1);
+    for (uint32_t g = 0, s = 0; g < ng; g++, s += GROUP)
+    {
+      const int gn = nb - s >= GROUP ? GROUP : GROUP / 2;
+      for (uint32_t t = 0; t < m; t++)
+      {
+        const int8_t *x = q + (uint64_t)t * cols + (uint64_t)s * LANE_Q8_VALUES;
+        __m512i sx[PAIRS];
+#pragma GCC unroll 8
+        for (int k = 0; k < PAIRS; k++)
+          sx[k] = k < gn / 2 ? _mm512_dpbusd_epi32(zero, ones, _mm512_loadu_si512(x + 64 * k)) : zero;
+        const __m512i slo = hsum4(sx[0], sx[1], sx[2], sx[3]), shi = hsum4(sx[4], sx[5], sx[6], sx[7]);
+        xsum0[g][t] = _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF0));
+        xsum1[g][t] = _mm512_cvtepi32_ps(_mm512_shuffle_i32x4(slo, shi, SEL_HALF1));
+      }
+    }
+  }
   for (uint32_t r = r0; r < r1; r++)
   {
     __m512 acc[LANE_GROUPS][CPU_Q8_TOKENS];
-    for (int v = 0; v < LANE_GROUPS; v++)
-      for (int t = 0; t < CPU_Q8_TOKENS; t++)
+    for (uint32_t v = 0; v < lg; v++)
+      for (uint32_t t = 0; t < m; t++)
         acc[v][t] = _mm512_setzero_ps();
-    for (uint32_t s = 0; s < nb; s += GROUP) /* a group's blocks lanes (s % lanes) .. + 15 */
+    for (uint32_t g = 0, s = 0; s < nb; g++, s += GROUP) /* a group's blocks lanes (s % lanes) .. + 15 */
     {
       __m512 *a = acc[(s % lanes) / GROUP];
+      const __m512 *xs0 = have_xsum ? xsum0[g] : NULL, *xs1 = have_xsum ? xsum1[g] : NULL;
       if (nb - s >= GROUP) /* the block count a constant: the group's loops unrolled, its codes in registers */
-        group(type, w + (uint64_t)r * row_bytes, bytes, s, GROUP, q, d, cols, m, a);
+        group(type, w + (uint64_t)r * row_bytes, bytes, s, GROUP, q, d, cols, m, xs0, xs1, a);
       else
-        group(type, w + (uint64_t)r * row_bytes, bytes, s, GROUP / 2, q, d, cols, m, a);
+        group(type, w + (uint64_t)r * row_bytes, bytes, s, GROUP / 2, q, d, cols, m, xs0, xs1, a);
     }
     for (uint32_t t = 0; t < m; t++)
     {
-      __m512 a[LANE_GROUPS] = {acc[0][t], acc[1][t]};
+      __m512 a[LANE_GROUPS] = {acc[0][t], lg > 1 ? acc[1][t] : acc[0][t]};
       y[(uint64_t)t * ys + r] = tree(a, (int)lanes);
     }
   }
@@ -427,7 +462,7 @@ bool cpu_q8_rows(uint32_t type, const void *w, uint32_t cols, uint32_t r0, uint3
   case QTYPE_Q2_K: fn = rows_q2_k; break;
   default: return false;
   }
-  if (!w || !q || !d || !y || !n || !cols || cols % QK || r1 < r0 || !cpu_q8_ready())
+  if (!w || !q || !d || !y || !n || !cols || cols % QK || r1 < r0 || (n > 1 && r1 > r0 && ys < r1) || !cpu_q8_ready())
     return false;
   for (uint32_t t0 = 0; t0 < n; t0 += CPU_Q8_TOKENS) /* each token's sums its own: any grouping the same bits */
   {

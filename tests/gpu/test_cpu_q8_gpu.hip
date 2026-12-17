@@ -123,16 +123,18 @@ int main() {
   char path[512];
   const TestModel which = test_model(path, sizeof path);
   int ndev = 0;
-  if (which == TestModel::kNone || hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0 || !cpu_q8_ready()) {
-    std::printf("[test_cpu_q8_gpu] skipped: no ds1017 or UD-IQ1_M, no GPU or no AVX-512 VNNI\n");
+  if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0 || !cpu_q8_ready()) {
+    std::printf("[test_cpu_q8_gpu] skipped: no GPU or no AVX-512 VNNI\n");
     return 77;
   }
-  char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
-  CHECK(g);
-  for (const char* name : which == TestModel::kUd ? kUdExperts : kGsqExperts)
-    for (int e : {7, 300}) expert(g, name, e);
-  gguf_destroy(g);
+  if (which != TestModel::kNone) {
+    char err[OSMOS_ERR] = "";
+    Gguf* g = test_open_model(path, which, err);
+    CHECK(g);
+    for (const char* name : which == TestModel::kUd ? kUdExperts : kGsqExperts)
+      for (int e : {7, 300}) expert(g, name, e);
+    gguf_destroy(g);
+  }
   synthetic(QTYPE_IQ3_XXS, 512, 4096, "random IQ3_XXS");
   synthetic(QTYPE_IQ3_XXS, 512, 2048, "random IQ3_XXS");
   synthetic(QTYPE_IQ3_S, 512, 4096, "random IQ3_S");  // GSQ-RCO's experts

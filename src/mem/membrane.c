@@ -471,6 +471,8 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
   held(m, in, unit), m->is_held[unit] = true;
   if (from_guess)
     m->held_from_guess[m->n_held - 1] = true, m->promote_pend[unit] = true;
+  else if (!m->passing && in == m->stream)
+    m->promote_pend[unit] = true;
   return true;
 }
 
@@ -615,14 +617,21 @@ bool membrane_begin(Membrane *m, uint32_t unit)
   while (reads_cancelled(m->reads, unit))
     if (!pump(m, true, perr))
       return false;
+  const bool from_guess = !m->passing && m->in_guess[unit] && pool_in(m, unit) == m->stream;
   Pool *in = pool_for(m, unit, false);
-  const PoolPin pin = pool_pin(in, unit, (const void *[POOL_PARTS]){0});
+  const PoolPin pin = pool_pin(in, unit, NULL);
   if (pin == POOL_FULL)
     return false;
   if (pin == POOL_WAIT)
     m->pend_in[m->n_pend] = in, m->pend[m->n_pend++] = unit;
   else
+  {
     held(m, in, unit);
+    if (from_guess)
+      m->held_from_guess[m->n_held - 1] = true;
+  }
+  if (!m->passing && in == m->stream)
+    m->promote_pend[unit] = true;
   m->is_held[unit] = true;
   return true;
 }
@@ -639,7 +648,11 @@ void membrane_settle(Membrane *m)
     if (pool_state(in, u) == POOL_READING)
       m->pend_in[keep] = in, m->pend[keep++] = u;
     else
+    {
       held(m, in, u); /* (read or failed: its hold where it was pinned) */
+      if (!m->passing && in == m->stream && m->in_guess[u])
+        m->held_from_guess[m->n_held - 1] = true;
+    }
   }
   m->n_pend = keep;
 }

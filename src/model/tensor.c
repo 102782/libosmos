@@ -11,10 +11,10 @@
 #include "osmos/model/qtype.h"
 #include "osmos/cpu/par.h"
 
-#define TENSOR_F16 1u /* ggml's F16: a file's small vectors (qtype.h has none: no kernel takes it) */
-
 bool tensor_read_fd(int fd, const GgufTensor *t, void *out)
 {
+  if (fd < 0 || !t || (t->bytes && !out))
+    return false;
   for (uint64_t at = 0; at < t->bytes;)
   {
     const ssize_t n = pread(fd, (uint8_t *)out + at, t->bytes - at, (off_t)(t->offset + at));
@@ -29,6 +29,8 @@ bool tensor_read_fd(int fd, const GgufTensor *t, void *out)
 
 bool tensor_read(const Gguf *g, const GgufTensor *t, void *out)
 {
+  if (!g || !t || t->file < 0 || t->file >= g->n_files || !g->paths || !g->paths[t->file])
+    return false;
   const int fd = open(g->paths[t->file], O_RDONLY);
   if (fd < 0)
     return false;
@@ -77,7 +79,9 @@ static void to_f32(void *ctx, uint64_t i0, uint64_t i1)
 
 float *tensor_f32(const Gguf *g, const GgufTensor *t, uint64_t *n)
 {
-  const uint32_t es = t->type == QTYPE_F32 ? 4 : t->type == TENSOR_F16 || t->type == QTYPE_BF16 ? 2 : 0;
+  if (!g || !t || !n)
+    return NULL;
+  const uint32_t es = t->type == QTYPE_F32 ? 4 : t->type == QTYPE_F16 || t->type == QTYPE_BF16 ? 2 : 0;
   if (!es)
     return NULL;
   *n = t->bytes / es;

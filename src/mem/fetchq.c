@@ -13,6 +13,20 @@
 
 #define FETCH_MAX_THREADS 64
 #define FETCH_QUEUE_START 256 /* the heap's first jobs: a decode's reads are a few dozen, a load's grow it */
+#define FETCHQ_CANCEL_BIT (1u << 31) /* latched in part_ready[unit] on cancel so racing workers never resurrect bits */
+
+static uint32_t mark_part_ready(atomic_uint *slot, int part)
+{
+  uint32_t cur = atomic_load_explicit(slot, memory_order_acquire);
+  for (;;)
+  {
+    if (cur & FETCHQ_CANCEL_BIT)
+      return 0u;
+    const uint32_t next = cur | (1u << part);
+    if (atomic_compare_exchange_weak_explicit(slot, &cur, next, memory_order_acq_rel, memory_order_acquire))
+      return next;
+  }
+}
 
 typedef struct Unit Unit;
 
@@ -166,10 +180,9 @@ static void *work(void *arg)
         atomic_fetch_sub_explicit(&u->part_left[part], 1, memory_order_acq_rel) == 1 &&
         !atomic_load_explicit(&u->bad, memory_order_acquire))
     {
-      const uint32_t mask = atomic_fetch_or_explicit(&q->part_ready[unit], 1u << part, memory_order_acq_rel) |
-                            (1u << part);
+      const uint32_t mask = mark_part_ready(&q->part_ready[unit], part);
       /* wake consumer early when parts 0+1 (gate+up) finish on a pinned read while part 2 (down) is still reading */
-      if (on_part && part < 2 && (mask & 0x3u) == 0x3u &&
+      if (mask && on_part && part < 2 && (mask & 0x3u) == 0x3u &&
           atomic_load_explicit(&u->need_zero, memory_order_acquire) &&
           atomic_load_explicit(&u->left, memory_order_acquire) > 1)
         on_part(unit, mask, part_arg);
@@ -256,7 +269,11 @@ bool fetchq_read(Fetchq *q, uint32_t unit, const PoolRange *parts, int n, void *
   {
     if (parts[k].bytes > 0 && !dst[k])
       return false;
-    chunks += (int)(chunk == UINT64_MAX ? parts[k].bytes > 0 : (parts[k].bytes + chunk - 1) / chunk);
+    const uint64_t add =
+        chunk == UINT64_MAX ? (uint64_t)(parts[k].bytes > 0) : (parts[k].bytes ? (parts[k].bytes - 1) / chunk + 1 : 0);
+    if (add > (uint64_t)(INT_MAX - chunks))
+      return false;
+    chunks += (int)add;
   }
   if (!chunks) /* nothing to read: done, ok */
   {
@@ -357,7 +374,10 @@ void fetchq_set_part_cb(Fetchq *q, fetch_part_fn on_part, void *part_arg)
 
 uint32_t fetchq_parts_ready(const Fetchq *q, uint32_t unit)
 {
-  return q && unit < q->n_units ? atomic_load_explicit(&q->part_ready[unit], memory_order_acquire) : 0u;
+  if (!q || unit >= q->n_units)
+    return 0u;
+  const uint32_t v = atomic_load_explicit(&q->part_ready[unit], memory_order_acquire);
+  return (v & FETCHQ_CANCEL_BIT) ? 0u : v;
 }
 
 void fetchq_need(Fetchq *q, uint32_t unit, uint64_t need)
@@ -426,7 +446,7 @@ uint64_t fetchq_drop_before(Fetchq *q, uint64_t cutoff_need, fetch_drop_fn may_d
     {
       atomic_store_explicit(&u->bad, true, memory_order_release);
       const uint32_t unit = u->unit;
-      atomic_store_explicit(&q->part_ready[unit], 0u, memory_order_release);
+      atomic_store_explicit(&q->part_ready[unit], FETCHQ_CANCEL_BIT, memory_order_release);
       (void)take(q, ev);
       const bool last_queued = u->queued == 0;
       if (atomic_fetch_sub(&u->left, 1) == 1)

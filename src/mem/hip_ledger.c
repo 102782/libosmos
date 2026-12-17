@@ -106,6 +106,8 @@ uint64_t ledger_left(const OsmosLedger *l)
 {
   if (!l)
     return UINT64_MAX;
+  if (l->taken > UINT64_MAX - FIT_HEADROOM)
+    return 0;
   const uint64_t used = l->taken + FIT_HEADROOM;
   return l->room > used ? l->room - used : 0;
 }
@@ -236,11 +238,14 @@ void ledger_release(OsmosLedger *l, void *p) { give_back(l, p); }
 
 hipError_t ledger_malloc(OsmosLedger *l, void **p, size_t bytes)
 {
+  if (!p)
+    return hipErrorInvalidValue;
+  *p = NULL;
   if (!take(l, bytes))
     return hipErrorOutOfMemory;
   const hipError_t r = hipMalloc(p, bytes);
   if (r != hipSuccess)
-    ledger_unreserve(l, bytes);
+    ledger_unreserve(l, bytes), *p = NULL;
   else
     note(l, *p, bytes);
   return r;
@@ -248,11 +253,14 @@ hipError_t ledger_malloc(OsmosLedger *l, void **p, size_t bytes)
 
 hipError_t ledger_host_malloc(OsmosLedger *l, void **p, size_t bytes, unsigned int flags)
 {
+  if (!p)
+    return hipErrorInvalidValue;
+  *p = NULL;
   if (!take(l, bytes))
     return hipErrorOutOfMemory;
   const hipError_t r = hipHostMalloc(p, bytes, flags);
   if (r != hipSuccess)
-    ledger_unreserve(l, bytes);
+    ledger_unreserve(l, bytes), *p = NULL;
   else
     note(l, *p, bytes);
   return r;

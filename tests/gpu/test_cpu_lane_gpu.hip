@@ -152,7 +152,7 @@ int main() {
     return 77;
   }
   char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
+  Gguf* g = test_open_model(path, which, err);
   CHECK(g);
   if (which == TestModel::kUd)
     for (int l : {0, 5, 20, 38}) layer(g, l);  // IQ1_S; IQ1_S gate and up, IQ2_XXS down; IQ2_XXS, IQ2_S down; IQ2_XS

@@ -177,21 +177,21 @@ static uint8_t *room(Pool *p, const Slot *s, Reach r)
   uint8_t *dev = take_spare(p, s->size);
   if (dev)
     return dev;
-  if (p->bytes + s->size <= p->budget && (dev = p->slots.alloc(s->size, p->slots.ctx)))
+  if (s->size <= p->budget - p->bytes && (dev = p->slots.alloc(s->size, p->slots.ctx)))
     return p->bytes += s->size, dev;
-  if (p->n_spare && p->bytes + s->size > p->budget && p->bytes - p->spare_bytes + s->size <= p->budget)
+  if (p->n_spare && s->size > p->budget - p->bytes && s->size <= p->budget - (p->bytes - p->spare_bytes))
   {
-    while (p->n_spare && p->bytes + s->size > p->budget)
+    while (p->n_spare && s->size > p->budget - p->bytes)
       drop_spare(p);
-    if (p->bytes + s->size <= p->budget && (dev = p->slots.alloc(s->size, p->slots.ctx)))
+    if (s->size <= p->budget - p->bytes && (dev = p->slots.alloc(s->size, p->slots.ctx)))
       return p->bytes += s->size, dev;
   }
   Slot *same = furthest(p, r, s->size); /* its memory reused as it is: no hole to find */
   if (same)
     return unpin(p, same);
-  if (p->bytes + s->size > p->budget && s->size > p->budget - kept(p, r))
+  if (s->size > p->budget - p->bytes && s->size > p->budget - kept(p, r))
     return NULL;
-  while (p->bytes + s->size > p->budget)
+  while (s->size > p->budget - p->bytes)
   {
     if (p->n_spare)
     {
@@ -357,6 +357,8 @@ void pool_destroy(Pool *p)
 
 static void fill(const Slot *s, const void *dev[POOL_PARTS])
 {
+  if (!dev)
+    return;
   for (int k = 0; k < s->u.n_parts; k++)
     dev[k] = s->dev + s->off[k] + s->head[k];
 }
@@ -404,7 +406,7 @@ void pool_want(Pool *p, uint32_t unit, uint64_t next)
 
 PoolPin pool_place(Pool *p, uint32_t unit, const void *dev[POOL_PARTS])
 {
-  if (!p || unit >= p->n || p->s[unit].state != POOL_COLD)
+  if (!p || unit >= p->n || p->s[unit].state != POOL_COLD || p->s[unit].holds != 0)
     return POOL_FULL;
   Slot *s = &p->s[unit];
   uint8_t *mem = room(p, s, (Reach){false, 0});

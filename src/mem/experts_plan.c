@@ -99,9 +99,9 @@ uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t ex
 bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, const bool *live,
                   uint64_t room, uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p)
 {
-  const size_t n = (size_t)layers * experts;
-  if (!units || !order || !p || !n)
+  if (!units || !order || !p || !layers || !experts || (uint64_t)layers > UINT32_MAX / experts)
     return false;
+  const size_t n = (size_t)layers * experts;
   bool *warm = calloc(n, 1);
   uint32_t *per = calloc(layers, sizeof *per);
   if (!warm || !per)
@@ -129,14 +129,18 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
   free(per);
   if (!every || !n_live)
     return free(warm), false;
-  const uint64_t given = room, floor = (uint64_t)most * largest; /* a layer's live units */
+  const uint64_t given = room;
+  const uint64_t raw_floor = (uint64_t)most * largest;
+  const uint64_t floor = raw_floor > all ? all : raw_floor; /* a layer's live units, capped to all */
   /* If every live expert fits whole with whole-mode stream_room (3 * largest), take the whole plan directly:
      starting the fixed-point loop at stream_room = 2 * floor can otherwise trap builds within one layer's
      size of `budget` in a streaming local minimum (stream_room = floor, n_warm < n_live). */
-  const uint64_t whole_room = all > floor ? all : floor;
+  const uint64_t whole_room = all;
   const uint64_t whole_stream = 3 * largest < 2 * floor ? 3 * largest : 2 * floor;
-  const uint64_t whole_rest = fixed + whole_stream + 4 * largest + 2 * grain;
-  if (budget && budget >= whole_rest && budget - whole_rest >= whole_room)
+  const uint64_t pad = 4 * largest + 2 * grain;
+  const bool whole_ok = whole_stream <= UINT64_MAX - pad && fixed <= UINT64_MAX - (whole_stream + pad);
+  const uint64_t whole_rest = whole_ok ? fixed + whole_stream + pad : UINT64_MAX;
+  if (budget && whole_ok && budget >= whole_rest && budget - whole_rest >= whole_room)
   {
     free(warm);
     *p = (ExpertsPlan){.room = whole_room, .stream_room = whole_stream, .largest = largest, .all = all,
@@ -151,7 +155,8 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
     if (budget) /* the build's whole budget: the experts' pool what the rest leaves (fixed, the stream, the slack) - the
                    budget a ceiling: the two slots' round-up to a whole grain each counted too */
     {
-      const uint64_t rest = fixed + stream_room + 4 * largest + 2 * grain;
+      const bool ok_rest = stream_room <= UINT64_MAX - pad && fixed <= UINT64_MAX - (stream_room + pad);
+      const uint64_t rest = ok_rest ? fixed + stream_room + pad : UINT64_MAX;
       room = budget > rest ? budget - rest : 0;
     }
     room = room > all ? all : room < floor ? floor : room;

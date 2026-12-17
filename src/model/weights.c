@@ -394,7 +394,9 @@ size_t weights_tensors(const Weights *w)
 
 size_t weights_tensor_index(const Weights *w, const GgufTensor *t)
 {
-  const bool own = t >= w->model->tensors && t < w->model->tensors + w->model->n_tensors;
+  const uintptr_t tp = (uintptr_t)t, base = (uintptr_t)w->model->tensors;
+  const uintptr_t end = base + w->model->n_tensors * sizeof *w->model->tensors;
+  const bool own = tp >= base && tp < end;
   return own ? (size_t)(t - w->model->tensors) : w->model->n_tensors + (size_t)(t - w->ov);
 }
 

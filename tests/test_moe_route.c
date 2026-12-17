@@ -180,6 +180,9 @@ int main(void)
     assert(!moe_route(idx, picks, k, E, TILE, &got.r));
     idx[picks / 2] = -1;
     assert(!moe_route(idx, picks, k, E, TILE, &got.r));
+    assert(!moe_route(idx, picks, 0, E, TILE, &got.r) && !moe_route(idx, picks, k, 0, TILE, &got.r) &&
+           !moe_route(idx, picks, k, E, 0, &got.r) && !moe_route(NULL, picks, k, E, TILE, &got.r) &&
+           !moe_route(idx, picks, k, E, TILE, NULL));
     free(got.mem), free(want.mem), free(got.key), free(want.key), free(idx);
   }
   printf("  an int8 decode's entries (moe_q8_entries): every run's rows once, parts of 1 .. chunk, the most rows first, "

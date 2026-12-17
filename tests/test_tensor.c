@@ -26,7 +26,7 @@ int main(void)
   assert(write(wfd, buf, sizeof buf) == (ssize_t)sizeof buf);
   close(wfd);
   char *paths[1] = {path};
-  Gguf g = {1, paths, NULL, NULL, 0, NULL, 0};
+  Gguf g = {.n_files = 1, .paths = paths};
   const GgufTensor tf = {"f", 0, 1, {3}, 0, 16, 12}, th = {"h", 1, 1, {4}, 0, 32, 8}, tb = {"b", 30, 1, {2}, 0, 48, 4};
   const GgufTensor tq = {"q", 8, 1, {32}, 0, 0, 34}, past = {"p", 0, 1, {8}, 0, 40, 32};
 

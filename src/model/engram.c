@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -147,6 +148,8 @@ Engram *engram_create_shape(const EngramShape *s, char err[OSMOS_ERR])
     return fail(err, "no shape"), NULL;
   if (s->ngram > ENGRAM_MAX_NGRAM)
     return fail(err, "an n-gram longer than this build hashes"), NULL;
+  if (s->heads > INT_MAX / (s->ngram - 1))
+    return fail(err, "engram columns overflow"), NULL;
   Engram *e = calloc(1, sizeof *e);
   if (!e)
     return fail(err, "out of memory"), NULL;
@@ -176,7 +179,9 @@ Engram *engram_create(const Weights *w, const int *fds, char err[OSMOS_ERR])
                            (uint64_t)g->n_vocab, g->engram_pad, g->engram_vocab, rows};
     return engram_create_shape(&s, err);
   }
-  if (g->engram_max_ngram > ENGRAM_MAX_NGRAM)
+  if (n <= 0 || !w->eg_token_map || !w->eg_multipliers || !w->eg_primes || !w->eg_offsets)
+    return fail(err, "no Engram layers or hash tensors"), NULL;
+  if (g->engram_max_ngram < 2 || g->engram_max_ngram > ENGRAM_MAX_NGRAM)
     return fail(err, "an n-gram longer than this build hashes"), NULL;
   Engram *e = calloc(1, sizeof *e);
   if (!e)

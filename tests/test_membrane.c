@@ -906,6 +906,28 @@ static void test_pump_wait_failed(void)
   printf("  a held unit's failed read, then a wait with nothing reading: refused (%s), never blocked\n", err);
 }
 
+/* membrane_begin on a decode guess in m->stream must not strand the unit in m->stream across membrane_commit */
+static void test_begin_guess_no_strand(void)
+{
+  char err[OSMOS_ERR] = "";
+  Membrane *m = make(12, 4, NULL, 0);
+  visit(m, 0, false);
+  const uint32_t g = 1 * E + 2; /* layer 1 unit 2: cold, guessed during layer 0 */
+  membrane_guess(m, g);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  /* settle the guess into m->stream, then acquire via membrane_begin (CPU lane path) */
+  while (membrane_reading(m, g))
+    assert(membrane_pump_wait(m, g, err));
+  assert(membrane_begin(m, g));
+  membrane_settle(m);
+  assert(membrane_commit(m, err));
+  assert(membrane_in_pool(m, g)); /* promoted to m->pool, not stranded in m->stream */
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  membrane_begin on a decode guess promotes to m->pool on commit (never stranded in m->stream)\n");
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -963,6 +985,7 @@ int main(void)
     test_early_guess_deterministic();
     test_parts_ready();
     test_pump_wait_failed();
+    test_begin_guess_no_strand();
     test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();

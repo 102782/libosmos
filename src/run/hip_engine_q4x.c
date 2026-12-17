@@ -51,8 +51,6 @@ static void m_close(void *p)
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
-  if (files->lsa)
-    return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -63,13 +61,10 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
       !(m->w = q4x_weights_create_with(m->g, m->table, m->ov, err)))
     return m_close(m), NULL;
   const Q4xGeometry *geo = &m->w->geo;
-  uint32_t stream_r = (uint32_t)((geo->n_experts - 1) / geo->n_used);
-  if (!stream_r)
-    stream_r = 1;
   /* a decode round's most tokens: below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
-                        stream_r, 0, true,
+                        osmos_stream_round_tokens(geo->n_experts, geo->n_used), 0, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
@@ -277,6 +272,7 @@ const OsmosFamily osmos_q4x = {
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
         OSMOS_TAKES_DRAFTER_FEATURE |
         OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION,
+    OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,

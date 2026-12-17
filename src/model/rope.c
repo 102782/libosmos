@@ -22,8 +22,10 @@ bool rope_freqs(const Rope *r, float *freqs)
   const double lb = 2 * log(r->base);
   const double c_fast = r->dim * log(r->original / (r->beta_fast * two_pi)) / lb;
   const double c_slow = r->dim * log(r->original / (r->beta_slow * two_pi)) / lb;
-  const int low = (int)fmax(floor(c_fast), 0);
-  const int high = (int)fmin(ceil(c_slow), r->dim - 1);
+  const double f_low = fmin(fmax(floor(c_fast), 0.0), (double)(r->dim - 1));
+  const double f_high = fmax(fmin(ceil(c_slow), (double)(r->dim - 1)), 0.0);
+  const int low = (int)f_low;
+  const int high = (int)f_high;
   const float span = high - low > 0 ? (float)(high - low) : 1e-3f;
   for (int i = 0; i < half; i++)
   {

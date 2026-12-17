@@ -45,6 +45,12 @@ const char *state_parts_load(const void *head, uint64_t head_bytes, const StateP
    or the failed copy. its header and any sum the caller's */
 const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out);
 const char *state_parts_from_host(const StatePart *p, int n, const uint8_t *in);
+/* whole-mark save/load into/from a host buffer: drains stream, copies header + parts + trailing 64-bit FNV-1a sum
+   (save), or verifies trailing sum + drains stream + copies parts into device (load). NULL, or which step failed */
+const char *state_parts_mark_save(const void *head, uint64_t head_bytes, const StatePart *p, int n, void *out,
+                                  uint64_t bytes, void *stream);
+const char *state_parts_mark_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, const void *in,
+                                  uint64_t bytes, void *stream);
 
 /* a loaded header's checks, every family's - each a rule and its words one place. each NULL, or why: the format and
    model (magic, version, identity); a position within the context; a history's tokens within the vocabulary (the first

@@ -123,7 +123,8 @@ int main() {
   int ndev = 0;
   char path[512];
   const TestModel which = test_model(path, sizeof path);  // the oracle's dump must be of this model (its pack)
-  if (which == TestModel::kNone || !load(ref + "/ids.bin", &ids) || !load(ref + "/logits.bin", &logits) ||
+  if (which == TestModel::kNone || (test_model_is_1214(path) && !std::getenv("OSMOS_ORACLE_REF")) ||
+      !load(ref + "/ids.bin", &ids) || !load(ref + "/logits.bin", &logits) ||
       !load(ref + "/hs.bin", &hs) || hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
     std::printf("[test_model_gpu] skipped: no model, oracle dump (oracle/ref_gguf.py --dump, npz2bin.py) or no GPU\n");
     return 77;

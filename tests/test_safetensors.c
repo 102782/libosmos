@@ -62,6 +62,8 @@ int main(void)
   assert(!st_create("/nonexistent/x.safetensors", err) && strstr(err, "cannot open"));
   assert(!st_create("/nonexistent/x.safetensors", NULL)); /* NULL err allowed (osmos/err.h) */
   err[0] = 0;
+  assert(!st_create(dir, err) && strstr(err, "cannot open")); /* a directory is not a regular file */
+  err[0] = 0;
   assert(!st_create(NULL, err) && err[0]);
   assert(!st_create(NULL, NULL));
   { /* file shorter than the 8-byte header length: refused without uint64 underflow */

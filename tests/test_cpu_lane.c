@@ -105,6 +105,10 @@ static void check(uint32_t type_gu, uint32_t type_down, int threads, const int *
   assert(!cpu_lane_submit(c, &bad));
   bad.n_rows = ROWS, bad.y = NULL;
   assert(!cpu_lane_submit(c, &bad));
+  CpuLaneExpert ov[2] = {e[0], e[1]};
+  ov[0].row0 = 0, ov[0].cnt = 3, ov[1].row0 = 2, ov[1].cnt = 2; /* overlapping row 2 */
+  bad.y = y, bad.e = ov, bad.n_e = 2;
+  assert(!cpu_lane_submit(c, &bad));
   assert(seq == 2 && cpu_lane_wait(c)); /* nothing queued by them */
   cpu_lane_destroy(c);
   free(w), free(x), free(y), free(ref);

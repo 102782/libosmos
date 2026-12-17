@@ -38,10 +38,6 @@ static void m_close(void *p)
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
-  if (files->lsa)
-    return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
-  if (files->table || files->overlay)
-    return osmos_fail(err, "minicpm5_moe: no table file or overlay is read"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -60,6 +56,7 @@ typedef struct Eng
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   Gguf *dg;              /* the drafter's file, or NULL */
   Q4xDflash *df;         /* its DSpark, or NULL */
+  uint32_t round_tokens;
 } Eng;
 
 static void e_destroy(void *p)
@@ -99,6 +96,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                                                 test_mc5_dspark_gpu) */
   if (!(e->f = mc5_forward_create(m->w, &mo, err)))
     return e_destroy(e), NULL;
+  if (mc5_forward_whole(e->f) || !g->n_used)
+    e->round_tokens = MC5_LOGIT_ROWS;
+  else
+  {
+    const uint32_t cap = osmos_stream_round_tokens(g->n_experts, g->n_used);
+    e->round_tokens = cap < MC5_LOGIT_ROWS ? cap : MC5_LOGIT_ROWS;
+  }
   return e;
 }
 
@@ -130,6 +134,7 @@ static uint32_t e_block(const void *p)
   return e->df ? ((uint32_t)e->df->geo.block < MC5_MAX_BACK ? (uint32_t)e->df->geo.block : MC5_MAX_BACK - 1) : 0;
 }
 static bool e_whole(const void *p) { return mc5_forward_whole(fwd(p)); }
+static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 static bool e_kv_full(const void *p) { return mc5_forward_kv_full(fwd(p)); }
 
 static bool s_draft_ready(const void *s) { return mc5_seq_draft_ready((const Mc5Seq *)s); }
@@ -172,13 +177,14 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_mc5 = {
     "minicpm5_moe",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER, /* its options (engine_impl.h) */
+    0u,
     m_open,       m_close,     e_create,    e_destroy, e_identity, e_stats,
     e_step,       e_kept,      e_block,     s_create,  s_destroy,  s_reset, s_prompt, s_rollback,
     s_reach,      s_position,  s_state_bytes, s_save_to, s_load_from,
     s_seed,       s_draft_all,
     true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
-    NULL,         e_whole,     NULL,        e_kv_full, s_pages,
+    NULL,         e_whole,     e_round_tokens, e_kv_full, s_pages,
     s_seed_all,   s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     NULL, /* seed_window: facts.seed_window */

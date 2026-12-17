@@ -42,6 +42,8 @@ static const char *read_tensor_fd(OsmosLedger *l, int fd, const GgufTensor *t, v
 
 const char *gpu_read_tensor(OsmosLedger *l, const Gguf *g, const GgufTensor *t, void *pin, uint64_t piece, void **dev)
 {
+  if (dev)
+    *dev = NULL;
   const int fd = open(g->paths[t->file], O_RDONLY);
   if (fd < 0)
     return "its file not opened";
@@ -111,7 +113,11 @@ void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev,
 {
   uint64_t bytes = 0;
   for (int i = 0; i < k; i++)
+  {
+    if (t[i]->bytes > UINT64_MAX - GPU_BUFS_PAD - bytes)
+      return *slot_out = NULL, NULL;
     bytes += t[i]->bytes;
+  }
   /* skip zeroing the multi-GB payload overwritten immediately below; zero only the trailing GPU_BUFS_PAD */
   const uint64_t total = bytes + GPU_BUFS_PAD;
   if (ledger_malloc(l, slot_out, total) != hipSuccess)
@@ -132,10 +138,14 @@ void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev,
   return buf;
 }
 
-bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)
+static bool gpu_quant_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D,
+                           bool q4, void **out)
 {
+  if (!src || !out || !V || !D || D % 32u)
+    return false;
+  *out = NULL;
   const uint32_t chunk = 4096;
-  const uint64_t rb = q4x_kv_row_bytes(D);
+  const uint64_t rb = q4 ? (uint64_t)(D / 32u) * 18u : q4x_kv_row_bytes(D);
   void *q = NULL;
   float *tmp = NULL;
   bool ok = ledger_malloc(l, &q, (uint64_t)V * rb) == hipSuccess &&
@@ -143,8 +153,9 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
   for (uint32_t r = 0; ok && r < V; r += chunk)
   {
     const uint32_t m = V - r < chunk ? V - r : chunk;
+    uint8_t *dst = (uint8_t *)q + (uint64_t)r * rb;
     ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
-         q4x_kv_put(tmp, NULL, m, D, (uint8_t *)q + (uint64_t)r * rb, NULL, NULL);
+         (q4 ? quant_pack_q4_0(tmp, (uint64_t)m * D, dst, NULL) : q4x_kv_put(tmp, NULL, m, D, dst, NULL, NULL));
   }
   if (hipDeviceSynchronize() != hipSuccess)
     ok = false;
@@ -156,28 +167,12 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
   return ok;
 }
 
+bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)
+{
+  return gpu_quant_rows(l, type, src, row_bytes, V, D, false, out);
+}
+
 bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)
 {
-  if (!src || !out || !V || !D || D % 32u)
-    return false;
-  const uint32_t chunk = 4096;
-  const uint64_t rb = (uint64_t)(D / 32u) * 18u;
-  void *q = NULL;
-  float *tmp = NULL;
-  bool ok = ledger_malloc(l, &q, (uint64_t)V * rb) == hipSuccess &&
-            ledger_malloc(l, (void **)&tmp, (uint64_t)chunk * D * sizeof(float)) == hipSuccess;
-  for (uint32_t r = 0; ok && r < V; r += chunk)
-  {
-    const uint32_t m = V - r < chunk ? V - r : chunk;
-    ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
-         quant_pack_q4_0(tmp, (uint64_t)m * D, (uint8_t *)q + (uint64_t)r * rb, NULL);
-  }
-  if (hipDeviceSynchronize() != hipSuccess)
-    ok = false;
-  if (tmp)
-    ledger_free(l, tmp);
-  if (!ok && q)
-    ledger_free(l, q), q = NULL;
-  *out = q;
-  return ok;
+  return gpu_quant_rows(l, type, src, row_bytes, V, D, true, out);
 }

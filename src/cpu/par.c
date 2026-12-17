@@ -32,12 +32,18 @@ static ParPool g_pool = {
 
 static _Thread_local bool g_in_par = false;
 
-static uint64_t online_cap(void)
+static uint64_t g_online_cap = 1;
+static void probe_online_cap(void)
 {
   const long n = sysconf(_SC_NPROCESSORS_ONLN);
-  if (n < 1)
-    return 1;
-  return (uint64_t)n < CPU_PAR_THREADS ? (uint64_t)n : CPU_PAR_THREADS;
+  g_online_cap = n < 1 ? 1 : ((uint64_t)n < CPU_PAR_THREADS ? (uint64_t)n : CPU_PAR_THREADS);
+}
+
+static uint64_t online_cap(void)
+{
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, probe_online_cap);
+  return g_online_cap;
 }
 
 static void *worker_main(void *arg)
@@ -54,8 +60,8 @@ static void *worker_main(void *arg)
     seen = g_pool.gen;
     const CpuParFn fn = g_pool.fn;
     void *const ctx = g_pool.ctx;
-    const uint64_t r0 = g_pool.rows * (w + 1) / g_pool.k;
-    const uint64_t r1 = g_pool.rows * (w + 2) / g_pool.k;
+    const uint64_t r0 = (uint64_t)((__uint128_t)g_pool.rows * (w + 1) / g_pool.k);
+    const uint64_t r1 = (uint64_t)((__uint128_t)g_pool.rows * (w + 2) / g_pool.k);
     pthread_mutex_unlock(&g_pool.mu);
     g_in_par = true;
     fn(ctx, r0, r1);

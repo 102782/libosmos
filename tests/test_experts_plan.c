@@ -279,6 +279,16 @@ int main(void)
     printf("  experts_order (round-robin, per-layer, global, ties) & experts_host_copy ok\n");
   }
   printf("  %d pruned plans: a model of the live units' own plan; experts_keep's ranking\n", test_keep());
+  { /* 1 layer with uneven unit sizes: most * largest > all must still keep floor <= all and room <= all */
+    PoolUnit u[4];
+    for (int i = 0; i < 4; i++)
+      u[i] = (PoolUnit){.part = {{3, (uint64_t)i * (4u << 20), i == 0 ? (3u << 20) : (64u << 10)}}, .n_parts = 1};
+    const uint32_t order[4] = {0, 1, 2, 3};
+    ExpertsPlan lo, hi;
+    assert(experts_plan(u, 1, 4, order, NULL, 0, 1, 0, GRAIN, &lo));
+    assert(experts_plan(u, 1, 4, order, NULL, 0, ~0ull >> 4, 0, GRAIN, &hi));
+    assert(lo.room <= lo.all && hi.room <= hi.all && lo.room <= hi.room);
+  }
   printf("[test_experts_plan] ok\n");
   return 0;
 }

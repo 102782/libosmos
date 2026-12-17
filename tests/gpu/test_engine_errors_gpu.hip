@@ -124,6 +124,11 @@ static bool one(const SmallPack& p) {
       err[0] = 0;
       CHECK(!osmos_create(m, &q, err) && std::strstr(err, "no_guess"));
       named_once(arch, "no_guess refused", err);
+      q = small_pack_options(m, 1024);
+      q.npu_share = 0.5f;
+      err[0] = 0;
+      CHECK(!osmos_create(m, &q, err) && std::strstr(err, "npu"));
+      named_once(arch, "npu_share refused", err);
     }
   }
   if (p.drafter) {  // a drafter that is not one (the model's own file): the family named once, its drafter's cause after

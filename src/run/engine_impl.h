@@ -14,11 +14,28 @@ static inline uint32_t osmos_step_tokens(const OsmosOptions *o, uint32_t family_
   return t < o->max_ctx ? t : o->max_ctx;
 }
 
+/* streamed decode round token cap: below reading every expert (clamped >= 1) */
+static inline uint32_t osmos_stream_round_tokens(int64_t n_experts, int64_t n_used)
+{
+  if (n_experts <= 1 || n_used <= 0)
+    return 1u;
+  const uint64_t cap = (uint64_t)(n_experts - 1) / (uint64_t)n_used;
+  return cap < 1u ? 1u : (cap > UINT32_MAX ? UINT32_MAX : (uint32_t)cap);
+}
+
 /* convert an optional kv_bytes cap to kv_tokens (0 leaves *out unchanged); refuses caps smaller than one page */
 static inline bool osmos_kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, uint32_t *out, char err[OSMOS_ERR])
 {
   return kv_tokens_from_bytes(kv_bytes, page_bytes, out, err);
 }
+
+/* optional sidecar files a family accepts at osmos_open (OsmosFamily's files; refused centrally otherwise) */
+enum
+{
+  OSMOS_FILES_TABLE = 1u << 0,
+  OSMOS_FILES_OVERLAY = 1u << 1,
+  OSMOS_FILES_LSA = 1u << 2,
+};
 
 /* the options a family takes (OsmosFamily's takes): one set past the family's refused by osmos_create, the option
    named - never ignored. max_ctx, max_tokens and fill every family's */
@@ -44,6 +61,7 @@ typedef struct OsmosFamily
 {
   const char *arch; /* general.architecture */
   uint32_t takes;   /* the options it takes (OSMOS_TAKES_*) */
+  uint32_t files;   /* optional sidecar files it accepts (OSMOS_FILES_*) */
   void *(*open)(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR]);
   void (*close)(void *model);
   void *(*create)(const void *model, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR]);

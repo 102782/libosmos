@@ -1,6 +1,7 @@
 /* osmos/gpu/state_parts.h: a state's parts moved between the device and a sink or source, its sum */
 #include <hip/hip_runtime_api.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "osmos/gpu/state_parts.h"
 #include "osmos/model/fnv.h"
@@ -160,4 +161,40 @@ const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out) { retur
 const char *state_parts_from_host(const StatePart *p, int n, const uint8_t *in)
 {
   return move_host(p, n, (uint8_t *)in, false);
+}
+
+const char *state_parts_mark_save(const void *head, uint64_t head_bytes, const StatePart *p, int n, void *out,
+                                  uint64_t bytes, void *stream)
+{
+  const uint64_t need = state_parts_bytes(head_bytes, p, n);
+  if (!out || bytes < need)
+    return "the mark buffer is too small";
+  if (!gpu_stream_drain(stream))
+    return "a GPU call failed (before the mark's save)";
+  uint8_t *b = out;
+  if (head_bytes)
+    memcpy(b, head, head_bytes);
+  const char *why = state_parts_to_host(p, n, b + head_bytes);
+  if (why)
+    return why;
+  const uint64_t sum = fnv(b, need - sizeof sum, FNV_SEED);
+  memcpy(b + need - sizeof sum, &sum, sizeof sum);
+  return NULL;
+}
+
+const char *state_parts_mark_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, const void *in,
+                                  uint64_t bytes, void *stream)
+{
+  (void)head;
+  const uint64_t need = state_parts_bytes(head_bytes, p, n);
+  if (!in || bytes != need)
+    return "a damaged mark (its size)";
+  const uint8_t *b = in;
+  uint64_t want = 0;
+  memcpy(&want, b + need - sizeof want, sizeof want);
+  if (fnv(b, need - sizeof want, FNV_SEED) != want)
+    return "a damaged mark (its checksum)";
+  if (!gpu_stream_drain(stream))
+    return "a GPU call failed (before the mark's load)";
+  return state_parts_from_host(p, n, b + head_bytes);
 }
