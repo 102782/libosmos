@@ -1,5 +1,6 @@
-/* Family-specific chat request readers (Qwen3.8, Qwen4, Hy4-flash, Inkling-2, LFM3, MiniCPM5): consolidates shared
-   preserve_thinking / preserved_thinking alias parsing, NUL-free effort checks, and message/tool canonicalization */
+/* Family-specific chat request readers (Qwen3.8, Qwen4, Hy4-flash, Inkling-2, LFM3, MiniCPM5):
+   preserve_thinking is validated once in request.c; here each family validates its own reasoning_effort and builds
+   canonical messages + tools */
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,21 +11,9 @@
 #include "osmos/err.h"
 #include "osmos/text/chat_qwen.h"
 
-/* accept preserve_thinking and preserved_thinking interchangeably across thinking families (refuse conflict) */
-static bool read_preserve(const Json *body, bool *given, bool *val, char err[OSMOS_ERR])
+static bool effort_short_str(const Json *eff, size_t cap)
 {
-  const Json *kw = json_get(body, "chat_template_kwargs");
-  const Json *a = json_get(kw, "preserve_thinking"), *b = json_get(kw, "preserved_thinking");
-  if (a && a->type != JSON_TRUE && a->type != JSON_FALSE && a->type != JSON_NULL)
-    return osmos_fail(err, "chat_template_kwargs.preserve_thinking: true or false");
-  if (b && b->type != JSON_TRUE && b->type != JSON_FALSE && b->type != JSON_NULL)
-    return osmos_fail(err, "chat_template_kwargs.preserved_thinking: true or false");
-  const bool ha = a && a->type != JSON_NULL, hb = b && b->type != JSON_NULL;
-  if (ha && hb && a->type != b->type)
-    return osmos_fail(err, "chat_template_kwargs: preserve_thinking and preserved_thinking disagree");
-  *given = ha || hb;
-  *val = ha ? (a->type == JSON_TRUE) : hb ? (b->type == JSON_TRUE) : false;
-  return true;
+  return eff->type == JSON_STRING && eff->len < cap && !json_has_nul(eff);
 }
 
 static bool finish_family(const Json *body, Request *r, char err[OSMOS_ERR])
@@ -35,15 +24,21 @@ static bool finish_family(const Json *body, Request *r, char err[OSMOS_ERR])
   return request_tools(body, budget, &r->tools, err);
 }
 
+static bool check_binary_effort(const Json *eff, const char *family, char err[OSMOS_ERR])
+{
+  if (eff && eff->type != JSON_NULL &&
+      (eff->type != JSON_STRING || (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "high"))))
+    return osmos_fail(err, "reasoning_effort: %s's template has no effort levels (high: thinking on, none: off)",
+                      family);
+  return true;
+}
+
 bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
   const Json *eff = request_effort(body);
-  if (eff && eff->type != JSON_NULL && (eff->type != JSON_STRING || eff->len >= sizeof r->level || json_has_nul(eff)))
+  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
     return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
-  bool given = false, pval = false;
-  if (!read_preserve(body, &given, &pval, err))
-    return false;
   if (eff && eff->type == JSON_STRING)
   {
     if (r->mode == CHAT_THINKING)
@@ -53,7 +48,6 @@ bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS
              !json_eq(eff->s, eff->len, "xhigh"))
       return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
   }
-  r->preserve_given = given, r->preserve = given ? pval : r->preserve_default;
   return finish_family(body, r, err);
 }
 
@@ -62,19 +56,17 @@ bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMO
   (void)d;
   const Json *eff = request_effort(body);
   const Json *et = json_get(json_get(body, "chat_template_kwargs"), "enable_thinking");
-  if (et && et->type != JSON_TRUE && et->type != JSON_FALSE && et->type != JSON_NULL)
-    return osmos_fail(err, "chat_template_kwargs.enable_thinking: true or false");
-  bool given = false, pval = false;
-  if (!read_preserve(body, &given, &pval, err))
-    return false;
-  if (eff && eff->type != JSON_NULL && (eff->type != JSON_STRING || eff->len >= sizeof r->level || json_has_nul(eff)))
+  const Json *tt = json_get(json_get(body, "thinking"), "type");
+  const bool forced_on = (et && et->type == JSON_TRUE) ||
+                         (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "enabled"));
+  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
     return osmos_fail(err, "reasoning_effort: xhigh, high, medium, low, minimal, off or none");
   if (eff && eff->type == JSON_STRING)
   {
     const bool off = json_eq(eff->s, eff->len, "off") || json_eq(eff->s, eff->len, "none");
     if (off)
     {
-      if (et && et->type == JSON_TRUE)
+      if (forced_on)
         return osmos_fail(err, "conflict thinking settings: enable_thinking=true with reasoning_effort=%s", eff->s);
       r->mode = CHAT_PLAIN, r->level[0] = 0;
     }
@@ -90,14 +82,13 @@ bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMO
         memcpy(r->level, eff->s, eff->len + 1);
     }
   }
-  r->preserve_given = given, r->preserve = given ? pval : r->preserve_default;
   return finish_family(body, r, err);
 }
 
 bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *eff = request_effort(body);
-  if (eff && eff->type != JSON_NULL && (eff->type != JSON_STRING || eff->len >= sizeof r->level || json_has_nul(eff)))
+  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
   {
     char list[128] = "no_think, high, max";
     if (d && d->hy4 && d->hy4->efforts[0][0])
@@ -108,9 +99,6 @@ bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
     }
     return osmos_fail(err, "reasoning_effort: %s or none", list);
   }
-  bool given = false, pval = false;
-  if (!read_preserve(body, &given, &pval, err))
-    return false;
   if (eff && eff->type == JSON_STRING)
   {
     if (json_eq(eff->s, eff->len, "no_think"))
@@ -118,9 +106,7 @@ bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
     else if (!json_eq(eff->s, eff->len, "none"))
       memcpy(r->level, eff->s, eff->len + 1);
   }
-  if (given)
-    r->preserve_given = true, r->preserve = pval;
-  else if (r->preserve_set)
+  if (!r->preserve_given && r->preserve_set)
     r->preserve_given = true, r->preserve = r->preserve_default;
   return finish_family(body, r, err);
 }
@@ -170,23 +156,11 @@ bool request_ink2(const Dialect *d, const Json *body, Request *r, char err[OSMOS
 bool request_lfm3(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
-  if (eff && eff->type != JSON_NULL &&
-      (eff->type != JSON_STRING || (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "high"))))
-    return osmos_fail(err, "reasoning_effort: LFM3's template has no effort levels (high: thinking on, none: off)");
-  bool given = false, pval = false;
-  if (!read_preserve(body, &given, &pval, err))
-    return false;
-  r->preserve_given = given, r->preserve = given ? pval : r->preserve_default;
-  return finish_family(body, r, err);
+  return check_binary_effort(request_effort(body), "LFM3", err) && finish_family(body, r, err);
 }
 
 bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
-  if (eff && eff->type != JSON_NULL &&
-      (eff->type != JSON_STRING || (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "high"))))
-    return osmos_fail(err, "reasoning_effort: MiniCPM5's template has no effort levels (high: thinking on, none: off)");
-  return finish_family(body, r, err);
+  return check_binary_effort(request_effort(body), "MiniCPM5", err) && finish_family(body, r, err);
 }

@@ -233,7 +233,9 @@ static char *shard_path(const char *first, int no, int count)
   char want[32], num[32];
   snprintf(want, sizeof want, "-00001-of-%05d", count);
   snprintf(num, sizeof num, "-%05d-of-%05d", no, count);
-  const char *at = strstr(first, want);
+  const char *slash = strrchr(first, '/');
+  const char *base = slash ? slash + 1 : first;
+  const char *at = strstr(base, want);
   if (!at || strlen(num) != strlen(want))
     return NULL;
   char *p = strdup(first);
@@ -248,8 +250,12 @@ static bool open_file(Gguf *g, int file, const char *path, char *err, uint64_t *
   r.path = path;
   r.err = err;
   struct stat st;
-  if (stat(path, &st) != 0 || !(r.f = fopen(path, "rb")))
+  if (!(r.f = fopen(path, "rb")) || fstat(fileno(r.f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+  {
+    if (r.f)
+      fclose(r.f);
     return gguf_fail(&r, "cannot open");
+  }
   r.size = (uint64_t)st.st_size;
   g->sizes[file] = r.size;
   const bool ok = read_file(g, file, &r, split_count, split_no);

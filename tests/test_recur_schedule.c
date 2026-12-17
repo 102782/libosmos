@@ -103,6 +103,15 @@ static void one(RecurSchedule *sch, int n, int start, int end, int T, float omeg
   checked++;
 }
 
+static void stock_bounds(void)
+{
+  RecurSchedule sch;
+  recur_schedule_stock(-5, &sch);
+  assert(sch.n_layers == 0 && sch.n_visits == 0 && sch.n_slots == 0 && sch.T == 1);
+  recur_schedule_stock(RECUR_LAYERS_MAX + 50, &sch);
+  assert(sch.n_layers == RECUR_LAYERS_MAX && sch.n_visits == RECUR_LAYERS_MAX && sch.n_slots == RECUR_LAYERS_MAX);
+}
+
 /* alesha-v3's (entry, mixers before 15, 19, 23, 27) and Loop4-HC's (entry, mixers after them) on Qwen4's core: the
    entry, each mixer on passes >= 1 at its layer, the core's exit kept on passes 0 .. T - 2 */
 static void q4x_kinds(RecurSchedule *sch, bool hist, int T)
@@ -313,6 +322,7 @@ int main(void)
     free(d);
     printf("  a drafter's taps: outside the core taken, inside refused by name (the layer, the core), T 2 .. 8\n");
   }
+  stock_bounds();
   free(s), free(sch);
   printf("[test_recur_schedule] ok\n");
   return 0;

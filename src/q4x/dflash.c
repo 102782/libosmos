@@ -1,123 +1,68 @@
-#include <limits.h>
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "osmos/gpu/ops.h"
-#include "osmos/model/qtype.h"
-#include "osmos/q4x/dflash.h"
-#include "../model/gguf_meta.h"
-#include "osmos/err.h"
+#include "dflash_impl.h"
 
 /* DFlash2's GGUF (tools/convert/dflash2_gguf.py) read and checked: its keys against the target and its kernels' fixed
    shapes, its tensors each a role (q4x_weights_create's checks), none left over */
 
 #define KEY(s) "dflash2." s
-#define MAT (QTYPE_MV | QTYPE_MM) /* a matrix: a decode-sized step's matvec, a prompt's (the taps' fc) matmul */
-#define ROWS QTYPE_EMBED          /* the codebooks: a token's row gathered */
-#define F32 0                     /* read as its F32 values */
-#define T_F32 0
-#define NAME_MAX_LEN 64
 
-typedef enum Dim { D_NONE, D_EMBD, D_TAPS, D_Q, D_KV, D_HEAD, D_FF, D_CONV, D_CONV_PROJ, D_RANK, D_VOCAB, D_TWO, D_ONE, D_CONF } Dim;
-
-typedef struct Role
-{
-  const char *name;
-  size_t field;
-  uint32_t path;
-  Dim dims[3];
-} Role;
-
-#define TOP(f) offsetof(Q4xDflash, f)
-#define LAY(f) offsetof(Q4xDflashLayer, f)
-
-static const Role tops[] = {
-    {"fc.weight", TOP(fc), MAT, {D_TAPS, D_EMBD}},        {"hidden_norm.weight", TOP(hidden_norm), F32, {D_EMBD}},
-    {"output_norm.weight", TOP(output_norm), F32, {D_EMBD}}, {"sel_proj.weight", TOP(sel_proj), MAT, {D_EMBD, D_RANK}},
-    {"sel_pred.weight", TOP(sel_pred), ROWS, {D_RANK, D_VOCAB}}, {"sel_succ.weight", TOP(sel_succ), ROWS, {D_RANK, D_VOCAB}},
+static const DfRole tops[] = {
+    {"fc.weight", DF_TOP(fc), DF_MAT, {DF_D_TAPS, DF_D_EMBD}},
+    {"hidden_norm.weight", DF_TOP(hidden_norm), DF_F32, {DF_D_EMBD}},
+    {"output_norm.weight", DF_TOP(output_norm), DF_F32, {DF_D_EMBD}},
+    {"sel_proj.weight", DF_TOP(sel_proj), DF_MAT, {DF_D_EMBD, DF_D_RANK}},
+    {"sel_pred.weight", DF_TOP(sel_pred), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
+    {"sel_succ.weight", DF_TOP(sel_succ), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
 };
 
-static const Role layers[] = {
-    {"attn_norm.weight", LAY(attn_norm), F32, {D_EMBD}},
-    {"attn_q.weight", LAY(q), MAT, {D_EMBD, D_Q}},
-    {"attn_k.weight", LAY(k), MAT, {D_EMBD, D_KV}},
-    {"attn_v.weight", LAY(v), MAT, {D_EMBD, D_KV}},
-    {"attn_output.weight", LAY(out), MAT, {D_Q, D_EMBD}},
-    {"attn_q_norm.weight", LAY(q_norm), F32, {D_HEAD}},
-    {"attn_k_norm.weight", LAY(k_norm), F32, {D_HEAD}},
-    {"ffn_norm.weight", LAY(ffn_norm), F32, {D_EMBD}},
-    {"ffn_gate.weight", LAY(gate), MAT, {D_EMBD, D_FF}},
-    {"ffn_up.weight", LAY(up), MAT, {D_EMBD, D_FF}},
-    {"ffn_down.weight", LAY(down), MAT, {D_FF, D_EMBD}},
-    {"attn_conv.weight", LAY(attn_conv), F32, {D_EMBD, D_CONV, D_TWO}},
-    {"attn_conv_proj.weight", LAY(attn_conv_proj), MAT, {D_EMBD, D_CONV_PROJ}},
-    {"ffn_conv.weight", LAY(ffn_conv), F32, {D_EMBD, D_CONV, D_TWO}},
-    {"ffn_conv_proj.weight", LAY(ffn_conv_proj), MAT, {D_EMBD, D_CONV_PROJ}},
+static const DfRole layers[] = {
+    {"attn_norm.weight", DF_LAY(attn_norm), DF_F32, {DF_D_EMBD}},
+    {"attn_q.weight", DF_LAY(q), DF_MAT, {DF_D_EMBD, DF_D_Q}},
+    {"attn_k.weight", DF_LAY(k), DF_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_v.weight", DF_LAY(v), DF_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_output.weight", DF_LAY(out), DF_MAT, {DF_D_Q, DF_D_EMBD}},
+    {"attn_q_norm.weight", DF_LAY(q_norm), DF_F32, {DF_D_HEAD}},
+    {"attn_k_norm.weight", DF_LAY(k_norm), DF_F32, {DF_D_HEAD}},
+    {"ffn_norm.weight", DF_LAY(ffn_norm), DF_F32, {DF_D_EMBD}},
+    {"ffn_gate.weight", DF_LAY(gate), DF_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_up.weight", DF_LAY(up), DF_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_down.weight", DF_LAY(down), DF_MAT, {DF_D_FF, DF_D_EMBD}},
+    {"attn_conv.weight", DF_LAY(attn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
+    {"attn_conv_proj.weight", DF_LAY(attn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
+    {"ffn_conv.weight", DF_LAY(ffn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
+    {"ffn_conv_proj.weight", DF_LAY(ffn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
 };
 
 /* DSpark's (llama.cpp's architecture dflash): its matrices BF16 - any type the GPU decodes (the family holds them in
    its own format), its markov head's rows a row gather's, no convolutions */
-#define DECODED QTYPE_DECODE
-static const Role sp_tops[] = {
-    {"fc.weight", TOP(fc), DECODED, {D_TAPS, D_EMBD}},          {"enc.output_norm.weight", TOP(hidden_norm), F32, {D_EMBD}},
-    {"output_norm.weight", TOP(output_norm), F32, {D_EMBD}},    {"markov_w1.weight", TOP(sel_pred), ROWS, {D_RANK, D_VOCAB}},
-    {"markov_w2.weight", TOP(sel_succ), ROWS, {D_RANK, D_VOCAB}}, {"conf_proj.weight", TOP(conf_proj), DECODED, {D_CONF, D_ONE}},
-    {"conf_proj.bias", TOP(conf_bias), F32, {D_ONE}},
+static const DfRole sp_tops[] = {
+    {"fc.weight", DF_TOP(fc), DF_DECODED, {DF_D_TAPS, DF_D_EMBD}},
+    {"enc.output_norm.weight", DF_TOP(hidden_norm), DF_F32, {DF_D_EMBD}},
+    {"output_norm.weight", DF_TOP(output_norm), DF_F32, {DF_D_EMBD}},
+    {"markov_w1.weight", DF_TOP(sel_pred), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
+    {"markov_w2.weight", DF_TOP(sel_succ), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
+    {"conf_proj.weight", DF_TOP(conf_proj), DF_DECODED, {DF_D_CONF, DF_D_ONE}},
+    {"conf_proj.bias", DF_TOP(conf_bias), DF_F32, {DF_D_ONE}},
 };
 
-static const Role sp_layers[] = {
-    {"attn_norm.weight", LAY(attn_norm), F32, {D_EMBD}},       {"attn_q.weight", LAY(q), DECODED, {D_EMBD, D_Q}},
-    {"attn_k.weight", LAY(k), DECODED, {D_EMBD, D_KV}},        {"attn_v.weight", LAY(v), DECODED, {D_EMBD, D_KV}},
-    {"attn_output.weight", LAY(out), DECODED, {D_Q, D_EMBD}},  {"attn_q_norm.weight", LAY(q_norm), F32, {D_HEAD}},
-    {"attn_k_norm.weight", LAY(k_norm), F32, {D_HEAD}},        {"ffn_norm.weight", LAY(ffn_norm), F32, {D_EMBD}},
-    {"ffn_gate.weight", LAY(gate), DECODED, {D_EMBD, D_FF}},   {"ffn_up.weight", LAY(up), DECODED, {D_EMBD, D_FF}},
-    {"ffn_down.weight", LAY(down), DECODED, {D_FF, D_EMBD}},
+static const DfRole sp_layers[] = {
+    {"attn_norm.weight", DF_LAY(attn_norm), DF_F32, {DF_D_EMBD}},
+    {"attn_q.weight", DF_LAY(q), DF_DECODED, {DF_D_EMBD, DF_D_Q}},
+    {"attn_k.weight", DF_LAY(k), DF_DECODED, {DF_D_EMBD, DF_D_KV}},
+    {"attn_v.weight", DF_LAY(v), DF_DECODED, {DF_D_EMBD, DF_D_KV}},
+    {"attn_output.weight", DF_LAY(out), DF_DECODED, {DF_D_Q, DF_D_EMBD}},
+    {"attn_q_norm.weight", DF_LAY(q_norm), DF_F32, {DF_D_HEAD}},
+    {"attn_k_norm.weight", DF_LAY(k_norm), DF_F32, {DF_D_HEAD}},
+    {"ffn_norm.weight", DF_LAY(ffn_norm), DF_F32, {DF_D_EMBD}},
+    {"ffn_gate.weight", DF_LAY(gate), DF_DECODED, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_up.weight", DF_LAY(up), DF_DECODED, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_down.weight", DF_LAY(down), DF_DECODED, {DF_D_FF, DF_D_EMBD}},
 };
 
-static uint64_t dim(const Q4xDflashGeometry *g, Dim d)
-{
-  switch (d)
-  {
-  case D_EMBD: return (uint64_t)g->n_embd;
-  case D_TAPS: return (uint64_t)g->n_taps * (uint64_t)g->n_embd;
-  case D_Q: return (uint64_t)g->n_heads * (uint64_t)g->head_dim;
-  case D_KV: return (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim;
-  case D_HEAD: return (uint64_t)g->head_dim;
-  case D_FF: return (uint64_t)g->ff;
-  case D_CONV: return Q4X_DFLASH_CONV;
-  case D_CONV_PROJ: return 2ull * Q4X_DFLASH_CONV * (uint64_t)(g->n_embd / g->conv_group); /* prepare's, finish's */
-  case D_RANK: return (uint64_t)g->sel_rank;
-  case D_VOCAB: return (uint64_t)g->n_vocab;
-  case D_TWO: return 2; /* before and after its block (prepare, finish) */
-  case D_ONE: return 1;
-  case D_CONF: return (uint64_t)g->n_embd + (uint64_t)g->sel_rank; /* [h ; the markov row of the previous token] */
-  default: return 0;
-  }
-}
-
-static const GgufTensor *claim(const Gguf *g, bool *taken, const Q4xDflashGeometry *geo, const Role *r, const char *name,
-                               char *err)
-{
-  uint64_t want[3];
-  int n = 0;
-  for (; n < 3 && r->dims[n] != D_NONE; n++)
-    want[n] = dim(geo, r->dims[n]);
-  return gguf_claim_tensor(g, taken, name, want, n, r->path, 1ull << T_F32, err);
-}
-
-/* an integer key in lo .. hi, else `why` */
-static bool in(GgufMeta *m, const char *key, int lo, int hi, const char *why, int *out)
-{
-  int v;
-  if (!meta_uint_in(m, key, 0, INT_MAX, &v))
-    return false;
-  if (v < lo || v > hi)
-    return meta_fail(m, key, why);
-  *out = v;
-  return true;
-}
+#define in df_meta_in
 
 #define SP(s) "dflash." s
 
@@ -277,6 +222,7 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
 
 Q4xDflash *q4x_dflash_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
   const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false, true};
@@ -289,34 +235,16 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
   if (!g || !target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_create", "no drafter or no target"), NULL;
   Q4xDflash *d = calloc(1, sizeof *d);
-  bool *taken = calloc(g->n_tensors ? g->n_tensors : 1, sizeof *taken);
-  if (!d || !taken)
-    return free(d), free(taken), osmos_fail(err, "%s: %s", "q4x_dflash_create", "out of memory"), NULL;
+  if (!d)
+    return osmos_fail(err, "%s: %s", "q4x_dflash_create", "out of memory"), NULL;
   d->model = g;
-  bool ok = geometry(g, target, &d->geo, err);
+  if (!geometry(g, target, &d->geo, err))
+    return free(d), NULL;
   const bool sp = d->geo.confidence; /* DSpark's tables, else DFlash2's */
-  const Role *top = sp ? sp_tops : tops, *lay = sp ? sp_layers : layers;
+  const DfRole *top = sp ? sp_tops : tops, *lay = sp ? sp_layers : layers;
   const size_t n_top = sp ? sizeof sp_tops / sizeof *sp_tops : sizeof tops / sizeof *tops;
   const size_t n_lay = sp ? sizeof sp_layers / sizeof *sp_layers : sizeof layers / sizeof *layers;
-  for (size_t i = 0; ok && i < n_top; i++)
-    ok = (*(const GgufTensor **)((char *)d + top[i].field) = claim(g, taken, &d->geo, &top[i], top[i].name, err));
-  char name[NAME_MAX_LEN];
-  for (int l = 0; ok && l < d->geo.n_layers; l++)
-    for (size_t i = 0; ok && i < n_lay; i++)
-    {
-      snprintf(name, sizeof name, "blk.%d.%s", l, lay[i].name);
-      ok = (*(const GgufTensor **)((char *)&d->layer[l] + lay[i].field) = claim(g, taken, &d->geo, &lay[i], name, err));
-    }
-  if (ok && !sp && (d->sel_pred->type != QTYPE_Q8_0 || d->sel_succ->type != QTYPE_Q8_0))
-    ok = osmos_fail(err, "%s: %s", d->sel_pred->type != QTYPE_Q8_0 ? "sel_pred.weight" : "sel_succ.weight",
-                    "not Q8_0 (DFlash2 selector codebooks require Q8_0)");
-  if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
-    ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
-  if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM) /* its blocks' norms one launch each */
-    ok = osmos_fail(err, "%s: %s", "embedding_length", "past the 6,144 a drafter's fused norms take");
-  ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
-  free(taken);
-  if (!ok)
+  if (!df_claim_all(g, d, top, n_top, lay, n_lay, err))
     return free(d), NULL;
   return d;
 }

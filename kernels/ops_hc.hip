@@ -5,6 +5,7 @@
 #include "block.h"
 #include "lane.h"
 #include "launch.h"
+#include "q8_round.h"
 #include "x16.h"
 
 extern "C" {
@@ -215,12 +216,9 @@ __device__ void hc_pre_rms_token(uint32_t t, const float* h, const float* pre, u
         const float v = (reg[j] * r) * w[d];
         xt[d] = v;
         if (x16) mm::x16_put(x16, t, d, dim, v, overflow);
-        if (q8) {
-          float a = fabsf(v);
-          for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
-          q8[(uint64_t) t * dim + d] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
-          if (d % LANE_Q8_VALUES == 0) q8d[(uint64_t) t * (dim / LANE_Q8_VALUES) + d / LANE_Q8_VALUES] = lane_q8_scale(a);
-        }
+        if (q8)
+          q8r::wave_round(v, (int) (d & 31u), q8 + (uint64_t) t * dim + (d & ~31u),
+                          q8d + (uint64_t) t * (dim / LANE_Q8_VALUES) + d / LANE_Q8_VALUES);
       }
     }
     return;
@@ -236,12 +234,9 @@ __device__ void hc_pre_rms_token(uint32_t t, const float* h, const float* pre, u
     const float v = (xt[d] * r) * w[d];
     xt[d] = v;
     if (x16) mm::x16_put(x16, t, d, dim, v, overflow);
-    if (q8) {
-      float a = fabsf(v);
-      for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
-      q8[(uint64_t) t * dim + d] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
-      if (d % LANE_Q8_VALUES == 0) q8d[(uint64_t) t * (dim / LANE_Q8_VALUES) + d / LANE_Q8_VALUES] = lane_q8_scale(a);
-    }
+    if (q8)
+      q8r::wave_round(v, (int) (d & 31u), q8 + (uint64_t) t * dim + (d & ~31u),
+                      q8d + (uint64_t) t * (dim / LANE_Q8_VALUES) + d / LANE_Q8_VALUES);
   }
 }
 

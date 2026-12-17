@@ -260,22 +260,23 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   return ok;
 }
 
-bool fwd_whole_init(Forward *f)
+void fwd_whole_init(Forward *f)
 {
   if (f->whole_checked)
-    return true;
+    return;
   f->whole_checked = true;
   if (!membrane_whole(f->mem))
-    return true;
+    return;
   const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
   const size_t n = (size_t)L * E;
   const void **tab = experts_ready_tab(f->mem, L, E, 3);
   if (!tab)
-    return true;
+    return;
   const bool ok = fwd_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
                   fwd_put((void *)f->exp_tab, tab, n * 3 * sizeof *tab) &&
                   fwd_alloc(&f->bufs, &f->picks_d, n * sizeof *f->picks_d) &&
                   (f->picks_all = calloc(n, sizeof *f->picks_all)) != NULL &&
+                  (f->picks_tmp = calloc(n, sizeof *f->picks_tmp)) != NULL &&
                   hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) == hipSuccess &&
                   hipEventCreateWithFlags(&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
                   hipEventCreateWithFlags(&f->e_sh_out, hipEventDisableTiming) == hipSuccess;
@@ -289,10 +290,10 @@ bool fwd_whole_init(Forward *f)
     if (f->s2)
       hipStreamDestroy(f->s2), f->s2 = NULL;
     free(f->picks_all), f->picks_all = NULL;
-    return true;
+    free(f->picks_tmp), f->picks_tmp = NULL;
+    return;
   }
   f->whole = true;
-  return true;
 }
 
 bool fwd_oa_tables(Forward *f, char *err)

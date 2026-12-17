@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #pragma clang fp contract(off)  // the reference sums as the contract writes them: no fused product
@@ -289,10 +290,27 @@ int main() {
   CHECK(!q8_group_tok(kIQ2_XXS, nw, nullptr, nullptr, nullptr, 0, 1, 1, kQK, nullptr, nullptr, nullptr, 1, nullptr));
   CHECK(!q8_group_tok(kIQ2_XXS, nw, nullptr, nullptr, nullptr, 1, Q8_MAX_TOKENS + 1, 1, kQK, nullptr, nullptr, nullptr, 1, nullptr));
   char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
+  Gguf* g = test_open_model(path, which, err);
   CHECK(g);
   for (const char* name : names) experts(g, name);
   gguf_destroy(g);
+  // NaN propagation in q8_round: a NaN in block 0 sets d[0] = NaN and zeroes q[0..31]
+  {
+    std::vector<float> hx(64, 1.0f);
+    hx[5] = std::numeric_limits<float>::quiet_NaN();
+    float *dx = nullptr, *dd = nullptr;
+    int8_t* dq = nullptr;
+    CHECK(hipMalloc(&dx, 64 * 4) == hipSuccess && hipMalloc(&dq, 64) == hipSuccess && hipMalloc(&dd, 8) == hipSuccess);
+    CHECK(hipMemcpy(dx, hx.data(), 64 * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          q8_round(dx, 1, 64, 64, dq, dd, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    float hd[2];
+    int8_t hq[64];
+    CHECK(hipMemcpy(hd, dd, 8, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hq, dq, 64, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::isnan(hd[0]) && std::isfinite(hd[1]) && hd[1] > 0.0f);
+    for (int i = 0; i < 32; i++) CHECK(hq[i] == 0);
+    CHECK(hipFree(dx) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dd) == hipSuccess);
+  }
   // UD-IQ2_XXS's types beside the model's (its down experts' IQ3_XXS and Q2_K): a gate's shape (32 lanes) and a down's (16)
   for (uint32_t type : {(uint32_t) kIQ3_XXS, (uint32_t) kQ2_K, (uint32_t) kIQ3_S}) {  // (IQ3_S: GSQ-RCO's experts)
     const char* tn = qtype_info(type)->name;

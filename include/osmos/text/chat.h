@@ -16,6 +16,8 @@ typedef enum ChatMode
 
 int chat_effort(const Json *effort, char err[OSMOS_ERR]);
 bool chat_render(const Json *messages, ChatMode mode, int effort, JsonBuf *out, char err[OSMOS_ERR]);
+bool chat_render_with(const Json *messages, const Json *branch, ChatMode mode, int effort, JsonBuf *out,
+                      char err[OSMOS_ERR]);
 bool chat_parse(const char *text, size_t len, ChatMode mode, JsonBuf *out, char err[OSMOS_ERR]);
 bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR]);

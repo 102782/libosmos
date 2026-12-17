@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "osmos/err.h"
 #include "osmos/mem/ledger.h"
 
 /* every buffer zeroed and GPU_BUFS_PAD bytes past its end, every family's */
@@ -52,6 +53,8 @@ bool gpu_bufs_adopt(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 /* every recorded buffer freed, the last made first, its pointer NULL; the record gone - before the memory holding the
    pointers is (the record writes NULL to each) */
 void gpu_bufs_free(GpuBufs *b);
+/* report an allocation failure with ledger's reason if non-empty, else fallback (never emits an empty error string) */
+bool gpu_fail_alloc(const OsmosLedger *l, char err[OSMOS_ERR], const char *fallback);
 
 /* phase-aliased device scratch arena carving (256-byte aligned slices across disjoint execution phases) */
 #define GPU_ARENA_ALIGN 256ull

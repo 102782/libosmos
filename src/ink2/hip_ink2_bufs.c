@@ -11,52 +11,11 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/run/fit.h"
-
-typedef struct ScratchSlice
-{
-  void **p;
-  uint64_t bytes;
-} ScratchSlice;
+#include "osmos/run/gpu.h"
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
-static uint64_t phase_bytes(uint64_t base, const ScratchSlice *s, size_t n)
-{
-  uint64_t off = ink2_align256(base);
-  for (size_t i = 0; i < n; i++)
-  {
-    if (!s[i].bytes)
-      continue;
-    off = ink2_align256(off);
-    off += s[i].bytes;
-  }
-  return off;
-}
-
-static uint64_t phase_carve(uint8_t *arena, uint64_t base, const ScratchSlice *s, size_t n)
-{
-  uint64_t off = ink2_align256(base);
-  for (size_t i = 0; i < n; i++)
-  {
-    if (!s[i].bytes)
-    {
-      *s[i].p = NULL;
-      continue;
-    }
-    off = ink2_align256(off);
-    *s[i].p = arena + off;
-    off += s[i].bytes;
-  }
-  return off;
-}
-
 bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes) { return gpu_bufs_one(&f->bufs, f->ledger, p, bytes); }
-
-bool ink2_mapped(Ink2Forward *f, void *host_p, void *dev_p, uint64_t bytes)
-{
-  return gpu_bufs_mapped(&f->bufs, f->ledger, host_p, bytes) &&
-         hipHostGetDevicePointer((void **)dev_p, *(void **)host_p, 0) == hipSuccess;
-}
 
 static bool mem_left(uint64_t *left)
 {
@@ -129,7 +88,7 @@ static AttnCoreDesc attn_desc(const Ink2Forward *f, bool full)
                         .page_size = full ? KV_PAGE_TOKENS : 0u};
 }
 
-static void mtp_slices(const Ink2Forward *f, ScratchSlice seed[3], ScratchSlice draft[23])
+static void mtp_slices(const Ink2Forward *f, GpuArenaSlice seed[3], GpuArenaSlice draft[23])
 {
   const Ink2Mtp *m = f->mtp;
   Ink2MtpDev *d = (Ink2MtpDev *)&f->md;
@@ -139,10 +98,10 @@ static void mtp_slices(const Ink2Forward *f, ScratchSlice seed[3], ScratchSlice 
                  wide = max_u64(max_u64(F, Q), C), N = INK2_DRAFT_LANES, NB = N * B, NS = N * (B - 1),
                  X16 = (NB + MM_TILE - 1) / MM_TILE * MM_TILE;
   const AttnCoreDesc ad = ink2_mtp_desc(f, 0, (uint32_t)B);
-  seed[0] = (ScratchSlice){(void **)&d->mix, T * C * 4};
-  seed[1] = (ScratchSlice){(void **)&d->kctx, T * KV * 4};
-  seed[2] = (ScratchSlice){(void **)&d->vctx, T * KV * 4};
-  const ScratchSlice dr[23] = {
+  seed[0] = (GpuArenaSlice){(void **)&d->mix, T * C * 4};
+  seed[1] = (GpuArenaSlice){(void **)&d->kctx, T * KV * 4};
+  seed[2] = (GpuArenaSlice){(void **)&d->vctx, T * KV * 4};
+  const GpuArenaSlice dr[23] = {
       {(void **)&d->x, NB * C * 4},
       {(void **)&d->res, NB * C * 4},
       {(void **)&d->nrm, NB * C * 4},
@@ -169,26 +128,26 @@ static void mtp_slices(const Ink2Forward *f, ScratchSlice seed[3], ScratchSlice 
   };
   for (int i = 0; i < 22; i++)
     draft[i] = dr[i];
-  draft[22] = (ScratchSlice){NULL, 0};
+  draft[22] = (GpuArenaSlice){NULL, 0};
 }
 
 uint64_t ink2_mtp_scratch_bytes(const Ink2Forward *f)
 {
   if (!f->mtp)
     return 0;
-  ScratchSlice seed[3], draft[23];
+  GpuArenaSlice seed[3], draft[23];
   mtp_slices(f, seed, draft);
-  return max_u64(phase_bytes(0, seed, 3), phase_bytes(0, draft, 22));
+  return max_u64(gpu_arena_bytes(0, seed, 3), gpu_arena_bytes(0, draft, 22));
 }
 
 void ink2_mtp_bind_scratch(Ink2Forward *f)
 {
   if (!f->mtp)
     return;
-  ScratchSlice seed[3], draft[23];
+  GpuArenaSlice seed[3], draft[23];
   mtp_slices(f, seed, draft);
-  (void)phase_carve(f->scratch, 0, seed, 3);
-  (void)phase_carve(f->scratch, 0, draft, 22);
+  (void)gpu_arena_carve(f->scratch, 0, seed, 3);
+  (void)gpu_arena_carve(f->scratch, 0, draft, 22);
 }
 
 bool ink2_buffers(Ink2Forward *f, char *err)
@@ -216,6 +175,10 @@ bool ink2_buffers(Ink2Forward *f, char *err)
     ch = max_u64(ch, df_wide);
     const uint64_t df_r = ((uint64_t)dg->block * INK2_DRAFT_LANES + MM_TILE - 1) / MM_TILE * MM_TILE;
     x16_rows = max_u64(x16_rows, df_r);
+    f->df_ring = df_ring_size((uint32_t)dg->window, INK2_MAX_BACK, f->max_ctx);
+    Q4xDflashGeometry gw = *dg;
+    gw.block = dg->block * INK2_DRAFT_LANES;
+    f->df_scratch_end = df_buffers_scratch_bytes(&gw, f->max_tokens, f->max_ctx, f->df_ring);
   }
   f->x16_rows = (uint32_t)x16_rows;
 
@@ -229,12 +192,12 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   /* compact bx16 offsets: 0..1 k/v norms (C), 2..4 loop ctrl concats (2*C), 5 packed 3*G gates */
   uint64_t bx_off = 0;
   for (int i = 0; i < 2; i++)
-    f->bx16_off[i] = bx_off, bx_off = ink2_align256(bx_off + (uint64_t)MM_BATCH_TOKENS * C * 2);
+    f->bx16_off[i] = bx_off, bx_off = gpu_arena_align(bx_off + (uint64_t)MM_BATCH_TOKENS * C * 2);
   if (g->loop.passes)
   {
     for (int i = 2; i < 5; i++)
-      f->bx16_off[i] = bx_off, bx_off = ink2_align256(bx_off + (uint64_t)MM_BATCH_TOKENS * 2 * C * 2);
-    f->bx16_off[5] = bx_off, bx_off = ink2_align256(bx_off + 3ull * MM_BATCH_TOKENS * G * 2);
+      f->bx16_off[i] = bx_off, bx_off = gpu_arena_align(bx_off + (uint64_t)MM_BATCH_TOKENS * 2 * C * 2);
+    f->bx16_off[5] = bx_off, bx_off = gpu_arena_align(bx_off + 3ull * MM_BATCH_TOKENS * G * 2);
   }
 
   /* sliding-window large-run staging (runs > win_step) & compaction staging (wk rows) */
@@ -248,7 +211,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   f->fa_bytes = max_u64(attn_core_scratch(&full), attn_core_scratch(&win));
 
   /* Phase A (Attention + Loop Control): base (msg + q..dyn) + max(A1 pre-attn, A2 attn+out+sw) */
-  const ScratchSlice ph_a_base[] = {
+  const GpuArenaSlice ph_a_base[] = {
       {(void **)&f->msg, g->loop.passes ? INK2_CTRLS * T * C * 4 : 0},
       {(void **)&f->q, T * H * D * 4},
       {(void **)&f->gate, T * H * D * 4},
@@ -258,8 +221,8 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->v, T * KV * D * 4},
       {(void **)&f->dyn, 2 * T * KV * taps * 4},
   };
-  const uint64_t a_sub = phase_bytes(0, ph_a_base, sizeof ph_a_base / sizeof *ph_a_base);
-  const ScratchSlice ph_a1[] = {
+  const uint64_t a_sub = gpu_arena_bytes(0, ph_a_base, sizeof ph_a_base / sizeof *ph_a_base);
+  const GpuArenaSlice ph_a1_pre[] = {
       {(void **)&f->cgate, g->loop.passes ? T * G * 4 : 0},
       {(void **)&f->cgain, g->loop.passes ? T * C * 4 : 0},
       {(void **)&f->cforget, g->loop.passes ? T * C * 4 : 0},
@@ -267,12 +230,14 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->cgate3, g->loop.passes ? 3ull * MM_BATCH_TOKENS * G * 4 : 0},
       {(void **)&f->cgain3, g->loop.passes ? 3ull * MM_BATCH_TOKENS * C * 4 : 0},
       {(void **)&f->cforget3, g->loop.passes ? 3ull * MM_BATCH_TOKENS * C * 4 : 0},
+  };
+  const GpuArenaSlice ph_a1_post[] = {
       {(void **)&f->a3, 3 * T * C * 4}, /* f->tmp aliases f->a3 (disjoint: A1 vs A3/Phase C) */
       {(void **)&f->kn, T * C * 4},
       {(void **)&f->vn, T * C * 4},
       {(void **)&f->ctl, g->loop.passes ? 3 * T * C * 4 : 0},
   };
-  const ScratchSlice ph_a2[] = {
+  const GpuArenaSlice ph_a2[] = {
       {(void **)&f->att, T * H * D * 4},
       {(void **)&f->o, T * C * 4},
       {&f->fa_sc, f->fa_bytes},
@@ -280,19 +245,19 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->sw_k, (uint64_t)f->sw_rows * KV * D * 2},
       {(void **)&f->sw_v, (uint64_t)f->sw_rows * KV * D * 2},
   };
-  const uint64_t ph_a_end = max_u64(phase_bytes(a_sub, ph_a1, sizeof ph_a1 / sizeof *ph_a1),
-                                    phase_bytes(a_sub, ph_a2, sizeof ph_a2 / sizeof *ph_a2));
+  const uint64_t tmp_off = gpu_arena_bytes(a_sub, ph_a1_pre, sizeof ph_a1_pre / sizeof *ph_a1_pre);
+  const uint64_t ph_a_end = max_u64(gpu_arena_bytes(tmp_off, ph_a1_post, sizeof ph_a1_post / sizeof *ph_a1_post),
+                                    gpu_arena_bytes(a_sub, ph_a2, sizeof ph_a2 / sizeof *ph_a2));
 
-  /* Phase C (Final Norm & LM Head): f->tmp sits at a3's offset; f->head follows f->tmp */
-  const uint64_t tmp_off = phase_bytes(a_sub, ph_a1, 7); /* offset of f->a3 */
-  const uint64_t head_off = ink2_align256(tmp_off + T * C * 4);
+  /* Phase C (Final Norm & LM Head): f->tmp sits at a3's offset; f->head follows max(f->tmp, f->df_buf) */
+  const uint64_t head_off = gpu_arena_align(max_u64(tmp_off + T * C * 4, f->df_scratch_end));
   const uint64_t ph_c_end = head_bytes ? head_off + head_bytes : 0;
 
   /* Phase B (MoE): common (logit, pick, ed, moe, eg, t_sg/su/a) + max(FP16 eu+xe16+whole_t, Q8 q_x..q_wptr) */
   Q4xExpertBounds bd;
   q4x_expert_bounds((uint32_t)P, (uint32_t)E, &bd);
   f->t_entries = bd.entries;
-  const ScratchSlice ph_b_base[] = {
+  const GpuArenaSlice ph_b_base[] = {
       {(void **)&f->logit, T * E * 4},
       {(void **)&f->pick, 2 * P * 4},
       {(void **)&f->ed, P * C * 4},
@@ -302,8 +267,8 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->t_su, P * 4},
       {(void **)&f->t_a, P * 4},
   };
-  const uint64_t b_sub = phase_bytes(0, ph_b_base, sizeof ph_b_base / sizeof *ph_b_base);
-  const ScratchSlice ph_b_fp16[] = {
+  const uint64_t b_sub = gpu_arena_bytes(0, ph_b_base, sizeof ph_b_base / sizeof *ph_b_base);
+  const GpuArenaSlice ph_b_fp16[] = {
       {(void **)&f->eu, P * F * 4},
       {&f->xe16, xe_slots * max_cf * 2},
       {(void **)&f->t_ptr, 3ull * bd.entries * sizeof(void *)},
@@ -317,7 +282,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->t_where, P * 4},
       {(void **)&f->t_off, 3 * E * 4},
   };
-  const ScratchSlice ph_b_q8[] = {
+  const GpuArenaSlice ph_b_q8[] = {
       {(void **)&f->q_x, f->q8_any ? T * C : 0},
       {(void **)&f->q_xd, f->q8_any ? T * (C / 32) * 4 : 0},
       {(void **)&f->q_h, f->q8_any ? P * F : 0},
@@ -328,10 +293,10 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->q_xrow, f->q8_any ? P * 4 : 0},
       {(void **)&f->q_wptr, f->q8_any ? 3 * P * sizeof(void *) : 0},
   };
-  const uint64_t ph_b_end = max_u64(phase_bytes(b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16),
-                                    phase_bytes(b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8));
+  const uint64_t ph_b_end = max_u64(gpu_arena_bytes(b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16),
+                                    gpu_arena_bytes(b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8));
 
-  const uint64_t ph_d_end = ink2_mtp_scratch_bytes(f);
+  const uint64_t ph_d_end = max_u64(ink2_mtp_scratch_bytes(f), f->df_scratch_end);
   f->scratch_bytes = max_u64(max_u64(ph_a_end, ph_b_end), max_u64(ph_c_end, ph_d_end));
 
   if (g->loop.passes)
@@ -341,11 +306,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   }
 
   /* Persistent cross-layer / cross-step device buffers */
-  struct
-  {
-    void **p;
-    uint64_t bytes;
-  } persist[] = {
+  const GpuArenaSlice persist[] = {
       {&f->scratch, f->scratch_bytes},
       {(void **)&f->h, T * C * 4},
       {(void **)&f->blocks, T * f->maxb * C * 4},
@@ -363,17 +324,18 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   };
   for (size_t i = 0; i < sizeof persist / sizeof *persist; i++)
     if (persist[i].bytes && !ink2_dalloc(f, persist[i].p, persist[i].bytes))
-      return osmos_fail(err, "GPU memory refused (the step's buffers)");
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the step's buffers)");
 
   /* Carve disjoint phases inside f->scratch */
-  (void)phase_carve(f->scratch, 0, ph_a_base, sizeof ph_a_base / sizeof *ph_a_base);
-  (void)phase_carve(f->scratch, a_sub, ph_a1, sizeof ph_a1 / sizeof *ph_a1);
-  (void)phase_carve(f->scratch, a_sub, ph_a2, sizeof ph_a2 / sizeof *ph_a2);
+  (void)gpu_arena_carve(f->scratch, 0, ph_a_base, sizeof ph_a_base / sizeof *ph_a_base);
+  (void)gpu_arena_carve(f->scratch, a_sub, ph_a1_pre, sizeof ph_a1_pre / sizeof *ph_a1_pre);
+  (void)gpu_arena_carve(f->scratch, tmp_off, ph_a1_post, sizeof ph_a1_post / sizeof *ph_a1_post);
+  (void)gpu_arena_carve(f->scratch, a_sub, ph_a2, sizeof ph_a2 / sizeof *ph_a2);
   f->tmp = f->a3;
   f->head = head_bytes ? (float *)((uint8_t *)f->scratch + head_off) : NULL;
-  (void)phase_carve(f->scratch, 0, ph_b_base, sizeof ph_b_base / sizeof *ph_b_base);
-  (void)phase_carve(f->scratch, b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16);
-  (void)phase_carve(f->scratch, b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8);
+  (void)gpu_arena_carve(f->scratch, 0, ph_b_base, sizeof ph_b_base / sizeof *ph_b_base);
+  (void)gpu_arena_carve(f->scratch, b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16);
+  (void)gpu_arena_carve(f->scratch, b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8);
   ink2_mtp_bind_scratch(f);
 
   for (int k = 0; k < 2; k++)
@@ -381,8 +343,9 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       return false;
 
   /* Coherent mapped tokens & overflow flag (zero H2D/D2H SDMA copies per step) */
-  if (!ink2_mapped(f, &f->pin_tok, &f->ids_d, T * 4) || !ink2_mapped(f, &f->pin_overflow, &f->overflow, 4))
-    return osmos_fail(err, "mapped memory refused (tokens or overflow flag)");
+  if (!gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->ids_d, T * 4) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_overflow, &f->overflow, 4))
+    return gpu_fail_alloc(f->ledger, err, "mapped memory refused (tokens or overflow flag)");
   *f->pin_overflow = 0;
   f->ovf = (OverflowFlag){f->overflow, 4, false, NULL};
   if (!overflow_reset(&f->ovf, err))
@@ -406,7 +369,7 @@ bool ink2_kv_pool_make(Ink2Forward *f, uint32_t kv_tokens, char *err)
     if (ink2_slot_sliding(g, sl))
       continue;
     if (!ink2_dalloc(f, &f->k_pool[sl], kb) || !ink2_dalloc(f, &f->v_pool[sl], vb))
-      return osmos_fail(err, "GPU memory refused (the KV cache pool)");
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the KV cache pool)");
     f->kv_bytes += kb + vb;
   }
   return true;
@@ -426,7 +389,7 @@ bool ink2_stream_bufs_make(Ink2Forward *f, char *err)
       !gpu_bufs_host(&f->bufs, f->ledger, &f->hpick, 2 * P * 4) ||
       (need_guess && !gpu_bufs_host(&f->bufs, f->ledger, &f->hgpick, P * 4)) ||
       !gpu_bufs_host(&f->bufs, f->ledger, &f->m_host, tb))
-    return osmos_fail(err, "GPU/pinned memory refused (streamed MoE staging)");
+    return gpu_fail_alloc(f->ledger, err, "GPU/pinned memory refused (streamed MoE staging)");
   f->m_at = malloc((E + 1) * sizeof *f->m_at);
   f->m_by = malloc(P * sizeof *f->m_by);
   f->m_key = malloc(ink2_table_entries(P, E) * sizeof *f->m_key);

@@ -10,7 +10,10 @@ uint64_t mrope_rows(MropeGrid g)
   return g.t > UINT64_MAX / hw ? UINT64_MAX : g.t * hw;
 }
 
-bool mrope_fits(uint32_t block, uint32_t back) { return block >= 1 && block - 1 + back < MROPE_RING; }
+bool mrope_fits(uint32_t block, uint32_t back)
+{
+  return block >= 1 && block - 1 < MROPE_RING && back < MROPE_RING - (block - 1);
+}
 
 static const int32_t *cell(const MropeRing *r, int32_t c) { return r->at[(uint32_t)c % MROPE_RING]; }
 
@@ -61,7 +64,8 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
     if (!flat)
     {
       const uint64_t hw = (uint64_t)q->grid.h * q->grid.w;
-      if (!q->grid.t || !hw || q->grid.t > UINT64_MAX / hw || (uint64_t)q->from + q->n > q->grid.t * hw)
+      if (!q->grid.t || !hw || q->grid.t > UINT64_MAX / hw || (uint64_t)q->from + q->n > q->grid.t * hw ||
+          q->grid.t > (uint32_t)INT32_MAX || q->grid.h > (uint32_t)INT32_MAX || q->grid.w > (uint32_t)INT32_MAX)
         return "an image span's rows past its grid";
     }
     int32_t origin = 0;
@@ -125,9 +129,18 @@ void mrope_cells(const MropeRing *r, int32_t c0, uint32_t n, MropePos *out)
 
 bool mrope_imrope(const int sections[4], uint32_t pairs, uint8_t *axis)
 {
-  const int sum = sections[0] + sections[1] + sections[2] + sections[3];
-  if (sum <= 0)
+  if (!sections || (pairs && !axis))
     return false;
+  int64_t sum64 = 0;
+  for (int k = 0; k < 4; k++)
+  {
+    if (sections[k] < 0 || sections[k] > INT32_MAX / 3)
+      return false;
+    sum64 += sections[k];
+  }
+  if (sum64 <= 0 || sum64 > INT32_MAX)
+    return false;
+  const int sum = (int)sum64;
   for (uint32_t i = 0; i < pairs; i++)
   {
     const int s = (int)(i % (uint32_t)sum);

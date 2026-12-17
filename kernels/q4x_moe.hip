@@ -7,6 +7,7 @@
 #include "block.h"
 #include "lane.h"
 #include "launch.h"
+#include "q8_round.h"
 #include "x16side.h"
 #include "moe_tiles.h"
 
@@ -141,16 +142,13 @@ __device__ inline void round_x_block(uint32_t bid, const float* __restrict__ x, 
   if (blk >= (uint64_t) rows * nblk) return;
   const uint32_t r = (uint32_t) (blk / nblk), s = (uint32_t) (blk % nblk);
   const float v = x[(uint64_t) r * cols + (uint64_t) s * kWave + lane];
-  float a = fabsf(v);
-  for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
-  q[(uint64_t) r * cols + (uint64_t) s * kWave + lane] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
-  if (lane == 0) d[(uint64_t) r * nblk + s] = lane_q8_scale(a);
+  q8r::wave_round(v, lane, q + (uint64_t) r * cols + (uint64_t) s * kWave, d + (uint64_t) r * nblk + s);
 }
 
 // n_tok == 1 fast path: one 32-lane wave, zero LDS, zero barriers; all k experts strictly distinct
 __device__ inline void route_tok1_body(const float* logits, uint32_t n_exp, uint32_t k, const void* const* tab,
                                        int32_t* ids, float* w, int32_t* rows, int32_t* gidx, int32_t* sidx, float* wsel,
-                                       int32_t* cnt, int32_t* xrow, const void** wptr) {
+                                       int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault) {
   int32_t my_e;
   float my_w;
   wave_route_256(logits, n_exp, k, my_e, my_w);
@@ -164,33 +162,35 @@ __device__ inline void route_tok1_body(const float* logits, uint32_t n_exp, uint
   if (lane >= k) return;
   ids[lane] = my_e, w[lane] = my_w, rows[lane] = 0;
   sidx[lane] = (int32_t) r, gidx[r] = 0, wsel[r] = my_w;
-  bool valid = true;
+  bool valid = my_e >= 0 && (uint32_t) my_e < n_exp;
   for (int q = 0; q < 3; q++) {
-    const void* p = tab[(uint64_t) q * n_exp + (uint32_t) my_e];
+    const void* p = valid ? tab[(uint64_t) q * n_exp + (uint32_t) my_e] : nullptr;
     wptr[(uint64_t) q * k + r] = p;
     if (!p) valid = false;
   }
+  if (!valid && fault) atomicOr(fault, 1);
   cnt[r] = valid ? 1 : 0, xrow[r] = (int32_t) r;
 }
 
 __global__ __launch_bounds__(32) void route_tok1_kernel(const float* logits, uint32_t n_exp, uint32_t k,
                                                         const void* const* tab, int32_t* ids, float* w, int32_t* rows,
                                                         int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt,
-                                                        int32_t* xrow, const void** wptr) {
-  route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr);
+                                                        int32_t* xrow, const void** wptr, int32_t* fault) {
+  route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
 }
 
 __global__ __launch_bounds__(256) void route_tok1_round_kernel(const float* logits, uint32_t n_exp, uint32_t k,
                                                                const void* const* tab, int32_t* ids, float* w,
                                                                int32_t* rows, int32_t* gidx, int32_t* sidx, float* wsel,
                                                                int32_t* cnt, int32_t* xrow, const void** wptr,
-                                                               const float* __restrict__ x, uint32_t x_cols,
-                                                               int8_t* __restrict__ xq, float* __restrict__ xqd) {
+                                                               int32_t* fault, const float* __restrict__ x,
+                                                               uint32_t x_cols, int8_t* __restrict__ xq,
+                                                               float* __restrict__ xqd) {
   if (blockIdx.x > 0) {
     round_x_block(blockIdx.x - 1, x, 1, x_cols, xq, xqd);
     return;
   }
-  if (threadIdx.x < 32) route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr);
+  if (threadIdx.x < 32) route_tok1_body(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow, wptr, fault);
 }
 
 // n_tok >= 2 (nk <= kFusedPicks, n_exp <= kFusedExp): block 0 runs 8-wave routing + prefix sum + scatter + emit;
@@ -199,9 +199,9 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
                                                               uint32_t k, uint32_t chunk, const void* const* tab,
                                                               int32_t* ids, float* w, int32_t* rows, int32_t* gidx,
                                                               int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow,
-                                                              const void** wptr, const float* __restrict__ x,
-                                                              uint32_t x_cols, int8_t* __restrict__ xq,
-                                                              float* __restrict__ xqd) {
+                                                              const void** wptr, int32_t* fault,
+                                                              const float* __restrict__ x, uint32_t x_cols,
+                                                              int8_t* __restrict__ xq, float* __restrict__ xqd) {
   if (blockIdx.x > 0) {
     round_x_block(blockIdx.x - 1, x, n_tok, x_cols, xq, xqd);
     return;
@@ -290,6 +290,7 @@ __global__ __launch_bounds__(256) void route_tok_multi_kernel(const float* logit
   if (tid < n_exp && c_own) {
     const uint32_t e = tid;
     const bool valid = tab[e] && tab[n_exp + e] && tab[2 * (uint64_t) n_exp + e];
+    if (!valid && fault) atomicOr(fault, 1);
     for (int32_t j = 0; j <= full; j++) {
       const int32_t c = j < full ? (int32_t) chunk : rest;
       if (!c) break;
@@ -511,7 +512,7 @@ extern "C" bool q4x_route(const float* logits, uint32_t n_tok, uint32_t n_exp, u
 extern "C" bool q4x_route_tok(const float* logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, uint32_t chunk,
                               const void* const* tab, int32_t* ids, float* w, int32_t* rows, int32_t* gidx,
                               int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow, const void** wptr,
-                              const float* x, uint32_t x_cols, int8_t* xq, float* xqd, void* stream) {
+                              int32_t* fault, const float* x, uint32_t x_cols, int8_t* xq, float* xqd, void* stream) {
   if (!logits || !tab || !ids || !w || !rows || !gidx || !sidx || !wsel || !cnt || !xrow || !wptr || !n_tok ||
       !n_exp || n_exp > kFusedExp || !k || k > kMaxK || k > n_exp || !chunk || chunk > ROUTE_MAX_CHUNK ||
       (uint64_t) n_tok * k > kFusedPicks)
@@ -527,15 +528,15 @@ extern "C" bool q4x_route_tok(const float* logits, uint32_t n_tok, uint32_t n_ex
   if (n_tok == 1) {
     if (rblocks)
       route_tok1_round_kernel<<<1 + rblocks, kFusedExp, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx,
-                                                                         sidx, wsel, cnt, xrow, wptr, x, x_cols, xq,
-                                                                         xqd);
+                                                                         sidx, wsel, cnt, xrow, wptr, fault, x, x_cols,
+                                                                         xq, xqd);
     else
       route_tok1_kernel<<<1, 32, 0, st(stream)>>>(logits, n_exp, k, tab, ids, w, rows, gidx, sidx, wsel, cnt, xrow,
-                                                  wptr);
+                                                  wptr, fault);
   } else {
     route_tok_multi_kernel<<<1 + rblocks, kFusedExp, 0, st(stream)>>>(logits, n_tok, n_exp, k, chunk, tab, ids, w, rows,
-                                                                      gidx, sidx, wsel, cnt, xrow, wptr, x, x_cols, xq,
-                                                                      xqd);
+                                                                      gidx, sidx, wsel, cnt, xrow, wptr, fault, x,
+                                                                      x_cols, xq, xqd);
   }
   return ok();
 }

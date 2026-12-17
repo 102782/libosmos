@@ -37,7 +37,7 @@ struct LsaCloser
   pthread_cond_t go, done;
   bool mu_ok, go_ok, done_ok;
   pthread_t th;
-  bool started, stop;
+  bool started, stop, upload_failed;
   hipStream_t st; /* the buckets' copies to the device */
   GpuBufs bufs;
   uint32_t n_slots, blocks_max;
@@ -103,7 +103,7 @@ static bool run(LsaCloser *c, Slot *s)
       if (s->pages[i] < 0)
       {
         if (any_up)
-          s->upload_pending = true;
+          s->upload_pending = true, s->upload_broken = s->broken;
         return false;
       }
       const uint64_t p = (uint32_t)s->pages[i];
@@ -111,14 +111,14 @@ static bool run(LsaCloser *c, Slot *s)
                          (uint64_t)LSA_BUCKETS * LSA_DIM * F, hipMemcpyHostToDevice, c->st) != hipSuccess)
       {
         if (any_up)
-          s->upload_pending = true;
+          s->upload_pending = true, s->upload_broken = s->broken;
         return false;
       }
       any_up = true;
       if (hipMemcpyAsync(s->dev_mem + p * LSA_BUCKETS * LSA_CAP, s->mem + (uint64_t)i * LSA_BUCKETS * LSA_CAP,
                          (uint64_t)LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) != hipSuccess)
       {
-        s->upload_pending = true;
+        s->upload_pending = true, s->upload_broken = s->broken;
         return false;
       }
     }
@@ -132,7 +132,7 @@ static bool run(LsaCloser *c, Slot *s)
     if (hipMemcpyAsync(s->dev_mem, s->mem, (uint64_t)s->k * LSA_BUCKETS * LSA_CAP * 4, hipMemcpyHostToDevice, c->st) !=
         hipSuccess)
     {
-      s->upload_pending = true;
+      s->upload_pending = true, s->upload_broken = s->broken;
       return false;
     }
   }
@@ -213,7 +213,8 @@ bool lsa_closer_join(LsaCloser *c)
   pthread_mutex_lock(&c->mu);
   while (c->busy)
     pthread_cond_wait(&c->done, &c->mu);
-  bool ok = true, need_drain = false;
+  bool ok = !c->upload_failed, need_drain = false;
+  c->upload_failed = false;
   for (uint32_t i = 0; i < c->n_slots; i++)
     if (c->slot[i].upload_pending)
       need_drain = true;
@@ -306,6 +307,7 @@ bool lsa_closer_queue(LsaCloser *c, const float *dev_ik, uint32_t b0, uint32_t k
     if (!up_ok)
     {
       pthread_mutex_lock(&c->mu);
+      c->upload_failed = true;
       c->free_slot[i] = true;
       pthread_mutex_unlock(&c->mu);
       return false;

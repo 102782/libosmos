@@ -3,42 +3,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_test.h"
 #include "osmos/text/chat.h"
 #include "osmos/text/json.h"
 
 /* the chat encoding against DeepSeek's own (tests/fixtures/chat.jsonl: its encoding.py over the cases
    tools/gen_chat_fixtures.py lists) - each chat's prompt byte for byte, each completion's parse the same message (its
    JSON as Python writes it) or refused where the reference raises; and refusals. */
-
-static char *slurp_line(FILE *f, size_t *n)
-{
-  size_t cap = 1 << 16, len = 0;
-  char *b = malloc(cap);
-  int c;
-  while (b && (c = fgetc(f)) != EOF && c != '\n')
-  {
-    if (len + 1 == cap)
-      b = realloc(b, cap *= 2);
-    if (b)
-      b[len++] = (char)c;
-  }
-  if (!b || (c == EOF && !len))
-    return free(b), NULL;
-  *n = len;
-  return b;
-}
-
-static void expect(const char *what, const char *got, size_t gn, const char *want, size_t wn)
-{
-  if (gn == wn && memcmp(got, want, wn) == 0)
-    return;
-  size_t i = 0;
-  while (i < gn && i < wn && got[i] == want[i])
-    i++;
-  printf("  %s: differs at byte %zu of %zu (ours %zu)\n   ours: ...%.*s\n   want: ...%.*s\n", what, i, wn, gn,
-         (int)(gn - i < 160 ? gn - i : 160), got + i, (int)(wn - i < 160 ? wn - i : 160), want + i);
-  exit(1);
-}
 
 /* a turn's next turn repeats its prompt but the generation prompt's last token (0.7.5: what the server keeps a
    conversation at): for every shape - thinking or not, tools or not, the answer with or without reasoning, a user's or
@@ -102,7 +73,7 @@ int main(void)
   char err[OSMOS_ERR] = "", cerr[OSMOS_ERR] = "";
   int renders = 0, parses = 0, refusals = 0;
   size_t n;
-  for (char *line; (line = slurp_line(f, &n)); free(line))
+  for (char *line; (line = chat_slurp_line(f, &n)); free(line))
   {
     Json *c = json_parse(line, n, err);
     assert(c);
@@ -115,9 +86,7 @@ int main(void)
       if (!chat_render(json_get(c, "messages"), mode, effort, &b, cerr))
         printf("  case %d refused: %s\n", renders, cerr), exit(1);
       const Json *want = json_get(c, "out");
-      char what[32];
-      snprintf(what, sizeof what, "render %d", renders);
-      expect(what, b.p, b.n, want->s, want->len);
+      chat_expect("render", renders, b.p, b.n, want->s, want->len);
       renders++;
     }
     else if (strcmp(json_str(c, "kind"), "render_refuse") == 0) /* the reference's encoding raises on the chat */
@@ -145,7 +114,7 @@ int main(void)
       assert(got);
       JsonBuf g = {0}, w = {0};
       json_dump(&g, got), json_dump(&w, json_get(c, "out"));
-      expect("parse", g.p, g.n, w.p, w.n);
+      chat_expect("parse", parses, g.p, g.n, w.p, w.n);
       free(g.p), free(w.p), json_free(got);
       parses++;
     }
@@ -195,6 +164,59 @@ int main(void)
   { /* DSML tool call truncated before EOS must be refused */
     const char *no_eos_tc = "<｜DSML｜function_calls><｜DSML｜invoke name=\"f\"></｜DSML｜invoke></｜DSML｜function_calls>";
     assert(!chat_parse(no_eos_tc, strlen(no_eos_tc), CHAT_PLAIN, &b, cerr));
+  }
+  /* 0.31.3: distinct-heap chat_parse_shaped with real defused bytes, string="false" JSON check, empty ns, NUL role */
+  {
+    /* distinct heap allocations with defused special text in content ('<' -> '=') */
+    const char *rt = "say <think> hi<｜end▁of▁sentence｜>";
+    const char *rs = "say =think> hi<｜end▁of▁sentence｜>";
+    const size_t rlen = strlen(rt);
+    char *ht = malloc(rlen + 1), *hs = malloc(rlen + 1);
+    assert(ht && hs);
+    memcpy(ht, rt, rlen + 1), memcpy(hs, rs, rlen + 1);
+    JsonBuf sb = {0};
+    assert(chat_parse_shaped(ht, hs, rlen, CHAT_PLAIN, &sb, cerr) && strstr(sb.p, "say <think> hi"));
+    free(sb.p), free(ht), free(hs);
+
+    /* invalid JSON inside string="false" parameter must be refused */
+    const char *bad_json_p =
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"x\" string=\"false\">not_json</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+    JsonBuf pb = {0};
+    assert(!chat_parse(bad_json_p, strlen(bad_json_p), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+    free(pb.p);
+
+    /* empty namespace "::f" and empty name "ns::" refused */
+    const char *bad_ns =
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"::f\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>";
+    pb = (JsonBuf){0};
+    assert(!chat_parse(bad_ns, strlen(bad_ns), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+    free(pb.p);
+
+    /* embedded NUL in role and non-array tool_calls refused */
+    const char *adv[] = {
+        "[{\"role\":\"user\\u0000evil\",\"content\":\"x\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":123}]",
+    };
+    for (size_t i = 0; i < 2; i++)
+    {
+      Json *m = json_parse(adv[i], strlen(adv[i]), err);
+      JsonBuf ab = {0};
+      assert(m && !chat_render(m, CHAT_PLAIN, 75, &ab, cerr) && cerr[0]);
+      free(ab.p), json_free(m);
+    }
+    /* chat_render_with uses branch for tool_call_id ordering */
+    const char *orig_s = "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\","
+                         "\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}},"
+                         "{\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},"
+                         "{\"role\":\"tool\",\"tool_call_id\":\"b\",\"content\":\"2\"},"
+                         "{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":\"1\"}]";
+    Json *mo = json_parse(orig_s, strlen(orig_s), err);
+    JsonBuf b1 = {0}, b2 = {0};
+    assert(mo && chat_render(mo, CHAT_PLAIN, 75, &b1, cerr) && chat_render_with(mo, mo, CHAT_PLAIN, 75, &b2, cerr));
+    assert(b1.n == b2.n && memcmp(b1.p, b2.p, b1.n) == 0);
+    free(b1.p), free(b2.p), json_free(mo);
   }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,

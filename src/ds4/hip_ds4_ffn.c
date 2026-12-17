@@ -83,7 +83,7 @@ static bool shared_on(Forward *f, int l, void *stream)
      before routed experts run), avoiding F32 b->sga/b->sup round-trips and leaving b->x16 intact for routed experts */
   if (!stream && !f->probe && n > MM_BATCH_TOKENS && xf_x16_fits(f, n) && n16 * FF * 2u <= f->xe16_bytes &&
       !fwd_lora_on(f, DS4_SITE_SH_GATE) && !fwd_lora_on(f, DS4_SITE_SH_UP) && !fwd_lora_on(f, DS4_SITE_SH_DOWN) &&
-      shg_ty == shu_ty && mm_swiglu_x16_ok(shg_ty, FF, D) && mm_known(shd_ty))
+      shg_ty == shu_ty && mm_swiglu_x16_ok(shg_ty, FF, D) && fwd_mm_takes(shd_ty, D, FF))
   {
     const bool ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
                     mm_tokens_swiglu_x16(shg_ty, fwd_dev(f, L->sh_gate), fwd_dev(f, L->sh_up), FF, D, b->x16, n,
@@ -94,7 +94,7 @@ static bool shared_on(Forward *f, int l, void *stream)
     return ok;
   }
   const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
-  const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && mm_known(shd_ty);
+  const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && fwd_mm_takes(shd_ty, D, FF);
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf). a looped visit's adapter (fwd_lora_at: nothing on a stock one) onto w1's and w3's before
      the SwiGLU, w2's onto the output */
@@ -160,7 +160,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
       !moe_stage_carve(&c, 3ull * P * sizeof *dwptr, (void **)&dwptr))
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
-  const bool side = f->s2 && n <= 2 && !mm_known(fwd_type(f, L->router));
+  const bool side = f->s2 && n <= 2 && !fwd_mm_takes(fwd_type(f, L->router), E, D);
   bool ok = true;
   if (side)
     ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
@@ -219,14 +219,15 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
   et.max_live = f->keep;
   bool ok = shared_on(f, l, NULL);
   const uint32_t r_ty = fwd_type(f, L->router);
+  const bool r_mm = fwd_mm_takes(r_ty, E, D);
   if (ok)
   {
-    if (f->xf_x16 && mm_known(r_ty))
+    if (f->xf_x16 && r_mm)
       ok = mm_tokens_x16(r_ty, fwd_dev(f, L->router), E, b->logits, E, NULL, 0, NULL, 0, D, b->x16, n, NULL);
     else
     {
       ok = fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
-      if (mm_known(r_ty))
+      if (r_mm)
         f->xf_x16 = false;
     }
   }
@@ -287,8 +288,8 @@ bool fwd_moe(Forward *f, int l, char *err)
      writes them into the host's mapped r_ids (the routing event covers the kernel); a probe's into ridx, copied */
   /* a quantized router or guess router running fwd_mat on n > MM_MAX_TOKENS overwrites b->x16 with partial chunks */
   const bool router_clobbers =
-      mm_known(fwd_type(f, L->router)) ||
-      (!membrane_whole(f->mem) && f->next < f->n_layers && mm_known(fwd_type(f, f->w->layer[f->next].router)));
+      fwd_mm_takes(fwd_type(f, L->router), E, D) ||
+      (!membrane_whole(f->mem) && f->next < f->n_layers && fwd_mm_takes(fwd_type(f, f->w->layer[f->next].router), E, D));
   ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n,
                         f->probe ? b->ridx : f->r_ids_dev, b->rw, NULL) &&
        (!f->probe ||
@@ -433,7 +434,8 @@ bool fwd_moe(Forward *f, int l, char *err)
   if (ok && (!gu.cnt || !dn.cnt)) /* a table not staged: refused, never its entries skipped */
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const bool gu_on = parts && npu_gu, dn_on = parts && npu_dn;
-  const bool fused_gu = !f->probe && !gu_on && !dn_on && P > E * (4u * MM_TILE) && xf_x16_fits(f, n) &&
+  const uint32_t E_live = f->keep ? f->keep : E;
+  const bool fused_gu = !f->probe && !gu_on && !dn_on && P > E_live * (4u * MM_TILE) && xf_x16_fits(f, n) &&
                         L->exp_gate->type == L->exp_up->type && mm_group_swiglu_ok(L->exp_gate->type, FF, D);
   ok = ok && fwd_put_async(b->up, f->r_up, c.used) && ops_gather_rows(b->rwp, b->rw, dpidx, P, 1, NULL);
   if (ok && fused_gu)

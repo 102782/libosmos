@@ -46,10 +46,6 @@ static void m_close(void *p)
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
-  if (files->lsa)
-    return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
-  if (files->table || files->overlay)
-    return osmos_fail(err, "hy_v4_flash: its Engram table is the model's own; no table file or overlay is read"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -62,7 +58,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     m->fds[i] = -1;
   for (int i = 0; i < m->n_fds; i++)
     if ((m->fds[i] = open(m->g->paths[i], O_RDONLY)) < 0)
-      return osmos_fail(err, "hy_v4_flash: a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
+      return osmos_fail(err, "a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
   const Hy4Geometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"hy_v4_flash", (uint32_t)geo->n_vocab, geo->native_ctx, HY4_LOGIT_ROWS, 0, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
@@ -111,8 +107,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     e->round_tokens = HY4_LOGIT_ROWS;
   else
   {
-    const uint32_t cap = g->n_experts > 1 ? (uint32_t)((g->n_experts - 1) / g->n_used) : 1u;
-    e->round_tokens = cap < 1u ? 1u : (cap < HY4_LOGIT_ROWS ? cap : HY4_LOGIT_ROWS);
+    const uint32_t cap = osmos_stream_round_tokens(g->n_experts, g->n_used);
+    e->round_tokens = cap < HY4_LOGIT_ROWS ? cap : HY4_LOGIT_ROWS;
   }
   return e;
 }
@@ -147,10 +143,9 @@ OSMOS_SEQ_WRAPPERS(hy4_seq_, hy4_seq_reset)
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
   (void)p;
-  osmos_clear(err);
   const Hy4Seq *seq = s;
-  if (!seq || from < 0 || from > to || to > hy4_seq_position(seq))
-    return osmos_fail(err, "hy4: invalid sequence or seed range");
+  if (!seq || hy4_seq_broken(seq) || from < 0 || from > to || to > hy4_seq_position(seq))
+    return osmos_fail(err, "invalid or broken sequence or seed range");
   return true; /* DFly2 uses per-step snapshots: no separate GPU seed pass */
 }
 
@@ -159,7 +154,6 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                         char err[OSMOS_ERR])
 {
   _Static_assert(HY4_DFLY_DRAFTS <= OSMOS_MAX_BLOCK, "a lane's drafts within the engine's row");
-  osmos_clear(err);
   Eng *e = p;
   if (cum_min < HY4_DRAFT_CUM_MIN)
     cum_min = HY4_DRAFT_CUM_MIN;
@@ -172,11 +166,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
     {
       Hy4Seq *sq = oseq_impl(seqs[base + i]);
       counts[base + i] = 0;
-      if (!sq || (e->drafts && hy4_seq_position(sq) < 0))
-        return osmos_fail(err, "hy4 drafter: invalid sequence");
+      if (!sq || (e->drafts && (hy4_seq_broken(sq) || hy4_seq_position(sq) < 0)))
+        return osmos_fail(err, "drafter: invalid or broken sequence");
       most[i] = e->drafts ? hy4_seq_draft_most(e->f, sq, y[base + i], e->drafts) : 0;
       if (e->drafts && !most[i] && hy4_seq_draft_ready(sq))
-        return osmos_fail(err, "hy4 drafter: invalid token or broken sequence");
+        return osmos_fail(err, "drafter: invalid token or broken sequence");
       done[i] = !most[i];
     }
     for (uint32_t i = 0; i < chunk; i++)
@@ -198,7 +192,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
       for (uint32_t m = 0; m < k; m++)
       {
         if (got[m] < 0 || got[m] > OSMOS_MAX_BLOCK)
-          return osmos_fail(err, "hy4 drafter returned invalid count");
+          return osmos_fail(err, "drafter returned invalid count");
         counts[at[m]] = got[m];
         if (got[m])
           memcpy(drafts[at[m]], d[m], (size_t)got[m] * sizeof *drafts[at[m]]),
@@ -212,6 +206,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER,
+    0u,
     m_open, m_close, e_create, e_destroy, e_identity, e_stats,
     e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,
     s_reach, s_position, s_state_bytes, s_save_to, s_load_from, s_seed, s_draft_all,

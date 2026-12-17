@@ -65,6 +65,12 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
       at += (size_t)snprintf(known + at, sizeof known - at, ", %s", aliases[i].arch);
     return osmos_fail(err, "the architecture %s: no family here runs it (%s)", arch[0] ? arch : "(none)", known), NULL;
   }
+  if (files->lsa && !(fam->files & OSMOS_FILES_LSA))
+    return engine_named(fam, err, osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)")), NULL;
+  if (files->table && !(fam->files & OSMOS_FILES_TABLE))
+    return engine_named(fam, err, osmos_fail(err, "this family reads no external table file (--engram)")), NULL;
+  if (files->overlay && !(fam->files & OSMOS_FILES_OVERLAY))
+    return engine_named(fam, err, osmos_fail(err, "this family reads no overlay file (--overlay)")), NULL;
   OsmosModel *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -105,7 +111,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->no_guess, OSMOS_TAKES_NO_GUESS, "no_guess"},
       {o->drafter != NULL, OSMOS_TAKES_DRAFTER, "drafter"},
       {o->stream_ngram, OSMOS_TAKES_STREAM_NGRAM, "stream_ngram (Qwen's n-gram table)"},
-      {o->npu != NULL, OSMOS_TAKES_NPU, "npu (no NPU kernels for it)"},
+      {o->npu != NULL || o->npu_share != 0.0f, OSMOS_TAKES_NPU, "npu (no NPU kernels for it)"},
       {o->kv_q8, OSMOS_TAKES_KV_Q8, "kv_q8 (Inkling's)"},
       {o->profile, OSMOS_TAKES_PROFILE, "profile (Inkling's)"},
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},

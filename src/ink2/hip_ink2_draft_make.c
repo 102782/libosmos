@@ -11,14 +11,12 @@
 #include "osmos/model/tensor.h"
 #include "osmos/run/gpu.h"
 
-#define Q8_0_BYTES(n) ((uint64_t)(n) / 32 * 34)
-
 static uint32_t mtp_kvw(const Ink2Mtp *m) { return (uint32_t)m->n_kv_heads * INK2_MTP_HEAD; }
 
 uint32_t ink2_mtp_ring_rows(const Ink2Forward *f, int l)
 {
   const Ink2Mtp *m = f->mtp;
-  return m->local[l] ? (uint32_t)(m->window + 2 * m->block) : 0u;
+  return m->local[l] ? (uint32_t)(m->window + m->block + INK2_MAX_BACK) : 0u;
 }
 
 AttnCoreDesc ink2_mtp_desc(const Ink2Forward *f, int l, uint32_t B)
@@ -140,7 +138,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
          ledger_malloc(f->ledger, (void **)&db, (size_t)C * 4) == hipSuccess &&
          hipMemcpy(db, hb, (size_t)C * 4, hipMemcpyHostToDevice) == hipSuccess &&
          ink2_mv(f->w->output, f->output, dcols, R, dt, f->st) &&
-         ink2_dalloc(f, &d->fold, Q8_0_BYTES((uint64_t)VR * R)) &&
+         ink2_dalloc(f, &d->fold, (uint64_t)VR * R / QTYPE_Q8_0_VALUES * QTYPE_Q8_0_BYTES) &&
          ink2_transpose_q8_0(dt, R, VR, d->fold, f->st) &&
          ink2_dalloc(f, (void **)&d->fold_b, (uint64_t)VR * 4) &&
          ink2_mv(f->w->output, f->output, db, 1, d->fold_b, f->st) && hipDeviceSynchronize() == hipSuccess;
@@ -157,7 +155,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
 
   /* Persistent taps buffer; transient buffers d->mix..d->x16 are already carved inside f->scratch */
   if (!ink2_dalloc(f, (void **)&d->taps, (uint64_t)T * (uint64_t)m->n_taps * C * 4))
-    return osmos_fail(err, "the drafter: GPU memory refused (taps)");
+    return gpu_fail_alloc(f->ledger, err, "the drafter: GPU memory refused (taps)");
 
   /* Full MTP layer paged KV pools */
   const uint32_t total_pages = kv_pool_total(f->kv_pool);
@@ -167,7 +165,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
     if (m->local[l])
       continue;
     if (!ink2_dalloc(f, (void **)&f->mk_pool[l], mb) || !ink2_dalloc(f, (void **)&f->mv_pool[l], mb))
-      return osmos_fail(err, "the drafter: GPU memory refused (the drafter's KV cache pool)");
+      return gpu_fail_alloc(f->ledger, err, "the drafter: GPU memory refused (the drafter's KV cache pool)");
     f->kv_bytes += 2 * mb;
   }
 
@@ -180,12 +178,12 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
   }
 
   /* Coherent mapped control/output buffers (zero H2D/D2H SDMA copies per draft/seed) */
-  if (!ink2_mapped(f, &d->pin_pos, &d->pos, (uint64_t)NB * 4) ||
-      !ink2_mapped(f, &d->pin_y, &d->prev, (uint64_t)N * 4) ||
-      !ink2_mapped(f, &d->pin_ids, &d->ids, (uint64_t)NB * 4) ||
-      !ink2_mapped(f, &d->pin_probs, &d->probs, (uint64_t)NB * 4) ||
-      !ink2_mapped(f, &d->pin_overflow, &d->overflow, 4) || !(d->ev = gpu_event_create()))
-    return osmos_fail(err, "the drafter: mapped staging or wait event refused");
+  if (!gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_pos, &d->pos, (uint64_t)NB * 4) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_y, &d->prev, (uint64_t)N * 4) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_ids, &d->ids, (uint64_t)NB * 4) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_probs, &d->probs, (uint64_t)NB * 4) ||
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_overflow, &d->overflow, 4) || !(d->ev = gpu_event_create()))
+    return gpu_fail_alloc(f->ledger, err, "the drafter: mapped staging or wait event refused");
   *d->pin_overflow = 0;
   d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
   return overflow_reset(&d->ovf, err);

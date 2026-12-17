@@ -28,29 +28,6 @@ static bool kept_settle(void *ctx)
   return ok;
 }
 
-/* Gather kept rows from f->h into f->hk by coalescing contiguous kept spans (cuts D2D launches on multi-row keeps) */
-static bool gather_kept(Lfm3Forward *f, uint32_t n, uint32_t D)
-{
-  uint32_t row = 0;
-  while (row < n)
-  {
-    if (f->slot[row] < 0)
-    {
-      row++;
-      continue;
-    }
-    const uint32_t dst0 = (uint32_t)f->slot[row];
-    uint32_t len = 1;
-    while (row + len < n && f->slot[row + len] == (int32_t)(dst0 + len))
-      len++;
-    if (hipMemcpyAsync(f->hk + (uint64_t)dst0 * D, f->h + (uint64_t)row * D, (uint64_t)len * D * F,
-                       hipMemcpyDeviceToDevice, (hipStream_t)f->st) != hipSuccess)
-      return false;
-    row += len;
-  }
-  return true;
-}
-
 static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                  bool read, uint32_t keep_from, bool honor_prompt, char *err)
 {
@@ -61,7 +38,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   f->rows = 0;
   if (!overflow_settle(&f->ovf, err))
     return false;
-  (void)lsa_closer_join(f->closer);
+  lfm3_join_closer(f);
 
   Lfm3Run run[LFM3_MAX_RUNS];
   uint32_t n = 0, kept = 0;
@@ -101,11 +78,16 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     if (tokens[i] < 0 || tokens[i] >= g->n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
   {
+    bool need_kv = false;
     KvSeqPages *sp[LFM3_MAX_RUNS];
     uint64_t target[LFM3_MAX_RUNS];
     for (uint32_t r = 0; r < runs; r++)
+    {
       sp[r] = &run[r].s->kv, target[r] = (uint64_t)run[r].s->pos + run[r].len;
-    if (!kv_pool_reserve_gpu(f->kv_pool, sp, target, runs, f->st, &f->kv_full, err))
+      if (target[r] > (uint64_t)sp[r]->n_pages * KV_PAGE_TOKENS)
+        need_kv = true;
+    }
+    if (need_kv && !kv_pool_reserve_gpu(f->kv_pool, sp, target, runs, f->st, &f->kv_full, err))
       return false;
   }
 
@@ -143,25 +125,20 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     f->prof.t_emb += t1 - part_t0;
     part_t0 = t1;
   }
-  const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0;
   /* Fuse final out_norm into last layer's post_ffn_norm when every token is kept (decode/verify): -1 launch + -1 f->h read */
   const bool fuse_out = kept == n && !f->tap && g->n_layers > 0;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     ok = lfm3_layer(f, run, runs, l, n, read, fuse_out && l + 1 == g->n_layers, &xn16, err);
-    if (ok && f->df && f->tap_of[l] >= 0)
-      ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
-                            hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
     if (ok && f->tap && (ok = gpu_stream_drain((void *)f->st)))
       f->tap(f->tap_arg, l, "residual", f->h, n, D);
   }
   if (f->prof.level >= 2)
     part_t0 = now_us();
-  const float *h_kept = kept == n ? f->h : f->hk;
-  if (ok && kept && kept < n)
-    ok = gather_kept(f, n, D);
+  const float *h_kept = NULL;
   if (ok && kept)
-    ok = (fuse_out || ops_rms(h_kept, D, D, lfm3_fv(f, f->w->out_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
+    ok = (h_kept = kept_gather_device(f->h, D, f->slot, n, kept, f->hk, f->st)) != NULL &&
+         (fuse_out || ops_rms(h_kept, D, D, lfm3_fv(f, f->w->out_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
          mv_strided(f->head_type, f->head, V, D, f->xf, D, kept, f->logits, V, f->st);
   if (f->prof.level >= 2)
   {
@@ -183,7 +160,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   f->rows = ok && !over ? n : 0;
   if (!ok || over)
   {
-    (void)lsa_closer_join(f->closer);
+    lfm3_join_closer(f);
     const bool npu_drained = !f->npu_st || gpu_stream_drain(f->npu_st);
     const bool st_drained = gpu_stream_drain((void *)f->st);
     if (st_drained)
@@ -212,11 +189,12 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
                            : "a GPU call failed in the step (its sequences refused until a load)");
   }
   f->steps++;
+  const uint32_t conv_ring = lfm3_conv_ring(g);
   for (uint32_t r = 0; r < runs; r++)
   {
     Lfm3Seq *s = run[r].s;
     s->step_pos0 = s->pos, s->step_t0 = run[r].off, s->step_n = run[r].len, s->step_id = f->steps;
-    s->pos += (int32_t)run[r].len, s->cur = (s->cur + run[r].len) % LFM3_CONV_SLOTS;
+    s->pos += (int32_t)run[r].len, s->cur = (uint32_t)(((uint64_t)s->cur + run[r].len) % conv_ring);
     if (f->lsa)
       s->closed = (uint32_t)s->pos / LSA_WINDOW;
     s->back = s->back + run[r].len < LFM3_MAX_BACK ? s->back + run[r].len : LFM3_MAX_BACK;
@@ -252,7 +230,7 @@ bool lfm3_step(Lfm3Forward *f, Lfm3Seq *s, const int32_t *tokens, uint32_t n, ui
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   /* Allocate host staging BEFORE running step() so allocation failure leaves sequence state untouched */
   if (!f->pin_logits && !lfm3_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
-    return lfm3_fail_alloc(f, err, "out of pinned host memory (the logits)");
+    return gpu_fail_alloc(f->ledger, err, "out of pinned host memory (the logits)");
   if (!step(f, &s, &n, 1, tokens, n > LFM3_MV_TOKENS, n - rows, false, err))
     return false;
   return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * F, hipMemcpyDeviceToHost) == hipSuccess ||
@@ -273,8 +251,8 @@ void lfm3_kept(const Lfm3Forward *f, KeptView *k)
 
 const float *lfm3_row_logits(const Lfm3Forward *f, uint32_t row)
 {
-  if (f && f->st_busy)
-    (void)lfm3_drain_st((Lfm3Forward *)f);
+  if (f && f->st_busy && !lfm3_drain_st((Lfm3Forward *)f))
+    return NULL;
   KeptView k;
   lfm3_kept(f, &k);
   return kept_row(&k, row);

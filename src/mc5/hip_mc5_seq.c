@@ -31,7 +31,7 @@ Mc5Seq *mc5_seq_create(Mc5Forward *f, char err[OSMOS_ERR])
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, pages ? pages : 1u) &&
             df_rings_alloc(&s->bufs, f->ledger, f->df ? &f->df->geo : NULL, f->df_ring, s->dk, s->dv);
   if (!ok)
-    return mc5_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
+    return mc5_seq_destroy(s), gpu_fail_alloc(f->ledger, err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
 }
 
@@ -70,7 +70,7 @@ bool mc5_seq_draft_ready(const Mc5Seq *s)
 {
   if (!s || !s->f || s->broken)
     return false;
-  return !s->f->df || s->df_pos == s->pos;
+  return !s->f->df || (s->df.pos == s->pos && !df_ovf_is_poisoned(&s->f->df_ovf_trk, s->df.seed_gen));
 }
 
 uint32_t mc5_seq_reach(const Mc5Seq *s) { return s && !s->broken ? s->back : 0; }
@@ -84,7 +84,7 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
     return s->broken = true, false;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
+  df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen);
   return true;
 }
 
@@ -103,7 +103,8 @@ bool mc5_seq_reset(Mc5Seq *s, char err[OSMOS_ERR])
     return s->broken = true, osmos_fail(err, "a GPU call failed (before sequence reset)");
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->back = 0, s->prompt_end = 0, s->broken = false;
-  s->step_n = 0, s->df_lo = s->df_pos = 0; /* no step to seed from, no context */
+  s->step_n = 0;
+  df_cursor_reset(&s->df, 0, ++s->f->df_gen); /* no step to seed from, no context */
   return true;
 }
 
@@ -147,6 +148,8 @@ bool mc5_seq_save_to(const Mc5Seq *s, StateSink sink, void *ctx, char err[OSMOS_
   Header h = {STATE_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0};
   StatePart p[2 * MC5_MAX_LAYERS];
   const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st);
+  if (!why)
+    ((Mc5Forward *)s->f)->st_busy = false;
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -183,8 +186,10 @@ bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st);
   if (why)
     return refuse(s, err, why);
+  s->f->st_busy = false;
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;
-  s->step_n = 0, s->df_lo = s->df_pos = s->pos; /* the drafter's rings not the state's: its context starts here */
+  s->step_n = 0;
+  df_cursor_reset(&s->df, s->pos, ++s->f->df_gen); /* the drafter's rings not the state's: its context starts here */
   return true;
 }
 
@@ -234,6 +239,6 @@ bool mc5_seq_mark_load(Mc5Seq *s, const void *in, uint64_t bytes, char err[OSMOS
     return s->broken = true, osmos_fail(err, "a GPU call failed (before the mark's load)");
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->step_n = 0;
-  s->df_lo = s->df_pos = h.pos; /* (the drafter's context from here: its rings past the mark another path's) */
+  df_cursor_reset(&s->df, h.pos, ++s->f->df_gen); /* (the drafter's context from here: past the mark another path's) */
   return true;
 }

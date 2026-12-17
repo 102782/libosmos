@@ -301,6 +301,8 @@ bool slots_index_dir(Slots *s, char *err)
       return slots_fail(err, "out of memory");
     }
     const uint64_t clamped_used = m.used > now ? now : m.used;
+    if (clamped_used > s->last_stamp)
+      s->last_stamp = clamped_used;
     Entry *e = &s->e[s->n++];
     *e = (Entry){t, m.n, NULL, m.bytes, clamped_used, {0}};
     memcpy(e->name, stem, ls + 1);

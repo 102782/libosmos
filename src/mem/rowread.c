@@ -21,7 +21,7 @@ enum
 
 typedef struct RowCacheStripe
 {
-  pthread_mutex_t mu;
+  _Alignas(64) pthread_mutex_t mu;
   pthread_cond_t cv;
   uint32_t clk;
   uint64_t hits, misses, coalesced;
@@ -142,8 +142,8 @@ uint32_t rowread_take(uint32_t n, int threads)
 {
   if (threads < 1)
     return 1;
-  const uint32_t even = (n + (uint32_t)threads - 1) / (uint32_t)threads;
-  return even < 1 ? 1 : even > ROWREAD_TAKE ? ROWREAD_TAKE : even;
+  const uint64_t even = ((uint64_t)n + (uint64_t)threads - 1u) / (uint64_t)threads;
+  return even < 1 ? 1u : even > ROWREAD_TAKE ? ROWREAD_TAKE : (uint32_t)even;
 }
 
 static bool pread_full(int fd, uint8_t *dst, uint32_t bytes, uint64_t off)
@@ -248,13 +248,14 @@ static void read_one_cached(Rowread *r, uint64_t off, uint8_t *dst)
   pthread_mutex_unlock(&st->mu);
 
   const bool ok = pread_full(r->fd, dst, bytes, off);
-  if (!ok)
+  if (ok)
+    memcpy(slot_ptr(c, s, vic), dst, bytes); /* way is exclusively owned while ROW_INFLIGHT */
+  else
     atomic_store(&r->failed, true);
 
   pthread_mutex_lock(&st->mu);
   if (ok)
   {
-    memcpy(slot_ptr(c, s, vic), dst, bytes);
     set->stamp[vic] = ++st->clk;
     set->state[vic] = ROW_READY;
   }
@@ -275,7 +276,7 @@ static void read_rows(Rowread *r)
     const uint32_t a = atomic_fetch_add(&r->next, r->take);
     if (a >= r->n)
       return;
-    const uint32_t z = a + r->take < r->n ? a + r->take : r->n;
+    const uint32_t z = r->n - a < r->take ? r->n : a + r->take;
     for (uint32_t i = a; i < z; i++)
     {
       uint8_t *dst = r->dst + (uint64_t)i * r->bytes;

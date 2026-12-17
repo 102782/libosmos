@@ -7,6 +7,26 @@
 #include "ds4_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/run/gpu.h"
+
+void fwd_scrub_taps(Forward *f, const Seq *s, int32_t from_pos)
+{
+  if (!f || !s)
+    return;
+  for (uint32_t i = 0; i < f->tap_n; i++)
+    if (f->tap_bs[i] == s && (from_pos < 0 || f->tap_pos[i] >= from_pos))
+      f->tap_bs[i] = NULL;
+}
+
+static void drain_for_seq(Forward *f, bool only_if_seeded)
+{
+  if (!f)
+    return;
+  if (only_if_seeded && (!f->drafter || !f->drafter->seed_inflight))
+    return;
+  (void)gpu_stream_drain(NULL);
+  drafter_note_settled(f->drafter);
+}
 
 Seq *seq_create(Forward *f, char err[OSMOS_ERR])
 {
@@ -18,7 +38,8 @@ Seq *seq_create(Forward *f, char err[OSMOS_ERR])
   const Geometry *g = f->g;
   const uint64_t F = sizeof(float), hd = (uint64_t)g->head_dim;
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
-            fwd_alloc(&s->bufs, &s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * kv_row_bytes(KV_FP8, (uint32_t)hd));
+            (!f->drafter ||
+             fwd_alloc(&s->bufs, &s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * kv_row_bytes(KV_FP8, (uint32_t)hd)));
   for (int l = 0; ok && l < f->n_rings; l++)
   {
     ok = fwd_alloc(&s->bufs, &s->ring[l], f->slots * kv_row_bytes(KV_FP8, (uint32_t)hd));
@@ -42,6 +63,8 @@ void seq_destroy(Seq *s)
     return;
   if (s->f)
   {
+    drain_for_seq(s->f, false);
+    fwd_scrub_taps(s->f, s, -1);
     if (s->f->ckv_f_seq == s)
       s->f->ckv_f_seq = NULL, s->f->ckv_f_src = -1, s->f->ckv_f_valid = 0;
     kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
@@ -52,9 +75,14 @@ void seq_destroy(Seq *s)
 
 void fwd_seq_reset(Seq *s)
 {
-  if (s->f && s->f->ckv_f_seq == s)
-    s->f->ckv_f_seq = NULL, s->f->ckv_f_src = -1, s->f->ckv_f_valid = 0;
-  kv_pool_release(s->f->kv_pool, &s->kv);
+  if (s->f)
+  {
+    drain_for_seq(s->f, false);
+    fwd_scrub_taps(s->f, s, -1);
+    if (s->f->ckv_f_seq == s)
+      s->f->ckv_f_seq = NULL, s->f->ckv_f_src = -1, s->f->ckv_f_valid = 0;
+    kv_pool_release(s->f->kv_pool, &s->kv);
+  }
   s->pos = 0, s->prompt_end = 0, s->staged = 0, s->dec_from = 0, s->n_last = 0, s->hi = 0, s->broken = false;
   s->dlo = 0, s->dhi = 0, s->dseeded = false;
   memset(s->last, 0, sizeof s->last);
@@ -102,9 +130,11 @@ bool seq_rollback(Seq *s, uint32_t n)
 {
   if (!s || s->broken || n > seq_reach(s))
     return false;
+  drain_for_seq(s->f, true);
   const int cap = ENGRAM_MAX_NGRAM + SEQ_MAX_BACK;
   memmove(s->last, s->last + n, (size_t)(cap - (int)n) * sizeof *s->last);
   s->n_last -= (int)n, s->pos -= (int32_t)n;
+  fwd_scrub_taps(s->f, s, s->pos);
   if (s->dhi > s->pos)
     s->dhi = s->pos;
   const int32_t need_lo = s->pos > (int32_t)s->f->g->window ? s->pos - (int32_t)s->f->g->window : 0;

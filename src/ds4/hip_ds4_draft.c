@@ -37,8 +37,10 @@ static bool seed_run(Drafter *d, Seq *s, uint32_t i0, uint32_t n)
   if (!ok && put_ok)
   {
     (void)gpu_stream_drain(NULL);
-    d->tap_busy[slot] = false;
+    drafter_note_settled(d);
   }
+  else if (ok)
+    d->seed_inflight = true;
   return ok;
 }
 
@@ -46,8 +48,10 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
 {
   osmos_clear(err);
   Forward *f = d ? d->f : NULL;
-  if (!f || !s || s->f != f)
+  if (!f || !s || s->f != f || !s->dring)
     return osmos_fail(err, "no drafter, or a sequence of another forward");
+  if (s->broken)
+    return osmos_fail(err, "a sequence a failed step left: reset or load it");
   if (from < 0 || from >= to || to > s->pos)
     return osmos_fail(err, "a seed's range outside the sequence");
   const uint32_t W = (uint32_t)f->g->window;
@@ -110,6 +114,15 @@ static bool drafter_none(Drafter *d, int *counts, uint32_t lanes, char err[OSMOS
   return overflow_reset(&d->ovf, err);
 }
 
+static bool drafter_fail(Drafter *d, char err[OSMOS_ERR], const char *why)
+{
+  (void)gpu_stream_drain(NULL);
+  drafter_note_settled(d);
+  char rerr[OSMOS_ERR] = "";
+  overflow_reset(&d->ovf, rerr);
+  return (err && err[0]) ? false : osmos_fail(err, "%s", why);
+}
+
 bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lanes, float conf_min, float cum_min,
                        int32_t *drafts, float *conf, uint32_t stride, int *counts, char err[OSMOS_ERR])
 {
@@ -127,6 +140,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
     if (!s[i] || s[i]->f != f || !s[i]->dring || !s[i]->dseeded || s[i]->dlo > need_lo || s[i]->dhi < s[i]->pos ||
         y[i] < 0 || y[i] >= g->n_vocab)
       return osmos_fail(err, "no drafter, an unseeded sequence or a token outside the vocabulary");
+    if (s[i]->broken)
+      return osmos_fail(err, "a sequence a failed step left: reset or load it");
     for (uint32_t j = 0; j < i; j++)
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
@@ -143,10 +158,7 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
       !fwd_put_async(d->pos_q, d->pin->pos_q, (uint64_t)n * 4) ||
       !fwd_put_async(d->pos_a, d->pin->pos_a, (uint64_t)n * 4) ||
       !fwd_put_async(d->oa_cnt, d->pin->oa_cnt, (uint64_t)g->o_groups * 4) || !drafter_blocks(d, s, lanes, err))
-  {
-    (void)gpu_stream_drain(NULL); /* B12: never leave async H2D from d->pin in flight on error */
-    return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (the drafter's blocks)");
-  }
+    return drafter_fail(d, err, "a GPU call failed (the drafter's blocks)");
   int32_t prev[DRAFTER_LANES];
   float cum[DRAFTER_LANES];
   DraftRound rd[DRAFTER_LANES];
@@ -168,10 +180,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
                             lanes, NULL) &&
               mv_strided(QTYPE_F32, d->conf_w, 1, C, d->cat, C, lanes, d->cval, 1, NULL) && fwd_settle_spin(d->f);
     if (!ok)
-    {
-      (void)gpu_stream_drain(NULL);
-      return osmos_fail(err, "a GPU call failed (the drafter's confidence)");
-    }
+      return drafter_fail(d, err, "a GPU call failed (the drafter's confidence)");
+    drafter_note_settled(d);
     if (t == 0 && *d->overflow_h)
       return drafter_none(d, counts, lanes, err);
     bool any = false;
@@ -213,10 +223,7 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
                        : ops_rms(d->xc, D, D, d->norm, g->rms_eps, n, d->xn, D, NULL)) &&
              drafter_mat(d, out_type, out_w, V, d->vocab, NULL, 0, NULL, D, d->xn, n, &held_head);
       if (!head)
-      {
-        (void)gpu_stream_drain(NULL);
-        return osmos_fail(err, "a GPU call failed (the drafter's head)");
-      }
+        return drafter_fail(d, err, "a GPU call failed (the drafter's head)");
       head_ran = true;
     }
     ok = mv_strided(QTYPE_BF16, d->mk_head, V, d->rank, d->cat + D, C, lanes, d->mk, V, NULL) &&
@@ -224,10 +231,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
                                NULL) &&
          fwd_settle_spin(d->f);
     if (!ok)
-    {
-      (void)gpu_stream_drain(NULL);
-      return osmos_fail(err, "a GPU call failed (the drafter's markov step)");
-    }
+      return drafter_fail(d, err, "a GPU call failed (the drafter's markov step)");
+    drafter_note_settled(d);
     if (head_ran && *d->overflow_h)
       return drafter_none(d, counts, lanes, err);
     for (uint32_t i = 0; i < lanes; i++)

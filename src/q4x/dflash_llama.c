@@ -1,14 +1,9 @@
-#include <limits.h>
 #include <math.h>
-#include <stddef.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash_llama.h"
-#include "../model/gguf_meta.h"
-#include "osmos/err.h"
+#include "dflash_impl.h"
 
 /* llama.cpp's DFlash2 GGUF (architecture dflash, its candidate selector: unsloth's and gufo-org's Qwen4-35B-A3B
    drafters) read into Q4xDflash: llama.cpp's keys and names mapped to the roles dflash.c gives
@@ -16,93 +11,35 @@
    DFlash2DraftModel, MIT; the target_feature key: gufo-org's tools/models/qwen4_35b_a3b/convert_dflash2.py, MIT) */
 
 #define SP(s) "dflash." s
-#define MAT (QTYPE_MV | QTYPE_MM) /* a matrix: a decode-sized step's matvec, a prompt's (the taps' fc) matmul */
-#define ROWS QTYPE_EMBED          /* the codebooks: a token's row gathered */
-#define F32 0                     /* read as its F32 values */
-#define T_F32 0
-#define NAME_MAX_LEN 64
-
-typedef enum Dim { D_NONE, D_EMBD, D_TAPS, D_Q, D_KV, D_HEAD, D_FF, D_CONV, D_CONV_PROJ, D_RANK, D_VOCAB, D_TWO } Dim;
-
-typedef struct Role
-{
-  const char *name;
-  size_t field;
-  uint32_t path;
-  Dim dims[3];
-} Role;
-
-#define TOP(f) offsetof(Q4xDflash, f)
-#define LAY(f) offsetof(Q4xDflashLayer, f)
+#define in df_meta_in
 
 /* llama.cpp's name -> the role (dflash2_gguf.py's name) */
-static const Role tops[] = {
-    {"fc.weight", TOP(fc), MAT, {D_TAPS, D_EMBD}},
-    {"enc.output_norm.weight", TOP(hidden_norm), F32, {D_EMBD}},       /* hidden_norm.weight */
-    {"output_norm.weight", TOP(output_norm), F32, {D_EMBD}},
-    {"selector_hidden.weight", TOP(sel_proj), MAT, {D_EMBD, D_RANK}},  /* sel_proj.weight */
-    {"selector_predecessor.weight", TOP(sel_pred), ROWS, {D_RANK, D_VOCAB}}, /* sel_pred.weight */
-    {"selector_successor.weight", TOP(sel_succ), ROWS, {D_RANK, D_VOCAB}},   /* sel_succ.weight */
+static const DfRole tops[] = {
+    {"fc.weight", DF_TOP(fc), DF_MAT, {DF_D_TAPS, DF_D_EMBD}},
+    {"enc.output_norm.weight", DF_TOP(hidden_norm), DF_F32, {DF_D_EMBD}},
+    {"output_norm.weight", DF_TOP(output_norm), DF_F32, {DF_D_EMBD}},
+    {"selector_hidden.weight", DF_TOP(sel_proj), DF_MAT, {DF_D_EMBD, DF_D_RANK}},
+    {"selector_predecessor.weight", DF_TOP(sel_pred), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
+    {"selector_successor.weight", DF_TOP(sel_succ), DF_ROWS, {DF_D_RANK, DF_D_VOCAB}},
 };
 
-static const Role layers[] = {
-    {"attn_norm.weight", LAY(attn_norm), F32, {D_EMBD}},
-    {"attn_q.weight", LAY(q), MAT, {D_EMBD, D_Q}},
-    {"attn_k.weight", LAY(k), MAT, {D_EMBD, D_KV}},
-    {"attn_v.weight", LAY(v), MAT, {D_EMBD, D_KV}},
-    {"attn_output.weight", LAY(out), MAT, {D_Q, D_EMBD}},
-    {"attn_q_norm.weight", LAY(q_norm), F32, {D_HEAD}},
-    {"attn_k_norm.weight", LAY(k_norm), F32, {D_HEAD}},
-    {"ffn_norm.weight", LAY(ffn_norm), F32, {D_EMBD}},
-    {"ffn_gate.weight", LAY(gate), MAT, {D_EMBD, D_FF}},
-    {"ffn_up.weight", LAY(up), MAT, {D_EMBD, D_FF}},
-    {"ffn_down.weight", LAY(down), MAT, {D_FF, D_EMBD}},
-    {"attn_conv_base", LAY(attn_conv), F32, {D_EMBD, D_CONV, D_TWO}}, /* attn_conv.weight: [side][tap][hidden] both */
-    {"attn_conv_proj.weight", LAY(attn_conv_proj), MAT, {D_EMBD, D_CONV_PROJ}},
-    {"ffn_conv_base", LAY(ffn_conv), F32, {D_EMBD, D_CONV, D_TWO}},   /* ffn_conv.weight */
-    {"ffn_conv_proj.weight", LAY(ffn_conv_proj), MAT, {D_EMBD, D_CONV_PROJ}},
+static const DfRole layers[] = {
+    {"attn_norm.weight", DF_LAY(attn_norm), DF_F32, {DF_D_EMBD}},
+    {"attn_q.weight", DF_LAY(q), DF_MAT, {DF_D_EMBD, DF_D_Q}},
+    {"attn_k.weight", DF_LAY(k), DF_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_v.weight", DF_LAY(v), DF_MAT, {DF_D_EMBD, DF_D_KV}},
+    {"attn_output.weight", DF_LAY(out), DF_MAT, {DF_D_Q, DF_D_EMBD}},
+    {"attn_q_norm.weight", DF_LAY(q_norm), DF_F32, {DF_D_HEAD}},
+    {"attn_k_norm.weight", DF_LAY(k_norm), DF_F32, {DF_D_HEAD}},
+    {"ffn_norm.weight", DF_LAY(ffn_norm), DF_F32, {DF_D_EMBD}},
+    {"ffn_gate.weight", DF_LAY(gate), DF_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_up.weight", DF_LAY(up), DF_MAT, {DF_D_EMBD, DF_D_FF}},
+    {"ffn_down.weight", DF_LAY(down), DF_MAT, {DF_D_FF, DF_D_EMBD}},
+    {"attn_conv_base", DF_LAY(attn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
+    {"attn_conv_proj.weight", DF_LAY(attn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
+    {"ffn_conv_base", DF_LAY(ffn_conv), DF_F32, {DF_D_EMBD, DF_D_CONV, DF_D_TWO}},
+    {"ffn_conv_proj.weight", DF_LAY(ffn_conv_proj), DF_MAT, {DF_D_EMBD, DF_D_CONV_PROJ}},
 };
-
-static uint64_t dim(const Q4xDflashGeometry *g, Dim d)
-{
-  switch (d)
-  {
-  case D_EMBD: return (uint64_t)g->n_embd;
-  case D_TAPS: return (uint64_t)g->n_taps * (uint64_t)g->n_embd;
-  case D_Q: return (uint64_t)g->n_heads * (uint64_t)g->head_dim;
-  case D_KV: return (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim;
-  case D_HEAD: return (uint64_t)g->head_dim;
-  case D_FF: return (uint64_t)g->ff;
-  case D_CONV: return Q4X_DFLASH_CONV;
-  case D_CONV_PROJ: return 2ull * Q4X_DFLASH_CONV * (uint64_t)(g->n_embd / g->conv_group); /* prepare's, finish's */
-  case D_RANK: return (uint64_t)g->sel_rank;
-  case D_VOCAB: return (uint64_t)g->n_vocab;
-  case D_TWO: return 2; /* before and after its block (prepare, finish) */
-  default: return 0;
-  }
-}
-
-static const GgufTensor *claim(const Gguf *g, bool *taken, const Q4xDflashGeometry *geo, const Role *r, const char *name,
-                               char *err)
-{
-  uint64_t want[3];
-  int n = 0;
-  for (; n < 3 && r->dims[n] != D_NONE; n++)
-    want[n] = dim(geo, r->dims[n]);
-  return gguf_claim_tensor(g, taken, name, want, n, r->path, 1ull << T_F32, err);
-}
-
-/* an integer key in lo .. hi, else `why` */
-static bool in(GgufMeta *m, const char *key, int lo, int hi, const char *why, int *out)
-{
-  int v;
-  if (!meta_uint_in(m, key, 0, INT_MAX, &v))
-    return false;
-  if (v < lo || v > hi)
-    return meta_fail(m, key, why);
-  *out = v;
-  return true;
-}
 
 /* a float key, if present, equal to want (a scale the kernels do not apply) */
 static bool unit(GgufMeta *m, const char *key, float want, const char *why)
@@ -240,6 +177,7 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
 
 Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, int feature, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "no drafter or no target"), NULL;
   const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false, true};
@@ -255,28 +193,11 @@ Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *tar
     return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "a final-norm tap: llama.cpp's layout records none"),
            NULL;
   Q4xDflash *d = calloc(1, sizeof *d);
-  bool *taken = calloc(g->n_tensors ? g->n_tensors : 1, sizeof *taken);
-  if (!d || !taken)
-    return free(d), free(taken), osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "out of memory"), NULL;
+  if (!d)
+    return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "out of memory"), NULL;
   d->model = g;
-  bool ok = geometry(g, target, feature, &d->geo, err);
-  for (size_t i = 0; ok && i < sizeof tops / sizeof *tops; i++)
-    ok = (*(const GgufTensor **)((char *)d + tops[i].field) = claim(g, taken, &d->geo, &tops[i], tops[i].name, err));
-  char name[NAME_MAX_LEN];
-  for (int l = 0; ok && l < d->geo.n_layers; l++)
-    for (size_t i = 0; ok && i < sizeof layers / sizeof *layers; i++)
-    {
-      snprintf(name, sizeof name, "blk.%d.%s", l, layers[i].name);
-      ok = (*(const GgufTensor **)((char *)&d->layer[l] + layers[i].field) = claim(g, taken, &d->geo, &layers[i], name, err));
-    }
-  /* (q4x_df_select reads Q8_0 codebook rows alone: hip_q4x_make's check, named here before a forward is built) */
-  if (ok && d->sel_pred->type != QTYPE_Q8_0)
-    ok = osmos_fail(err, "%s: %s", "selector_predecessor.weight", "not Q8_0 (the selector's codebook rows: the Q8_0 file)");
-  if (ok && d->sel_succ->type != QTYPE_Q8_0)
-    ok = osmos_fail(err, "%s: %s", "selector_successor.weight", "not Q8_0 (the selector's codebook rows: the Q8_0 file)");
-  ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
-  free(taken);
-  if (!ok)
+  if (!geometry(g, target, feature, &d->geo, err) ||
+      !df_claim_all(g, d, tops, sizeof tops / sizeof *tops, layers, sizeof layers / sizeof *layers, err))
     return free(d), NULL;
   return d;
 }

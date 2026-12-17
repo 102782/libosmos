@@ -12,7 +12,7 @@
 #define CTX_MAX (1 << 30)
 #define PASSES_MAX 64
 #define GATING_SIGMOID 2 /* llama.cpp's LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID */
-_Static_assert(OSMOS_ERR == OSMOS_ERR && INK2_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
+_Static_assert(INK2_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
 
 static const char *kname(char buf[96], const char *arch, const char *suffix)
 {

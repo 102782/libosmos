@@ -638,6 +638,63 @@ int main(void)
     printf("  0.29.0 hardening: finite opts, identity lock, corrupt/symlink cleanup, non-destructive replace, cap/flush\n");
   }
 
+  /* 0.31.3: slots_pinned(), RAM-eviction-before-disk-unlink replacement safety, and last_stamp init on dir index */
+  {
+    assert(slots_pinned(NULL) == -1);
+    clear();
+    SlotsOptions p_o = opts(dir, 2, 0, 0, 7);
+    assert((s = slots_create(&p_o, err)));
+    assert(slots_pinned(s) == -1);
+    put(s, 1, N, STATE, true);
+    int32_t *cp1 = conv(1, N);
+    const int64_t pid = slots_find(s, cp1, N, 0, &len);
+    assert(pid >= 0);
+    slots_pin(s, pid);
+    assert(slots_pinned(s) == pid);
+    slots_pin(s, -1);
+    assert(slots_pinned(s) == -1);
+    free(cp1);
+    slots_destroy(s);
+
+    /* in-RAM slots_put replacing an existing disk slot when RAM trim fails must leave the prior disk slot intact */
+    if (geteuid() != 0)
+    {
+      clear();
+      SlotsOptions r_o = opts(dir, 8, 0, 0, 7);
+      r_o.ram_bytes = STATE;
+      assert((s = slots_create(&r_o, err)));
+      put(s, 1, N, STATE, true); /* RAM: 1 */
+      put(s, 2, N, STATE, true); /* RAM: 2, disk: 1 */
+      assert(slots_in_ram(s) == 1 && slots_in_dir(s) == 1);
+      assert(chmod(dir, 0500) == 0);
+      int32_t *t1 = conv(1, N);
+      bool kept1 = true;
+      /* replacing slot 1 (in RAM) forces evicting slot 2 to read-only dir -> fails before touching disk slot 1 */
+      assert(!slots_put(s, t1, N, state(9, STATE), STATE, &kept1, err) && !kept1);
+      assert(chmod(dir, 0700) == 0);
+      assert(slots_in_dir(s) == 1);
+      free(t1);
+      take_back(s, 1, N, STATE); /* original disk bytes of slot 1 preserved intact */
+      slots_destroy(s);
+    }
+
+    /* slots_index_dir initializes last_stamp from restored clamped_used so same-second new puts outrank restored slots */
+    clear();
+    SlotsOptions cs_o = opts(dir, 1, 1.0 * STATE / (1u << 30), 0, 7);
+    assert((s = slots_create(&cs_o, err)));
+    put(s, 1, N, STATE, true);
+    assert(slots_flush(s, err));
+    slots_destroy(s);
+    assert((s = slots_create(&cs_o, err)) && slots_in_dir(s) == 1);
+    put(s, 2, N, STATE, true);
+    assert(slots_flush(s, err)); /* cap=1*STATE -> older restored slot 1 evicted, newly put slot 2 kept */
+    int32_t *cs1 = conv(1, N), *cs2 = conv(2, N);
+    assert(slots_find(s, cs1, N, 0, &len) < 0 && slots_find(s, cs2, N, 0, &len) >= 0);
+    free(cs1), free(cs2);
+    slots_destroy(s);
+    printf("  0.31.3: slots_pinned, non-destructive RAM-trim replace, and indexed last_stamp monotonicity ok\n");
+  }
+
   printf("[test_slots] ok\n");
   return 0;
 }

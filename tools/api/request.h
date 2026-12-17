@@ -26,7 +26,8 @@ typedef struct Request
 {
   Json *messages; /* the template's messages (owned) */
   Json *tools;    /* OpenAI function tools apart from them (owned; NULL: none, or the template's own place) */
-  const Json *branch; /* the messages the template's choices read (NULL: messages) - the text's, for the shape's render */
+  const Json *branch;       /* the messages the template's choices read (NULL: messages) - the text's, for shape render */
+  const Json *branch_tools; /* the tools the template's choices read (NULL: tools) - the text's, for shape render */
   ChatMode mode;
   int effort;             /* DeepSeek's reasoning budget */
   char level[16];         /* Qwen/Hy4's reasoning effort as asked ("": the template's default) */
@@ -68,6 +69,9 @@ Json *json_clone_within(const Json *j, size_t *rem, bool *budget_hit);
 Json *json_new_string(const char *s, size_t len, size_t *rem, bool *budget_hit);
 Json *json_new_container(JsonType type, size_t n, size_t *rem, bool *budget_hit);
 char *json_dup_key(const char *s, size_t len, size_t *rem, bool *budget_hit);
+bool json_obj_put(Json *o, const char *k, size_t kl, Json *v, size_t *rem, bool *budget_hit);
+bool json_obj_append_str(Json *o, const char *k, size_t kl, const char *v, size_t vl);
+void json_msg_reasoning_flags(const Json *m, bool *has_rc, bool *drop_rc);
 
 /* the messages as Qwen/Inkling/LFM3/Hy4/MiniCPM5 templates take them (request_messages.c): `reasoning` as
    reasoning_content, a call's arguments given as a JSON string parsed into an object - *out owned, NULL on refusal */

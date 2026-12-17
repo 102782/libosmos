@@ -14,12 +14,6 @@ _Static_assert(LSA_WINDOW == KV_PAGE_TOKENS, "LSA blocks align 1:1 with KV pages
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
-bool lfm3_fail_alloc(Lfm3Forward *f, char *err, const char *fallback)
-{
-  const char *why = ledger_why(f->ledger);
-  return osmos_fail(err, "%s", why ? why : fallback);
-}
-
 bool lfm3_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool lfm3_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
@@ -81,13 +75,13 @@ bool lfm3_kv_pool_make(Lfm3Forward *f, uint32_t kv_tokens, char *err)
     if (g->kind[l] != LFM3_FULL)
       continue;
     if (!lfm3_alloc(&f->bufs, &f->kc_pool[l], kv_slab) || !lfm3_alloc(&f->bufs, &f->vc_pool[l], kv_slab))
-      return lfm3_fail_alloc(f, err, "GPU memory refused (the KV cache pool)");
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the KV cache pool)");
     bytes += 2 * kv_slab;
     if (f->lsa)
     {
       if (!lfm3_alloc(&f->bufs, &f->ik_pool[l], ik_slab) || !lfm3_alloc(&f->bufs, &f->cent_pool[l], cent_slab) ||
           !lfm3_alloc(&f->bufs, &f->mem_pool[l], mem_slab))
-        return lfm3_fail_alloc(f, err, "GPU memory refused (the LSA KV pool)");
+        return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the LSA KV pool)");
       bytes += ik_slab + cent_slab + mem_slab;
     }
   }
@@ -137,12 +131,12 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
       (has_npu && (!lfm3_alloc(&f->bufs, &f->ga, n_ga * ff * F) || !lfm3_alloc(&f->bufs, &f->up, n_ga * ff * F))) ||
       !lfm3_pinned(&f->bufs, &f->pin_ids, lr * 4))
-    return lfm3_fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
 
   /* 2. Coherent mapped controls: tok & overflow (zero H2D/D2H SDMA copies per step) */
   if (!lfm3_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||
       !lfm3_mapped(&f->bufs, &f->pin_overflow, &f->overflow, 4))
-    return lfm3_fail_alloc(f, err, "mapped host memory refused (step controls)");
+    return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (step controls)");
   *f->pin_overflow = 0;
   f->ovf = (OverflowFlag){f->overflow, 4, false, NULL};
   if (!overflow_reset(&f->ovf, err))
@@ -199,7 +193,7 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   peak = max_u64(peak, df_scratch);
   f->scratch_bytes = gpu_arena_align(peak);
   if (!lfm3_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
-    return lfm3_fail_alloc(f, err, "GPU memory refused (the phase-aliased scratch arena)");
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the phase-aliased scratch arena)");
 
   gpu_arena_carve(f->scratch, 0, s_base, sizeof s_base / sizeof *s_base);
   gpu_arena_carve(f->scratch, b_base, s_conv, sizeof s_conv / sizeof *s_conv);

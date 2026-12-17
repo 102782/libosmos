@@ -88,6 +88,34 @@ bool gen_line_rid(const char *buf, size_t len, long long *rid)
   return false;
 }
 
+bool img_parse(char *line, ImgCmd *out, char *why, size_t wn)
+{
+  memset(out, 0, sizeof *out);
+  out->rid = -1;
+  if (!line || strncmp(line, "IMG ", 4) != 0)
+    return snprintf(why, wn, "expected: IMG [rid=<r>] <hash> <path>"), false;
+  char *save = NULL, *a = strtok_r(line + 4, " ", &save);
+  if (a && !strncmp(a, "rid=", 4))
+  {
+    if (!gen_rid(a + 4, &out->rid))
+      return snprintf(why, wn, "expected: IMG [rid=<r>] <hash> <path>"), false;
+    out->has_rid = true;
+    a = strtok_r(NULL, " ", &save);
+  }
+  const char *hash = a;
+  const char *path = a ? strtok_r(NULL, "", &save) : NULL;
+  while (path && *path == ' ')
+    path++;
+  if (!hash || !path || !*path)
+    return snprintf(why, wn, "expected: IMG [rid=<r>] <hash> <path>"), false;
+  if (strlen(hash) != 16 || strspn(hash, "0123456789abcdef") != 16)
+    return snprintf(why, wn, "IMG's hash: 16 hex digits"), false;
+  memcpy(out->hash_hex, hash, 17);
+  out->hash = strtoull(hash, NULL, 16);
+  out->path = path;
+  return true;
+}
+
 void gen_free(Gen *g)
 {
   free(g->ids);

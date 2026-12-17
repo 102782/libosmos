@@ -46,6 +46,8 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
 /* protect entry id from LRU eviction (and bump its recency) during a swap; id < 0 clears the pin */
 void slots_pin(Slots *s, int64_t id);
+/* current index of the pinned entry (tracks relocations across swaps/evictions), or -1 if none */
+int64_t slots_pinned(const Slots *s);
 /* conversation id given to load in pieces of at most STATE_CHUNK (the folder's read from its file, RAM's from
    memory), then gone from the store (its files removed) whether or not load took it */
 bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR]);

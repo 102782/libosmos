@@ -28,9 +28,10 @@ struct Membrane
   bool *held_promoted;   /* hold k was deterministically promoted to m->pool during membrane_commit */
   uint32_t n_held;
   bool *is_held;
-  bool *promote_pend; /* unit held from m->stream guess, pending deterministic promotion to m->pool */
-  uint32_t *pend; /* membrane_begin's units still reading, and the pool each was pinned in (a failed read leaves it
-                     cold there: its hold that pool's, not looked up again - else the stream's slot held for good) */
+  bool *promote_pend; /* unit held from m->stream, pending promotion to m->pool at commit */
+  uint32_t *pend; /* membrane_begin's non-guess units still reading, and the pool each was pinned in (a failed read
+                     leaves it cold there: its hold that pool's, not looked up again - else the stream's slot held for
+                     good). decode-guess hits go straight into held[] so promotion and release order match hold() */
   Pool **pend_in;
   uint32_t n_pend;
   uint64_t *guessed;   /* the visit a unit was guessed for */
@@ -236,15 +237,35 @@ static bool drop_guesses(Membrane *m, bool drain, bool all, char *err)
   return true;
 }
 
-/* promote every decode guess hit held in m->stream into m->pool in exact membrane_hold order */
+/* wait for every held decode-guess hit still reading (whether held via membrane_hold or membrane_begin) so promotion
+   and eviction rank never depend on SSD timing; ordinary non-guess CPU-lane reads in m->pend are never waited for */
+static bool wait_held_guesses(Membrane *m, char *err)
+{
+  for (;;)
+  {
+    bool reading = false;
+    for (uint32_t k = 0; k < m->n_held && !reading; k++)
+      reading = m->held_from_guess[k] && pool_state(m->held_in[k], m->held[k]) == POOL_READING;
+    if (!reading)
+      return true;
+    if (!reads_out(m->reads)) /* no read in flight: no end will ever wake the wait */
+      return osmos_fail(err, "an expert's read from its file failed (nothing left reading to wait for)");
+    if (!pump(m, true, err))
+      return false;
+  }
+}
+
+/* promote every pending m->stream hit into m->pool in exact hold/begin order */
 static bool promote_pending(Membrane *m, char *err)
 {
   if (m->passing)
     return true;
+  if (!wait_held_guesses(m, err))
+    return false;
   for (uint32_t k = 0; k < m->n_held; k++)
   {
     const uint32_t u = m->held[k];
-    if (!m->held_from_guess[k] || !m->promote_pend[u])
+    if (!m->promote_pend[u] || m->held_in[k] != m->stream)
       continue;
     m->promote_pend[u] = false;
     if (pool_state(m->stream, u) != POOL_PINNED || pool_state(m->pool, u) != POOL_COLD)
@@ -272,7 +293,8 @@ static void end_holds(Membrane *m)
     {
       pool_release(m->pool, u, next);
       pool_release(m->stream, u, 0);
-      (void)pool_drop(m->stream, u);
+      if (m->held_from_guess[k] || !m->n_failed)
+        (void)pool_drop(m->stream, u);
     }
     else if (m->passing && m->held_in[k] == m->pool) /* a prompt's hit in the membrane: its order kept */
       pool_pass(m->pool, u);
@@ -299,16 +321,19 @@ void membrane_end(Membrane *m)
   (void)drop_guesses(m, true, true, perr);
   if (!m->n_failed)
     (void)promote_pending(m, perr);
+  else
+    (void)wait_held_guesses(m, perr);
   while (m->n_pend)
   {
     membrane_settle(m);
     if (!m->n_pend)
       break;
-    if (!pump(m, true, perr))
+    if (!reads_out(m->reads) || !pump(m, true, perr))
     {
       for (uint32_t k = 0; k < m->n_pend; k++)
       {
         pool_release(m->pend_in[k], m->pend[k], 0);
+        m->promote_pend[m->pend[k]] = false;
         m->is_held[m->pend[k]] = false;
       }
       m->n_pend = 0;
@@ -471,6 +496,8 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
   held(m, in, unit), m->is_held[unit] = true;
   if (from_guess)
     m->held_from_guess[m->n_held - 1] = true, m->promote_pend[unit] = true;
+  else if (!m->passing && in == m->stream)
+    m->promote_pend[unit] = true;
   return true;
 }
 
@@ -615,14 +642,21 @@ bool membrane_begin(Membrane *m, uint32_t unit)
   while (reads_cancelled(m->reads, unit))
     if (!pump(m, true, perr))
       return false;
+  const bool from_guess = !m->passing && m->in_guess[unit] && pool_in(m, unit) == m->stream;
   Pool *in = pool_for(m, unit, false);
-  const PoolPin pin = pool_pin(in, unit, (const void *[POOL_PARTS]){0});
+  const PoolPin pin = pool_pin(in, unit, NULL);
   if (pin == POOL_FULL)
     return false;
-  if (pin == POOL_WAIT)
+  if (pin == POOL_WAIT && !from_guess)
     m->pend_in[m->n_pend] = in, m->pend[m->n_pend++] = unit;
   else
+  {
     held(m, in, unit);
+    if (from_guess)
+      m->held_from_guess[m->n_held - 1] = true;
+  }
+  if (!m->passing && in == m->stream)
+    m->promote_pend[unit] = true;
   m->is_held[unit] = true;
   return true;
 }

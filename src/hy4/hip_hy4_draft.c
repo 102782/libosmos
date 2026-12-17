@@ -191,7 +191,11 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
            attn_core_run_many(f->mla[tl], ast, lanes, f->st) &&
            hy4_mla_out(d->olat, L->v_b, d->gt, H, lat, vd, n, d->ao, f->st) &&
            dmat(f, d->wtype, L->o, D, d->out, NULL, 0, NULL, H * vd, d->ao, n, &held_o) &&
-           ops_rms_add_rms(d->h, d->out, L->post_proj_norm, L->ffn_norm, eps, D, n, d->xn, f->st) &&
+           (D <= OPS_RMS_ADD_MAX_DIM
+                ? ops_rms_add_rms(d->h, d->out, L->post_proj_norm, L->ffn_norm, eps, D, n, d->xn, f->st)
+                : ops_rms(d->out, D, D, L->post_proj_norm, eps, n, d->y, D, f->st) &&
+                      ops_add(d->h, d->y, (uint64_t)n * D, f->st) &&
+                      ops_rms(d->h, D, D, L->ffn_norm, eps, n, d->xn, D, f->st)) &&
            dmat(f, d->wtype, L->ffn_gate, d->ff, d->ga, L->ffn_up, d->ff, d->up, D, d->xn, n, &held_ff) &&
            ops_swiglu(d->ga, d->up, d->ff, INFINITY, NULL, n, d->act, f->st) &&
            dmat(f, d->wtype, L->ffn_down, D, d->y, NULL, 0, NULL, d->ff, d->act, n, &held_dn) &&
@@ -242,9 +246,14 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
   {
     float cum = 1.0f;
     int c = 0;
-    for (; c < (int)most && draft_accept(d->pin_prob[(size_t)c * lanes + k], conf_min, cum_min, &cum); c++)
-      drafts[(uint64_t)k * stride + c] = d->pin_pick[(size_t)c * lanes + k],
-      conf[(uint64_t)k * stride + c] = d->pin_prob[(size_t)c * lanes + k];
+    for (; c < (int)most; c++)
+    {
+      const int32_t tok = d->pin_pick[(size_t)c * lanes + k];
+      const float prob = d->pin_prob[(size_t)c * lanes + k];
+      if (tok < 0 || tok >= (int32_t)V || !draft_accept(prob, conf_min, cum_min, &cum))
+        break;
+      drafts[(uint64_t)k * stride + c] = tok, conf[(uint64_t)k * stride + c] = prob;
+    }
     counts[k] = c;
   }
   return true;

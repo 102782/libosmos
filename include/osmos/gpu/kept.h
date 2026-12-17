@@ -27,5 +27,10 @@ const float *kept_row(const KeptView *k, uint32_t row);
    the ids copied out, the family's wait) into ids: NULL, or why (rows past the step's, a row not kept or kept rows
    not one run of slots, a GPU call failed, a NaN in a row) */
 const char *kept_greedy(const KeptView *k, uint32_t row0, uint32_t n, int32_t *ids);
+/* gather the kept rows (slot[r] >= 0, 0 <= r < n) from h [n][dim] into scratch [kept][dim] on stream: returns a
+   direct zero-copy pointer into h when all kept rows form one contiguous span, scratch after coalesced D2D copies
+   otherwise, or NULL on copy/argument failure */
+const float *kept_gather_device(const float *h, uint32_t dim, const int32_t *slot, uint32_t n, uint32_t kept,
+                                float *scratch, void *stream);
 
 #endif

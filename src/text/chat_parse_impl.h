@@ -21,8 +21,11 @@ static inline bool cspan_starts(Span s, const char *lit)
 
 static inline Span cspan_past(Span s, size_t n) { return (Span){s.p + n, s.n - n}; }
 
-/* a span of the defused shape mapped back to the text's own bytes */
-static inline Span cspan_real(Span s, ptrdiff_t off) { return s.n ? (Span){s.p + off, s.n} : s; }
+/* map a span within `shape` onto the corresponding slice of `text` without cross-allocation pointer subtraction UB */
+static inline Span cspan_on(Span s, const char *shape, const char *text)
+{
+  return s.n ? (Span){text + (size_t)(s.p - shape), s.n} : (Span){"", 0};
+}
 
 static inline bool cspan_take(Span *s, const char *lit)
 {

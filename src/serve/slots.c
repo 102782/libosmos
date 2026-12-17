@@ -25,16 +25,22 @@ uint64_t slots_stamp(Slots *s)
   return s->last_stamp;
 }
 
-/* 128-bit slot filename hash (two independent FNV-1a passes + length mix) */
+/* 128-bit slot filename hash (single-pass interleaved forward + reverse FNV-1a: 2x ILP, bit-exact) */
 void slots_name_of(const Slots *s, const int32_t *tokens, uint32_t n, char out[SLOTS_NAME_CAP])
 {
-  const uint64_t bytes = (uint64_t)n * sizeof *tokens;
   uint64_t h1 = fnv(&s->o.identity, sizeof s->o.identity, FNV_SEED);
-  h1 = fnv(tokens, bytes, h1);
-  uint64_t h2 = fnv(&n, sizeof n, FNV_SEED2);
-  h2 = fnv(&s->o.identity, sizeof s->o.identity, h2);
-  for (uint32_t i = n; i-- > 0;)
-    h2 = fnv(&tokens[i], sizeof *tokens, h2);
+  uint64_t h2 = fnv(&s->o.identity, sizeof s->o.identity, fnv(&n, sizeof n, FNV_SEED2));
+  const uint8_t *fwd = (const uint8_t *)tokens;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    const uint8_t *p1 = fwd + (size_t)i * 4;
+    const uint8_t *p2 = fwd + (size_t)(n - 1u - i) * 4;
+    for (int k = 0; k < 4; k++)
+    {
+      h1 = (h1 ^ p1[k]) * FNV_PRIME;
+      h2 = (h2 ^ p2[k]) * FNV_PRIME;
+    }
+  }
   snprintf(out, SLOTS_NAME_CAP, "slot-%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
 }
 
@@ -95,6 +101,8 @@ void slots_pin(Slots *s, int64_t id)
   if (s->pin >= 0)
     s->e[s->pin].used = slots_stamp(s);
 }
+
+int64_t slots_pinned(const Slots *s) { return s ? s->pin : -1; }
 
 /* the least recently used entry in RAM (dir false) or in the folder (true), other than `keep` and `s->pin`; -1 for none */
 int64_t slots_lru(const Slots *s, bool dir, int64_t keep)

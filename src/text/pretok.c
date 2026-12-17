@@ -193,25 +193,29 @@ int64_t pretok_split(const uint32_t *cp, size_t n, size_t *cuts)
   return (int64_t)k;
 }
 
+/* llama.cpp's decode, not utf8_decode's: a surrogate or a code point past U+10FFFF is one pre-token code point, its
+   bytes kept (utf8_decode refuses both - JSON's rule, which here would change ids) */
 uint32_t pretok_utf8(const unsigned char *s, size_t left, size_t *used)
 {
+  *used = left ? 1 : 0;
+  if (!left)
+    return 0xFFFD;
   const unsigned char b = s[0];
-  *used = 1;
   if (b < 0x80)
     return b;
-  int len = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
-  const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
-  if (!len || (size_t)len > left)
+  const size_t len = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
+  static const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+  if (!len || len > left)
     return 0xFFFD;
-  uint32_t c = b & (0x7F >> len);
-  for (int i = 1; i < len; i++)
+  uint32_t c = b & (0x7Fu >> len);
+  for (size_t i = 1; i < len; i++)
   {
     if ((s[i] & 0xC0) != 0x80)
       return 0xFFFD;
-    c = c << 6 | (s[i] & 0x3F);
+    c = c << 6 | (s[i] & 0x3Fu);
   }
   if (c < least[len])
     return 0xFFFD;
-  *used = (size_t)len;
+  *used = len;
   return c;
 }

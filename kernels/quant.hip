@@ -105,15 +105,24 @@ __global__ void pack_q4_0_kernel(const float* __restrict__ src, uint64_t blocks,
   for (uint64_t b = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; b < blocks; b += stride) {
     const float* x = src + b * 32;
     float amax = 0.0f, vmax = 0.0f;
+    bool has_nan = false;
 #pragma unroll
     for (int i = 0; i < 32; i++) {
       const float v = x[i], av = fabsf(v);
+      has_nan |= isnan(v);
       if (av > amax) amax = av, vmax = v;
+    }
+    uint8_t* out = dst + b * quant::Block<quant::kQ4_0>::bytes;
+    if (has_nan) {
+      out[0] = 0x00u;
+      out[1] = 0x7Eu; /* f16 qNaN so NaN propagates on dequant */
+#pragma unroll
+      for (int j = 0; j < 16; j++) out[2 + j] = 0u;
+      continue;
     }
     const _Float16 dh = (_Float16) (vmax / -8.0f);
     const float df = (float) dh;
     const float id = df != 0.0f ? 1.0f / df : 0.0f;
-    uint8_t* out = dst + b * quant::Block<quant::kQ4_0>::bytes;
     uint16_t bits;
     __builtin_memcpy(&bits, &dh, 2);
     out[0] = (uint8_t) (bits & 0xFFu);

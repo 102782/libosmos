@@ -176,6 +176,8 @@ CpuLane *cpu_lane_create(int threads, const int *cores, uint32_t max_rows, uint3
     return NULL;
   c->max_rows = max_rows, c->dim = dim, c->ff = ff, c->all_ok = true;
   const uint64_t rd = (uint64_t)max_rows * dim, rf = (uint64_t)max_rows * ff;
+  if (rf > SIZE_MAX / sizeof(float))
+    return free(c), NULL;
   c->q = malloc(rd), c->qh = malloc(rf);
   c->qd = malloc(rd / LANE_Q8_VALUES * sizeof(float)), c->qhd = malloc(rf / LANE_Q8_VALUES * sizeof(float));
   c->g = malloc(rf * sizeof(float)), c->u = malloc(rf * sizeof(float)), c->h = malloc(rf * sizeof(float));
@@ -232,9 +234,18 @@ static bool valid(const CpuLane *c, const CpuLaneJob *j)
       !j->scale || !j->e || !j->n_e || !j->y || !j->seq || !j->n_rows || j->n_rows > c->max_rows)
     return false;
   for (uint32_t k = 0; k < j->n_e; k++)
+  {
     if (!j->e[k].gate || !j->e[k].up || !j->e[k].down || !j->e[k].cnt || j->e[k].row0 > j->n_rows ||
         j->e[k].cnt > j->n_rows - j->e[k].row0)
       return false;
+    const uint32_t a0 = j->e[k].row0, a1 = a0 + j->e[k].cnt;
+    for (uint32_t m = 0; m < k; m++)
+    {
+      const uint32_t b0 = j->e[m].row0, b1 = b0 + j->e[m].cnt;
+      if (a0 < b1 && b0 < a1)
+        return false;
+    }
+  }
   return true;
 }
 

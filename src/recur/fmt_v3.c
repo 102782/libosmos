@@ -121,10 +121,14 @@ static bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *
   if (!recur_key_pick(o, "mode", &have, kMode, &pick, file, err) || !recur_key_pick(o, "mixer_source", &have, kSource, &pick, file, err))
     return false;
   int64_t cs = 0, ce = 0;
-  if (!recur_key_int(o, "core_start", &have, 1, m->n_layers - 1, &cs, file, err) || !have)
-    return have || osmos_fail(err, "%s: core_start: missing", file);
-  if (!recur_key_int(o, "core_end", &have, cs + 1, m->n_layers, &ce, file, err) || !have)
-    return have || osmos_fail(err, "%s: core_end: missing", file);
+  if (!recur_key_int(o, "core_start", &have, 1, m->n_layers - 1, &cs, file, err))
+    return false;
+  if (!have)
+    return osmos_fail(err, "%s: core_start: missing", file);
+  if (!recur_key_int(o, "core_end", &have, cs + 1, m->n_layers, &ce, file, err))
+    return false;
+  if (!have)
+    return osmos_fail(err, "%s: core_end: missing", file);
   if (ce - cs > RECUR_CORE_MAX)
     return osmos_fail(err, "%s: core [%lld, %lld): past %d layers", file, (long long)cs, (long long)ce, RECUR_CORE_MAX);
   char why[OSMOS_ERR] = "";
@@ -151,10 +155,14 @@ static bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *
   }
   if (!have)
     c->max_trained = V3_UNSET;
-  if (!recur_key_int(o, "hc_count", &have, 1, 64, &v, file, err) || (have && v != m->hc))
-    return have ? osmos_fail(err, "%s: hc_count %lld: the model has %u streams", file, (long long)v, m->hc) : false;
-  if (!recur_key_int(o, "hidden_size", &have, 1, 1 << 20, &v, file, err) || (have && v != m->d))
-    return have ? osmos_fail(err, "%s: hidden_size %lld: the model's is %u", file, (long long)v, m->d) : false;
+  if (!recur_key_int(o, "hc_count", &have, 1, 64, &v, file, err))
+    return false;
+  if (have && v != m->hc)
+    return osmos_fail(err, "%s: hc_count %lld: the model has %u streams", file, (long long)v, m->hc);
+  if (!recur_key_int(o, "hidden_size", &have, 1, 1 << 20, &v, file, err))
+    return false;
+  if (have && v != m->d)
+    return osmos_fail(err, "%s: hidden_size %lld: the model's is %u", file, (long long)v, m->d);
   if (!rank_key(o, "entry_rank", &c->entry_rank, file, err) || !rank_key(o, "mixer_rank", &c->mixer_rank, file, err) ||
       !rank_key(o, "lora_rank", &c->lora_rank, file, err) || !rank_key(o, "coda_lora_rank", &c->coda_rank, file, err) ||
       !rank_key(o, "router_lora_rank", &c->router_rank, file, err) ||
@@ -204,16 +212,14 @@ static bool recur_v3_sidecar(const Json *root, const RecurModel *m, const char *
   return true;
 }
 
-bool recur_v3_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err)
+bool recur_v3_read(RecurSpec *s, const RecurModel *m, const char *st_path, const Json *root, const char *name,
+                   const char *side, char *err)
 {
-  char name[RECUR_PATH_MAX], side[RECUR_PATH_MAX], file[RECUR_PATH_MAX];
-  Json *root = recur_sidecar(s, st_path, name, side, err);
-  if (!root)
-    return false;
+  char file[RECUR_PATH_MAX];
   V3Cfg c = {0};
-  const bool read = recur_join(file, s->dir, side, err) && recur_v3_sidecar(root, m, file, &c, err);
-  json_free(root);
-  if (!read || !recur_open_st(s, s->dir, name, err))
+  if (!recur_join(file, s->dir, side, err) || !recur_v3_sidecar(root, m, file, &c, err))
+    return false;
+  if (!recur_open_st(s, s->dir, name, err))
     return false;
   s->format = RECUR_FMT_V3, s->tag = V3_TAG;
   snprintf(s->version, sizeof s->version, "3");

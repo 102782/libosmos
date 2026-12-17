@@ -200,7 +200,7 @@ int main() {
     return 77;
   }
   char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
+  Gguf* g = test_open_model(path, which, err);
   CHECK(g);
   // ds1017's IQ1_M, IQ2_XXS, IQ2_XS; UD-IQ1_M's IQ1_S, IQ2_XXS, IQ2_S (test_model.h's gates)
   for (int l : which == TestModel::kUd ? std::vector<int>{0, 20, 38} : std::vector<int>{0, 10, 17}) layer(g, l);

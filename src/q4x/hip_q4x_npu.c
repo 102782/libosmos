@@ -4,7 +4,6 @@
    share) across all 4 runs — independent of chunk size, batch size, and prefix reuse — zeroes their counts (mm_group
    skips them), and packs chunk 0 before GPU matmuls launch. Full parts write directly into b.ga / b.up / b.y; partial
    tails stage through registered npu_tail_c0/c1 and copy only their valid rows via npu_copy_tail. */
-#include <stdio.h>
 #include <stdlib.h>
 
 #include "osmos/err.h"
@@ -26,19 +25,20 @@ void q4x_npu_destroy(Q4xForward *f)
   npu_close(f->npu), f->npu = NULL;
   if (f->npu_packed)
     (void)hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
-  void *host[] = {f->npu_sel, f->npu_nsel, f->npu_tails};
-  void *dev[] = {f->npu_tok, f->npu_slot, f->npu_tail_c0, f->npu_tail_c1};
-  for (int i = 0; i < 3; i++)
+  npu_moe_tail_free(&f->npu_tail, f->ledger);
+  void *host[] = {f->npu_sel, f->npu_nsel};
+  void *dev[] = {f->npu_tok, f->npu_slot};
+  for (int i = 0; i < 2; i++)
     if (host[i])
       (void)ledger_host_free(f->ledger, host[i]);
-  for (int i = 0; i < 4; i++)
+  for (int i = 0; i < 2; i++)
     if (dev[i])
       (void)ledger_free(f->ledger, dev[i]);
-  f->npu_sel = NULL, f->npu_nsel = NULL, f->npu_tails = NULL;
-  f->npu_tok = f->npu_slot = NULL, f->npu_tail_c0 = f->npu_tail_c1 = NULL;
-  free(f->npu_w0), free(f->npu_w1), free(f->npu_c0), free(f->npu_c1);
-  f->npu_w0 = f->npu_w1 = NULL, f->npu_c0 = f->npu_c1 = NULL;
-  f->npu_batch = f->npu_tail_cap = f->npu_pack0 = 0;
+  f->npu_sel = NULL, f->npu_nsel = NULL;
+  f->npu_tok = f->npu_slot = NULL;
+  free(f->npu_w0), free(f->npu_w1);
+  f->npu_w0 = f->npu_w1 = NULL;
+  f->npu_batch = f->npu_pack0 = 0;
   f->npu_bytes = 0;
 }
 
@@ -60,25 +60,19 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
   const uint64_t n = f->max_tokens, k = (uint64_t)g->n_used, D = (uint64_t)g->n_embd, ff = (uint64_t)g->ff_exp;
   const uint32_t batch = Q4X_NPU_BATCH;
   const uint32_t tail_cap = e_npu < Q4X_NPU_MAX_TAILS ? e_npu : Q4X_NPU_MAX_TAILS;
-  const uint64_t tail_c0_bytes = (uint64_t)tail_cap * NPU_TOKENS * D * sizeof(float);
-  const uint64_t tail_c1_bytes = (uint64_t)tail_cap * NPU_TOKENS * ff * sizeof(float);
   const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent;
   const size_t rows = (size_t)NPU_SELECT_MAX * NPU_TOKENS * sizeof(int32_t);
-  if (ledger_malloc(f->ledger, (void **)&f->npu_tail_c0, tail_c0_bytes) != hipSuccess ||
-      ledger_malloc(f->ledger, (void **)&f->npu_tail_c1, tail_c1_bytes) != hipSuccess ||
+  if (!npu_moe_tail_alloc(&f->npu_tail, f->ledger, batch, tail_cap, (uint32_t)D, (uint32_t)ff, err) ||
       ledger_host_malloc(f->ledger, (void **)&f->npu_sel, (size_t)NPU_SELECT_MAX * sizeof *f->npu_sel, mapped) !=
           hipSuccess ||
       ledger_host_malloc(f->ledger, (void **)&f->npu_nsel, sizeof *f->npu_nsel, mapped) != hipSuccess ||
-      ledger_host_malloc(f->ledger, (void **)&f->npu_tails, (size_t)tail_cap * sizeof *f->npu_tails, mapped) !=
-          hipSuccess ||
       ledger_malloc(f->ledger, (void **)&f->npu_tok, rows) != hipSuccess ||
       ledger_malloc(f->ledger, (void **)&f->npu_slot, rows) != hipSuccess ||
       !(f->npu_w0 = malloc(batch * sizeof *f->npu_w0)) || !(f->npu_w1 = malloc(batch * sizeof *f->npu_w1)) ||
-      !(f->npu_c0 = malloc(batch * sizeof *f->npu_c0)) || !(f->npu_c1 = malloc(batch * sizeof *f->npu_c1)) ||
       hipEventCreateWithFlags(&f->npu_packed, hipEventDisableTiming) != hipSuccess)
   {
     q4x_npu_destroy(f);
-    return osmos_fail(err, "the NPU: out of memory");
+    return (err && err[0]) ? false : osmos_fail(err, "the NPU: out of memory");
   }
   char nerr[OSMOS_ERR] = "";
   Q4xBuf *b = &f->b;
@@ -87,8 +81,7 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
             npu_device(f->npu, b->ga, n * k * ff * sizeof(float), nerr) &&
             npu_device(f->npu, b->up, n * k * ff * sizeof(float), nerr) &&
             npu_device(f->npu, b->y, n * k * D * sizeof(float), nerr) &&
-            npu_device(f->npu, f->npu_tail_c0, tail_c0_bytes, nerr) &&
-            npu_device(f->npu, f->npu_tail_c1, tail_c1_bytes, nerr) &&
+            npu_moe_tail_register(&f->npu_tail, f->npu, (uint32_t)D, (uint32_t)ff, nerr) &&
             /* the experts on a membrane (q4x_forward_whole): its host pages, every expert in them */
             (!f->mem || (npu_region(f->npu, host_slots_base(f->exp_slots), host_slots_bytes(f->exp_slots), nerr) &&
                          npu_region(f->npu, host_slots_base(f->exp_stream), host_slots_bytes(f->exp_stream), nerr)));
@@ -120,9 +113,9 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
     q4x_npu_destroy(f);
     return osmos_fail(err, "the NPU: no layer's experts in formats the kernels take");
   }
-  f->npu_share = share, f->npu_batch = batch, f->npu_tail_cap = tail_cap;
-  f->npu_bytes = tail_c0_bytes + tail_c1_bytes + (uint64_t)NPU_SELECT_MAX * sizeof *f->npu_sel + sizeof *f->npu_nsel +
-                 (uint64_t)tail_cap * sizeof *f->npu_tails + 2 * (uint64_t)rows;
+  f->npu_share = share, f->npu_batch = batch;
+  f->npu_bytes = f->npu_tail.bytes + (uint64_t)NPU_SELECT_MAX * sizeof *f->npu_sel + sizeof *f->npu_nsel +
+                 2 * (uint64_t)rows;
   return true;
 }
 
@@ -161,19 +154,18 @@ int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBo
 
 static uint32_t q4x_chunk_len(const Q4xForward *f, uint32_t off, uint32_t parts, uint32_t max_n)
 {
-  return npu_chunk_from_parts(f->npu_sel, off, parts, max_n, f->npu_tail_cap);
+  return npu_chunk_from_parts(f->npu_sel, off, parts, max_n, f->npu_tail.tail_cap);
 }
 
 /* launch the NPU over all selected parts (chunk 0 already packed on NULL stream and overlapping GPU experts(); any
-   overflow chunks pack & tail-copy on s2 without stalling behind NULL), staging partial tails via npu_copy_tail */
-static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint32_t ff)
+   overflow chunks pack & tail-copy on s2 without stalling behind NULL), staging partial tails via NpuMoeTail */
+static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint32_t ff, char err[OSMOS_ERR])
 {
-  char nerr[OSMOS_ERR] = "";
   if (!gpu_event_wait(f->npu_packed, false))
-    return fprintf(stderr, "q4x: the NPU's packing failed\n"), false;
+    return osmos_fail(err, "q4x: the NPU's packing failed");
   const uint32_t parts = *f->npu_nsel;
   if (parts > NPU_SELECT_MAX)
-    return fprintf(stderr, "q4x: the NPU: %u parts exceeded cap %u\n", parts, NPU_SELECT_MAX), false;
+    return osmos_fail(err, "q4x: the NPU: %u parts exceeded cap %u", parts, NPU_SELECT_MAX);
   if (kind == NPU_GATE_UP)
     f->npu_taken += parts;
   if (!parts)
@@ -182,7 +174,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
   const GgufTensor *t = gu ? L->exp_gate : L->exp_down;
   const QTypeInfo *qi = qtype_info(t->type);
   if (!qi)
-    return false;
+    return osmos_fail(err, "q4x: the NPU: unsupported expert type %u", t->type);
   const uint64_t w_bytes = (uint64_t)ff * D / qi->values * qi->bytes; /* an expert's matrix: D x ff either way */
   const uint32_t cols = gu ? ff : D;
   Q4xBuf *b = &f->b;
@@ -192,7 +184,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
     const uint32_t lim = off == 0 ? f->npu_pack0 : f->npu_batch;
     const uint32_t chunk = q4x_chunk_len(f, off, parts, lim);
     if (!chunk)
-      return fprintf(stderr, "q4x: the NPU: empty chunk\n"), false;
+      return osmos_fail(err, "q4x: the NPU: empty chunk");
     if (off > 0)
     {
       const bool packed = gu ? npu_pack_a(b->mixed, D, f->npu_tok + (uint64_t)off * NPU_TOKENS, chunk, npu_a(f->npu),
@@ -201,7 +193,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
                                               npu_a(f->npu), f->s2);
       if (!packed || hipEventRecord(f->npu_packed, f->s2) != hipSuccess ||
           !gpu_event_wait(f->npu_packed, false))
-        return fprintf(stderr, "q4x: the NPU's chunk packing failed\n"), false;
+        return osmos_fail(err, "q4x: the NPU's chunk packing failed");
     }
     uint32_t n_tails = 0;
     for (uint32_t p = 0; p < chunk; p++)
@@ -213,29 +205,21 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
         f->npu_w0[p] = s->gate, f->npu_w1[p] = s->up;
       else
         f->npu_w0[p] = f->npu_w1[p] = s->down;
-      npu_stage_output(gu, s->valid, cols, dst0, dst1, f->npu_tail_c0, f->npu_tail_c1, f->npu_tails, &n_tails,
-                       &f->npu_c0[p], &f->npu_c1[p]);
+      npu_stage_output(gu, s->valid, cols, dst0, dst1, f->npu_tail.tail_c0, f->npu_tail.tail_c1, f->npu_tail.tails,
+                       &n_tails, &f->npu_tail.c0[p], &f->npu_tail.c1[p]);
     }
-    if (!npu_run(f->npu, kind, t->type, chunk, f->npu_w0, f->npu_w1, w_bytes, f->npu_c0, f->npu_c1, nerr))
-      return fprintf(stderr, "q4x: the NPU: %s\n", nerr), false;
-    if (n_tails)
-    {
-      const bool sync_s2 = multi && off + chunk < parts;
-      hipStream_t st = sync_s2 ? f->s2 : NULL;
-      if (!npu_copy_tail(f->npu_tails, n_tails, cols, st))
-        return fprintf(stderr, "q4x: the NPU's tail copy failed\n"), false;
-      if (sync_s2 &&
-          (hipEventRecord(f->npu_packed, f->s2) != hipSuccess || !gpu_event_wait(f->npu_packed, false)))
-        return fprintf(stderr, "q4x: the NPU's tail sync failed\n"), false;
-    }
+    const bool sync_s2 = multi && off + chunk < parts;
+    if (!npu_moe_run_staged(f->npu, &f->npu_tail, kind, t->type, chunk, cols, w_bytes, f->npu_w0, f->npu_w1, n_tails,
+                            sync_s2 ? f->s2 : NULL, f->npu_packed, sync_s2, err))
+      return false;
     off += chunk;
   }
   return true;
 }
 
-bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff)
+bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR])
 {
-  return run(f, L, NPU_GATE_UP, D, ff);
+  return run(f, L, NPU_GATE_UP, D, ff, err);
 }
 
 /* the down's parts packed from b.xe16's slots (the swiglu's, queued before) - before the GPU's down is queued */
@@ -250,9 +234,9 @@ bool q4x_npu_pack_down(Q4xForward *f, uint32_t ff)
          hipEventRecord(f->npu_packed, NULL) == hipSuccess;
 }
 
-bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff)
+bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR])
 {
-  return !*f->npu_nsel || run(f, L, NPU_DOWN, D, ff);
+  return !*f->npu_nsel || run(f, L, NPU_DOWN, D, ff, err);
 }
 
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,

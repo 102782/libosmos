@@ -159,9 +159,9 @@ def make_multi_stream(mode):
         "Ink2-Small\n512K q8*",
         "DS-1214\n502GB Lossless*",
     ]
-    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 48.0, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 16.2, 13.6, 8.3]
-    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 92.5, 73.9, 61.5, 53.6, 48.8, 49.4, 41.6, 44.7, 31.1, 28.9, 12.4]
-    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 124.6, 99.4, 74.4, 70.3, 65.1, 63.4, 55.4, 54.3, 27.4, 24.7, 7.5]
+    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 48.0, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 16.0, 13.6, 8.3]
+    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 92.5, 73.9, 61.5, 53.7, 48.8, 49.4, 41.6, 44.7, 30.9, 28.9, 12.4]
+    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 124.6, 99.4, 74.4, 70.7, 65.4, 63.4, 55.4, 54.3, 31.2, 24.7, 8.2]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -188,9 +188,9 @@ def make_multi_stream(mode):
     # Compact helpers (osmos1.7b-q4 & osmos1.7b-q8 plain decode_bench.py)
     x2 = np.array([0.0, 1.0])
     w2 = 0.255
-    c1 = ax2.bar(x2 - w2, [162.9, 108.0], width=w2, color=t["s1"], zorder=3)
-    c4 = ax2.bar(x2,      [551.0, 378.3], width=w2, color=t["s4"], zorder=3)
-    c8 = ax2.bar(x2 + w2, [722.8, 609.5], width=w2, color=t["s8"], zorder=3)
+    c1 = ax2.bar(x2 - w2, [161.8, 106.9], width=w2, color=t["s1"], zorder=3)
+    c4 = ax2.bar(x2,      [560.0, 374.5], width=w2, color=t["s4"], zorder=3)
+    c8 = ax2.bar(x2 + w2, [750.7, 617.0], width=w2, color=t["s8"], zorder=3)
 
     style_ax(ax2, t, "y")
     ax2.set_xticks([0.0, 1.0])
@@ -220,8 +220,8 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.31.2 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
-        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; DS-1214 Q2XL (33.5 plain S=8), Ink2-Small & DS-1214 Lossless (12.9 clean S=4) peak at S=4 drafted",
+        "AMD Strix Halo 128 GB (performance) · osmos v0.31.3 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
+        "*Qwen3.8 @ 512K S=4 reaches 101.8 clean; DS-1214 Q2XL reaches 32.1 clean S=8 (32.6 plain); Ink2-Small & DS-1214 Lossless (13.0 clean S=4) peak at S=4",
         ha="center", va="bottom", fontsize=7.3, color=t["muted"],
     )
 
@@ -518,23 +518,23 @@ def make_session_speed(mode):
 
     # (label, color_key, speed, dflash2_speed_or_None, note)
     rows = [
-        ("osmos1.7b-q4 (1.7B)", "osmos1.7b-q4", 298.2, None, "298.2 tok/s  ·  512K · Q4_0-QAT · DFlash2 (301.2 greedy · 5.4 s · 7.5 GiB)"),
-        ("osmos1.7b-q8 (1.7B)", "osmos1.7b-q8", 234.9, None, "234.9 tok/s  ·  512K · Q8_0 · DFlash2 (243.6 greedy · 6.1 s · 8.1 GiB)"),
-        ("Qwen4-GSQ (35B)",   "Qwen4-GSQ",  135.7, 96.0, "135.7 tok/s  ·  1M · inline MTP (150.8 greedy)  |  --dflash2: 96.0 (−1.1 GiB)"),
-        ("Qwen4-Q4 (35B)",    "Qwen4-Q4",   124.2, 77.4, "124.2 tok/s  ·  1M · inline MTP (124.2 greedy)  |  --dflash2: 77.4 (−1.2 GiB)"),
-        ("osmos35b (35B)",    "osmos35b",   112.2, 86.8, "112.2 tok/s  ·  1M · Q2 QAT · MTP (132.4 greedy)  |  --dflash2: 86.8 (−1.5 GiB)"),
+        ("osmos1.7b-q4 (1.7B)", "osmos1.7b-q4", 301.8, None, "301.8 tok/s  ·  512K · Q4_0-QAT · DFlash2 (302.4 greedy · 5.4 s · 7.5 GiB)"),
+        ("osmos1.7b-q8 (1.7B)", "osmos1.7b-q8", 236.5, None, "236.5 tok/s  ·  512K · Q8_0 · DFlash2 (244.0 greedy · 6.1 s · 8.1 GiB)"),
+        ("Qwen4-GSQ (35B)",   "Qwen4-GSQ",  137.1, 96.0, "137.1 tok/s  ·  1M · inline MTP (154.2 greedy · 20.3 GiB)  |  --dflash2: 96.0"),
+        ("Qwen4-Q4 (35B)",    "Qwen4-Q4",   124.6, 77.4, "124.6 tok/s  ·  1M · inline MTP (129.1 greedy · 20.4 GiB)  |  --dflash2: 77.4"),
+        ("osmos35b (35B)",    "osmos35b",   113.2, 86.8, "113.2 tok/s  ·  1M · Q2 QAT · MTP (133.6 greedy · 20.8 GiB)  |  --dflash2: 86.8"),
         ("Ink2-Mini (26B)",   "Ink2-Mini",   90.9, None, "90.9 tok/s   ·  1M · T=1.0 (91.0 greedy) · 23.3 s · q8 KV · drafted"),
-        ("Qwen4-FP8 (35B)",   "Qwen4-FP8",   81.0, 53.5, "81.0 tok/s   ·  1M · lossless FP8 · inline MTP (86.3 greedy)  |  --dflash2: 53.5"),
+        ("Qwen4-FP8 (35B)",   "Qwen4-FP8",   82.3, 53.5, "82.3 tok/s   ·  1M · lossless FP8 · MTP (85.9 greedy · 22.7 GiB)  |  --dflash2: 53.5"),
         ("MiniCPM5 (15B)",    "MiniCPM5",    76.3, None, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
         ("Qwen3.8 (177B)",    "Qwen3.8",     72.9, None, "72.9 tok/s   ·  512K · 100% resident · MTP"),
         ("DS-GSQ (Coder)",    "DS-GSQ",      48.3, None, "48.3 tok/s   ·  1M · 192e all-resident (50.5 greedy) · DSpark"),
-        ("DS-1214-s Q5 (768B)","DS-1214-s",  48.1, None, "48.1 tok/s   ·  1M · --q5k-dense · greedy (36.3 sampled; 62.0 s) · 17.3 GiB · DSpark"),
-        ("DS-1214-UD (768B)", "DS-1214-UD",  42.8, None, "42.8 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled; 44.4 Q5) · DSpark"),
+        ("DS-1214-s Q5 (768B)","DS-1214-s",  48.1, None, "48.1 tok/s   ·  1M · --q5k-dense · greedy (39.2 sampled; 63.2 s) · 17.3 GiB · DSpark"),
+        ("DS-1214-UD (768B)", "DS-1214-UD",  43.0, None, "43.0 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled; 44.4 Q5) · DSpark"),
         ("DS-1017 (768B)",    "DeepSeek",    41.5, None, "41.5 tok/s   ·  1M · greedy (40.4 sampled) · DSpark"),
         ("DS-1214 (768B)",    "DS-1214",     39.5, None, "39.5 tok/s   ·  1M · Q2 floor · greedy (30.0 sampled; 35.9 Q5) · DSpark"),
         ("Hy4-flash (220B)",  "Hy4-flash",   36.0, None, "36.0 tok/s   ·  1M · DFly2 drafter"),
         ("Ink2-Small (512K)", "Ink2-Small",  36.0, None, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
-        ("DS-1214 Q2XL (768B)","DS-1214-Q2XL",29.1, None, "29.1 tok/s   ·  1M · 200 GB UD-Q2_K_XL · greedy (26.1 T=1.0; 34.3 Q5) · DSpark"),
+        ("DS-1214 Q2XL (768B)","DS-1214-Q2XL",29.2, None, "29.2 tok/s   ·  1M · 200 GB UD-Q2_K_XL · greedy (26.9 T=1.0; 34.3 Q5) · DSpark"),
         ("DS-1214 Lossless",  "DS-Lossless", 13.6, None, "13.6 tok/s   ·  1M · 502 GB MXFP4+MXFP8 · greedy (12.0 T=1.0 / 12.3 T=0.6; 15.2 Q5) · DSpark"),
     ]
     packs = [r[0] for r in rows]
@@ -576,7 +576,7 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "osmos v0.31.2 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        "osmos v0.31.3 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 

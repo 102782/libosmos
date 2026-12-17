@@ -4,10 +4,15 @@
 
 #include "osmos/model/moe_route.h"
 
-uint64_t moe_route_slots(uint64_t picks, uint64_t experts, uint32_t tile) { return picks + experts * (tile - 1); }
+uint64_t moe_route_slots(uint64_t picks, uint64_t experts, uint32_t tile)
+{
+  return tile ? picks + experts * (tile - 1) : picks;
+}
 
 bool moe_route(const int32_t *idx, uint32_t picks, uint32_t k, uint32_t experts, uint32_t tile, MoeRoute *r)
 {
+  if (!r || !k || !experts || !tile || (picks && !idx))
+    return false;
   uint32_t *at = r->estart; /* expert e's rows from at[e]: its picks' count, their running sum, then its end */
   memset(at, 0, ((size_t)experts + 1) * sizeof *at);
   for (uint32_t m = 0; m < picks; m++)
@@ -41,15 +46,9 @@ bool moe_route(const int32_t *idx, uint32_t picks, uint32_t k, uint32_t experts,
   return true;
 }
 
-static int cmp_u64(const void *a, const void *b)
-{
-  const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
-  return (x > y) - (x < y);
-}
-
 uint32_t moe_q8_entries(const MoeRoute *r, uint32_t chunk, const bool *keep, bool want, MoeEntry *out)
 {
-  if (!chunk)
+  if (!r || !out || !chunk)
     return 0;
   uint32_t ne = 0;
   /* Pass 1: full chunks (count == chunk) in ascending run, ascending offset order */
@@ -100,21 +99,53 @@ uint32_t moe_q8_entries(const MoeRoute *r, uint32_t chunk, const bool *keep, boo
 
 bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint64_t *key, uint32_t *n)
 {
-  /* a key a part: its count, run and first row (MOE_CHUNK_BITS, MOE_RUN_BITS, 32) - sorted, the count's order then
-     the build order (run, then part) - then each decoded into out */
-  if (!chunk || chunk >= (1u << MOE_CHUNK_BITS) || r->runs >= (1u << MOE_RUN_BITS))
+  /* ascending count (1 .. chunk), then ascending run, then ascending offset via O(runs + chunk) buckets */
+  (void)key;
+  if (!r || !out || !n || !chunk || chunk >= (1u << MOE_CHUNK_BITS) || r->runs >= (1u << MOE_RUN_BITS))
     return false;
   uint32_t ne = 0;
-  for (uint32_t j = 0; j < r->runs; j++)
-    for (uint32_t off = 0; off < r->count[j]; off += chunk)
+  if (chunk > 1)
+  {
+    uint32_t stk[256];
+    uint32_t *pos = chunk <= 256 ? stk : calloc(chunk, sizeof *pos);
+    if (!pos)
     {
-      const uint64_t cnt = r->count[j] - off < chunk ? r->count[j] - off : chunk;
-      key[ne++] = cnt << (64 - MOE_CHUNK_BITS) | (uint64_t)j << 32 | off;
+      for (uint32_t c = 1; c < chunk; c++)
+        for (uint32_t j = 0; j < r->runs; j++)
+          if (r->count[j] % chunk == c)
+            out[ne++] = (MoeEntry){j, r->count[j] - c, c};
     }
-  qsort(key, ne, sizeof *key, cmp_u64);
-  for (uint32_t i = 0; i < ne; i++)
-    out[i] = (MoeEntry){(uint32_t)(key[i] >> 32) & ((1u << MOE_RUN_BITS) - 1), (uint32_t)key[i],
-                        (uint32_t)(key[i] >> (64 - MOE_CHUNK_BITS))};
+    else
+    {
+      if (pos == stk)
+        memset(stk, 0, chunk * sizeof *stk);
+      for (uint32_t j = 0; j < r->runs; j++)
+      {
+        const uint32_t rem = r->count[j] % chunk;
+        if (rem)
+          pos[rem]++;
+      }
+      uint32_t base = 0;
+      for (uint32_t c = 1; c < chunk; c++)
+      {
+        const uint32_t cnt = pos[c];
+        pos[c] = base;
+        base += cnt;
+      }
+      for (uint32_t j = 0; j < r->runs; j++)
+      {
+        const uint32_t rem = r->count[j] % chunk;
+        if (rem)
+          out[pos[rem]++] = (MoeEntry){j, r->count[j] - rem, rem};
+      }
+      ne = base;
+      if (pos != stk)
+        free(pos);
+    }
+  }
+  for (uint32_t j = 0; j < r->runs; j++)
+    for (uint32_t off = 0; off + chunk <= r->count[j]; off += chunk)
+      out[ne++] = (MoeEntry){j, off, chunk};
   *n = ne;
   return true;
 }

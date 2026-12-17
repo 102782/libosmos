@@ -9,13 +9,19 @@
 
 void json_put(JsonBuf *b, const char *s, size_t len)
 {
-  if (b->oom)
+  if (!b || b->oom)
     return;
-  if (b->n + len + 1 > b->cap)
+  if ((len && !s) || len > SIZE_MAX - 1 - b->n)
+  {
+    b->oom = true;
+    return;
+  }
+  const size_t need = b->n + len + 1;
+  if (need > b->cap)
   {
     size_t cap = b->cap ? b->cap : 256;
-    while (cap < b->n + len + 1)
-      cap *= 2;
+    while (cap < need)
+      cap = cap > SIZE_MAX / 2 ? need : cap * 2;
     char *p = realloc(b->p, cap);
     if (!p)
     {
@@ -24,12 +30,17 @@ void json_put(JsonBuf *b, const char *s, size_t len)
     }
     b->p = p, b->cap = cap;
   }
-  memcpy(b->p + b->n, s, len);
+  if (len)
+    memcpy(b->p + b->n, s, len);
   b->n += len;
   b->p[b->n] = 0;
 }
 
-void json_puts(JsonBuf *b, const char *s) { json_put(b, s, strlen(s)); }
+void json_puts(JsonBuf *b, const char *s)
+{
+  if (b && !b->oom && s)
+    json_put(b, s, strlen(s));
+}
 
 /* the bytes at p of an invalid sequence's maximal subpart: its lead and the continuations a valid sequence could
    have gone on with (E0's second byte A0..BF, ED's 80..9F, F0's 90..BF, F4's 80..8F), one at least */
@@ -46,9 +57,17 @@ static size_t subpart(const unsigned char *p, size_t left)
 
 void json_dump_string(JsonBuf *b, const char *s, size_t len)
 {
+  if (!b || b->oom)
+    return;
+  if (len && !s)
+  {
+    b->oom = true;
+    return;
+  }
   json_put(b, "\"", 1);
   size_t run = 0; /* the bytes since the last escape, written at once */
-  for (size_t i = 0; i < len; i++)
+  static const char hex[] = "0123456789abcdef";
+  for (size_t i = 0; i < len && !b->oom; i++)
   {
     const unsigned char c = (unsigned char)s[i];
     if (c >= 0x80)
@@ -59,8 +78,9 @@ void json_dump_string(JsonBuf *b, const char *s, size_t len)
         run += k, i += k - 1;
         continue;
       }
-      json_put(b, s + i - run, run), run = 0;
-      json_puts(b, "\xEF\xBF\xBD"); /* U+FFFD */
+      if (run)
+        json_put(b, s + i - run, run), run = 0;
+      json_put(b, "\xEF\xBF\xBD", 3); /* U+FFFD */
       i += subpart((const unsigned char *)s + i, len - i) - 1;
       continue;
     }
@@ -71,17 +91,18 @@ void json_dump_string(JsonBuf *b, const char *s, size_t len)
       run++;
       continue;
     }
-    json_put(b, s + i - run, run), run = 0;
+    if (run)
+      json_put(b, s + i - run, run), run = 0;
     if (e)
-      json_puts(b, e);
+      json_put(b, e, 2);
     else
     {
-      char u[8];
-      snprintf(u, sizeof u, "\\u%04x", c);
-      json_puts(b, u);
+      const char u[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf]};
+      json_put(b, u, 6);
     }
   }
-  json_put(b, s + len - run, run);
+  if (run)
+    json_put(b, s + len - run, run);
   json_put(b, "\"", 1);
 }
 
@@ -93,14 +114,20 @@ static void dump_float(JsonBuf *b, double f)
     return json_puts(b, isnan(f) ? "NaN" : f < 0 ? "-Infinity" : "Infinity");
   if (f == 0)
     return json_puts(b, signbit(f) ? "-0.0" : "0.0");
-  char e[40], digits[24];
-  for (int prec = 1; prec <= 17; prec++)
+  /* shortest round-trip precision in [1, 17]: round-trip predicate is monotone in prec for all finite IEEE-754 doubles */
+  char e[40], best[40], digits[24];
+  int lo = 1, hi = 17;
+  snprintf(best, sizeof best, "%.16e", f);
+  while (lo < hi)
   {
-    snprintf(e, sizeof e, "%.*e", prec - 1, f);
+    const int mid = (lo + hi) / 2;
+    snprintf(e, sizeof e, "%.*e", mid - 1, f);
     if (strtod(e, NULL) == f)
-      break;
+      memcpy(best, e, sizeof best), hi = mid;
+    else
+      lo = mid + 1;
   }
-  const char *p = e + (e[0] == '-');
+  const char *p = best + (best[0] == '-');
   size_t nd = 0;
   for (; *p && *p != 'e'; p++)
     if (*p != '.')
@@ -151,8 +178,55 @@ static int key_cmp(const Json *j, size_t a, size_t b)
   return c ? c : (j->klen[a] > j->klen[b]) - (j->klen[a] < j->klen[b]);
 }
 
-void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style)
+bool json_sort_keys(const Json *j, size_t *order)
 {
+  if (!j || j->type != JSON_OBJECT || !order)
+    return false;
+  if (j->n <= 32)
+  {
+    for (size_t i = 0; i < j->n; i++) /* insertion sort: stable, as Python's sorted */
+    {
+      size_t k = i;
+      for (; k > 0 && key_cmp(j, order[k - 1], i) > 0; k--)
+        order[k] = order[k - 1];
+      order[k] = i;
+    }
+    return true;
+  }
+  size_t *tmp = malloc(j->n * sizeof *tmp);
+  if (!tmp)
+    return false;
+  for (size_t i = 0; i < j->n; i++)
+    order[i] = i;
+  /* bottom-up stable merge sort: O(N log N), preserves original order on equal keys */
+  size_t *src = order, *dst = tmp;
+  for (size_t width = 1; width < j->n; width *= 2)
+  {
+    for (size_t lo = 0; lo < j->n; lo += 2 * width)
+    {
+      const size_t mid = lo + width < j->n ? lo + width : j->n;
+      const size_t hi = lo + 2 * width < j->n ? lo + 2 * width : j->n;
+      size_t a = lo, c = mid, w = lo;
+      while (a < mid && c < hi)
+        dst[w++] = key_cmp(j, src[a], src[c]) <= 0 ? src[a++] : src[c++];
+      while (a < mid)
+        dst[w++] = src[a++];
+      while (c < hi)
+        dst[w++] = src[c++];
+    }
+    size_t *sw = src;
+    src = dst, dst = sw;
+  }
+  if (src != order)
+    memcpy(order, src, j->n * sizeof *order);
+  free(tmp);
+  return true;
+}
+
+void json_dump_with_branch(JsonBuf *b, const Json *j, const Json *branch, JsonStyle style)
+{
+  if (!b || b->oom || !j)
+    return;
   switch (j->type)
   {
   case JSON_NULL:
@@ -171,74 +245,34 @@ void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style)
   case JSON_OBJECT:
     break;
   }
+  const Json *br = branch && branch->type == j->type && branch->n == j->n ? branch : j;
   size_t stack[64], *order = NULL;
   if (style.sort_keys && j->type == JSON_OBJECT && j->n > 1)
   {
     order = j->n <= 64 ? stack : malloc(j->n * sizeof *order);
-    if (!order)
+    if (!order || !json_sort_keys(br, order))
     {
+      if (order && order != stack)
+        free(order);
       b->oom = true;
       return;
     }
-    if (j->n <= 32)
-    {
-      for (size_t i = 0; i < j->n; i++) /* insertion sort: stable, as Python's sorted */
-      {
-        size_t k = i;
-        for (; k > 0 && key_cmp(j, order[k - 1], i) > 0; k--)
-          order[k] = order[k - 1];
-        order[k] = i;
-      }
-    }
-    else
-    {
-      size_t *tmp = malloc(j->n * sizeof *tmp);
-      if (!tmp)
-      {
-        if (order != stack)
-          free(order);
-        b->oom = true;
-        return;
-      }
-      for (size_t i = 0; i < j->n; i++)
-        order[i] = i;
-      /* bottom-up stable merge sort: O(N log N), preserves original order on equal keys */
-      size_t *src = order, *dst = tmp;
-      for (size_t width = 1; width < j->n; width *= 2)
-      {
-        for (size_t lo = 0; lo < j->n; lo += 2 * width)
-        {
-          const size_t mid = lo + width < j->n ? lo + width : j->n;
-          const size_t hi = lo + 2 * width < j->n ? lo + 2 * width : j->n;
-          size_t a = lo, c = mid, w = lo;
-          while (a < mid && c < hi)
-            dst[w++] = key_cmp(j, src[a], src[c]) <= 0 ? src[a++] : src[c++];
-          while (a < mid)
-            dst[w++] = src[a++];
-          while (c < hi)
-            dst[w++] = src[c++];
-        }
-        size_t *sw = src;
-        src = dst, dst = sw;
-      }
-      if (src != order)
-        memcpy(order, src, j->n * sizeof *order);
-      free(tmp);
-    }
   }
   json_puts(b, j->type == JSON_ARRAY ? "[" : "{");
-  for (size_t k = 0; k < j->n; k++)
+  for (size_t k = 0; k < j->n && !b->oom; k++)
   {
     const size_t i = order ? order[k] : k;
     if (k)
       json_puts(b, style.compact ? "," : ", ");
     if (j->type == JSON_OBJECT)
       json_dump_string(b, j->key[i], j->klen[i]), json_puts(b, style.compact ? ":" : ": ");
-    json_dump_with(b, j->item[i], style);
+    json_dump_with_branch(b, j->item[i], br->item[i], style);
   }
   json_puts(b, j->type == JSON_ARRAY ? "]" : "}");
   if (order && order != stack)
     free(order);
 }
 
-void json_dump(JsonBuf *b, const Json *j) { json_dump_with(b, j, (JsonStyle){false, false}); }
+void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style) { json_dump_with_branch(b, j, j, style); }
+
+void json_dump(JsonBuf *b, const Json *j) { json_dump_with_branch(b, j, j, (JsonStyle){false, false}); }

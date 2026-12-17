@@ -48,11 +48,11 @@ int main() {
   const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
   char path[512];
   const TestModel which = test_model(path, sizeof path);
-  // the model's own drafter: ds1017's beside it, UD's the packs' (dspark-iq2xs)
-  const std::string ddir = which == TestModel::kGsq ? home + "/models/dspark" : home + "/Models/ds1017/dspark-iq2xs";
+  // the model's own drafter: beside the model (e.g. ud-iq1_m-1214/dspark) or fallback
+  const std::string ddir = test_dspark_dir(path, which);
   FILE* idf = std::fopen((home + "/bench/osmos-prompts/calib16k.txt").c_str(), "r");
   int ndev = 0;
-  if (!idf || which == TestModel::kNone || access((ddir + "/dspark.bin").c_str(), R_OK) || hipGetDeviceCount(&ndev) ||
+  if (!idf || which == TestModel::kNone || ddir.empty() || hipGetDeviceCount(&ndev) ||
       !ndev) {
     std::printf("[test_drafter_gpu] skipped: no model, drafter, the bench's text or GPU\n");
     return 77;
@@ -203,6 +203,28 @@ int main() {
   }
   forward_lane_mode(f, true);
   both("the lane", false);
+
+  // Async drafter_seed lifetime + tap scrubbing on seq_reset / seq_rollback / seq_destroy
+  {
+    osmos_clear(ferr);
+    Seq* sl = seq_create(f, ferr);
+    CHECK(sl);
+    (void) prompt(sl);
+    // Async seed immediately followed by seq_rollback and seq_reset and seq_destroy must drain cleanly
+    CHECK(drafter_seed(d, sl, kPrompt - 128, kPrompt, ferr));
+    CHECK(seq_rollback(sl, 1));
+    // Rolled-back position kPrompt-1 was scrubbed from tap_bs; re-seeding past new pos refused
+    CHECK(!drafter_seed(d, sl, kPrompt - 1, kPrompt, ferr));
+    // Re-seeding valid prefix still succeeds, then immediate seq_reset drains and scrubs all taps for sl
+    CHECK(drafter_seed(d, sl, kPrompt - 128, kPrompt - 1, ferr));
+    CHECK(seq_reset(sl, ferr));
+    CHECK(drafter_draft(d, sl, 100, kConfMin, kCumMin, nullptr, nullptr, ferr) < 0);
+    // Re-prompt, async seed, then immediate seq_destroy must drain NULL stream before freeing s->dring
+    (void) prompt(sl);
+    CHECK(drafter_seed(d, sl, kPrompt - 128, kPrompt, ferr));
+    seq_destroy(sl);
+    std::printf("  async drafter_seed drain & tap scrubbing across rollback/reset/destroy: ok\n");
+  }
 
   forward_destroy(f); /* (its drafter with it) */
   weights_destroy(w);

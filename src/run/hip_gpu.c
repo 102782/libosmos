@@ -61,7 +61,11 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
   if (spin)
   {
     while ((e = query(h)) == hipErrorNotReady)
-      ;
+    {
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+    }
     return e == hipSuccess;
   }
   struct timespec t0, t;

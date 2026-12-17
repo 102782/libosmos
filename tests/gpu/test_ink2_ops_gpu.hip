@@ -1168,22 +1168,27 @@ int main() {
       CHECK(ink2_mtp_kv_put_paged(vp0, bt, page, dv + (size_t) t0 * KV, rn[i], KV, rpos[i], nullptr));
       runs[i] = Ink2MtpPagedRun{kp1, vp1, bt, t0, rn[i], rpos[i]};
     }
-    CHECK(ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    int32_t* dov = dev_alloc<int32_t>(1);
+    CHECK(hipMemset(dov, 0, 4) == hipSuccess);
+    CHECK(ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, base, dov, nullptr));
     CHECK(hipDeviceSynchronize() == hipSuccess);
+    int32_t hov = -1;
+    CHECK(hipMemcpy(&hov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && hov == 0);
     CHECK(bytes_of(kp1, pool_elems * 2) == bytes_of(kp0, pool_elems * 2));
     CHECK(bytes_of(vp1, pool_elems * 2) == bytes_of(vp0, pool_elems * 2));
     // Refusals
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 0, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, 300, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV - 1, dwk, eps, base, nullptr));
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, -1.0f, base, nullptr));
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, 0.0f, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 0, page, dk_got, dv, KH, KV, dwk, eps, base, dov, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, 300, dk_got, dv, KH, KV, dwk, eps, base, dov, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV - 1, dwk, eps, base, dov, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, -1.0f, base, dov, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, 0.0f, dov, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 4, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr, nullptr));
     runs[0].pos0 = -1;
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, dov, nullptr));
     runs[0].pos0 = INT32_MAX - 2;
-    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, nullptr));
+    CHECK(!ink2_mtp_k_rms_rope_paged_runs(runs, 1, page, dk_got, dv, KH, KV, dwk, eps, base, dov, nullptr));
     for (void* p : {(void*) dbt0, (void*) dbt1, (void*) dk_ref, (void*) dk_got, (void*) dv, (void*) dwk, (void*) kp0,
-                    (void*) vp0, (void*) kp1, (void*) vp1})
+                    (void*) vp0, (void*) kp1, (void*) vp1, (void*) dov})
       (void) hipFree(p);
     std::printf("  mtp_k_rms_rope_paged_runs: 4 runs crossing page 512, 0-ULP vs rms+rope+put_paged & refusals\n");
   }

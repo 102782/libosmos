@@ -1,4 +1,4 @@
-/* HTTP listener, accept loop, active connection tracking, Host/Origin/Bearer-auth checks, and routing (server.h) */
+/* HTTP listener, accept loop, lock-free signal bridge, and joinable connection worker lifecycle (server.h) */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -6,10 +6,10 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -18,82 +18,23 @@
 #include "osmos/err.h"
 #include "server.h"
 
-/* minimal async-signal-safe bridge for SIGTERM/SIGINT -> self-pipe wakeup */
-static volatile sig_atomic_t g_stop_count;
-static int g_wake_fd = -1;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "_Atomic int must be lock-free for async-signal safety");
+
+/* async-signal-safe and TSan-clean bridge for SIGTERM/SIGINT -> self-pipe wakeup */
+static _Atomic int g_stop_count = 0;
+static _Atomic int g_wake_fd = -1;
 
 static void on_stop(int sig)
 {
   (void)sig;
-  g_stop_count++;
-  const int fd = g_wake_fd;
+  atomic_fetch_add_explicit(&g_stop_count, 1, memory_order_relaxed);
+  const int fd = atomic_load_explicit(&g_wake_fd, memory_order_relaxed);
   if (fd >= 0)
   {
     const char b = 's';
     const ssize_t wr = write(fd, &b, 1);
     (void)wr;
   }
-}
-
-/* strict origin validator: http(s)://host[:port] with no path, query, fragment, trailing '/', control chars, or '*' */
-bool server_valid_origin(const char *s)
-{
-  if (!s || !s[0] || strlen(s) >= 256)
-    return false;
-  const char *p = NULL;
-  if (!strncmp(s, "http://", 7))
-    p = s + 7;
-  else if (!strncmp(s, "https://", 8))
-    p = s + 8;
-  else
-    return false;
-  if (!*p)
-    return false;
-  if (*p == '[')
-  {
-    p++;
-    const char *start = p;
-    while (*p && *p != ']')
-    {
-      const unsigned char c = (unsigned char)*p;
-      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':'))
-        return false;
-      p++;
-    }
-    if (p == start || *p != ']')
-      return false;
-    p++;
-  }
-  else
-  {
-    const char *start = p;
-    while (*p && *p != ':')
-    {
-      const unsigned char c = (unsigned char)*p;
-      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.'))
-        return false;
-      p++;
-    }
-    if (p == start)
-      return false;
-  }
-  if (*p == ':')
-  {
-    p++;
-    if (*p < '0' || *p > '9')
-      return false;
-    unsigned long port = 0;
-    while (*p >= '0' && *p <= '9')
-    {
-      port = port * 10 + (unsigned long)(*p - '0');
-      if (port > 65535)
-        return false;
-      p++;
-    }
-    if (port < 1)
-      return false;
-  }
-  return *p == '\0';
 }
 
 /* bind IPv4 / IPv6 / localhost non-blocking listening socket; supports port == 0 (OS ephemeral port) */
@@ -131,16 +72,10 @@ int server_listen(const char *host, int port, int backlog, int *port_out, bool *
     snprintf(host_out, 64, "[%.60s]", addr_s);
   }
   else
-  {
-    osmos_fail(err, "--host %.64s: not localhost, an IPv4 address, or an IPv6 address", host);
-    return -1;
-  }
+    return osmos_fail(err, "--host %.64s: not localhost, an IPv4 address, or an IPv6 address", host), -1;
   const int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
   if (fd < 0)
-  {
-    osmos_fail(err, "socket(%s): %s", host, strerror(errno));
-    return -1;
-  }
+    return osmos_fail(err, "socket(%s): %s", host, strerror(errno)), -1;
   if (family == AF_INET6)
     (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
   if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || bind(fd, (struct sockaddr *)&ss, slen) ||
@@ -168,179 +103,20 @@ int server_listen(const char *host, int port, int backlog, int *port_out, bool *
   return fd;
 }
 
-static bool host_ours(const Api *a, const char *host)
+typedef enum SlotState
 {
-  const char *names[4] = {"localhost", "127.0.0.1", "[::1]", a->host_bound[0] ? a->host_bound : NULL};
-  for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-  {
-    if (!names[i])
-      continue;
-    const size_t n = strlen(names[i]);
-    if (strncasecmp(host, names[i], n))
-      continue;
-    if (!host[n])
-      return true;
-    char *e = NULL;
-    if (host[n] == ':' && host[n + 1] >= '0' && host[n + 1] <= '9' && strtol(host + n + 1, &e, 10) == a->port_bound &&
-        !*e)
-      return true;
-  }
-  return false;
-}
-
-static bool auth_ok(const Api *a, const Http *h)
-{
-  if (!a->api_key[0])
-    return true;
-  if (strncasecmp(h->auth, "Bearer ", 7) != 0)
-    return false;
-  const char *got = h->auth + 7;
-  const size_t glen = strlen(got), klen = strlen(a->api_key);
-  if (glen != klen)
-    return false;
-  volatile unsigned char diff = 0;
-  for (size_t i = 0; i < klen; i++)
-    diff |= (unsigned char)(got[i] ^ a->api_key[i]);
-  return diff == 0;
-}
-
-static void answer(Api *a, Http *h)
-{
-  char err[OSMOS_ERR] = "";
-  HttpHead rd;
-  int status = http_read_head(h, &rd, err);
-  if (status < 0)
-  {
-    http_head_free(&rd);
-    return; /* silent clean 0-byte EOF */
-  }
-  if (status)
-  {
-    http_error(h, status, err);
-    if (rd.any_bytes && status != 408)
-      http_linger(h->fd, true);
-    http_head_free(&rd);
-    return;
-  }
-  if (!h->host[0])
-  {
-    http_error(h, 400, "no Host header (HTTP/1.1 requires one)");
-    http_linger(h->fd, true), http_head_free(&rd);
-    return;
-  }
-  if (a->loopback && !host_ours(a, h->host))
-  {
-    http_error(h, 403, "a Host not this server's (localhost, 127.0.0.1 or [::1], its port): refused");
-    http_linger(h->fd, true), http_head_free(&rd);
-    return;
-  }
-  if (h->origin[0] || h->origin_invalid)
-  {
-    bool allowed = false;
-    if (!h->origin_invalid)
-      for (int i = 0; !allowed && i < a->n_allow; i++)
-        allowed = !strcmp(h->origin, a->allow[i]);
-    if (!allowed)
-    {
-      http_error(h, 403,
-                 "a browser's request (an Origin header): osmos-api serves local clients and the origins "
-                 "--allow-origin names, not this page");
-      http_linger(h->fd, true), http_head_free(&rd);
-      return;
-    }
-    snprintf(h->cors, sizeof h->cors,
-             "Access-Control-Allow-Origin: %s\r\n"
-             "Access-Control-Expose-Headers: x-osmos-loop, x-osmos-seed, x-osmos-prompt, x-should-retry\r\n"
-             "Vary: Origin\r\n",
-             h->origin);
-    if (!strcmp(h->method, "OPTIONS"))
-    {
-      http_preflight(h), http_head_free(&rd);
-      return;
-    }
-  }
-  char path[sizeof h->path];
-  snprintf(path, sizeof path, "%s", h->path);
-  char *q = strchr(path, '?');
-  if (q)
-    *q = 0;
-  const bool get = !strcmp(h->method, "GET"), head = !strcmp(h->method, "HEAD"), post = !strcmp(h->method, "POST");
-  /* check optional Bearer auth BEFORE body allocation (exempting /health probes) */
-  if (strcmp(path, "/health") != 0 && !auth_ok(a, h))
-  {
-    http_error_head(h, 401, "missing or invalid API key (Authorization: Bearer <key>)", NULL, "invalid_api_key",
-                    "WWW-Authenticate: Bearer\r\n");
-    http_linger(h->fd, true), http_head_free(&rd);
-    return;
-  }
-  /* /health answers anyone (no key): it reads no body - one declared is refused, never buffered (an unauthenticated
-     client could otherwise hold max_conns x --max-body-mb of this server's memory) */
-  if (!strcmp(path, "/health") && (rd.chunked || rd.content_len))
-  {
-    http_error_head(h, 400, "/health takes no request body", NULL, NULL, NULL);
-    http_linger(h->fd, true), http_head_free(&rd);
-    return;
-  }
-  status = http_read_body(h, &rd, err);
-  if (status)
-  {
-    http_error(h, status, err);
-    if (status != 408)
-      http_linger(h->fd, true);
-    return;
-  }
-  if (!strcmp(path, "/health"))
-  {
-    if (!get && !head)
-      http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
-    else
-    {
-      const bool ready = engine_ready(&a->engine, NULL);
-      const char *b = ready ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}";
-      const char *hdr = ready ? NULL : "Retry-After: 5\r\n";
-      if (head)
-        http_send_head(h, ready ? 200 : 503, "application/json", strlen(b), hdr);
-      else
-        http_send_h(h, ready ? 200 : 503, "application/json", b, strlen(b), hdr);
-    }
-  }
-  else if (!strcmp(path, "/v1/models"))
-  {
-    if (get || head)
-      api_models(a, h, head);
-    else
-      http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
-  }
-  else if (!strncmp(path, "/v1/models/", 11) && path[11]) /* (an id may hold '/': org/model) */
-  {
-    if (get || head)
-      api_model_one(a, h, path + 11, head);
-    else
-      http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
-  }
-  else if (!strcmp(path, "/metrics"))
-  {
-    if (get || head)
-      api_metrics(a, h, head);
-    else
-      http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
-  }
-  else if (!strcmp(path, "/v1/chat/completions"))
-  {
-    if (post)
-      api_chat(a, h);
-    else
-      http_error_head(h, 405, "method not allowed", NULL, NULL, "Allow: POST\r\n");
-  }
-  else
-    http_error(h, 404, "not found (POST /v1/chat/completions, GET /v1/models, GET /v1/models/<id>, GET /health, GET /metrics)");
-}
+  SLOT_FREE = 0,
+  SLOT_ACTIVE,
+  SLOT_EXITED,
+} SlotState;
 
 typedef struct ConnSlot
 {
   Api *a;
   int fd;
   int idx;
+  pthread_t tid;
+  SlotState state;
 } ConnSlot;
 
 static void *conn_worker(void *arg)
@@ -354,16 +130,38 @@ static void *conn_worker(void *arg)
   (void)setsockopt(h.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   (void)setsockopt(h.fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle);
   (void)setsockopt(h.fd, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof stall);
-  answer(a, &h);
+  server_handle_conn(a, &h);
   free(h.body);
   pthread_mutex_lock(&a->conn_mu);
   a->conn_fds[idx] = -1;
   close(fd);
+  slot->state = SLOT_EXITED;
   a->conns--;
   if (a->conns == 0)
     pthread_cond_broadcast(&a->conn_cv);
   pthread_mutex_unlock(&a->conn_mu);
   return NULL;
+}
+
+/* reap exited worker threads (called solely from accept thread so SLOT_EXITED -> SLOT_FREE is single-owner) */
+static void reap_exited_slots(Api *a, ConnSlot slots[API_CONNS_MAX])
+{
+  int idxs[API_CONNS_MAX];
+  pthread_t tids[API_CONNS_MAX];
+  int nr = 0;
+  pthread_mutex_lock(&a->conn_mu);
+  for (int i = 0; i < API_CONNS_MAX; i++)
+    if (slots[i].state == SLOT_EXITED)
+      idxs[nr] = i, tids[nr] = slots[i].tid, nr++;
+  pthread_mutex_unlock(&a->conn_mu);
+  if (!nr)
+    return;
+  for (int k = 0; k < nr; k++)
+    pthread_join(tids[k], NULL);
+  pthread_mutex_lock(&a->conn_mu);
+  for (int k = 0; k < nr; k++)
+    slots[idxs[k]].state = SLOT_FREE;
+  pthread_mutex_unlock(&a->conn_mu);
 }
 
 static void shutdown_active_conns(Api *a)
@@ -389,13 +187,24 @@ static bool drain_conns(Api *a, int wait_s)
   return empty;
 }
 
-static void finish_active_conns(Api *a)
+/* wait briefly for clean responses, force-close remaining sockets, then unconditionally join every worker thread
+   so no worker can ever outlive slots[] or Api teardown (SCOPE.md ownership invariant) */
+static void finish_active_conns(Api *a, ConnSlot slots[API_CONNS_MAX])
 {
-  /* let in-flight workers finish writing their 500/503 responses first; force-close only sockets still waiting */
   if (!drain_conns(a, 2))
-  {
     shutdown_active_conns(a);
-    (void)drain_conns(a, 3);
+  for (int i = 0; i < API_CONNS_MAX; i++)
+  {
+    pthread_mutex_lock(&a->conn_mu);
+    const bool live = slots[i].state != SLOT_FREE;
+    const pthread_t tid = slots[i].tid;
+    pthread_mutex_unlock(&a->conn_mu);
+    if (!live)
+      continue;
+    pthread_join(tid, NULL);
+    pthread_mutex_lock(&a->conn_mu);
+    slots[i].state = SLOT_FREE;
+    pthread_mutex_unlock(&a->conn_mu);
   }
 }
 
@@ -411,41 +220,44 @@ static void reject_fast(int fd, const char *msg)
 int server_run(Api *a, int lfd)
 {
   ConnSlot slots[API_CONNS_MAX];
+  memset(slots, 0, sizeof slots);
   for (int i = 0; i < API_CONNS_MAX; i++)
-    a->conn_fds[i] = -1, slots[i] = (ConnSlot){a, -1, i};
-  g_stop_count = 0;
-  g_wake_fd = a->wake_wfd;
-  struct sigaction sa;
+    a->conn_fds[i] = -1, slots[i] = (ConnSlot){.a = a, .fd = -1, .idx = i, .state = SLOT_FREE};
+  atomic_store_explicit(&g_stop_count, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_wake_fd, a->wake_wfd, memory_order_release);
+  struct sigaction sa, old_term, old_int;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_stop;
   sigemptyset(&sa.sa_mask);
-  sigaction(SIGTERM, &sa, NULL), sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGTERM, &sa, &old_term);
+  sigaction(SIGINT, &sa, &old_int);
   int exit_code = 0;
   for (;;)
   {
-    if (g_stop_count)
+    reap_exited_slots(a, slots);
+    const int stops = atomic_load_explicit(&g_stop_count, memory_order_relaxed);
+    if (stops)
     {
       close(lfd);
       const bool was_ready = engine_ready(&a->engine, NULL);
-      const bool force = g_stop_count >= 2;
+      const bool force = stops >= 2;
       fprintf(stderr, "osmos-api: %s\n",
               force       ? "forced stop (second signal): terminating engine immediately"
               : was_ready ? "stopping: the engine's conversations set aside"
                           : "stopping while engine is loading");
       const bool clean = engine_quit(&a->engine, force ? 0 : API_QUIT_S, &g_stop_count);
-      finish_active_conns(a);
+      finish_active_conns(a, slots);
       fprintf(stderr, "osmos-api: %s\n", clean ? "the engine ended" : "the engine killed (it did not end in time)");
       exit_code = clean ? 0 : 1;
       break;
     }
-    pthread_mutex_lock(&a->engine.mu);
-    const bool dead = a->engine.dead;
-    pthread_mutex_unlock(&a->engine.mu);
-    if (dead)
+    EngineSnapshot snap;
+    engine_snapshot(&a->engine, &snap);
+    if (snap.dead)
     {
       close(lfd);
       (void)engine_quit(&a->engine, 2, &g_stop_count);
-      finish_active_conns(a);
+      finish_active_conns(a, slots);
       fprintf(stderr, "osmos-api: the engine exited: this server with it\n");
       exit_code = 1;
       break;
@@ -476,14 +288,15 @@ int server_run(Api *a, int lfd)
         }
         break;
       }
+      reap_exited_slots(a, slots);
       int slot = -1;
       pthread_mutex_lock(&a->conn_mu);
       if (a->conns < a->max_conns)
       {
         for (int i = 0; i < API_CONNS_MAX; i++)
-          if (a->conn_fds[i] < 0)
+          if (slots[i].state == SLOT_FREE)
           {
-            slot = i, a->conn_fds[i] = fd, a->conns++;
+            slot = i, a->conn_fds[i] = fd, slots[i].fd = fd, slots[i].state = SLOT_ACTIVE, a->conns++;
             break;
           }
       }
@@ -495,21 +308,20 @@ int server_run(Api *a, int lfd)
         reject_fast(fd, "too many connections");
         continue;
       }
-      slots[slot].fd = fd;
-      pthread_t t;
-      if (pthread_create(&t, NULL, conn_worker, &slots[slot]))
+      if (pthread_create(&slots[slot].tid, NULL, conn_worker, &slots[slot]))
       {
         pthread_mutex_lock(&a->conn_mu);
-        a->conn_fds[slot] = -1, a->conns--, a->conns_rejected++;
+        a->conn_fds[slot] = -1, slots[slot].state = SLOT_FREE, a->conns--, a->conns_rejected++;
         if (a->conns == 0)
           pthread_cond_broadcast(&a->conn_cv);
         pthread_mutex_unlock(&a->conn_mu);
         reject_fast(fd, "no thread for it");
         continue;
       }
-      pthread_detach(t);
     }
   }
-  g_wake_fd = -1;
+  sigaction(SIGTERM, &old_term, NULL);
+  sigaction(SIGINT, &old_int, NULL);
+  atomic_store_explicit(&g_wake_fd, -1, memory_order_release);
   return exit_code;
 }

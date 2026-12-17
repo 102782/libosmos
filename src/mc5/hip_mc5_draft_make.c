@@ -4,6 +4,7 @@
 
 #include "mc5_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
@@ -62,34 +63,10 @@ static uint64_t df_tensor_bytes(const Mc5Forward *f, size_t i)
   return f->df_type[i] == t->type ? t->bytes : t->dims[1] * q4x_kv_row_bytes((uint32_t)t->dims[0]);
 }
 
-/* concatenate each drafter layer's (k, v) into one contiguous buffer in f->bufs so F32 decode seeds run mv_joint (-5
-   launches/seed, 0 extra steady-state VRAM, drains stream before freeing old buffers) */
-static bool join_df_kv(Mc5Forward *f, const Q4xDflash *df)
+static bool df_mm_takes_init(void *ctx, uint32_t type, uint32_t rows, uint32_t cols)
 {
-  for (int l = 0; l < df->geo.n_layers; l++)
-  {
-    const GgufTensor *tk = df->layer[l].k, *tv = df->layer[l].v;
-    const size_t ik = (size_t)(tk - df->model->tensors), iv = (size_t)(tv - df->model->tensors);
-    if (ik == iv || f->df_type[ik] != f->df_type[iv] || f->df_in_joint[ik] || f->df_in_joint[iv])
-      continue;
-    const uint64_t bk = df_tensor_bytes(f, ik), bv = df_tensor_bytes(f, iv);
-    if (!bk || !bv || bk % 32u)
-      continue;
-    if (!mc5_alloc(&f->bufs, &f->df_kv_joint[l], bk + bv))
-      return false;
-    void *kv_buf = f->df_kv_joint[l];
-    if (hipMemcpyAsync(kv_buf, f->df_dev[ik], bk, hipMemcpyDeviceToDevice, (hipStream_t)f->st) != hipSuccess ||
-        hipMemcpyAsync((uint8_t *)kv_buf + bk, f->df_dev[iv], bv, hipMemcpyDeviceToDevice, (hipStream_t)f->st) !=
-            hipSuccess ||
-        !gpu_stream_drain((void *)f->st))
-      return false;
-    ledger_free(f->ledger, f->df_dev[ik]);
-    ledger_free(f->ledger, f->df_dev[iv]);
-    f->df_dev[ik] = kv_buf;
-    f->df_dev[iv] = (uint8_t *)kv_buf + bk;
-    f->df_in_joint[ik] = f->df_in_joint[iv] = true;
-  }
-  return true;
+  (void)ctx;
+  return (type == QTYPE_BF16 || mm_known(type)) && mm_fits(type, rows, cols);
 }
 
 bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, bool q8, char *err)
@@ -107,15 +84,11 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw
   if (!gpu_upload_table(f->ledger, df->model, READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   if (q8 && !to_q8(f, df))
-  {
-    const char *why = ledger_why(f->ledger);
-    return osmos_fail(err, "%s", why ? why : "the drafter's Q8_0 copy not made (GPU memory)");
-  }
-  if (!join_df_kv(f, df))
-  {
-    const char *why = ledger_why(f->ledger);
-    return osmos_fail(err, "%s", why ? why : "the drafter's joint kv matrices not made (GPU memory)");
-  }
+    return gpu_fail_alloc(f->ledger, err, "the drafter's Q8_0 copy not made (GPU memory)");
+  f->df_all_mm = df_all_mm_ok(df, f->df_type, df_mm_takes_init, NULL);
+  if (!df_join_kv(&f->bufs, f->ledger, df, f->df_dev, f->df_type, f->df_in_joint, f->df_joints,
+                  2 * Q4X_DFLASH_MAX_LAYERS, err))
+    return false;
   f->df_bytes = 0;
   for (size_t i = 0; i < df->model->n_tensors; i++)
     if (!f->df_in_joint[i])
@@ -125,10 +98,7 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw
       !df_buffers_on(&f->d, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
   {
     if (!err || !err[0])
-    {
-      const char *why = ledger_why(f->ledger);
-      osmos_fail(err, "%s", why ? why : "GPU memory refused (the drafter's buffers)");
-    }
+      gpu_fail_alloc(f->ledger, err, "GPU memory refused (the drafter's buffers)");
     return false;
   }
   *f->df_pin_overflow = 0;

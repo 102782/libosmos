@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_test.h"
 #include "osmos/text/chat_mc5.h"
 #include "osmos/text/json.h"
 
@@ -11,38 +12,6 @@
    or its refusal (the template's, and osmos's: non-text parts, a name or key holding its markup, "]]>" in a CDATA
    value); text parts joined (osmos's reading, the fixture's "joined"); each completion's parse the same message (its
    JSON as Python writes it) or its refusal - each last assistant turn the template renders read back to its message */
-
-static char *slurp_line(FILE *f, size_t *n)
-{
-  size_t cap = 1 << 16, len = 0;
-  char *b = malloc(cap);
-  int c;
-  while (b && (c = fgetc(f)) != EOF && c != '\n')
-  {
-    if (len + 1 == cap)
-      b = realloc(b, cap *= 2);
-    if (b)
-      b[len++] = (char)c;
-  }
-  if (!b || (c == EOF && !len))
-    return free(b), NULL;
-  *n = len;
-  return b;
-}
-
-static void expect(const char *what, int i, const char *got, size_t gn, const char *want, size_t wn)
-{
-  if (gn == wn && memcmp(got, want, wn) == 0)
-    return;
-  size_t k = 0;
-  while (k < gn && k < wn && got[k] == want[k])
-    k++;
-  printf("  %s %d: differs at byte %zu of %zu (ours %zu)\n   ours: ...%.*s\n   want: ...%.*s\n", what, i, k, wn, gn,
-         (int)(gn - k < 200 ? gn - k : 200), got + k, (int)(wn - k < 200 ? wn - k : 200), want + k);
-  exit(1);
-}
-
-static const Json *or_null(const Json *v) { return v && v->type != JSON_NULL ? v : NULL; }
 
 /* a forged chat: a call's name, key or value that would end its markup */
 static bool renders(const char *json, char cerr[OSMOS_ERR])
@@ -65,14 +34,14 @@ int main(void)
   char err[OSMOS_ERR] = "", cerr[OSMOS_ERR] = "";
   int renders_n = 0, parses = 0, refused = 0, joined = 0;
   size_t n;
-  for (char *line; (line = slurp_line(f, &n));)
+  for (char *line; (line = chat_slurp_line(f, &n));)
   {
     Json *c = json_parse(line, n, err);
     free(line);
     assert(c);
     const bool render = !strcmp(json_str(c, "kind"), "render");
     const ChatMode mode = json_get(c, "thinking")->type == JSON_TRUE ? CHAT_THINKING : CHAT_PLAIN;
-    const Json *tools = or_null(json_get(c, "tools")), *want = json_get(c, "out");
+    const Json *tools = chat_or_null(json_get(c, "tools")), *want = json_get(c, "out");
     const bool refuse = !want || json_get(c, "osmos_refuses");
     joined += json_get(c, "joined") != NULL;
     JsonBuf b = {0};
@@ -97,14 +66,14 @@ int main(void)
     else if (!ok)
       printf("  %s %d refused: %s\n", render ? "render" : "parse", i, cerr), exit(1);
     else if (render)
-      expect("render", i, b.p, b.n, want->s, want->len);
+      chat_expect("render", i, b.p, b.n, want->s, want->len);
     else
     {
       Json *got = json_parse(b.p, b.n, err);
       assert(got);
       JsonBuf g = {0}, w = {0};
       json_dump(&g, got), json_dump(&w, want);
-      expect("parse", i, g.p, g.n, w.p, w.n);
+      chat_expect("parse", i, g.p, g.n, w.p, w.n);
       free(g.p), free(w.p), json_free(got);
     }
     free(b.p);
@@ -221,6 +190,28 @@ int main(void)
         printf("  FAIL: non-object arguments case %zu accepted\n", i), exit(1);
     }
     printf("  Wave A1 safety cases (NULL, newline-only content, distinct shape/text, NUL, non-object args) ok\n");
+    /* 6. 0.31.3: '>' in fn/param name refused in parse_shaped, real '<' defused to '=' refused, bulk unescape */
+    const char *gt_call = "<function name=\"a>b\"></function>" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(!mchat_parse(gt_call, strlen(gt_call), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+    free(b.p);
+    const char *lt_t = "<function name=\"a<b\"></function>" MCHAT_EOS;
+    const char *lt_s = "<function name=\"a=b\"></function>" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(!mchat_parse_shaped(lt_t, lt_s, strlen(lt_t), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+    free(b.p);
+    const char *ent_call =
+        "<function name=\"f\"><param name=\"k\">a&lt;b &amp; c&gt;d &quot;e&quot; &apos;f&apos; &raw</param></function>" MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(mchat_parse(ent_call, strlen(ent_call), CHAT_PLAIN, NULL, &b, cerr));
+    Json *msg = json_parse(b.p, b.n, err);
+    assert(msg);
+    const char *arg_s = json_str(json_get(json_get(msg, "tool_calls")->item[0], "function"), "arguments");
+    assert(arg_s);
+    Json *arg_o = json_parse(arg_s, strlen(arg_s), err);
+    assert(arg_o && !strcmp(json_str(arg_o, "k"), "a<b & c>d \"e\" 'f' &raw"));
+    json_free(arg_o), json_free(msg), free(b.p);
+    assert(!renders("[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":\"bad\"}]", cerr) && cerr[0]);
   }
   printf("[test_chat_mc5] ok\n");
   return 0;

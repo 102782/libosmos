@@ -15,6 +15,7 @@
 #include "osmos/gpu/kvfmt.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/membrane.h"
+#include "osmos/mem/npu_moe.h"
 #include "osmos/mem/pool.h"
 #include "osmos/mem/hip_slots.h"
 #include "osmos/mem/resident.h"
@@ -179,6 +180,7 @@ struct Forward
   bool whole, whole_checked; /* every live expert permanently in memory: GPU-side routing (zero host syncs) */
   const void **exp_tab;     /* [n_layers][3][n_experts] device pointers (NULL for pruned experts), made once whole */
   uint32_t *picks_d;        /* [n_layers][n_experts] GPU pick counters when whole */
+  uint32_t *picks_tmp;      /* host scratch for forward_picks(f) D2H copy (pre-allocated in fwd_whole_init) */
   uint64_t *picks_all;      /* host merge buffer for forward_picks(f) when whole */
   hipStream_t s2;           /* non-blocking side stream: shared expert overlapped with routed experts on decode */
   hipEvent_t e_sh_in, e_sh_out;
@@ -247,7 +249,6 @@ struct Forward
   float npu_share;         /* the share of a layer's experts statically assigned to the NPU */
   uint32_t npu_max;        /* per-chunk A buffer capacity (parts) */
   uint32_t npu_cap;        /* max total parts per layer (host descriptor capacity) */
-  uint32_t npu_tail_cap;   /* tail staging slot capacity (partial parts per chunk) */
   uint32_t npu_pack0;      /* parts packed in chunk 0 by fwd_npu_pack */
   int32_t *npu_tok;        /* mapped and coherent: chunk's token rows ([npu_max][NPU_TOKENS]) */
   uint32_t *npu_row;       /* host [npu_cap]: part p's first row in ga / upr / ye */
@@ -255,9 +256,7 @@ struct Forward
   uint32_t *npu_s0;        /* host [npu_cap]: part p's first slot in gidx (for overflow chunk packing) */
   const int32_t *npu_gidx; /* borrowed from r_up during fwd_moe for overflow chunk packing */
   const void **npu_wg, **npu_wu; /* host [npu_cap]: part p's weights: gate (or down) and up */
-  void **npu_c0, **npu_c1;       /* host [npu_max]: chunk output pointers */
-  float *npu_tail_c0, *npu_tail_c1; /* device: tail staging buffers registered with npu_device */
-  NpuTailCopy *npu_tails;           /* mapped: partial-part copy descriptors for npu_copy_tail */
+  NpuMoeTail npu_tail;     /* shared tail staging buffers and per-part output pointers */
   hipEvent_t npu_packed;         /* the layer's parts packed: the NPU may read them */
   hipEvent_t npu_gpu_done;       /* stream past the GPU's own rows (tracks gpu_outlasted) */
   uint64_t npu_gpu_outlasted;    /* count of NPU calls where the GPU work outlasted the NPU */
@@ -366,6 +365,11 @@ struct Seq
   int32_t dlo, dhi; /* contiguous seeded range [dlo, dhi) in dring (dseeded true iff covers [max(0, pos-W), pos)) */
   bool dseeded;   /* dring holds this sequence's full window context */
 };
+
+static inline bool fwd_mm_takes(uint32_t type, uint32_t rows, uint32_t cols)
+{
+  return mm_known(type) && mm_fits(type, rows, cols);
+}
 
 /* a small step's routed experts the lane's (int8, the matvec's order): a step of `picks` under n_experts, the lane
    set, and not a prompt's read - which takes the large steps' (mm's) math at any size, so a prompt's bits are its
@@ -505,12 +509,13 @@ uint64_t fwd_engram_row_bytes(const Weights *w, int n_layers);
 bool fwd_gates(Forward *f, const Weights *w, char *err);
 bool fwd_engram_issue(Forward *f, char *err);
 bool fwd_engram(Forward *f, int l, int nth, char *err);
-/* hip_ds4_seq.c: sequence lifecycle reset helper shared with hip_ds4_state.c */
+/* hip_ds4_seq.c: sequence lifecycle reset and tap-scrub helpers shared with hip_ds4_state.c */
 void fwd_seq_reset(Seq *s);
+void fwd_scrub_taps(Forward *f, const Seq *s, int32_t from_pos);
 /* hip_ds4_resident.c's, for hip_ds4_make.c: the dense part, the experts' pool, the tables, and the guess's routers */
 bool fwd_dense(Forward *f, char *err);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
-bool fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
+void fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
 /* keep (hip_ds4_keep.c; engine.h's contract): forward.h's checks before a build; a build's live experts, then their
    routers masked once the resident set holds the biases */
 bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);

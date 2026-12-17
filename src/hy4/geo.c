@@ -10,7 +10,7 @@
 #define DIM_MAX (1 << 24)
 #define CTX_MAX (1 << 30)
 #define SIGMOID_GATING 2 /* llama.cpp's expert_gating_func: 1 softmax, 2 sigmoid */
-#define HY4_GEO_MAX_EMBD 12288     /* hc_dot_kernel LDS bound: 2 * 4 * (4 * D / 32) * 4 <= 48 KiB */
+#define HY4_GEO_MAX_EMBD 9984      /* hc_dot_kernel LDS: 2*4*(4*D/32)*4 + 9*256*4 <= 48 KiB (multiple of 32) */
 #define HY4_GEO_MAX_HEADS 128      /* HY4_MAX_HEADS */
 #define HY4_GEO_MAX_LATENT 512     /* HY4_MLA_MAX_LATENT */
 #define HY4_GEO_MAX_ROPE 128       /* mla_row.h kMaxRope */

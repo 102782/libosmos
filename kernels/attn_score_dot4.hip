@@ -276,7 +276,8 @@ __device__ inline void index_score_dot4_body(
         float v[4];
         for (int a = 0; a < 4; a++) {
           const uint32_t h = j + 8 * a;
-          v[a] = t < n_tok && h < heads ? fmaxf(acc[tt][a][c], 0.0f) * wv[tt][a] : 0.0f;
+          const float sd = acc[tt][a][c];
+          v[a] = t < n_tok && h < heads ? (sd < 0.0f ? 0.0f : sd) * wv[tt][a] : 0.0f;
         }
         float z = (v[0] + v[2]) + (v[1] + v[3]);
         for (int off = 4; off > 0; off >>= 1) z = z + __shfl_xor(z, off, kWave);

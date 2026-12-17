@@ -1,8 +1,12 @@
-/* Part 2 (API) Wave 1 safety & correctness unit tests (links tools/api objects under make tests / asan / tsan) */
+/* API safety, correctness, security & performance unit tests (linked into bin/test_api_safety; runs under
+   make tests, make asan, and make tsan) */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,12 +18,18 @@
 
 #include "answer.h"
 #include "api.h"
+#include "api_util.h"
+#include "cli.h"
 #include "config.h"
 #include "dialect.h"
 #include "image.h"
 #include "loop.h"
+#include "osmos/model/gguf.h"
+#include "prompt.h"
+#include "prompt_impl.h"
 #include "reply.h"
 #include "request.h"
+#include "server.h"
 
 #define CHECK(x)                                                               \
   do                                                                           \
@@ -136,7 +146,6 @@ static void test_a8_http_head_hardening(void)
   HttpHead rd;
   char err[OSMOS_ERR], peer[256];
 
-  /* Obs-fold & space before colon & missing colon must return 400 */
   CHECK(send_req_and_read_head("GET /health HTTP/1.1\r\nHost: localhost\r\n folded: 1\r\n\r\n", &h, &rd, err, NULL, 0) == 400);
   http_head_free(&rd);
   CHECK(send_req_and_read_head("GET /health HTTP/1.1\r\nHost : localhost\r\n\r\n", &h, &rd, err, NULL, 0) == 400);
@@ -144,20 +153,17 @@ static void test_a8_http_head_hardening(void)
   CHECK(send_req_and_read_head("GET /health HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n", &h, &rd, err, NULL, 0) == 400);
   http_head_free(&rd);
 
-  /* Unknown Expect value -> 417 Expectation Failed */
   CHECK(send_req_and_read_head("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n"
                                "Expect: not-100-continue\r\n\r\n{}",
                                &h, &rd, err, NULL, 0) == 417);
   http_head_free(&rd);
 
-  /* HTTP/1.0 with Expect: 100-continue must NOT set rd.cont (no 100 Continue on HTTP/1.0) */
   CHECK(send_req_and_read_head("POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nContent-Length: 2\r\n"
                                "Expect: 100-continue\r\n\r\n",
                                &h, &rd, err, peer, sizeof peer) == 0);
   CHECK(!rd.cont);
   http_head_free(&rd);
 
-  /* Empty Origin must NOT alias literal "?" and must set origin_invalid */
   CHECK(send_req_and_read_head("GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin:\r\n\r\n", &h, &rd, err, NULL, 0) == 0);
   CHECK(strcmp(h.origin, "?") != 0);
   CHECK(h.origin_invalid);
@@ -174,11 +180,9 @@ static void test_a9_config_hardening(void)
   char path[PATH_MAX], err[OSMOS_ERR];
   Config c;
 
-  /* Directory without osmos.json -> clear error, not "not a JSON object" */
   CHECK(!config_read(dir, &c, err));
   CHECK(strstr(err, "not a JSON object") == NULL);
 
-  /* Embedded NUL in string value refused */
   snprintf(path, sizeof path, "%s/nul.json", dir);
   FILE *f = fopen(path, "w");
   CHECK(f != NULL);
@@ -187,7 +191,6 @@ static void test_a9_config_hardening(void)
   CHECK(!config_read(path, &c, err));
   unlink(path);
 
-  /* Duplicate keys refused */
   snprintf(path, sizeof path, "%s/dup.json", dir);
   f = fopen(path, "w");
   CHECK(f != NULL);
@@ -196,7 +199,6 @@ static void test_a9_config_hardening(void)
   CHECK(!config_read(path, &c, err));
   unlink(path);
 
-  /* keep without picks refused upfront */
   snprintf(path, sizeof path, "%s/keep.json", dir);
   f = fopen(path, "w");
   CHECK(f != NULL);
@@ -205,7 +207,6 @@ static void test_a9_config_hardening(void)
   CHECK(!config_read(path, &c, err));
   unlink(path);
 
-  /* recur.passes > 8 refused upfront */
   snprintf(path, sizeof path, "%s/rec.json", dir);
   f = fopen(path, "w");
   CHECK(f != NULL);
@@ -214,7 +215,6 @@ static void test_a9_config_hardening(void)
   CHECK(!config_read(path, &c, err));
   unlink(path);
 
-  /* Directory with osmos.json auto-resolved + k/m suffixes + drafted budget fallback + max_body_mb */
   snprintf(path, sizeof path, "%s/osmos.json", dir);
   f = fopen(path, "w");
   CHECK(f != NULL);
@@ -236,52 +236,73 @@ static void test_a9_config_hardening(void)
   printf("  A9 config_read NUL, duplicate, dir-resolve, k/m suffixes & drafted budget fallback ok\n");
 }
 
-/* A9: request validation (embedded NUL in reasoning_effort, DS messages[*].tools, unknown nested keys, preserve alias) */
+/* A9 + 0.31.3: request validation (NUL, thinking.type allowlist, preserve_thinking fail-closed, DS unconditional checks) */
 static void test_a9_request_hardening(void)
 {
   char err[OSMOS_ERR] = "";
   const Dialect *dq = dialect_of("qwen4exp", "qwen4", NULL);
   const Dialect *dd = dialect_of("deepseek41", NULL, NULL);
-  CHECK(dq && dd);
+  const Dialect *dl = dialect_of("lfm3", NULL, NULL);
+  const Dialect *di = dialect_of("inkling2", NULL, NULL);
+  const Dialect *dm = dialect_of("minicpm5_moe", NULL, NULL);
+  CHECK(dq && dd && dl && di && dm);
   Request r;
 
   /* Embedded NUL in reasoning_effort must be refused */
   const char *nul_eff = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\\u0000x\"}";
   Json *j = json_parse(nul_eff, strlen(nul_eff), err);
-  CHECK(j != NULL);
-  CHECK(!request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   json_free(j);
 
-  /* DeepSeek messages[0].tools without top-level tools must NOT pass unvalidated through */
-  const char *ds_msg_tools =
-      "{\"messages\":[{\"role\":\"system\",\"content\":\"s\",\"tools\":\"evil\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
-  j = json_parse(ds_msg_tools, strlen(ds_msg_tools), err);
-  CHECK(j != NULL);
-  if (request_read(j, dd, false, true, 0.0, 1.0, 0, NULL, &r, err))
-  {
-    CHECK(json_get(r.messages->item[0], "tools") == NULL);
-    request_free(&r);
-  }
+  /* DeepSeek messages[0].tools must be validated unconditionally even when top-level tools is present */
+  const char *ds_bad_tools =
+      "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"ok\"}}],"
+      "\"messages\":[{\"role\":\"system\",\"content\":\"s\",\"tools\":\"evil\"},{\"role\":\"user\",\"content\":\"hi\"}]}";
+  j = json_parse(ds_bad_tools, strlen(ds_bad_tools), err);
+  CHECK(j != NULL && !request_read(j, dd, false, true, 0.0, 1.0, 0, NULL, &r, err));
   json_free(j);
 
-  /* Unknown subkey in thinking / stream_options must be refused */
+  /* DeepSeek messages[1].response_format must be refused even when top-level response_format is present */
+  const char *ds_bad_rf =
+      "{\"response_format\":{\"type\":\"json_object\"},"
+      "\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\",\"response_format\":\"evil\"}]}";
+  j = json_parse(ds_bad_rf, strlen(ds_bad_rf), err);
+  CHECK(j != NULL && !request_read(j, dd, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  json_free(j);
+
+  /* Unknown subkey in stream_options must be refused */
   const char *bad_so = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{\"bogus\":true}}";
   j = json_parse(bad_so, strlen(bad_so), err);
-  CHECK(j != NULL);
-  CHECK(!request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   json_free(j);
 
   /* max_tokens validated even when max_completion_tokens is also provided */
   const char *bad_mt =
       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":-5,\"max_completion_tokens\":10}";
   j = json_parse(bad_mt, strlen(bad_mt), err);
-  CHECK(j != NULL);
-  CHECK(!request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   json_free(j);
 
-  /* preserved_thinking alias works on Qwen4/LFM3 (and preserve_thinking on Hy4) */
-  const Dialect *dl = dialect_of("lfm3", NULL, NULL);
-  CHECK(dl != NULL);
+  /* 0.31.3: thinking.type allowlisted strictly to {"enabled", "disabled"} */
+  const char *th_ok = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\"}}";
+  j = json_parse(th_ok, strlen(th_ok), err);
+  CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err) && r.mode == CHAT_THINKING);
+  request_free(&r), json_free(j);
+
+  const char *th_bad = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"off\"}}";
+  j = json_parse(th_bad, strlen(th_bad), err);
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  json_free(j);
+
+  /* 0.31.3: thinking.type vs enable_thinking conflict refused */
+  const char *th_conflict =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\"},"
+      "\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+  j = json_parse(th_conflict, strlen(th_conflict), err);
+  CHECK(j != NULL && !request_read(j, dd, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  json_free(j);
+
+  /* 0.31.3: preserve_thinking works on LFM3, refused on DS/Ink2/MC5 */
   const char *pt_alias =
       "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"preserved_thinking\":true}}";
   j = json_parse(pt_alias, strlen(pt_alias), err);
@@ -289,23 +310,38 @@ static void test_a9_request_hardening(void)
   CHECK(request_read(j, dl, false, false, 0.0, 1.0, 0, NULL, &r, err));
   CHECK(r.preserve == true && r.preserve_given == true);
   request_free(&r);
+  CHECK(!request_read(j, dd, false, false, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(!request_read(j, di, false, false, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(!request_read(j, dm, false, false, 0.0, 1.0, 0, NULL, &r, err));
   json_free(j);
+
+  /* 0.31.3: invalid types on model/user/metadata/parallel_tool_calls refused */
+  const char *bad_types[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"model\":123}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"user\":true}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"metadata\":\"str\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"parallel_tool_calls\":\"no\"}",
+  };
+  for (size_t i = 0; i < sizeof bad_types / sizeof *bad_types; i++)
+  {
+    j = json_parse(bad_types[i], strlen(bad_types[i]), err);
+    CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+    json_free(j);
+  }
 
   /* Unknown field refusal hints ignore_fields */
   const char *unk = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"auto\"}";
   j = json_parse(unk, strlen(unk), err);
-  CHECK(j != NULL);
-  CHECK(!request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   CHECK(strstr(err, "ignore_fields") != NULL);
   json_free(j);
 
-  printf("  A9 request NUL, DS message tools, nested subkeys, preserve alias & ignore_fields hint ok\n");
+  printf("  A9+0.31.3 request validation (thinking.type, preserve fail-closed, DS tools/rf, types) ok\n");
 }
 
 /* A10: image.c JSON_NULL, base64 whitespace, RFC 2397 data: params, role:"tool" images */
 static void test_a10_image_ergonomics(void)
 {
-  /* Minimal valid 1x1 PNG (67 bytes), base64 with embedded newline and RFC 2397 charset param */
   static const char b64_png_nl[] =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB\n"
       "CAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -313,7 +349,6 @@ static void test_a10_image_ergonomics(void)
   cfg.on = true, cfg.max_images = 4, cfg.max_bytes = 65536, cfg.max_pixels = API_IMAGE_PIXELS;
   char err[OSMOS_ERR] = "";
 
-  /* 1. Text part with "image_url": null must NOT be treated as an image (even when vision is off!) */
   ApiVision off = {0};
   const char *null_img =
       "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"image_url\":null,\"image\":null}]}]";
@@ -325,20 +360,12 @@ static void test_a10_image_ergonomics(void)
   api_images_free(&im);
   json_free(msgs);
 
-  /* 2. Whitespace/newlines in base64 + case-insensitive RFC 2397 data: URL + role:"tool" message */
-  char buf[512];
-  snprintf(buf, sizeof buf,
-           "[{\"role\":\"tool\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":"
-           "\"DATA:IMAGE/PNG;charset=utf-8;base64,%s\"}}]}]",
-           b64_png_nl);
-  /* JSON-escape the newline in b64_png_nl */
   JsonBuf jb = {0};
   json_puts(&jb, "[{\"role\":\"tool\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":");
   char url[256];
   snprintf(url, sizeof url, "DATA:IMAGE/PNG;charset=utf-8;base64,%s", b64_png_nl);
   json_dump_string(&jb, url, strlen(url));
   json_puts(&jb, "}}]}]");
-  (void)buf;
   msgs = json_parse(jb.p, jb.n, err);
   free(jb.p);
   CHECK(msgs != NULL);
@@ -350,7 +377,7 @@ static void test_a10_image_ergonomics(void)
   printf("  A10 image JSON_NULL, base64 whitespace, RFC 2397 data: params & tool-role image ok\n");
 }
 
-/* A10: loop_read non-tool 4-turn chat must NOT be stuck, and >256 tool calls must not false-flag orphans */
+/* A10 + 0.31.3: loop_read 10k-call O(N log N) perf, mixed-ID result_of fix, embedded NUL IDs & LoopFillView */
 static void test_a10_loop_hardening(void)
 {
   char err[OSMOS_ERR] = "";
@@ -367,10 +394,11 @@ static void test_a10_loop_hardening(void)
   CHECK(!l.stuck);
   json_free(msgs);
 
-  /* 270 tool calls in one assistant turn, all answered -> zero orphans */
+  /* 0.31.3: 10,000 tool calls + 10,000 reversed results must finish fast (O(N log N), not O(N^2)) */
   JsonBuf jb = {0};
   json_puts(&jb, "[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
-  for (int i = 0; i < 270; i++)
+  const int N = 10000;
+  for (int i = 0; i < N; i++)
   {
     char it[128];
     snprintf(it, sizeof it, "%s{\"id\":\"c%d\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}",
@@ -378,25 +406,78 @@ static void test_a10_loop_hardening(void)
     json_puts(&jb, it);
   }
   json_puts(&jb, "]}");
-  for (int i = 0; i < 270; i++)
+  for (int i = N - 1; i >= 0; i--)
   {
     char it[96];
     snprintf(it, sizeof it, ",{\"role\":\"tool\",\"tool_call_id\":\"c%d\",\"content\":\"ok\"}", i);
     json_puts(&jb, it);
   }
   json_puts(&jb, "]");
-  msgs = json_parse(jb.p, jb.n, err);
+  msgs = json_parse_within(jb.p, jb.n, API_TREE_MAX, NULL, err);
   free(jb.p);
+  CHECK(msgs != NULL);
+  const int64_t t0 = api_now_ms();
+  loop_read(msgs, &l);
+  const int64_t dt = api_now_ms() - t0;
+  CHECK(l.n_orphan_calls == 0 && l.n_orphan_results == 0);
+  CHECK(dt < 500);
+  json_free(msgs);
+
+  /* 0.31.3: mixed-ID result matching: Call 0 has no id, Call 1 has id "c1"; Tool 0 has tool_call_id "c1" ("r1"),
+     Tool 1 has no tool_call_id ("r0_a" vs "r0_b"). Call 0 must NOT steal Tool 0 ("r1"), so the two turns differ! */
+  const char *mixed =
+      "[{\"role\":\"user\",\"content\":\"go\"},"
+      "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+      "{\"type\":\"function\",\"function\":{\"name\":\"f0\",\"arguments\":\"{}\"}},"
+      "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f1\",\"arguments\":\"{}\"}}]},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"},"
+      "{\"role\":\"tool\",\"content\":\"r0_a\"},"
+      "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+      "{\"type\":\"function\",\"function\":{\"name\":\"f0\",\"arguments\":\"{}\"}},"
+      "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f1\",\"arguments\":\"{}\"}}]},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"},"
+      "{\"role\":\"tool\",\"content\":\"r0_b\"}]";
+  msgs = json_parse(mixed, strlen(mixed), err);
   CHECK(msgs != NULL);
   loop_read(msgs, &l);
   CHECK(l.n_orphan_calls == 0 && l.n_orphan_results == 0);
+  CHECK(l.unchanged_repeats == 1); /* turn 1 had r0_a, turn 2 had r0_b -> NOT unchanged! */
   json_free(msgs);
 
-  printf("  A10 loop_read non-tool chat & >256 tool calls ok\n");
+  /* 0.31.3: embedded NUL IDs are distinct (length-safe compare) */
+  const char *nul_ids =
+      "[{\"role\":\"user\",\"content\":\"go\"},"
+      "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+      "{\"id\":\"a\\u0000x\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}},"
+      "{\"id\":\"a\\u0000y\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"a\\u0000y\",\"content\":\"ok\"}]";
+  msgs = json_parse(nul_ids, strlen(nul_ids), err);
+  CHECK(msgs != NULL);
+  loop_read(msgs, &l);
+  CHECK(l.n_orphan_calls == 1 && l.n_orphan_results == 0);
+  json_free(msgs);
+
+  /* 0.31.3: LoopFillView inserts synthetic orphan without serializing/mutating original body */
+  const char *orph_body =
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},"
+      "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+      "{\"id\":\"miss1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}";
+  Json *body = json_parse(orph_body, strlen(orph_body), err);
+  CHECK(body != NULL);
+  LoopFillView fv;
+  CHECK(loop_fill_view_create(body, API_TREE_MAX, &fv, err));
+  const Json *fms = json_get(&fv.body, "messages");
+  CHECK(fms && fms->type == JSON_ARRAY && fms->n == 3);
+  CHECK(!strcmp(json_str(fms->item[2], "role"), "tool"));
+  CHECK(!strcmp(json_str(fms->item[2], "tool_call_id"), "miss1"));
+  loop_fill_view_destroy(&fv);
+  json_free(body);
+
+  printf("  A10+0.31.3 loop 10k-call O(N log N) (%lld ms), mixed-ID, NUL-ID & LoopFillView ok\n", (long long)dt);
 }
 
-/* A10: answer_advance held-whitespace must scale linearly (not O(T^2)) */
-static void test_a10_answer_whitespace_linear(void)
+/* A10 + 0.31.3: answer_advance linear whitespace, held prefix, lazy COW shape & marks[] bounds guard */
+static void test_a10_answer_hardening(void)
 {
   const Dialect *dm = dialect_of("minicpm5_moe", NULL, NULL);
   CHECK(dm != NULL);
@@ -405,47 +486,478 @@ static void test_a10_answer_whitespace_linear(void)
   Answer s = {0};
   s.fd = sv[0], s.stream = true, s.d = dm, s.phase = PHASE_CONTENT, s.begun = true;
   json_puts(&s.text, "x");
-  json_puts(&s.shape, "x");
-  s.sent = 1;
-  struct timespec t0, t1;
-  clock_gettime(CLOCK_MONOTONIC, &t0);
+  s.sent = 1; /* s.shape.p intentionally NULL: tests lazy COW path too! */
+  const int64_t t0 = api_now_ms();
   for (int i = 0; i < 2000; i++)
   {
     json_puts(&s.text, "                ");
-    json_puts(&s.shape, "                ");
     answer_advance(&s);
   }
-  clock_gettime(CLOCK_MONOTONIC, &t1);
+  const int64_t dt = api_now_ms() - t0;
+  CHECK(s.shape.p == NULL); /* remained zero-copy! */
   answer_free(&s);
   close(sv[0]);
   close(sv[1]);
-  const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
-  CHECK(ms < 100.0);
-  printf("  A10 answer_advance held whitespace linear (%.2f ms for 32 KB) ok\n", ms);
-}
+  CHECK(dt < 100);
 
-/* a marker's held prefix ('<', minicpm5's "<function") followed by whitespace: released with the text after it, as
-   before the whitespace fast path - never taken for held whitespace (lost from a stream at a length finish) */
-static void test_a10_answer_held_prefix(void)
-{
-  const Dialect *dm = dialect_of("minicpm5_moe", NULL, NULL);
-  CHECK(dm != NULL && dm->trims && dm->calls_open[0] == '<');
-  int sv[2];
+  /* Held marker prefix before whitespace */
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-  Answer s = {0}; /* (not streamed: what advance releases is read from sent, no SSE framing needed) */
-  s.fd = sv[0], s.stream = false, s.d = dm, s.phase = PHASE_CONTENT, s.begun = true;
+  s = (Answer){.fd = sv[0], .stream = false, .d = dm, .phase = PHASE_CONTENT, .begun = true};
   const char *pieces[] = {"x", " <", " "};
   for (size_t i = 0; i < sizeof pieces / sizeof *pieces; i++)
   {
     json_puts(&s.text, pieces[i]);
-    json_puts(&s.shape, pieces[i]);
     answer_advance(&s);
   }
-  CHECK(s.sent == strlen("x <")); /* "x" then " <" streamed; the trailing space alone held */
+  CHECK(s.sent == strlen("x <"));
   answer_free(&s);
   close(sv[0]);
   close(sv[1]);
-  printf("  A10 answer_advance releases a held marker prefix before whitespace ok\n");
+
+  /* 0.31.3: Defense-in-depth marks[] cap guard (synthetic dialect with > DIALECT_REFUSED_MAX refused entries) */
+  const char *many_ref[DIALECT_REFUSED_MAX + 6];
+  for (int i = 0; i < DIALECT_REFUSED_MAX + 5; i++)
+    many_ref[i] = "<|extra|>";
+  many_ref[DIALECT_REFUSED_MAX + 5] = NULL;
+  Dialect over = *dm;
+  over.refused = many_ref;
+  s = (Answer){.fd = -1, .stream = false, .d = &over, .phase = PHASE_CONTENT, .begun = true};
+  json_puts(&s.text, "hello world");
+  answer_advance(&s);
+  CHECK(s.mc.nm <= 2 + DIALECT_REFUSED_MAX);
+  answer_free(&s);
+
+  printf("  A10+0.31.3 answer_advance linear (%lld ms), held prefix, COW shape & marks[] cap guard ok\n", (long long)dt);
+}
+
+/* 0.31.3: constant-time auth_ok & cli_parse argv --api-key scrubbing */
+static void test_0313_auth_and_argv_scrub(void)
+{
+  Api a = {0};
+  Http h = {0};
+  CHECK(server_auth_ok(&a, &h)); /* empty key = disabled */
+  snprintf(a.api_key, sizeof a.api_key, "s3cr3t-token-value");
+  CHECK(!server_auth_ok(&a, &h));
+  snprintf(h.auth, sizeof h.auth, "Bearer s3cr3t");
+  CHECK(!server_auth_ok(&a, &h)); /* shorter */
+  snprintf(h.auth, sizeof h.auth, "Bearer s3cr3t-token-value-extra");
+  CHECK(!server_auth_ok(&a, &h)); /* longer */
+  snprintf(h.auth, sizeof h.auth, "Basic s3cr3t-token-value");
+  CHECK(!server_auth_ok(&a, &h));
+  snprintf(h.auth, sizeof h.auth, "bearer s3cr3t-token-value");
+  CHECK(server_auth_ok(&a, &h));
+
+  /* argv scrubbing for both "--api-key VAL" and "--api-key=VAL" */
+  char arg0[] = "osmos-api", arg1[] = "--api-key", arg2[] = "top-secret-1", arg3[] = "--api-key=top-secret-2";
+  char *argv[] = {arg0, arg1, arg2, arg3, NULL};
+  ApiCli cli;
+  CHECK(cli_parse(4, argv, &cli));
+  CHECK(cli.has_api_key && !strcmp(cli.api_key, "top-secret-2"));
+  CHECK(arg2[0] == '\0');            /* first key scrubbed */
+  CHECK(!strcmp(arg3, "--api-key=")); /* second key value scrubbed */
+  printf("  0.31.3 constant-time auth_ok & argv --api-key scrubbing ok\n");
+}
+
+/* 0.31.3: pre-routing method/route refusal BEFORE http_read_body (no 100 Continue, no 128 MiB body reads) */
+static void run_route_probe(Api *a, const char *req, char *resp, size_t resp_cap)
+{
+  int sv[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+  const size_t n = strlen(req);
+  CHECK(send(sv[1], req, n, 0) == (ssize_t)n);
+  /* intentionally do NOT close sv[1] yet so if server tried to read a 10MB body it would stall/send 100 Continue */
+  Http h = {.fd = sv[0], .body_max = API_BODY_MAX};
+  server_handle_conn(a, &h);
+  free(h.body);
+  shutdown(sv[0], SHUT_WR);
+  size_t got = 0;
+  for (;;)
+  {
+    const ssize_t k = recv(sv[1], resp + got, resp_cap - 1 - got, 0);
+    if (k <= 0)
+      break;
+    got += (size_t)k;
+    if (got + 1 >= resp_cap)
+      break;
+  }
+  resp[got] = 0;
+  close(sv[0]);
+  close(sv[1]);
+}
+
+static void test_0313_preroute_and_dead_engine(void)
+{
+  Api a = {0};
+  a.loopback = true, a.port_bound = 8091;
+  snprintf(a.host_bound, sizeof a.host_bound, "127.0.0.1");
+  pthread_mutex_init(&a.engine.mu, NULL);
+  pthread_mutex_init(&a.engine.wmu, NULL);
+  pthread_cond_init(&a.engine.ready_cv, NULL);
+  a.engine.in_fd = a.engine.out_fd = -1;
+  a.engine.dead = true; /* dead engine! */
+
+  char resp[2048];
+  /* 1. Unknown route with Expect: 100-continue and huge Content-Length -> immediate 404, NO 100 Continue */
+  run_route_probe(&a,
+                  "POST /nope HTTP/1.1\r\nHost: localhost:8091\r\nContent-Length: 10000000\r\n"
+                  "Expect: 100-continue\r\n\r\n",
+                  resp, sizeof resp);
+  CHECK(strstr(resp, "404 Not Found") != NULL);
+  CHECK(strstr(resp, "100 Continue") == NULL);
+
+  /* 2. Wrong method on /v1/chat/completions with Expect: 100-continue -> immediate 405, NO 100 Continue */
+  run_route_probe(&a,
+                  "PUT /v1/chat/completions HTTP/1.1\r\nHost: localhost:8091\r\nContent-Length: 10000000\r\n"
+                  "Expect: 100-continue\r\n\r\n",
+                  resp, sizeof resp);
+  CHECK(strstr(resp, "405 Method Not Allowed") != NULL);
+  CHECK(strstr(resp, "Allow: POST") != NULL);
+  CHECK(strstr(resp, "100 Continue") == NULL);
+
+  /* 3. GET /v1/models with non-zero Content-Length -> immediate 400 without reading body */
+  run_route_probe(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost:8091\r\nContent-Length: 1000000\r\n\r\n", resp,
+                  sizeof resp);
+  CHECK(strstr(resp, "400 Bad Request") != NULL);
+
+  /* 4. Dead engine on /v1/chat/completions -> HTTP 500 (NOT 503 loading!) */
+  /* Build a tiny valid request? Need a dialect + tok for prompt_build, tested below with synthetic GGUF */
+  engine_destroy(&a.engine);
+  printf("  0.31.3 pre-route 404/405/400 rejection without 100-Continue or body alloc ok\n");
+}
+
+/* Minimal synthetic GGUF writer for hermetic tokenizer + prompt/defuse/mark/dead-engine C tests */
+static void put_u32(FILE *f, uint32_t v) { CHECK(fwrite(&v, 4, 1, f) == 1); }
+static void put_u64(FILE *f, uint64_t v) { CHECK(fwrite(&v, 8, 1, f) == 1); }
+static void put_str(FILE *f, const char *s)
+{
+  const uint64_t n = strlen(s);
+  put_u64(f, n);
+  if (n)
+    CHECK(fwrite(s, 1, (size_t)n, f) == n);
+}
+
+static Tokenizer *make_synth_ds_tokenizer(void)
+{
+  char path[] = "/tmp/osmos-api-tok-XXXXXX";
+  const int fd = mkstemp(path);
+  CHECK(fd >= 0);
+  FILE *f = fdopen(fd, "wb");
+  CHECK(f != NULL);
+  /* 256 byte-level GPT-2 tokens + DS4 special tokens */
+  static const char *const kSpecs[] = {
+      "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>",   "<｜Assistant｜>",
+      "<think>",                  "</think>",                "<｜DSML｜ calls>", "</｜DSML｜ calls>",
+  };
+  const int n_spec = (int)(sizeof kSpecs / sizeof *kSpecs);
+  const int n_tok = 257 + n_spec;
+  /* GPT-2 byte-to-unicode mapping (same as src/text/bpe.c) */
+  char byte_tok[256][4];
+  int next_cp = 256;
+  for (int b = 0; b < 256; b++)
+  {
+    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    const int cp = direct ? b : next_cp++;
+    if (cp < 0x80)
+      byte_tok[b][0] = (char)cp, byte_tok[b][1] = 0;
+    else
+      byte_tok[b][0] = (char)(0xC0 | (cp >> 6)), byte_tok[b][1] = (char)(0x80 | (cp & 0x3F)), byte_tok[b][2] = 0;
+  }
+  CHECK(fwrite("GGUF", 1, 4, f) == 4);
+  put_u32(f, 3); /* version */
+  put_u64(f, 0); /* n_tensors */
+  put_u64(f, 6); /* n_kv */
+  /* 1. general.architecture */
+  put_str(f, "general.architecture"), put_u32(f, 8), put_str(f, "deepseek41");
+  /* 2. tokenizer.ggml.model */
+  put_str(f, "tokenizer.ggml.model"), put_u32(f, 8), put_str(f, "gpt2");
+  /* 3. tokenizer.ggml.pre */
+  put_str(f, "tokenizer.ggml.pre"), put_u32(f, 8), put_str(f, "deepseek-v3");
+  /* 4. tokenizer.ggml.tokens */
+  put_str(f, "tokenizer.ggml.tokens"), put_u32(f, 9), put_u32(f, 8), put_u64(f, (uint64_t)n_tok);
+  for (int b = 0; b < 256; b++)
+    put_str(f, byte_tok[b]);
+  put_str(f, "ab");
+  for (int s = 0; s < n_spec; s++)
+    put_str(f, kSpecs[s]);
+  /* 5. tokenizer.ggml.token_type */
+  put_str(f, "tokenizer.ggml.token_type"), put_u32(f, 9), put_u32(f, 5), put_u64(f, (uint64_t)n_tok);
+  for (int b = 0; b < 257; b++)
+    put_u32(f, 1); /* NORMAL */
+  for (int s = 0; s < n_spec; s++)
+    put_u32(f, 3); /* CONTROL */
+  /* 6. tokenizer.ggml.merges (at least 1 merge required) */
+  put_str(f, "tokenizer.ggml.merges"), put_u32(f, 9), put_u32(f, 8), put_u64(f, 1);
+  put_str(f, "a b");
+  fclose(f);
+
+  char err[OSMOS_ERR] = "";
+  Gguf *g = gguf_header(path, err);
+  unlink(path);
+  CHECK(g != NULL);
+  Tokenizer *t = tokenizer_create(g, err);
+  gguf_destroy(g);
+  CHECK(t != NULL);
+  return t;
+}
+
+/* 0.31.3: shared defuse budget, SeamWin multi-part, fast prompt_build mark == prompt_next_mark, COW shape, dead -> 500 */
+static void test_0313_prompt_defuse_mark_and_cow(void)
+{
+  Tokenizer *tok = make_synth_ds_tokenizer();
+  Api a = {0};
+  a.tok = tok;
+  a.d = dialect_of("deepseek41", NULL, NULL);
+  a.body_max = API_BODY_MAX;
+  a.tree_max = API_TREE_MAX;
+  a.loopback = true, a.port_bound = 8091;
+  snprintf(a.host_bound, sizeof a.host_bound, "127.0.0.1");
+  pthread_mutex_init(&a.engine.mu, NULL);
+  pthread_mutex_init(&a.engine.wmu, NULL);
+  pthread_cond_init(&a.engine.ready_cv, NULL);
+  a.engine.in_fd = a.engine.out_fd = -1;
+  a.engine.dead = true;
+  char err[OSMOS_ERR] = "";
+
+  /* 1. Shared defuse() budget: 12 calls of ~8KB tiny-value JSON strings + "<think>" exceed 64KB total budget */
+  JsonBuf big_arg = {0};
+  json_puts(&big_arg, "{\"x\":\"<think>\",\"a\":[");
+  for (int i = 0; i < 120; i++)
+    json_puts(&big_arg, i ? ",0" : "0");
+  json_puts(&big_arg, "]}");
+  JsonBuf req_b = {0};
+  json_puts(&req_b, "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[");
+  for (int c = 0; c < 12; c++)
+  {
+    char head[128];
+    snprintf(head, sizeof head, "%s{\"id\":\"c%d\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":",
+             c ? "," : "", c);
+    json_puts(&req_b, head);
+    json_dump_string(&req_b, big_arg.p, big_arg.n);
+    json_puts(&req_b, "}}");
+  }
+  json_puts(&req_b, "]}]}");
+  free(big_arg.p);
+  Json *jb = json_parse(req_b.p, req_b.n, err);
+  free(req_b.p);
+  CHECK(jb != NULL);
+  Request rq;
+  CHECK(request_read_with(jb, a.d, false, false, false, 0.0, 1.0, 0, 64u << 10, NULL, NULL, &rq, err));
+  json_free(jb);
+  size_t pn = 0;
+  bool oom = false;
+  int32_t *ids = prompt_ids(&a, &rq, &pn, &oom, err);
+  CHECK(ids == NULL && !oom && strstr(err, "memory budget") != NULL);
+  request_free(&rq);
+
+  /* 2. SeamWin: normal multi-part array does NOT trigger defuse; split special token across 1200B seam DOES */
+  const char *benign_mp = "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hello \"},{\"type\":\"text\",\"text\":\"world\"}]}]";
+  Json *bm = json_parse(benign_mp, strlen(benign_mp), err);
+  CHECK(bm != NULL && !prompt_needs_defuse(bm, tok, false, false));
+  json_free(bm);
+
+  JsonBuf split_mp = {0};
+  json_puts(&split_mp, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
+  for (int i = 0; i < 1200; i++)
+    json_put(&split_mp, "a", 1);
+  json_puts(&split_mp, "<th\"},{\"type\":\"text\",\"text\":\"ink>\"}]}]");
+  Json *sm = json_parse(split_mp.p, split_mp.n, err);
+  free(split_mp.p);
+  CHECK(sm != NULL && prompt_needs_defuse(sm, tok, false, false));
+  json_free(sm);
+
+  /* a window filled to the byte, then a short leaf that overflows it, then the rest: "<th" + "i" + "nk>" still seen */
+  const size_t win = 2u * TOKENIZER_PIECE_MAX, head = strlen("<th");
+  JsonBuf split3 = {0};
+  json_puts(&split3, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
+  for (size_t i = 0; i < win - head; i++)
+    json_put(&split3, "a", 1);
+  json_puts(&split3, "<th\"},{\"type\":\"text\",\"text\":\"i\"},{\"type\":\"text\",\"text\":\"nk>\"}]}]");
+  Json *s3 = json_parse(split3.p, split3.n, err);
+  free(split3.p);
+  CHECK(s3 != NULL && prompt_needs_defuse(s3, tok, false, false));
+  json_free(s3);
+
+  /* 3. Fast byte-diff prompt_build mark == naive full-retokenize prompt_next_mark on >2.5KB conversation */
+  JsonBuf conv = {0};
+  json_puts(&conv, "{\"messages\":[{\"role\":\"user\",\"content\":\"");
+  for (int i = 0; i < 2000; i++)
+    json_put(&conv, "x", 1);
+  json_puts(&conv, "\"},{\"role\":\"assistant\",\"reasoning_content\":\"deep thought here\",\"content\":\"ans1\"},"
+                   "{\"role\":\"user\",\"content\":\"follow up\"},"
+                   "{\"role\":\"assistant\",\"reasoning_content\":\"more thought\",\"content\":\"ans2\"}]}");
+  jb = json_parse(conv.p, conv.n, err);
+  free(conv.p);
+  CHECK(jb != NULL);
+  CHECK(request_read(jb, a.d, false, false, 0.0, 1.0, 0, NULL, &rq, err));
+  json_free(jb);
+  unsigned fast_mark = 0;
+  ids = prompt_build(&a, &rq, &pn, &fast_mark, &oom, err);
+  CHECK(ids != NULL && pn > 2000);
+  const unsigned naive_mark = prompt_next_mark(&a, &rq, ids, pn);
+  CHECK(fast_mark > 0 && fast_mark == naive_mark);
+  free(ids);
+  request_free(&rq);
+
+  /* 4. Lazy COW s->shape in answer_take + tok_lens recording */
+  Answer ans = {.d = a.d, .phase = PHASE_CONTENT};
+  const int32_t hi_id = tokenizer_find(tok, "a");
+  CHECK(hi_id >= 0);
+  CHECK(answer_take(&ans, tok, hi_id));
+  CHECK(ans.shape.p == NULL && ans.tok_n == 1 && ans.tok_lens[0] == 1);
+  const char *forged = "<think>";
+  for (size_t i = 0; forged[i]; i++)
+  {
+    char one[2] = {forged[i], 0};
+    const int32_t cid = tokenizer_find(tok, one);
+    CHECK(cid >= 0 && answer_take(&ans, tok, cid));
+  }
+  CHECK(ans.shape.p != NULL && ans.shape.n == ans.text.n);
+  CHECK(memcmp(ans.shape.p + 1, "<think>", 7) != 0); /* defused in shape */
+  CHECK(memcmp(ans.text.p + 1, "<think>", 7) == 0);  /* preserved in text */
+  answer_free(&ans);
+
+  /* 5. Dead engine returns HTTP 500 (not 503 loading) on /v1/chat/completions */
+  char resp[2048];
+  run_route_probe(&a,
+                  "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost:8091\r\nContent-Length: 45\r\n\r\n"
+                  "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                  resp, sizeof resp);
+  CHECK(strstr(resp, "500 Internal Server Error") != NULL);
+  CHECK(strstr(resp, "engine exited") != NULL);
+
+  engine_destroy(&a.engine);
+  tokenizer_destroy(tok);
+  printf("  0.31.3 shared defuse budget, SeamWin, fast mark parity, COW shape & dead->500 ok\n");
+}
+
+/* 0.31.3: wedged engine pipe + engine_quit no deadlock (ASan + TSan) & engine_mark_error reclassification */
+typedef struct GenThreadArg
+{
+  Engine *e;
+  Run *r;
+  int32_t *ids;
+  size_t n;
+} GenThreadArg;
+
+static void *gen_writer_thread(void *arg)
+{
+  GenThreadArg *g = arg;
+  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, NULL, NULL, 0);
+  return NULL;
+}
+
+static void test_0313_engine_wedged_quit_and_metrics(void)
+{
+  Engine e;
+  char err[OSMOS_ERR] = "";
+  /* Child prints READY 4096 and sleeps without reading stdin (simulates wedged osmos-serve) */
+  char *argv[] = {"/bin/sh", "-c", "printf 'READY 4096\\n'; exec sleep 30", NULL};
+  CHECK(engine_start(&e, argv, false, -1, err));
+  for (int i = 0; i < 200 && !engine_ready(&e, NULL); i++)
+    usleep(10 * 1000);
+  CHECK(engine_ready(&e, NULL));
+
+  Run *r = engine_open(&e, err);
+  CHECK(r != NULL);
+  /* 300k tokens -> ~2.1 MB GEN line, exceeds 1 MB pipe buffer so engine_gen blocks in engine_send_msg */
+  const size_t ntok = 300000;
+  int32_t *ids = malloc(ntok * sizeof *ids);
+  CHECK(ids != NULL);
+  for (size_t i = 0; i < ntok; i++)
+    ids[i] = 123456;
+  GenThreadArg ga = {&e, r, ids, ntok};
+  pthread_t wt;
+  CHECK(pthread_create(&wt, NULL, gen_writer_thread, &ga) == 0);
+  usleep(80 * 1000); /* let writer fill pipe and block under wmu */
+
+  /* Forced quit (wait_s=0) must NOT deadlock behind wmu; must finish promptly */
+  const _Atomic int stops = 2;
+  const int64_t t0 = api_now_ms();
+  const bool clean = engine_quit(&e, 0, &stops);
+  const int64_t dt = api_now_ms() - t0;
+  CHECK(!clean);
+  CHECK(dt < 2000);
+  pthread_join(wt, NULL);
+  free(ids);
+
+  /* Also verify engine_mark_error reclassifies stop/cancel -> error accurately */
+  EngineSnapshot snap;
+  engine_snapshot(&e, &snap);
+  CHECK(snap.dead);
+  engine_mark_error(&e, r);
+  engine_snapshot(&e, &snap);
+  CHECK(snap.metrics.requests[METRIC_ERROR] >= 1);
+  engine_release(&e, r);
+  engine_destroy(&e);
+  printf("  0.31.3 wedged engine pipe + forced engine_quit no deadlock (%lld ms) ok\n", (long long)dt);
+}
+
+/* 0.31.3: joinable server_run shutdown with active stalled client socket (ASan + TSan clean, zero UAF) */
+typedef struct ServerThreadArg
+{
+  Api *a;
+  int lfd;
+  int rc;
+} ServerThreadArg;
+
+static void *server_thread_fn(void *arg)
+{
+  ServerThreadArg *s = arg;
+  s->rc = server_run(s->a, s->lfd);
+  return NULL;
+}
+
+static void test_0313_server_joinable_shutdown(void)
+{
+  Api a;
+  memset(&a, 0, sizeof a);
+  a.body_max = API_BODY_MAX, a.tree_max = API_TREE_MAX, a.max_conns = 8;
+  a.wake_rfd = a.wake_wfd = -1;
+  pthread_mutex_init(&a.seen_mu, NULL);
+  pthread_mutex_init(&a.ignore_log.mu, NULL);
+  pthread_mutex_init(&a.conn_mu, NULL);
+  api_cond_init_monotonic(&a.conn_cv);
+  int wp[2];
+  CHECK(pipe2(wp, O_NONBLOCK | O_CLOEXEC) == 0);
+  a.wake_rfd = wp[0], a.wake_wfd = wp[1];
+
+  char err[OSMOS_ERR] = "";
+  const int lfd = server_listen("127.0.0.1", 0, 8, &a.port_bound, &a.loopback, a.host_bound, err);
+  CHECK(lfd >= 0 && a.port_bound > 0);
+
+  /* Fake engine prints READY, waits 0.25s, then exits to trigger server_run shutdown while a client is active */
+  char *argv[] = {"/bin/sh", "-c", "printf 'READY 4096\\n'; sleep 0.25", NULL};
+  CHECK(engine_start(&a.engine, argv, false, a.wake_wfd, err));
+  for (int i = 0; i < 200 && !engine_ready(&a.engine, NULL); i++)
+    usleep(10 * 1000);
+  CHECK(engine_ready(&a.engine, NULL));
+
+  ServerThreadArg sa = {&a, lfd, 0};
+  pthread_t st;
+  CHECK(pthread_create(&st, NULL, server_thread_fn, &sa) == 0);
+
+  /* Connect a client that sends partial headers and stalls — worker will be active when engine dies */
+  const int cfd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(cfd >= 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons((uint16_t)a.port_bound),
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  CHECK(connect(cfd, (struct sockaddr *)&addr, sizeof addr) == 0);
+  CHECK(send(cfd, "GET /health HTTP/1.1\r\n", 22, MSG_NOSIGNAL) == 22);
+
+  /* Wait for server_run to see engine death, shutdown active socket, join worker, and exit cleanly */
+  pthread_join(st, NULL);
+  CHECK(sa.rc == 1);
+  CHECK(a.conns == 0);
+  close(cfd);
+
+  /* Immediately tear down all Api sync primitives — ASan/TSan would fire immediately if worker were still running! */
+  engine_destroy(&a.engine);
+  close(a.wake_rfd), close(a.wake_wfd);
+  pthread_mutex_destroy(&a.seen_mu);
+  pthread_mutex_destroy(&a.ignore_log.mu);
+  pthread_mutex_destroy(&a.conn_mu);
+  pthread_cond_destroy(&a.conn_cv);
+  printf("  0.31.3 joinable server_run shutdown with active stalled client (zero UAF/race) ok\n");
 }
 
 int main(void)
@@ -458,8 +970,12 @@ int main(void)
   test_a9_request_hardening();
   test_a10_image_ergonomics();
   test_a10_loop_hardening();
-  test_a10_answer_whitespace_linear();
-  test_a10_answer_held_prefix();
+  test_a10_answer_hardening();
+  test_0313_auth_and_argv_scrub();
+  test_0313_preroute_and_dead_engine();
+  test_0313_prompt_defuse_mark_and_cow();
+  test_0313_engine_wedged_quit_and_metrics();
+  test_0313_server_joinable_shutdown();
   printf("[test_api_safety] ok\n");
   return 0;
 }

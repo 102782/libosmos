@@ -14,12 +14,13 @@ bool fwd_mat2_on(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows
                  const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                  const float *x, uint32_t xs, uint32_t n, bool ready, void *stream)
 {
-  const uint32_t type = fwd_type(f, t0);
-  if (!mm_known(type) || type != fwd_type(f, t1))
-    return fwd_mat_ready_on(f, t0, w0, rows0, cols, x, xs, n, y0, ys0, false, stream) &&
-           fwd_mat_ready_on(f, t1, w1, rows1, cols, x, xs, n, y1, ys1, false, stream);
-  return mm_tokens(type, w0, rows0, y0, ys0, w1, rows1, y1, ys1, cols, x, xs, n, f->b.x16, f->ovf_dev, ready,
-                   stream);
+  const uint32_t ty0 = fwd_type(f, t0), ty1 = fwd_type(f, t1);
+  const bool m0 = fwd_mm_takes(ty0, rows0, cols), m1 = fwd_mm_takes(ty1, rows1, cols);
+  if (m0 && m1 && ty0 == ty1)
+    return mm_tokens(ty0, w0, rows0, y0, ys0, w1, rows1, y1, ys1, cols, x, xs, n, f->b.x16, f->ovf_dev, ready, stream);
+  return fwd_mat_ready_on(f, t0, w0, rows0, cols, x, xs, n, y0, ys0, m0 && ready, stream) &&
+         fwd_mat_ready_on(f, t1, w1, rows1, cols, x, xs, n, y1, ys1, m1 && ready && (!m0 || n <= MM_MAX_TOKENS),
+                          stream);
 }
 
 bool fwd_mat2(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
@@ -35,7 +36,7 @@ bool fwd_mat_ready_on(Forward *f, const GgufTensor *t, const void *w, uint32_t r
                       uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready, void *stream)
 {
   const uint32_t type = fwd_type(f, t);
-  if (!mm_known(type))
+  if (!fwd_mm_takes(type, rows, cols))
     return mv_strided(type, w, rows, cols, x, xs, n, y, ys, stream);
   return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->ovf_dev, ready, stream);
 }

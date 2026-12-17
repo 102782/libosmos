@@ -41,9 +41,20 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn);
 void gen_free(Gen *g);
 /* a request id (GEN's rid=, STOP's): a whole number, 0 or more */
 bool gen_rid(const char *s, long long *rid);
-/* a GEN line's rid= from its first 512 bytes, the line's len bytes whatever they hold (cut short, a NUL, a CR): framed
+/* a GEN line's rid= from its first 4096 bytes, the line's len bytes whatever they hold (cut short, a NUL, a CR): framed
    mode's ERR <rid> for a line refused before it was parsed. false when none */
 bool gen_line_rid(const char *buf, size_t len, long long *rid);
+/* an IMG line: IMG [rid=<r>] <16-hex-hash> <path> (line written into: its tokens cut); on failure preserves any parsed
+   rid= in out->has_rid / out->rid so framed mode can still emit ERR <rid> */
+typedef struct ImgCmd
+{
+  long long rid;
+  bool has_rid;
+  char hash_hex[17];
+  uint64_t hash;
+  const char *path;
+} ImgCmd;
+bool img_parse(char *line, ImgCmd *out, char *why, size_t wn);
 /* a prompt position's key in a conversation's held tokens (osmos-serve's prefix cache and slots): a token's, its id;
    an image row's, a negative number from its image's hash and its row - so a prefix holds the same images, not
    images of the same size */

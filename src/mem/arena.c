@@ -115,9 +115,12 @@ void *arena_alloc(Arena *a, uint64_t bytes)
 
 bool arena_free(Arena *a, void *p)
 {
-  if (!a || !p || (uint8_t *)p < a->base)
+  if (!a || !p)
     return false;
-  const uint64_t off = (uint64_t)((uint8_t *)p - a->base);
+  const uintptr_t pa = (uintptr_t)p, ba = (uintptr_t)a->base;
+  if (pa < ba)
+    return false;
+  const uint64_t off = (uint64_t)(pa - ba);
   if (off % ARENA_GRAIN)
     return false;
   const uint64_t at = off / ARENA_GRAIN;

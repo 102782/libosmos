@@ -44,8 +44,6 @@ static void m_close(void *p)
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
-  if (files->lsa)
-    return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -61,7 +59,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const GgufKv *ctx = gguf_kv(m->g, "deepseek41.context_length");
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
-                         (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true,
+                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
                          (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0};
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
@@ -88,7 +86,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   const size_t n_picks = (size_t)m->w->geo.n_layers * (size_t)m->w->geo.n_experts;
   if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
     return e_destroy(e), NULL;
-  const uint32_t rows = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used); /* m_open's round_tokens */
+  const uint32_t rows = osmos_stream_round_tokens(m->w->geo.n_experts, m->w->geo.n_used); /* m_open's round_tokens */
   uint32_t kv_tokens = o->kv_tokens;
   if (o->kv_bytes)
   {
@@ -214,9 +212,10 @@ const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
         OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH, /* its options (engine_impl.h) */
+    OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
-    s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* its drafts one sequence at a time */
+    s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* batched across DRAFTER_LANES */
     true, /* a prompt's read: the large steps' math at any size (forward_reading) */
     s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (window/pending/drafter rings; trims paged KV) */
     NULL, /* (its reads apart always) */

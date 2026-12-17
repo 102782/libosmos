@@ -815,26 +815,39 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
 
     if (active) {
       _Float16* pw = lds.kp.ps[wave];
+      float mx[osmos_slots], mn[osmos_slots], alpha[osmos_slots], sum[osmos_slots];
+#pragma unroll
+      for (int s = 0; s < osmos_slots; s++) mx[s] = -INFINITY, sum[s] = 0.0f;
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         const int s = osmos_slot(j);
-        float mx = sc[0][j];
+        float mj = sc[0][j];
 #pragma unroll
-        for (int kt = 1; kt < kChunkTiles; kt++) mx = fmaxf(mx, sc[kt][j]);
-        const float mn = fmaxf(m[s], osmos_row_max(mx));
-        const float alpha = osmos_exp2f(m[s] - mn);
-        float sum = 0.0f;
+        for (int kt = 1; kt < kChunkTiles; kt++) mj = fmaxf(mj, sc[kt][j]);
+        mx[s] = fmaxf(mx[s], mj);
+      }
+#pragma unroll
+      for (int s = 0; s < osmos_slots; s++) {
+        mn[s] = fmaxf(m[s], osmos_row_max(mx[s]));
+        alpha[s] = osmos_exp2f(m[s] - mn[s]);
+      }
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int s = osmos_slot(j);
         const uint32_t roff = osmos_acc_row(j) * kTile + osmos_acc_col(j);
 #pragma unroll
         for (int kt = 0; kt < kChunkTiles; kt++) {
-          const float p = osmos_exp2f(sc[kt][j] - mn);
-          sum += p;
+          const float p = osmos_exp2f(sc[kt][j] - mn[s]);
+          sum[s] += p;
           pw[kt * kFrag + roff] = (_Float16) p;
         }
-        l[s] = l[s] * alpha + osmos_row_sum(sum);
-        m[s] = mn;
 #pragma unroll
-        for (int dt = 0; dt < DT; dt++) o[dt][j] *= alpha;
+        for (int dt = 0; dt < DT; dt++) o[dt][j] *= alpha[s];
+      }
+#pragma unroll
+      for (int s = 0; s < osmos_slots; s++) {
+        l[s] = l[s] * alpha[s] + osmos_row_sum(sum[s]);
+        m[s] = mn[s];
       }
       osmos_wave_barrier();  // pw is wave-private: no cross-wave sync needed
 #pragma unroll

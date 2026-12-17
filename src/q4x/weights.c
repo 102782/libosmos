@@ -280,6 +280,7 @@ void q4x_weights_destroy(Q4xWeights *w) { free(w); }
 
 Q4xWeights *q4x_weights_create_with(const Gguf *model, const Gguf *table, const Gguf *overlay, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!model)
     return osmos_fail(err, "%s: %s", "q4x_weights_create", "no model"), NULL;
   if (table && (table->n_tensors != 1 || !gguf_tensor(table, GGUF_ENGRAM_TABLE)))
@@ -456,6 +457,7 @@ static bool mtp_meta(const Gguf *mtp, const Q4xWeights *w, char *err)
 
 Q4xMtp *q4x_mtp_create(const Gguf *mtp, const Q4xWeights *w, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!mtp || !w)
     return osmos_fail(err, "%s: %s", "q4x_mtp_create", "no head or no model"), NULL;
   Q4xMtp *m = calloc(1, sizeof *m);

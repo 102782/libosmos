@@ -18,19 +18,33 @@ static bool piece_has_images(const Gen *g, uint32_t at, uint32_t k)
   return false;
 }
 
+static uint32_t grow_cap(uint32_t cur, uint32_t need)
+{
+  uint32_t cap = cur ? cur : 256u;
+  while (cap < need)
+    cap = cap > UINT32_MAX / 2u ? need : cap * 2u;
+  return cap;
+}
+
 static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, bool seed)
 {
   if (!k)
     return true;
   if (k > c->read_seqs_cap)
   {
-    OsmosSeq **nseq = realloc(c->read_seqs, (size_t)k * sizeof *nseq);
+    const uint32_t old_cap = c->read_seqs_cap, ncap = grow_cap(old_cap, k);
+    OsmosSeq **nseq = realloc(c->read_seqs, (size_t)ncap * sizeof *nseq);
     if (!nseq)
       return osmos_fail(c->err, "out of memory"), false;
-    c->read_seqs = nseq, c->read_seqs_cap = k;
+    for (uint32_t i = old_cap; i < ncap; i++)
+      nseq[i] = c->s;
+    c->read_seqs = nseq, c->read_seqs_cap = ncap;
   }
-  for (uint32_t i = 0; i < k; i++)
-    c->read_seqs[i] = c->s;
+  else if (c->read_seqs[0] != c->s)
+  {
+    for (uint32_t i = 0; i < c->read_seqs_cap; i++)
+      c->read_seqs[i] = c->s;
+  }
   const int32_t *p = g->ids;
   const uint32_t at = c->held.n;
   bool ok;
@@ -38,17 +52,19 @@ static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint
   {
     if (k > c->read_toks_cap)
     {
-      int32_t *nt = realloc(c->read_toks, (size_t)k * sizeof *nt);
+      const uint32_t ncap = grow_cap(c->read_toks_cap, k);
+      int32_t *nt = realloc(c->read_toks, (size_t)ncap * sizeof *nt);
       if (!nt)
         return osmos_fail(c->err, "out of memory"), false;
-      c->read_toks = nt, c->read_toks_cap = k;
+      c->read_toks = nt, c->read_toks_cap = ncap;
     }
     if (g->n_img > c->read_spans_cap)
     {
-      OsmosSpan *ns = realloc(c->read_spans, (size_t)g->n_img * sizeof *ns);
+      const uint32_t ncap = grow_cap(c->read_spans_cap, g->n_img);
+      OsmosSpan *ns = realloc(c->read_spans, (size_t)ncap * sizeof *ns);
       if (!ns)
         return osmos_fail(c->err, "out of memory"), false;
-      c->read_spans = ns, c->read_spans_cap = g->n_img;
+      c->read_spans = ns, c->read_spans_cap = ncap;
     }
     memcpy(c->read_toks, p + at, (size_t)k * sizeof *c->read_toks);
     uint32_t ns = 0;

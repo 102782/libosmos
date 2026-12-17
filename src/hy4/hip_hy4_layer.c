@@ -243,36 +243,40 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
   const bool sw = g->sliding[l];
+  /* F32 weights (router, ix_proj, ix_k) read F32 f->xn via mv_strided without clearing *ready, so keep fused x16 on
+     for all mm-eligible projections and write f->xn alongside x16 only when an F32 projection or probe needs it */
   const bool attn_x16 = read && n <= f->x16_tokens && !(D % MM_TILE) && mm_known(L->q_a->type) &&
                         mm_fits(L->q_a->type, (uint32_t)g->q_lora, D) && mm_known(L->kv_a->type) &&
                         mm_fits(L->kv_a->type, (uint32_t)(g->kv_lora + g->rope_dim), D) && mm_known(L->gate->type) &&
-                        mm_fits(L->gate->type, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D) &&
-                        (sw || (mm_known(L->ix_k->type) && mm_fits(L->ix_k->type, (uint32_t)g->ix_dim, D) &&
-                                mm_known(L->ix_proj->type) && mm_fits(L->ix_proj->type, (uint32_t)g->ix_heads, D)));
+                        mm_fits(L->gate->type, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
+  const bool attn_xn = f->probe || (!sw && (!mm_known(L->ix_k->type) || !mm_fits(L->ix_k->type, (uint32_t)g->ix_dim, D) ||
+                                            !mm_known(L->ix_proj->type) ||
+                                            !mm_fits(L->ix_proj->type, (uint32_t)g->ix_heads, D)));
   const bool ffn_x16 =
       read && n <= f->x16_tokens && !(D % MM_TILE) &&
       (l < g->n_dense
            ? mm_known(L->ffn_gate->type) && mm_fits(L->ffn_gate->type, (uint32_t)g->n_ff, D) &&
                  mm_known(L->ffn_up->type) && mm_fits(L->ffn_up->type, (uint32_t)g->n_ff, D)
-           : mm_known(L->router->type) && mm_fits(L->router->type, (uint32_t)g->n_experts, D) &&
-                 mm_known(L->routed_down->type) && mm_fits(L->routed_down->type, (uint32_t)g->latent, D) &&
+           : mm_known(L->routed_down->type) && mm_fits(L->routed_down->type, (uint32_t)g->latent, D) &&
                  mm_known(L->sh_gate->type) &&
                  mm_fits(L->sh_gate->type, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
                  mm_known(L->sh_up->type) && mm_fits(L->sh_up->type, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
+  const bool ffn_xn =
+      f->probe || (l >= g->n_dense && (!mm_known(L->router->type) || !mm_fits(L->router->type, (uint32_t)g->n_experts, D)));
   void *attn_x16_buf = sw ? f->x16_sw1 : f->x16_sp1;
   void *ffn_x16_buf = l < g->n_dense ? f->x16_dense : f->x16_moe;
   double t = f->pf.on > 1 ? hy4_now() : 0;
   return (!g->engram[l] || engram(f, n, l)) && hy4_part_done(f, 0, &t) &&
          (dot_ready ? (attn_x16 ? hy4_hc_pre_from_dot_x16(f->h, hy4_fv(f, L->hc_attn_scale), hy4_fv(f, L->hc_attn_base),
                                                           2 * hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
-                                                          hy4_fv(f, L->attn_norm), n, f->probe ? f->xn : NULL, f->post,
+                                                          hy4_fv(f, L->attn_norm), n, attn_xn ? f->xn : NULL, f->post,
                                                           f->hcs, attn_x16_buf, f->overflow, f->st)
                                 : hy4_hc_pre_from_dot(f->h, hy4_fv(f, L->hc_attn_scale), hy4_fv(f, L->hc_attn_base),
                                                       2 * hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
                                                       hy4_fv(f, L->attn_norm), n, f->xn, f->post, f->hcs, f->st))
                     : (attn_x16 ? hy4_hc_pre_x16(f->h, f->fn_attn[l], hy4_fv(f, L->hc_attn_scale),
                                                  hy4_fv(f, L->hc_attn_base), 2 * hc, hc, D, g->rms_eps, g->hc_eps,
-                                                 g->hc_magnitude, hy4_fv(f, L->attn_norm), n, f->probe ? f->xn : NULL,
+                                                 g->hc_magnitude, hy4_fv(f, L->attn_norm), n, attn_xn ? f->xn : NULL,
                                                  f->post, f->hcs, attn_x16_buf, f->overflow, f->st)
                                 : hy4_hc_pre(f->h, f->fn_attn[l], hy4_fv(f, L->hc_attn_scale),
                                              hy4_fv(f, L->hc_attn_base), 2 * hc, hc, D, g->rms_eps, g->hc_eps,
@@ -281,7 +285,7 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
          hy4_part_done(f, 1, &t) && attention(f, run, runs, n, l, read, attn_x16) && hy4_part_done(f, 2, &t) &&
          (ffn_x16 ? hy4_hc_pre_from_dot_x16(f->h, hy4_fv(f, L->hc_ffn_scale), hy4_fv(f, L->hc_ffn_base), 2 * hc, hc, D,
                                             g->rms_eps, g->hc_eps, g->hc_magnitude, hy4_fv(f, L->ffn_norm), n,
-                                            f->probe ? f->xn : NULL, f->post, f->hcs, ffn_x16_buf, f->overflow, f->st)
+                                            ffn_xn ? f->xn : NULL, f->post, f->hcs, ffn_x16_buf, f->overflow, f->st)
                   : hy4_hc_pre_from_dot(f->h, hy4_fv(f, L->hc_ffn_scale), hy4_fv(f, L->hc_ffn_base), 2 * hc, hc, D,
                                         g->rms_eps, g->hc_eps, g->hc_magnitude, hy4_fv(f, L->ffn_norm), n, f->xn,
                                         f->post, f->hcs, f->st)) &&

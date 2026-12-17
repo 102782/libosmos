@@ -57,13 +57,18 @@ __device__ inline float block_max(float v, float* lds) {
   } else {
     lds[threadIdx.x] = v;
     __syncthreads();
-    for (int s = NT / 2; s > 64; s >>= 1) {
+    for (int s = NT / 2; s > 128; s >>= 1) {
       if (threadIdx.x < (uint32_t) s) lds[threadIdx.x] = fmaxf(lds[threadIdx.x], lds[threadIdx.x + s]);
       __syncthreads();
     }
     if (threadIdx.x < 32) {
       float u;
-      if constexpr (NT >= 128)
+      if constexpr (NT >= 256)
+        u = fmaxf(fmaxf(fmaxf(lds[threadIdx.x], lds[threadIdx.x + 128]),
+                        fmaxf(lds[threadIdx.x + 64], lds[threadIdx.x + 192])),
+                  fmaxf(fmaxf(lds[threadIdx.x + 32], lds[threadIdx.x + 160]),
+                        fmaxf(lds[threadIdx.x + 96], lds[threadIdx.x + 224])));
+      else if constexpr (NT >= 128)
         u = fmaxf(fmaxf(lds[threadIdx.x], lds[threadIdx.x + 64]), fmaxf(lds[threadIdx.x + 32], lds[threadIdx.x + 96]));
       else
         u = fmaxf(lds[threadIdx.x], lds[threadIdx.x + 32]);
@@ -100,7 +105,7 @@ __device__ inline int block_argmax(float* v, int i, float* lds, int* ldi) {
   } else {
     lds[threadIdx.x] = *v, ldi[threadIdx.x] = i;
     __syncthreads();
-    for (int s = NT / 2; s > 64; s >>= 1) {
+    for (int s = NT / 2; s > 128; s >>= 1) {
       if (threadIdx.x < (uint32_t) s) {
         float a = lds[threadIdx.x];
         int ia = ldi[threadIdx.x];
@@ -112,7 +117,21 @@ __device__ inline int block_argmax(float* v, int i, float* lds, int* ldi) {
     if (threadIdx.x < 32) {
       float u = lds[threadIdx.x];
       int idx = ldi[threadIdx.x];
-      if constexpr (NT >= 128) {
+      if constexpr (NT >= 256) {
+        pick(u, idx, lds[threadIdx.x + 128], ldi[threadIdx.x + 128]);
+        float u1 = lds[threadIdx.x + 64];
+        int idx1 = ldi[threadIdx.x + 64];
+        pick(u1, idx1, lds[threadIdx.x + 192], ldi[threadIdx.x + 192]);
+        pick(u, idx, u1, idx1);
+        float u2 = lds[threadIdx.x + 32];
+        int idx2 = ldi[threadIdx.x + 32];
+        pick(u2, idx2, lds[threadIdx.x + 160], ldi[threadIdx.x + 160]);
+        float u3 = lds[threadIdx.x + 96];
+        int idx3 = ldi[threadIdx.x + 96];
+        pick(u3, idx3, lds[threadIdx.x + 224], ldi[threadIdx.x + 224]);
+        pick(u2, idx2, u3, idx3);
+        pick(u, idx, u2, idx2);
+      } else if constexpr (NT >= 128) {
         pick(u, idx, lds[threadIdx.x + 64], ldi[threadIdx.x + 64]);
         float u2 = lds[threadIdx.x + 32];
         int idx2 = ldi[threadIdx.x + 32];

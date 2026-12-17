@@ -23,8 +23,8 @@ static bool room(GpuBufs *b)
 static bool one(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes, bool host, unsigned flags)
 {
   b->ledger = l;
-  if (!room(b))
-    return false;
+  if (bytes > SIZE_MAX - GPU_BUFS_PAD || !room(b))
+    return *(void **)p = NULL, false;
   const size_t n = (size_t)bytes + GPU_BUFS_PAD; /* (zeroed whole: a buffer's first read never another's bytes) */
   if ((host ? ledger_host_malloc(l, (void **)p, n, flags) : ledger_malloc(l, (void **)p, n)) != hipSuccess)
     return *(void **)p = NULL, false;
@@ -85,4 +85,10 @@ void gpu_bufs_free(GpuBufs *b)
   }
   free(b->slot);
   b->slot = NULL, b->n = b->cap = 0, b->bytes = 0;
+}
+
+bool gpu_fail_alloc(const OsmosLedger *l, char err[OSMOS_ERR], const char *fallback)
+{
+  const char *why = ledger_why(l);
+  return osmos_fail(err, "%s", why && why[0] ? why : (fallback ? fallback : "GPU memory refused"));
 }

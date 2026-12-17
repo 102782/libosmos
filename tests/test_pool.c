@@ -409,6 +409,7 @@ static void test_failed(int fd)
   assert(pool_pin(p, 0, dev) == POOL_WAIT);
   finish(p, 0, false);
   assert(pool_state(p, 0) == POOL_COLD && count(&events, POOL_EV_FAILED, 0) == 1 && !pool_dev(p, 0, dev));
+  assert(pool_place(p, 0, dev) == POOL_FULL); /* still held from failed pin: pool_place must not overwrite holds */
   assert(pool_bytes(p) == 4 * KB && mem.n == 1); /* spare */
   assert(pool_pin(p, 0, dev) == POOL_WAIT && mem.allocs == 1); /* read again, into the spare */
   finish(p, 0, true);

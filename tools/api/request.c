@@ -1,5 +1,5 @@
-/* OpenAI chat request validation (request.h): strict allowlist with actionable ignore_fields hint, NUL-free checks,
-   nested subkey validation, max_tokens/max_completion_tokens validation, and sanitized per-server ignored-field log */
+/* OpenAI chat request validation (request.h): strict allowlist with actionable ignore_fields hint, thinking.type
+   allowlist, centralized preserve_thinking fail-closed checks, and zero-serialize orphan-fill overlay */
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -72,26 +72,10 @@ bool request_tools(const Json *body, size_t budget, Json **out, char err[OSMOS_E
       if (!nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
         return json_free(arr), osmos_fail(err, "tools: each tool needs a non-empty name");
       Json *wrap = json_new_container(JSON_OBJECT, 2, &rem, &budget_hit);
-      if (wrap)
-      {
-        wrap->key[0] = json_dup_key("type", 4, &rem, &budget_hit), wrap->klen[0] = 4;
-        wrap->item[0] = wrap->key[0] ? json_new_string("function", 8, &rem, &budget_hit) : NULL;
-        if (wrap->item[0])
-          wrap->n = 1;
-        else
-          free(wrap->key[0]), wrap->key[0] = NULL;
-        if (wrap->n == 1)
-        {
-          wrap->key[1] = json_dup_key("function", 8, &rem, &budget_hit), wrap->klen[1] = 8;
-          wrap->item[1] = wrap->key[1] ? json_clone_within(it, &rem, &budget_hit) : NULL;
-          if (wrap->item[1])
-            wrap->n = 2;
-          else
-            free(wrap->key[1]), wrap->key[1] = NULL;
-        }
-        if (wrap->n != 2)
-          json_free(wrap), wrap = NULL;
-      }
+      if (wrap &&
+          (!json_obj_put(wrap, "type", 4, json_new_string("function", 8, &rem, &budget_hit), &rem, &budget_hit) ||
+           !json_obj_put(wrap, "function", 8, json_clone_within(it, &rem, &budget_hit), &rem, &budget_hit)))
+        json_free(wrap), wrap = NULL;
       arr->item[i] = wrap;
     }
     if (!arr->item[i])
@@ -155,12 +139,12 @@ static unsigned long long drawn_seed(void)
 }
 
 static const char *const kFields[] = {
-    "messages",        "temperature",       "top_p",        "top_k",         "seed",
-    "stop",            "n",                 "presence_penalty", "frequency_penalty", "top_logprobs",
-    "repetition_penalty", "logit_bias",     "logprobs",     "tools",         "tool_choice",
-    "thinking",        "reasoning_effort",  "chat_template_kwargs", "osmos", "max_tokens",
-    "max_completion_tokens", "stream",      "stream_options", "response_format", "model",
-    "user",            "parallel_tool_calls", "metadata",   "store",
+    "messages",          "temperature",          "top_p",       "top_k",         "seed",
+    "stop",              "n",                    "presence_penalty", "frequency_penalty", "top_logprobs",
+    "repetition_penalty", "logit_bias",          "logprobs",    "tools",         "tool_choice",
+    "thinking",          "reasoning_effort",     "chat_template_kwargs", "osmos", "max_tokens",
+    "max_completion_tokens", "stream",           "stream_options", "response_format", "model",
+    "user",              "parallel_tool_calls",  "metadata",    "store",
 };
 
 bool request_field_known(const char *name)
@@ -221,13 +205,24 @@ static bool fields_known(const Json *body, const ApiIgnore *ig, ApiIgnoreLog *ig
     {
       char clean[API_IGNORE_NAME];
       sanitize_key(body->key[i], body->klen[i], clean);
-      return osmos_fail(err, "%s: a field osmos does not take (refused, not ignored; add it to osmos.json ignore_fields to drop it)",
-                        clean);
+      return osmos_fail(
+          err, "%s: a field osmos does not take (refused, not ignored; add it to osmos.json ignore_fields to drop it)",
+          clean);
     }
   }
   const Json *store = json_get(body, "store");
   if (store && store->type != JSON_NULL && store->type != JSON_FALSE)
     return osmos_fail(err, "store: osmos keeps no completions (false or absent)");
+  const Json *model = json_get(body, "model"), *user = json_get(body, "user");
+  const Json *meta = json_get(body, "metadata"), *ptc = json_get(body, "parallel_tool_calls");
+  if (model && model->type != JSON_NULL && (model->type != JSON_STRING || json_has_nul(model)))
+    return osmos_fail(err, "model: a string");
+  if (user && user->type != JSON_NULL && (user->type != JSON_STRING || json_has_nul(user)))
+    return osmos_fail(err, "user: a string");
+  if (meta && meta->type != JSON_NULL && meta->type != JSON_OBJECT)
+    return osmos_fail(err, "metadata: an object");
+  if (ptc && ptc->type != JSON_NULL && ptc->type != JSON_TRUE && ptc->type != JSON_FALSE)
+    return osmos_fail(err, "parallel_tool_calls: true or false");
   return true;
 }
 
@@ -240,6 +235,59 @@ static bool parse_max_tokens(const Json *v, const char *name, unsigned *out, boo
   if (v->type == JSON_INT && v->s[0] != '-' && v->len <= 9 && atol(v->s) > 0)
     return *out = (unsigned)atol(v->s), *has_val = true, true;
   return osmos_fail(err, "%s: a positive integer", name);
+}
+
+/* centralized thinking / preserve_thinking validation across all dialects (fail closed) */
+static bool validate_thinking(const Json *body, const Dialect *d, Request *r, char *err)
+{
+  const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
+  if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
+    return osmos_fail(err, "thinking: an object (e.g. {\"type\": \"disabled\"})");
+  static const char *const kThinkingKeys[] = {"type"};
+  if (!keys_allowed(th, "thinking", kThinkingKeys, 1, err))
+    return false;
+  const Json *tt = th && th->type == JSON_OBJECT ? json_get(th, "type") : NULL;
+  bool tt_en = false, tt_dis = false;
+  if (tt && tt->type != JSON_NULL)
+  {
+    if (tt->type != JSON_STRING || json_has_nul(tt))
+      return osmos_fail(err, "thinking.type: enabled or disabled");
+    tt_en = json_eq(tt->s, tt->len, "enabled");
+    tt_dis = json_eq(tt->s, tt->len, "disabled");
+    if (!tt_en && !tt_dis)
+      return osmos_fail(err, "thinking.type: enabled or disabled");
+  }
+  if (kw && kw->type != JSON_NULL && kw->type != JSON_OBJECT)
+    return osmos_fail(err, "chat_template_kwargs: an object");
+  static const char *const kKwKeys[] = {"enable_thinking", "reasoning_effort", "preserve_thinking",
+                                        "preserved_thinking"};
+  if (!keys_allowed(kw, "chat_template_kwargs", kKwKeys, 4, err))
+    return false;
+  const Json *eff = request_effort(body);
+  if (json_has_nul(eff))
+    return osmos_fail(err, "reasoning_effort holds a NUL byte");
+  const Json *et = json_get(kw, "enable_thinking");
+  if (et && et->type != JSON_TRUE && et->type != JSON_FALSE && et->type != JSON_NULL)
+    return osmos_fail(err, "chat_template_kwargs.enable_thinking: true or false");
+  if ((tt_en && et && et->type == JSON_FALSE) || (tt_dis && et && et->type == JSON_TRUE))
+    return osmos_fail(err, "conflict thinking settings: thinking.type and chat_template_kwargs.enable_thinking disagree");
+  const Json *pa = json_get(kw, "preserve_thinking"), *pb = json_get(kw, "preserved_thinking");
+  if (pa && pa->type != JSON_TRUE && pa->type != JSON_FALSE && pa->type != JSON_NULL)
+    return osmos_fail(err, "chat_template_kwargs.preserve_thinking: true or false");
+  if (pb && pb->type != JSON_TRUE && pb->type != JSON_FALSE && pb->type != JSON_NULL)
+    return osmos_fail(err, "chat_template_kwargs.preserved_thinking: true or false");
+  const bool ha = pa && pa->type != JSON_NULL, hb = pb && pb->type != JSON_NULL;
+  if (ha && hb && pa->type != pb->type)
+    return osmos_fail(err, "chat_template_kwargs: preserve_thinking and preserved_thinking disagree");
+  if ((ha || hb) && !d->has_preserve)
+    return osmos_fail(err, "chat_template_kwargs.preserve_thinking: %s's template has no preserve_thinking option",
+                      d->arch);
+  r->preserve_given = ha || hb;
+  r->preserve = r->preserve_given ? (ha ? pa->type == JSON_TRUE : pb->type == JSON_TRUE) : r->preserve_default;
+  r->mode = CHAT_THINKING;
+  if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none")) || tt_dis)
+    r->mode = CHAT_PLAIN;
+  return true;
 }
 
 bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default, bool preserve_set,
@@ -308,31 +356,8 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
       choice->type != JSON_NULL &&
       !(no_tools && choice->type == JSON_STRING && json_eq(choice->s, choice->len, "none")))
     return osmos_fail(err, "tool_choice: auto only (a forced or a disabled call is not built)");
-  const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
-  if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
-    return osmos_fail(err, "thinking: an object (e.g. {\"type\": \"disabled\"})");
-  static const char *const kThinkingKeys[] = {"type"};
-  if (!keys_allowed(th, "thinking", kThinkingKeys, 1, err))
+  if (!validate_thinking(body, d, r, err))
     return false;
-  const Json *tt = th && th->type == JSON_OBJECT ? json_get(th, "type") : NULL;
-  if (tt && tt->type != JSON_NULL && (tt->type != JSON_STRING || json_has_nul(tt)))
-    return osmos_fail(err, "thinking.type: a string");
-  if (kw && kw->type != JSON_NULL && kw->type != JSON_OBJECT)
-    return osmos_fail(err, "chat_template_kwargs: an object");
-  static const char *const kKwKeys[] = {"enable_thinking", "reasoning_effort", "preserve_thinking",
-                                        "preserved_thinking"};
-  if (!keys_allowed(kw, "chat_template_kwargs", kKwKeys, 4, err))
-    return false;
-  const Json *eff = request_effort(body);
-  if (json_has_nul(eff))
-    return osmos_fail(err, "reasoning_effort holds a NUL byte");
-  const Json *et = json_get(kw, "enable_thinking");
-  if (et && et->type != JSON_TRUE && et->type != JSON_FALSE && et->type != JSON_NULL)
-    return osmos_fail(err, "chat_template_kwargs.enable_thinking: true or false");
-  r->mode = CHAT_THINKING;
-  if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none")) ||
-      (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "disabled")))
-    r->mode = CHAT_PLAIN;
   if (!d->has_format)
   {
     JsonBuf rf = {0};
@@ -353,19 +378,18 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
   if (fo && fo->type != JSON_TRUE && fo->type != JSON_FALSE && fo->type != JSON_NULL)
     return osmos_fail(err, "osmos.fill_orphans: true or false");
   const bool fill = fo && fo->type != JSON_NULL ? fo->type == JSON_TRUE : fill_orphans;
-  Json *filled = NULL;
+  LoopFillView fview;
+  bool use_view = false;
   if (fill && r->loop.n_orphan_calls)
   {
-    char jerr[OSMOS_ERR] = "";
-    JsonBuf b = {0};
-    filled = loop_fill(body, &b) ? json_parse_within(b.p, b.n, r->tree_budget, NULL, jerr) : NULL;
-    free(b.p);
-    if (!filled)
-      return osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory (the orphans' results)");
+    if (!loop_fill_view_create(body, r->tree_budget, &fview, err))
+      return false;
+    use_view = true;
     r->loop.filled = true;
   }
-  const bool read = d->read(d, filled ? filled : body, r, err);
-  json_free(filled);
+  const bool read = d->read(d, use_view ? &fview.body : body, r, err);
+  if (use_view)
+    loop_fill_view_destroy(&fview);
   if (!read)
     return request_free(r), false;
   /* validate both max_tokens and max_completion_tokens; max_completion_tokens takes precedence if set */

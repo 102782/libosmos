@@ -2,8 +2,9 @@
    connection's HTTP, and the per-server Api state (zero mutable globals). design: DESIGN.md, "osmos-api" */
 #pragma once
 
-#include <signal.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,26 +53,6 @@ typedef struct ApiIgnoreLog
   unsigned n_said;
 } ApiIgnoreLog;
 
-/* a GEN's run: the tokens as they come, then its DONE (or ERR); its owner waits on cv */
-typedef struct Run
-{
-  long long rid;
-  pthread_mutex_t mu;
-  pthread_cond_t cv;
-  int32_t *tok;
-  size_t n, cap;
-  bool done, local_oom, gen_sent;
-  char finish[16]; /* stop / length / cancel; "error" with err */
-  char err[OSMOS_ERR];
-  unsigned prompt_n, prompt_done, reused;
-  unsigned pp_held, pp_seq;
-  char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
-  double prompt_ms, decode_ms;
-  unsigned imgs; /* IMG answers received for this run */
-  unsigned img_grid[3];
-  struct Run *next;
-} Run;
-
 typedef enum
 {
   METRIC_STOP = 0,
@@ -92,6 +73,27 @@ typedef enum
   METRIC_VIA_COUNT
 } MetricVia;
 
+/* a GEN's run: the tokens as they come, then its DONE (or ERR); its owner waits on cv */
+typedef struct Run
+{
+  long long rid;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  int32_t *tok;
+  size_t n, cap;
+  bool done, local_oom, gen_sent, counted;
+  MetricFinish counted_bucket;
+  char finish[16]; /* stop / length / cancel; "error" with err */
+  char err[OSMOS_ERR];
+  unsigned prompt_n, prompt_done, reused;
+  unsigned pp_held, pp_seq;
+  char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
+  double prompt_ms, decode_ms;
+  unsigned imgs; /* IMG answers received for this run */
+  unsigned img_grid[3];
+  struct Run *next;
+} Run;
+
 /* lifetime counters and active gauge for GET /metrics (under Engine.mu) */
 typedef struct EngineMetrics
 {
@@ -106,11 +108,21 @@ typedef struct EngineMetrics
   uint64_t running;
 } EngineMetrics;
 
+typedef struct EngineSnapshot
+{
+  EngineMetrics metrics;
+  bool ready;
+  bool dead;
+  unsigned max_ctx;
+  uint64_t kv_tokens;
+} EngineSnapshot;
+
 typedef struct Engine
 {
   pid_t pid;
   int in_fd, out_fd;
   int wake_fd;         /* optional eventfd/pipe write-end signaled when reader sees engine exit (-1: none) */
+  _Atomic bool quitting;
   pthread_mutex_t mu;  /* runs, state, and metrics */
   pthread_mutex_t wmu; /* child's stdin (separate so a full pipe never blocks reader) */
   pthread_cond_t ready_cv;
@@ -153,8 +165,10 @@ void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
 uint64_t engine_kv_tokens(Engine *e);
 void engine_metrics(Engine *e, EngineMetrics *out);
+void engine_snapshot(Engine *e, EngineSnapshot *out);
+void engine_mark_error(Engine *e, Run *r);
 void engine_note_stuck(Engine *e);
-bool engine_quit(Engine *e, int wait_s, const volatile sig_atomic_t *stops);
+bool engine_quit(Engine *e, int wait_s, const _Atomic int *stops);
 void engine_destroy(Engine *e);
 
 /* a connection's request: method, path, headers, body */
@@ -194,6 +208,8 @@ bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);
 bool http_stream_comment(int fd);
 bool http_stream_comment_text(int fd, const char *text);
+void api_error_json(JsonBuf *b, int status, const char *message, const char *param, const char *code,
+                    const JsonBuf *completion, const char *eos);
 bool http_error(const Http *h, int status, const char *message);
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code);
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,

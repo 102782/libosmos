@@ -10,6 +10,7 @@
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/kv_pool_hip.h"
+#include "osmos/mem/npu_moe.h"
 #include "osmos/mem/rowread.h"
 #include "osmos/mem/rowstream.h"
 #include "osmos/npu/npu.h"
@@ -109,6 +110,8 @@ struct Q4xForward
   int32_t *main_overflow; /* canonical main overflow device slot (b.overflow temporarily swaps to df_overflow in drafters) */
   int32_t *df_overflow, *df_pin_overflow; /* isolated drafter (MTP / DFlash2) overflow slot: never poisons target seqs */
   OverflowFlag df_ovf;
+  DfOvfTracker df_ovf_tr, mtp_ovf_tr; /* async-seed F16 overflow window trackers for DFlash2 and MTP */
+  bool df_all_mm;      /* true when every DFlash2 layer matrix is taken by q4x_mm_takes */
   bool sub_step;       /* true inside sub-batched layer() loop (n > MM_MAX_TOKENS): disables s2 overlap on tail chunks */
   uint64_t steps; /* q4x_step's calls: b.taps the last one's (a batch past Q4X_MAX_RUNS is several: Q4xSeq.step_id) */
   const Q4xWeights *w;
@@ -123,7 +126,7 @@ struct Q4xForward
                                                  model's - none where the overlay or external table stands in for it -,
                                                  the external Engram table's, the MTP head's, the overlay's) */
   float *ple_conv_f32; /* ple_conv1d.weight widened from F16/BF16 to F32 on device (NULL when stored as F32) */
-  uint32_t max_ctx, max_tokens;
+  uint32_t max_ctx, max_tokens, logit_rows;
   Q4xRope rope; /* every rotation's: plain to the native context, YaRN past it (q4x_rope) */
   Q4xBuf b;
   AttnCore *attn; /* the full layers' attention (attn_core: its scratch b.fa, borrowed) */
@@ -220,15 +223,12 @@ struct Q4xForward
   bool npu_layer[Q4X_MAX_LAYERS];  /* a kernel for each of its experts' formats */
   uint32_t npu_exp_k[Q4X_MAX_LAYERS]; /* static NPU expert count per layer (scaled by format speed) */
   uint32_t npu_batch;              /* per-chunk A buffer capacity (parts) */
-  uint32_t npu_tail_cap;           /* tail staging slot capacity (partial parts per chunk) */
   NpuPart *npu_sel;                /* mapped [NPU_SELECT_MAX]: the parts taken (npu_select_q4x_static) */
   uint32_t *npu_nsel, npu_pack0;   /* mapped: their count; chunk 0 pre-packed count */
   int32_t *npu_tok, *npu_slot;     /* device [NPU_SELECT_MAX * NPU_TOKENS]: rows of b.mixed and slots of b.xe16 */
-  float *npu_tail_c0, *npu_tail_c1; /* device: tail staging buffers registered with npu_device */
-  NpuTailCopy *npu_tails;           /* mapped [npu_tail_cap]: partial-part copy descriptors */
+  NpuMoeTail npu_tail;             /* shared tail staging buffers + per-part c0/c1 output pointers */
   hipEvent_t npu_packed;           /* the parts packed: the NPU may read them */
   const void **npu_w0, **npu_w1;   /* host [npu_batch] */
-  void **npu_c0, **npu_c1;         /* host [npu_batch] */
   uint64_t npu_bytes;              /* GPU + mapped host bytes allocated in q4x_npu_make (counted in fixed_bytes) */
   uint64_t npu_wanted, npu_taken;  /* summed: parts pre-packed, and parts statically selected */
 };
@@ -256,6 +256,7 @@ struct Q4xSeq
   int32_t pend_pos, step_pos0;
   int32_t mtp_own;       /* the head's cache rows [0, mtp_own) this conversation's: seeded, loaded or zeroed (no other lane's) */
   int32_t mtp_seed_from; /* start of last seeded range for this step (-1: not seeded yet for current step) */
+  uint64_t mtp_seed_gen; /* async-seed overflow window generation (0: verified clean) */
   uint32_t step_row0, step_n, step_t0; /* step_t0: its first token's place in the step (its taps' row) */
   uint64_t step_id;                     /* the forward's step it was in (Q4xForward.steps): DFlash's taps its own */
   /* with a drafter: each layer's key and value rings (df_ring rows of kv floats, position p at p % df_ring), the
@@ -330,9 +331,9 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err);
    up, then its down, once the GPU's of each are queued */
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
                  uint32_t D, uint32_t ff);
-bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff);
+bool q4x_npu_gate_up(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR]);
 bool q4x_npu_pack_down(Q4xForward *f, uint32_t ff);
-bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff);
+bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR]);
 void q4x_npu_destroy(Q4xForward *f);
 bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* Q4xOptions' npu */
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n);
@@ -366,7 +367,7 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
 bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n);
 bool q4x_attention_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n);
 bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n); /* b.sh, b.sl: before q4x_moe, which reads them */
-bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n);
+bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR]);
 bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n);
 bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tokens' rows begun (b.pin_rows') */
 

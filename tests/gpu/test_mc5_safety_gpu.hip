@@ -2,11 +2,13 @@
 // Designed to fail on unpatched bugs before Wave A2 fixes land, then guard Waves B/C/D 0-ULP parity.
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -19,7 +21,9 @@ extern "C" {
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 #include "osmos/mc5/forward.h"
+#include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
+#include "osmos/q4x/dflash.h"
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -1397,8 +1401,123 @@ static void test_swiglu_2d_vec_parity() {
   printf("  q4x_swiglu vectorized 2D (y==NULL/!=NULL, pad rows, overflow) 0-ULP parity ok\n");
 }
 
+// 17. 0.31.3 model-backed MC5 invariants: streamed MoE (mm_group_runs_swiglu) == resident MoE 0-ULP,
+//     fused last-layer output_norm (kept==n) == non-fused (kept<n) 0-ULP, and max_tokens < block+1 draft cap.
+static void test_mc5_model_invariants() {
+  const char *home = getenv("HOME") ? getenv("HOME") : "";
+  const std::string model = getenv("OSMOS_TEST_MC5")
+                                ? getenv("OSMOS_TEST_MC5")
+                                : std::string(home) + "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf";
+  const std::string draft = getenv("OSMOS_TEST_MC5_DSPARK")
+                                ? getenv("OSMOS_TEST_MC5_DSPARK")
+                                : std::string(home) + "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf";
+  if (access(model.c_str(), R_OK) != 0) {
+    printf("  mc5 model-backed checks skipped (no %s)\n", model.c_str());
+    return;
+  }
+  char err[OSMOS_ERR] = "";
+  Gguf *g = gguf_create(model.c_str(), err);
+  CHECK(g != nullptr);
+  Mc5Weights *w = mc5_weights_create(g, err);
+  CHECK(w != nullptr);
+
+  // 17a. Resident (whole=true) vs Streamed (budget=1 forcing whole=false & mm_group_runs_swiglu) 0-ULP logits
+  constexpr uint32_t kP = 20;
+  const uint32_t V = (uint32_t)w->geo.n_vocab;
+  int32_t prompt[kP];
+  for (uint32_t i = 0; i < kP; i++) prompt[i] = (int32_t)(100 + i * 11);
+  std::vector<float> res_read_log(V), res_dec_log(V), unfused_log(V);
+  {
+    Mc5Options o = {};
+    o.max_ctx = 128, o.max_tokens = 32, o.logit_rows = 32, o.budget = FIT_BUDGET_NOW;
+    Mc5Forward *f = mc5_forward_create(w, &o, err);
+    CHECK(f && mc5_forward_whole(f));
+    Mc5Seq *s = mc5_seq_create(f, err);
+    CHECK(s != nullptr);
+    // kept == n (exercises fused last-layer output_norm -> f->x16 / f->xn)
+    CHECK(mc5_step_read(f, &s, &kP, 1, prompt, err));
+    const float *lr = mc5_row_logits(f, kP - 1);
+    CHECK(lr != nullptr);
+    HIP_OK(hipMemcpy(res_read_log.data(), lr, (size_t)V * 4, hipMemcpyDeviceToHost));
+    int32_t tok1 = -1;
+    CHECK(mc5_greedy(f, kP - 1, 1, &tok1, err));
+    const uint32_t one = 1;
+    CHECK(mc5_step_runs(f, &s, &one, 1, &tok1, err));
+    const float *ld = mc5_row_logits(f, 0);
+    CHECK(ld != nullptr);
+    HIP_OK(hipMemcpy(res_dec_log.data(), ld, (size_t)V * 4, hipMemcpyDeviceToHost));
+    // Compare against kept < n (prompt_end = kP -> kept = 1 < n, non-fused head path) -> 0-ULP exact
+    CHECK(mc5_seq_reset(s, err) && mc5_seq_prompt(s, kP));
+    CHECK(mc5_step_read(f, &s, &kP, 1, prompt, err));
+    const float *lu = mc5_row_logits(f, kP - 1);
+    CHECK(lu != nullptr);
+    HIP_OK(hipMemcpy(unfused_log.data(), lu, (size_t)V * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(res_read_log.data(), unfused_log.data(), (size_t)V * 4) == 0);
+    mc5_seq_destroy(s);
+    mc5_forward_destroy(f);
+  }
+  {
+    Mc5Options o = {};
+    o.max_ctx = 128, o.max_tokens = 32, o.logit_rows = 32, o.budget = 1;  // forces !whole streamed MoE
+    Mc5Forward *f = mc5_forward_create(w, &o, err);
+    CHECK(f && !mc5_forward_whole(f));
+    Mc5Seq *s = mc5_seq_create(f, err);
+    CHECK(s != nullptr);
+    CHECK(mc5_step_read(f, &s, &kP, 1, prompt, err));
+    std::vector<float> st_read_log(V), st_dec_log(V);
+    const float *lr = mc5_row_logits(f, kP - 1);
+    CHECK(lr != nullptr);
+    HIP_OK(hipMemcpy(st_read_log.data(), lr, (size_t)V * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(res_read_log.data(), st_read_log.data(), (size_t)V * 4) == 0);
+    int32_t tok1 = -1;
+    CHECK(mc5_greedy(f, kP - 1, 1, &tok1, err));
+    const uint32_t one = 1;
+    CHECK(mc5_step_runs(f, &s, &one, 1, &tok1, err));
+    const float *ld = mc5_row_logits(f, 0);
+    CHECK(ld != nullptr);
+    HIP_OK(hipMemcpy(st_dec_log.data(), ld, (size_t)V * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(res_dec_log.data(), st_dec_log.data(), (size_t)V * 4) == 0);
+    mc5_seq_destroy(s);
+    mc5_forward_destroy(f);
+  }
+
+  // 17b. max_tokens = 4 < block + 1 MUST cap DSpark drafts to max_tokens - 1 = 3
+  if (access(draft.c_str(), R_OK) == 0) {
+    Gguf *dg = gguf_create(draft.c_str(), err);
+    CHECK(dg != nullptr);
+    const Q4xDflashTarget tgt = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers, 0, false, false};
+    Q4xDflash *df = q4x_dflash_create_for(dg, &tgt, err);
+    CHECK(df != nullptr && df->geo.block > 4);
+    Mc5Options o = {};
+    o.max_ctx = 64, o.max_tokens = 4, o.logit_rows = 4, o.budget = FIT_BUDGET_NOW, o.dspark = df, o.dspark_q8 = true;
+    Mc5Forward *f = mc5_forward_create(w, &o, err);
+    CHECK(f != nullptr);
+    Mc5Seq *s = mc5_seq_create(f, err);
+    CHECK(s != nullptr);
+    const uint32_t len4 = 4;
+    CHECK(mc5_step_read(f, &s, &len4, 1, prompt, err));
+    CHECK(mc5_dspark_seed(f, s, 0, 4, err));
+    int32_t dr[Q4X_DFLASH_BLOCK_MAX] = {};
+    float cf[Q4X_DFLASH_BLOCK_MAX] = {};
+    const int k = mc5_dspark_draft(f, s, prompt[4], (uint32_t)df->geo.block, 0.0f, 0.0f, dr, cf, err);
+    CHECK(k >= 0 && k <= 3);
+    mc5_seq_destroy(s);
+    mc5_forward_destroy(f);
+    q4x_dflash_destroy(df);
+    gguf_destroy(dg);
+  }
+  mc5_weights_destroy(w);
+  gguf_destroy(g);
+  printf("  mc5 model-backed invariants (streamed==resident 0-ULP, fused output_norm 0-ULP, small max_tokens cap) ok\n");
+}
+
 int main() {
   printf("[test_mc5_safety_gpu] start\n");
+  int ndev = 0;
+  if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    printf("[test_mc5_safety_gpu] skipped: no GPU\n");
+    return 77;
+  }
   test_mc5_null_guards();
   test_q4x_kv_subnormal_and_guards();
   test_lane_subnormal_and_inf_lim();
@@ -1415,6 +1534,7 @@ int main() {
   test_df_markov_pick_embed_parity();
   test_df_conf_dots_parity();
   test_swiglu_2d_vec_parity();
+  test_mc5_model_invariants();
   printf("[test_mc5_safety_gpu] ALL PASS\n");
   return 0;
 }

@@ -14,8 +14,8 @@
 /* the model's special tokens' texts for one suffix: the template's HYTK (":" + tag) */
 typedef struct HchatTokens
 {
-  char start[64], middle[64], end[64], think[48], think_end[48], calls[48], calls_end[48], call[48], call_end[48];
-  char key[48], key_end[48], value[48], value_end[48], resp[48], resp_end[48], mode[64];
+  char start[64], middle[64], end[64], think[64], think_end[64], calls[64], calls_end[64], call[64], call_end[64];
+  char key[64], key_end[64], value[64], value_end[64], resp[64], resp_end[64], mode[64];
   char efforts[HCHAT_EFFORTS][16]; /* the reasoning efforts the template takes ("" past the last) */
 } HchatTokens;
 
@@ -23,6 +23,8 @@ bool hchat_tokens(const char *tag, HchatTokens *t, char err[OSMOS_ERR]);
 bool hchat_from_template(const char *tmpl, HchatTokens *t, char err[OSMOS_ERR]);
 bool hchat_render(const Json *messages, const Json *tools, const char *effort, int preserve, const HchatTokens *t,
                   JsonBuf *out, char err[OSMOS_ERR]);
+bool hchat_render_with(const Json *messages, const Json *branch, const Json *tools, const char *effort, int preserve,
+                       const HchatTokens *t, JsonBuf *out, char err[OSMOS_ERR]);
 bool hchat_parse(const char *text, size_t len, bool thinking, const Json *tools, const HchatTokens *t, JsonBuf *out,
                  char err[OSMOS_ERR]);
 bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool thinking, const Json *tools,

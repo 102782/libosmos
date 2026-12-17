@@ -35,12 +35,6 @@ static void m_close(void *p)
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
-  if (files->lsa)
-    return osmos_fail(err, "this family reads no LSA maps (--lsa: LFM3's)"), NULL;
-  if (files->table)
-    return osmos_fail(err, "no Engram table is read for this family"), NULL;
-  if (files->overlay)
-    return osmos_fail(err, "no overlay is taken yet (a pack's patch is assembled into its shards)"), NULL;
   Model *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -53,9 +47,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   }
   const Ink2Geometry *geo = &m->w->geo;
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
-  const uint32_t stream_r = (uint32_t)((geo->n_experts - 1) / geo->n_used);
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
-                        stream_r ? stream_r : 1u, geo->native_ctx, true,
+                        osmos_stream_round_tokens(geo->n_experts, geo->n_used), geo->native_ctx, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   /* (seed_window: a drafter's context every position - its full layer's attention reads them all) */
   return m;
@@ -288,6 +281,7 @@ OSMOS_SEQ_WRAPPERS(ink2_seq_, ink2_seq_reset)
 const OsmosFamily osmos_ink2 = {
     "inkling2",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE, /* its options (engine_impl.h) */
+    0u,
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,     e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,

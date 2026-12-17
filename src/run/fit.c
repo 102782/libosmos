@@ -82,6 +82,8 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
 bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headroom, uint64_t start_room,
                     FitHint *hint, uint64_t *budget, char err[OSMOS_ERR])
 {
+  if (!build || !unbuild || !budget)
+    return osmos_fail(err, "fit: missing build/unbuild callback or budget output"), false;
   bool fast_failed = false;
   if (hint && hint->budget && hint->start_room && start_room) /* the hint's build alone first: no dense build */
   {
@@ -99,8 +101,8 @@ bool fit_sized_hint(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t head
       {
         if (!want || !build(ctx, want, &built, &room, herr))
           break; /* refused: sized as from cold, the dense build first */
-        const bool capped = room >= headroom && built + FIT_SLACK < want;
-        if (capped || (room >= headroom && room <= headroom + FIT_SLACK))
+        const bool capped = room >= headroom && want > FIT_SLACK && built < want - FIT_SLACK;
+        if (capped || (room >= headroom && room - headroom <= FIT_SLACK))
         {
           *budget = built;
           /* this start's own: its build (a capped one's: what it was given) at its room, the dense room moved alike
@@ -162,13 +164,17 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
   for (int i = 1; i < FIT_BUILDS; i++)
   {
     if (live && room >= headroom &&
-        (room <= headroom + FIT_SLACK || (over != UINT64_MAX && over > built && over - built <= FIT_SLACK)))
+        (room - headroom <= FIT_SLACK || (over != UINT64_MAX && over > built && over - built <= FIT_SLACK)))
       break; /* in the window, or as close as the memory's steps allow */
     if (live && room < headroom && built <= dense)
       break; /* short at the floor: nothing smaller */
     uint64_t want = next(last, last_room, target, cost);
     if (i == 1 && hinted_first) /* the last start's budget, moved by this machine's room against that start's */
-      want = hinted(hint->budget, hint->dense_room, dense_room, dense);
+    {
+      const uint64_t hw = hinted(hint->budget, hint->dense_room, dense_room, dense);
+      if (hw > dense)
+        want = hw;
+    }
     /* on a flat short of the headroom - two budgets, the room moved less than half as far (a byte of budget costs at
        least a byte off a flat: only the streamed pool's drift moves it there) - the room moves in steps, not with the
        budget, so the shortfall says nothing of how far: stepped below the flat by one step, not crept across it a
@@ -212,13 +218,13 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
       ok = built > ok ? built : ok;
     else
       over = built < over ? built : over;
-    if (room >= headroom && built + FIT_SLACK < want)
+    if (room >= headroom && want > FIT_SLACK && built < want - FIT_SLACK)
     {
       asked = want; /* took less than it was given, the headroom left: every expert resident, nothing more to take
                        (Hy4, Mini: four or five more whole builds at the same size) */
       break;
     }
-    if (i == 1 && hinted_first && room >= headroom && room <= headroom + FIT_SLACK)
+    if (i == 1 && hinted_first && room >= headroom && room - headroom <= FIT_SLACK)
       break; /* the hint's step a little past the window (the room's wobble between starts): kept, not one more
                 whole build for a few experts */
   }

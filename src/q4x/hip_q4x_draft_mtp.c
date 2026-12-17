@@ -118,6 +118,20 @@ static bool seed_rows(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, cons
   return true;
 }
 
+static bool sweep_mtp_overflow(Q4xForward *f, char err[OSMOS_ERR])
+{
+  if (!f->df_pin_overflow || !*f->df_pin_overflow)
+    return true;
+  if (!q4x_drain_streams(f))
+    return osmos_fail(err, "a GPU call failed (the MTP head's overflow check)");
+  if (!overflow_reset(&f->df_ovf, err))
+    return false;
+  df_ovf_record_overflow(&f->mtp_ovf_tr);
+  if (f->df)
+    df_ovf_record_overflow(&f->df_ovf_tr);
+  return true;
+}
+
 static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo_from, const int32_t *todo_to,
                        uint32_t ntodo, uint64_t total, char err[OSMOS_ERR])
 {
@@ -167,13 +181,14 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->df_ovf, rerr);
     for (uint32_t i = 0; i < ntodo; i++)
-      todo_s[i]->pend_pos = -1, todo_s[i]->mtp_seed_from = -1;
+      todo_s[i]->pend_pos = -1, todo_s[i]->mtp_seed_from = -1, todo_s[i]->mtp_seed_gen = 0;
     return osmos_fail(err, "a GPU call failed (the MTP head's seeding)");
   }
   for (uint32_t i = 0; i < ntodo; i++)
   {
     todo_s[i]->pend_pos = todo_to[i] - 1;
     todo_s[i]->mtp_own = todo_to[i] > todo_s[i]->mtp_own ? todo_to[i] : todo_s[i]->mtp_own;
+    df_ovf_mark_seeded(&f->mtp_ovf_tr, &todo_s[i]->mtp_seed_gen);
   }
   return true;
 }
@@ -181,16 +196,16 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
 bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t runs,
                       char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!f || !f->mtp || !s || !from || !to || !runs || runs > Q4X_MAX_RUNS)
     return osmos_fail(err, "no forward with an MTP head, no sequences or bounds, or past Q4X_MAX_RUNS");
-  if (!overflow_settle(&f->df_ovf, err))
+  if (!overflow_settle(&f->df_ovf, err) || !sweep_mtp_overflow(f, err))
     return false;
   /* validate every lane upfront before any GPU or state mutation; skip lanes already seeded covering [from, to)
      so a per-lane retry after a batched refusal is strictly idempotent */
   Q4xSeq *todo_s[Q4X_MAX_RUNS];
   int32_t todo_from[Q4X_MAX_RUNS], todo_to[Q4X_MAX_RUNS];
   uint32_t ntodo = 0;
-  uint64_t total = 0;
   for (uint32_t i = 0; i < runs; i++)
   {
     if (!s[i] || s[i]->f != f)
@@ -208,33 +223,60 @@ bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, cons
       return osmos_fail(err, "positions not of the sequence's last step");
     if ((uint64_t)(to[i] - from[i]) > f->max_tokens)
       return osmos_fail(err, "positions past the forward's step (max_tokens)");
+    if (df_ovf_is_poisoned(&f->mtp_ovf_tr, s[i]->mtp_seed_gen))
+      s[i]->pend_pos = -1, s[i]->mtp_seed_from = -1, s[i]->mtp_own = 0, s[i]->mtp_seed_gen = 0;
     if (s[i]->pend_pos == to[i] - 1 && s[i]->mtp_own >= to[i] && s[i]->mtp_seed_from >= 0 &&
         from[i] >= s[i]->mtp_seed_from)
       continue; /* already seeded covering [from, to) for this step: idempotent no-op */
     todo_s[ntodo] = s[i], todo_from[ntodo] = from[i], todo_to[ntodo] = to[i], ntodo++;
-    total += (uint64_t)(to[i] - from[i]);
   }
   if (!ntodo)
     return true;
+  /* pack multiple sequences into <= part_n chunks (matches b.part_scratch / m.hin sizing) so each chunk reads the
+     MTP layer's weights once; a single sequence never appears twice in the same chunk */
   const uint32_t part_n = f->max_tokens < MM_MAX_TOKENS ? f->max_tokens : MM_MAX_TOKENS;
-  if (total > part_n) /* chunk to part_n (matches b.part_scratch / m.hin sizing) */
-  {
-    for (uint32_t i = 0; i < ntodo; i++)
-    {
-      for (int32_t c0 = todo_from[i]; c0 < todo_to[i]; c0 += (int32_t)part_n)
-      {
-        const int32_t c1 = todo_to[i] - c0 < (int32_t)part_n ? todo_to[i] : c0 + (int32_t)part_n;
-        if (!seed_chunk(f, &todo_s[i], &c0, &c1, 1, (uint64_t)(c1 - c0), err))
-          return false;
-      }
-      todo_s[i]->mtp_seed_from = todo_from[i];
-    }
-    return true;
-  }
-  if (!seed_chunk(f, todo_s, todo_from, todo_to, ntodo, total, err))
-    return false;
+  Q4xSeq *cs[Q4X_MAX_RUNS];
+  int32_t cf[Q4X_MAX_RUNS], ct[Q4X_MAX_RUNS], fin_from[Q4X_MAX_RUNS];
+  uint32_t nc = 0;
+  uint64_t ctot = 0;
   for (uint32_t i = 0; i < ntodo; i++)
-    todo_s[i]->mtp_seed_from = todo_from[i];
+  {
+    for (int32_t c0 = todo_from[i]; c0 < todo_to[i];)
+    {
+      const uint32_t rem = (uint32_t)(todo_to[i] - c0);
+      if (nc && (ctot == part_n || (rem <= part_n && ctot + rem > part_n)))
+      {
+        if (!seed_chunk(f, cs, cf, ct, nc, ctot, err))
+          return false;
+        for (uint32_t k = 0; k < nc; k++)
+          if (fin_from[k] >= 0)
+            cs[k]->mtp_seed_from = fin_from[k];
+        nc = 0, ctot = 0;
+      }
+      const uint32_t take = rem <= part_n - ctot ? rem : (uint32_t)(part_n - ctot);
+      const int32_t c1 = c0 + (int32_t)take;
+      cs[nc] = todo_s[i], cf[nc] = c0, ct[nc] = c1;
+      fin_from[nc] = c1 == todo_to[i] ? todo_from[i] : -1;
+      nc++, ctot += take, c0 = c1;
+      if (ctot == part_n)
+      {
+        if (!seed_chunk(f, cs, cf, ct, nc, ctot, err))
+          return false;
+        for (uint32_t k = 0; k < nc; k++)
+          if (fin_from[k] >= 0)
+            cs[k]->mtp_seed_from = fin_from[k];
+        nc = 0, ctot = 0;
+      }
+    }
+  }
+  if (nc)
+  {
+    if (!seed_chunk(f, cs, cf, ct, nc, ctot, err))
+      return false;
+    for (uint32_t k = 0; k < nc; k++)
+      if (fin_from[k] >= 0)
+        cs[k]->mtp_seed_from = fin_from[k];
+  }
   return true;
 }
 
@@ -296,7 +338,7 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false) &&
       q4x_attention(f, L, c, n, n) && /* each block's output into b.h in the next mixer's norm launch */
       q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
-      q4x_moe_shared(f, L, n) && q4x_moe(f, L, n) &&
+      q4x_moe_shared(f, L, n) && q4x_moe(f, L, n, NULL) &&
       q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true) &&
       q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, n <= MM_MAX_TOKENS) && /* the head mixer's x16 */
       q4x_top_fast(m->logits, dv, n, dv, m->id_dev, m->p_dev, m->top_part, NULL) &&
@@ -316,13 +358,12 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
                        float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                        char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (f)
     f->kv_full = false;
   if (!f || !f->mtp || !s || !y || !counts || !n || n > Q4X_MAX_RUNS || n > f->max_tokens ||
       (max && (!drafts || !conf || stride < max)))
     return osmos_fail(err, "no forward with an MTP head, no sequences or room, or not 1 .. Q4X_MAX_RUNS of them");
-  if (!overflow_settle(&f->df_ovf, err))
-    return false;
   for (uint32_t i = 0; i < n; i++)
   {
     if (s[i] && s[i]->broken)
@@ -335,6 +376,8 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
   }
+  if (!overflow_settle(&f->df_ovf, err) || !sweep_mtp_overflow(f, err))
+    return false;
   f->step_q8 = !f->no_int8 && q8_enabled();
   const uint64_t hd = (uint64_t)f->w->geo.hc * f->w->geo.n_embd;
   const uint32_t max_d = max < Q4X_MAX_BACK ? max : Q4X_MAX_BACK; /* never wrap s->mixr past committed raw keys */
@@ -351,6 +394,11 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   for (uint32_t i = 0; i < n; i++)
   {
     counts[i] = 0, limit[i] = 0;
+    if (df_ovf_is_poisoned(&f->mtp_ovf_tr, s[i]->mtp_seed_gen))
+    {
+      s[i]->pend_pos = -1, s[i]->mtp_seed_from = -1, s[i]->mtp_own = 0, s[i]->mtp_seed_gen = 0;
+      continue;
+    }
     /* leave room for anchor y + drafts in verify: pos + 1 + d <= max_ctx -> d <= max_ctx - 1 - pos */
     if (!max_d || (uint32_t)s[i]->pos + 1 >= f->max_ctx)
       continue;
@@ -373,18 +421,65 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
       na++;
     }
   }
+  const bool had_unverified = df_ovf_has_unverified(&f->mtp_ovf_tr);
   const float *hin = f->m.hin;
   const int32_t *h_idx = NULL;
+  uint32_t round = 0;
+  bool retried = false;
   while (ok && na)
   {
     if (!step(f, as, tok, pos, na, hin, h_idx, id, p, &ovf_hit))
     {
-      if (ovf_hit)
+      if (!ovf_hit)
+      {
+        stage = "an MTP draft";
+        ok = false;
         break;
-      stage = "an MTP draft";
-      ok = false;
+      }
+      if (!q4x_drain_streams(f))
+      {
+        stage = "an MTP draft";
+        ok = false, ovf_hit = false;
+        break;
+      }
+      if (!overflow_reset(&f->df_ovf, err))
+      {
+        ok = false, ovf_hit = false;
+        break;
+      }
+      df_ovf_record_overflow(&f->mtp_ovf_tr);
+      if (f->df)
+        df_ovf_record_overflow(&f->df_ovf_tr);
+      bool poisoned[Q4X_MAX_RUNS] = {false};
+      for (uint32_t i = 0; i < n; i++)
+        if (df_ovf_is_poisoned(&f->mtp_ovf_tr, s[i]->mtp_seed_gen))
+          poisoned[i] = true, s[i]->pend_pos = -1, s[i]->mtp_seed_from = -1, s[i]->mtp_own = 0, s[i]->mtp_seed_gen = 0;
+      if (round == 0 && had_unverified && !retried)
+      {
+        retried = true, ovf_hit = false;
+        uint32_t clean_na = 0;
+        for (uint32_t j = 0; ok && j < na; j++)
+        {
+          const uint32_t i = who[j];
+          if (poisoned[i])
+            continue;
+          who[clean_na] = i, as[clean_na] = s[i], tok[clean_na] = y[i], cum[clean_na] = 1,
+          rd[clean_na] = draft_round_start(), pos[clean_na] = s[i]->pos;
+          ok = ok && first_h(f, s[i], s[i]->pos, f->m.hin + clean_na * hd);
+          clean_na++;
+        }
+        na = clean_na, hin = f->m.hin, h_idx = NULL;
+        continue;
+      }
       break;
     }
+    if (round == 0)
+    {
+      df_ovf_mark_clean(&f->mtp_ovf_tr);
+      for (uint32_t j = 0; j < na; j++)
+        as[j]->mtp_seed_gen = 0;
+    }
+    round++;
     uint32_t kept = 0;
     bool shifted = false;
     for (uint32_t j = 0; j < na; j++)
@@ -419,8 +514,8 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     else
       s[i]->broken = true;
   if (ovf_hit)
-    return overflow_reset(&f->df_ovf, err);
-  return ok || osmos_fail(err, "a GPU call failed (%s)", stage);
+    return true;
+  return ok || (err && err[0] ? false : osmos_fail(err, "a GPU call failed (%s)", stage));
 }
 
 int q4x_mtp_draft(Q4xForward *f, Q4xSeq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,

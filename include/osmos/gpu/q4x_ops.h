@@ -263,8 +263,8 @@ bool q4x_route(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, 
                int32_t *rows, void *stream);
 bool q4x_route_tok(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, uint32_t chunk,
                    const void *const *tab, int32_t *ids, float *w, int32_t *rows, int32_t *gidx, int32_t *sidx,
-                   float *wsel, int32_t *cnt, int32_t *xrow, const void **wptr, const float *x, uint32_t x_cols,
-                   int8_t *xq, float *xqd, void *stream);
+                   float *wsel, int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault, const float *x,
+                   uint32_t x_cols, int8_t *xq, float *xqd, void *stream);
 #define Q4X_GROUP_TENSORS 3 /* an MoE's expert tensors: gate, up, down */
 typedef struct Q4xExpertTiles
 {

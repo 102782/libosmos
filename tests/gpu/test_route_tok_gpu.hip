@@ -212,8 +212,8 @@ int main() {
         CHECK(q4x_route(d_lg, n, E, k, id0, w0, r0, nullptr) &&
               route_tok(id0, w0, n, k, E, chunk, tab, gi0, si0, ws0, c0, x0, p0, flt, nullptr) &&
               q8_round(d_x, n, x_cols, x_cols, xq0, xd0, nullptr));
-        CHECK(q4x_route_tok(d_lg, n, E, k, chunk, tab, id1, w1, r1, gi1, si1, ws1, c1, x1, p1, d_x, x_cols, xq1, xd1,
-                            nullptr));
+        CHECK(q4x_route_tok(d_lg, n, E, k, chunk, tab, id1, w1, r1, gi1, si1, ws1, c1, x1, p1, flt, d_x, x_cols, xq1,
+                            xd1, nullptr));
         CHECK(hipDeviceSynchronize() == hipSuccess);
         CHECK(down(flt, 1)[0] == 0);
         CHECK(down(xq0, h_x.size()) == down(xq1, h_x.size()));
@@ -237,9 +237,32 @@ int main() {
           CHECK(hipFree(ptr) == hipSuccess);
         fused_cases++;
       }
-  CHECK(!q4x_route_tok(nullptr, 1, 257, 8, 16, t, p, nullptr, p, p, p, nullptr, p, p, nullptr, nullptr, 0, nullptr,
-                       nullptr, nullptr));
-  std::printf("[test_route_tok_gpu] %u fused q4x_route_tok cases: bit for bit q4x_route + route_tok\n", fused_cases);
+  CHECK(!q4x_route_tok(nullptr, 1, 257, 8, 16, t, p, nullptr, p, p, p, nullptr, p, p, nullptr, nullptr, nullptr, 0,
+                       nullptr, nullptr, nullptr));
+  // pruned expert (NULL tab entry) must fault and emit cnt == 0 for both n=1 and n>1
+  for (uint32_t n : {1u, 4u}) {
+    constexpr uint32_t E = 64, k = 8, chunk = 4;
+    const uint32_t nk = n * k;
+    std::vector<float> h_lg((size_t) n * E, 0.25f);
+    std::vector<const void*> tab_h(3 * (size_t) E, nullptr);
+    float *d_lg = dev<float>(h_lg.size()), *w1 = dev<float>(nk), *ws1 = dev<float>(nk);
+    int32_t *id1 = dev<int32_t>(nk), *r1 = dev<int32_t>(nk), *gi1 = dev<int32_t>(nk), *si1 = dev<int32_t>(nk);
+    int32_t *c1 = dev<int32_t>(nk), *x1 = dev<int32_t>(nk), *flt = dev<int32_t>(1);
+    const void **tab = dev<const void*>(tab_h.size()), **p1 = dev<const void*>(3 * nk);
+    CHECK(hipMemset(flt, 0, 4) == hipSuccess && hipMemset(c1, 0x55, nk * 4) == hipSuccess);
+    CHECK(hipMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(tab, tab_h.data(), tab_h.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(q4x_route_tok(d_lg, n, E, k, chunk, tab, id1, w1, r1, gi1, si1, ws1, c1, x1, p1, flt, nullptr, 0, nullptr,
+                        nullptr, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(down(flt, 1)[0] == 1);
+    for (int32_t c : down(c1, nk)) CHECK(c == 0);
+    for (void* ptr : {(void*) d_lg, (void*) w1, (void*) ws1, (void*) id1, (void*) r1, (void*) gi1, (void*) si1,
+                      (void*) c1, (void*) x1, (void*) flt, (void*) tab, (void*) p1})
+      CHECK(hipFree(ptr) == hipSuccess);
+  }
+  std::printf("[test_route_tok_gpu] %u fused q4x_route_tok cases: bit for bit q4x_route + route_tok; pruned expert faults\n",
+              fused_cases);
 
   // route_tok_scored (fused ops_router_scored + route_tok): bit-exact against separate calls across SIGMOID/SQRT_SOFTPLUS,
   // with non-zero and zero bias, single-token fast path (n=1) and multi-token (n=2..64), including ties
@@ -306,6 +329,26 @@ int main() {
         }
   CHECK(!route_tok_scored(nullptr, nullptr, 1, 8, 128, 1.0f, OPS_SCORE_SIGMOID, 16, t, p, nullptr, p, p, nullptr, p, p,
                           nullptr, p, nullptr));
+  // route_tok_scored_q8 with idx != NULL && wtok == NULL (small nk <= 1024): must not NULL-deref wtok
+  {
+    const uint32_t n = 4, k = 8, E = 64, nk = n * k;
+    std::vector<float> h_lg((size_t) n * E, 0.1f), h_bias(E, 0.0f);
+    std::vector<const void*> tab_h(3 * (size_t) E, (const void*) 0x10000000ull);
+    float *d_lg = dev<float>(h_lg.size()), *d_bias = dev<float>(E), *ws = dev<float>(nk);
+    int32_t *id = dev<int32_t>(nk), *gi = dev<int32_t>(nk), *si = dev<int32_t>(nk), *c = dev<int32_t>(nk),
+            *xr = dev<int32_t>(nk), *flt = dev<int32_t>(1);
+    const void **tab = dev<const void*>(3 * (size_t) E), **wp = dev<const void*>(3 * nk);
+    CHECK(hipMemset(flt, 0, 4) == hipSuccess &&
+          hipMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_bias, h_bias.data(), E * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(tab, tab_h.data(), tab_h.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(route_tok_scored_q8(d_lg, d_bias, n, k, E, 1.0f, OPS_SCORE_SIGMOID, 16, tab, id, nullptr, gi, si, ws, c, xr,
+                              wp, flt, nullptr, nullptr, 0, nullptr, nullptr, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess && down(flt, 1)[0] == 0);
+    for (void* ptr : {(void*) d_lg, (void*) d_bias, (void*) ws, (void*) id, (void*) gi, (void*) si, (void*) c,
+                      (void*) xr, (void*) flt, (void*) tab, (void*) wp})
+      CHECK(hipFree(ptr) == hipSuccess);
+  }
   std::printf("[test_route_tok_gpu] %u fused route_tok_scored cases: bit for bit ops_router_scored + route_tok\n",
               scored_cases);
   std::printf("[test_route_tok_gpu] ok\n");

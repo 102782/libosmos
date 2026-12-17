@@ -43,6 +43,7 @@ typedef struct Variant
   const char *arch, *projector, *drop, *extra, *f16;
   uint8_t gelu, deep_last;
   uint32_t heads, pos_rows;
+  float eps;
 } Variant;
 
 static Spec spec(const char *name, uint32_t type, uint32_t nd, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3)
@@ -71,7 +72,7 @@ static const char *write_mmproj(const Variant *v)
   kv_u32(&kv, "clip.vision.patch_size", PATCH);
   kv_u32(&kv, "clip.vision.spatial_merge_size", 2);
   kv_u32(&kv, "clip.vision.projection_dim", PROJ);
-  kv_f32(&kv, "clip.vision.attention.layer_norm_epsilon", 1e-6f);
+  kv_f32(&kv, "clip.vision.attention.layer_norm_epsilon", v->eps);
   kv_f32s(&kv, "clip.vision.image_mean", mean, 3);
   kv_f32s(&kv, "clip.vision.image_std", mean, 3);
   kv_bools(&kv, "clip.vision.is_deepstack_layers", deep, LAYERS);
@@ -117,7 +118,7 @@ static const char *write_mmproj(const Variant *v)
   return path;
 }
 
-static const Variant kGood = {"clip", "qwen3vl_merger", NULL, NULL, NULL, 1, 0, HEADS, SIDE * SIDE};
+static const Variant kGood = {"clip", "qwen3vl_merger", NULL, NULL, NULL, 1, 0, HEADS, SIDE * SIDE, 1e-6f};
 
 static void refused(Variant v, const char *want, const char *what)
 {
@@ -151,6 +152,7 @@ int main(void)
   v = kGood, v.heads = 16, refused(v, "a multiple of 4", "16 heads of 2 dims");
   v = kGood, v.pos_rows = 15, refused(v, "not a square grid", "a position table of 15 rows");
   v = kGood, v.arch = "llama", refused(v, "not a projector", "another architecture");
+  v = kGood, v.eps = -1e-6f, refused(v, "layer_norm_epsilon", "negative layer_norm_epsilon");
   printf("  refused by name: another projector, a deepstack layer, another GELU, a tensor missing, one extra, an F16 "
          "matrix, a head not a multiple of 4, a non-square position table, another architecture\n");
   char path[512];

@@ -101,18 +101,27 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
   const uint32_t kd = (uint32_t)kd64;
 
   /* Compute contiguous 256-byte-aligned slab sizes (2 allocations instead of up to 272) */
-  uint64_t conv_bytes = 0, win_bytes = 0;
+  uint64_t conv_bytes = 0, win_bytes = 0, draft_bytes = 0;
   for (int l = 0; l < g->n_slots; l++)
   {
     for (int c = 0; c < INK2_CONVS; c++)
-      conv_bytes = ink2_align256(conv_bytes + conv_cap * conv_row(f, c) * sizeof(float));
+      conv_bytes = gpu_arena_align(conv_bytes + conv_cap * conv_row(f, c) * sizeof(float));
     if (ink2_slot_sliding(g, l))
     {
-      win_bytes = ink2_align256(win_bytes + win_cap * kd * sizeof(uint16_t));
-      win_bytes = ink2_align256(win_bytes + win_cap * kd * sizeof(uint16_t));
+      win_bytes = gpu_arena_align(win_bytes + win_cap * kd * sizeof(uint16_t));
+      win_bytes = gpu_arena_align(win_bytes + win_cap * kd * sizeof(uint16_t));
     }
   }
-  if (!ink2_room_left_past(f, conv_bytes + win_bytes, "a sequence", err))
+  if (f->mtp)
+  {
+    const uint64_t mkv = (uint64_t)f->mtp->n_kv_heads * INK2_MTP_HEAD;
+    for (int l = 0; l < f->mtp->n_layers; l++)
+      draft_bytes += 2ull * (uint64_t)ink2_mtp_ring_rows(f, l) * mkv * sizeof(uint16_t);
+    draft_bytes += (uint64_t)f->mtp->n_taps * (uint64_t)f->mtp->n_embd * sizeof(float);
+  }
+  else if (f->df)
+    draft_bytes = df_rings_bytes(&f->df->geo, f->df_ring);
+  if (!ink2_room_left_past(f, conv_bytes + win_bytes + draft_bytes, "a sequence", err))
     return free(s), NULL;
 
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS));
@@ -138,14 +147,14 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
       {
         const uint32_t rw = conv_row(f, c);
         s->conv[l][c] = (Ink2Tail){(uint8_t *)s->conv_slab + co, rw, 4, (uint32_t)ck, (uint32_t)conv_cap, c0};
-        co = ink2_align256(co + conv_cap * rw * 4);
+        co = gpu_arena_align(co + conv_cap * rw * 4);
       }
       if (ink2_slot_sliding(g, l))
       {
         s->kw[l] = (Ink2Tail){(uint8_t *)s->win_slab + wo, kd, 2, (uint32_t)wk, (uint32_t)win_cap, 0};
-        wo = ink2_align256(wo + win_cap * kd * 2);
+        wo = gpu_arena_align(wo + win_cap * kd * 2);
         s->vw[l] = (Ink2Tail){(uint8_t *)s->win_slab + wo, kd, 2, (uint32_t)wk, (uint32_t)win_cap, 0};
-        wo = ink2_align256(wo + win_cap * kd * 2);
+        wo = gpu_arena_align(wo + win_cap * kd * 2);
       }
     }
   }
@@ -154,7 +163,7 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
   if (ok && f->df)
     ok = ink2_df_seq_make(s);
   if (!ok)
-    return osmos_fail(err, "GPU memory refused (a sequence's caches)"), ink2_seq_destroy(s), NULL;
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a sequence's caches)"), ink2_seq_destroy(s), NULL;
   return s;
 }
 
@@ -199,7 +208,7 @@ bool ink2_seq_draft_ready(const Ink2Seq *s)
   if (s->f->mtp)
     return s->mlast_ok && s->mend == s->pos && s->mfrom < s->mend;
   if (s->f->df)
-    return s->df_pos == s->pos;
+    return s->df.pos == s->pos && !df_ovf_is_poisoned(&s->f->df_ovf_tr, s->df.seed_gen);
   return false;
 }
 
@@ -228,7 +237,8 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
       s->mend = s->pos;
     s->mlast_ok = false;
   }
-  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
+  if (s->f->df)
+    (void)df_cursor_rewind(&s->df, s->f->df_ring, s->pos, ++s->f->df_gen_next);
   return true;
 }
 
@@ -238,7 +248,8 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
   if (!s)
     return osmos_fail(err, "no sequence");
   const Ink2Geometry *g = &s->f->w->geo;
-  (void)gpu_stream_drain((void *)s->f->st);
+  if (!gpu_stream_drain((void *)s->f->st))
+    return s->failed = true, osmos_fail(err, "a GPU call failed (before sequence reset)");
   kv_pool_release(s->f->kv_pool, &s->kv);
   const bool ok =
       !s->conv_slab_bytes ||
@@ -252,7 +263,8 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
       s->kw[l].held = s->vw[l].held = 0;
   }
   s->pos = 0, s->reach = 0, s->prompt_end = 0, s->failed = !ok;
-  s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0, s->df_lo = s->df_pos = 0;
+  s->mfrom = s->mend = 0, s->mlast_ok = false, s->tap_step = 0, s->tap_n = 0;
+  df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);
   return ok;
 }
 
@@ -269,6 +281,6 @@ void ink2_seq_settle(Ink2Seq *s, int32_t pos)
   }
   s->pos = pos, s->reach = 0, s->prompt_end = 0, s->failed = false;
   s->mfrom = s->mend = 0, s->mlast_ok = false;
-  s->df_lo = s->df_pos = pos;
-  s->tap_step = 0;
+  df_cursor_reset(&s->df, pos, ++s->f->df_gen_next);
+  s->tap_step = 0, s->tap_n = 0;
 }

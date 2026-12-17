@@ -386,8 +386,7 @@ Scratch carve(float* scratch, uint32_t n, uint32_t hc, uint32_t d, uint32_t in, 
   const uint64_t D = (uint64_t) hc * d;
   s.xin = scratch;
   s.parts = s.xin + (uint64_t) n * in;
-  s.mid = s.parts + (uint64_t) chunks(in) * n * rank;
-  s.delta = s.mid + (uint64_t) n * rank;
+  s.delta = s.parts + (uint64_t) chunks(in) * n * rank;
   s.s = s.delta + (uint64_t) n * D;
   return s;
 }
@@ -409,7 +408,7 @@ bool lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint
 
 extern "C" uint64_t recur_bridge_scratch(uint32_t n, uint32_t hc, uint32_t d, uint32_t in, uint32_t rank) {
   const uint64_t D = (uint64_t) hc * d;
-  return (uint64_t) n * in + (uint64_t) recur::chunks(in) * n * rank + (uint64_t) n * rank + 2 * (uint64_t) n * D;
+  return (uint64_t) n * in + (uint64_t) recur::chunks(in) * n * rank + 2 * (uint64_t) n * D;
 }
 
 extern "C" bool recur_v3_entry(const RecurGatedDev* e, const float* anchor, const float* s, uint32_t n, float* scratch,

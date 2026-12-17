@@ -144,6 +144,42 @@ static void check_kernel_validations_and_edge_cases() {
     CHECK(hipMemcpy(out2.data(), dout, out2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(std::memcmp(out1.data(), out2.data(), out1.size() * 4) == 0);
     for (float v : out1) CHECK(std::fabs(v - 1.0f) < 1e-4f);
+    // Fused attn_res_dots_fused_kernel (n_tok >= 4) 0-ULP parity vs unsplit attn_res_kernel across queries & blocks
+    {
+      const uint32_t dim = 512, max_b = 5, max_t = 16;
+      std::vector<float> hq(4 * dim), hb((size_t) max_t * max_b * dim), hp2((size_t) max_t * dim);
+      uint32_t s = 12345u;
+      auto nxt = [&]() {
+        s = s * 1664525u + 1013904223u;
+        return ((int32_t) (s >> 8) - 0x800000) / 8388608.0f;
+      };
+      for (float& v : hq) v = nxt();
+      for (float& v : hb) v = nxt();
+      for (float& v : hp2) v = nxt();
+      float *fq = dev_z<float>(hq.size()), *fb = dev_z<float>(hb.size()), *fp = dev_z<float>(hp2.size());
+      float *fo1 = dev_z<float>(4 * max_t * dim), *fo2 = dev_z<float>(4 * max_t * dim);
+      CHECK(hipMemcpy(fq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(fb, hb.data(), hb.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(fp, hp2.data(), hp2.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      for (uint32_t nt : {4u, 8u, 16u}) {
+        for (uint32_t qs : {1u, 3u, 4u}) {
+          for (uint32_t nb : {0u, 5u}) {
+            const float* bp = nb ? fb : nullptr;
+            CHECK(ink2_attn_res(fq, qs, bp, nb, max_b, fp, nt, dim, 1e-6f, 1.0f / std::sqrt((float) dim), fo1, nullptr,
+                                nullptr));
+            CHECK(ink2_attn_res(fq, qs, bp, nb, max_b, fp, nt, dim, 1e-6f, 1.0f / std::sqrt((float) dim), fo2, dscr,
+                                nullptr));
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            const size_t cnt = (size_t) qs * nt * dim;
+            std::vector<float> r1(cnt), r2(cnt);
+            CHECK(hipMemcpy(r1.data(), fo1, cnt * 4, hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(hipMemcpy(r2.data(), fo2, cnt * 4, hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(std::memcmp(r1.data(), r2.data(), cnt * 4) == 0);
+          }
+        }
+      }
+      for (void* p : {(void*) fq, (void*) fb, (void*) fp, (void*) fo1, (void*) fo2}) CHECK(hipFree(p) == hipSuccess);
+    }
     for (void* p : {(void*) dq, (void*) dp, (void*) dout, (void*) dscr}) CHECK(hipFree(p) == hipSuccess);
   }
 
@@ -233,8 +269,8 @@ static void check_kernel_validations_and_edge_cases() {
     CHECK(!ink2_mtp_markov_pick_many(df, 64, df, 64, df, 30.0f, 64, 2, dscr, di, 0, df, 1, nullptr));
     CHECK(!ink2_mtp_markov_pick_many(df, 64, df, 64, df, 30.0f, 64, 2, dscr, di, 1, df, 0, nullptr));
 
-    // All-NaN logits: must NOT emit INT_MAX, and feeding picked id to markov_in_many must NOT GPU-fault
-    const uint32_t V = 64, R = 256;
+    // All-NaN and isolated partial-NaN logits: MUST emit id == -1, p == 0.0f (never bogus token 0!)
+    const uint32_t V = 16384, R = 256;
     std::vector<float> nans(V, (float) NAN);
     float *db = dev_z<float>(V), *dc = dev_z<float>(V), *dfb = dev_z<float>(V), *dp = dev_z<float>(1);
     int32_t* did = dev_z<int32_t>(1);
@@ -245,8 +281,37 @@ static void check_kernel_validations_and_edge_cases() {
     float got_p = 999.0f;
     CHECK(hipMemcpy(&got_id, did, 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(hipMemcpy(&got_p, dp, 4, hipMemcpyDeviceToHost) == hipSuccess);
-    CHECK(got_id != INT_MAX && got_id < (int32_t) V);
-    CHECK(got_p == 0.0f || std::isnan(got_p));
+    CHECK(got_id == -1 && got_p == 0.0f);
+    // Partial NaN in last split block, all others finite -> MUST still emit id == -1, p == 0.0f
+    std::fill(nans.begin(), nans.end(), 1.0f);
+    nans[V - 7] = (float) NAN;
+    CHECK(hipMemcpy(db, nans.data(), V * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(ink2_mtp_markov_pick(db, dc, dfb, 30.0f, V, dscr, did, dp, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(&got_id, did, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(&got_p, dp, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(got_id == -1 && got_p == 0.0f);
+
+    // Paged-seed F16 overflow tracking in ink2_mtp_k_rms_rope_paged_runs (> 65504 in V sets overflow == 1)
+    {
+      const uint32_t KH = 2, KV = KH * INK2_MTP_HEAD, page = 64;
+      float *dk = dev_z<float>(KV), *dv = dev_z<float>(KV), *dwk = dev_z<float>(INK2_MTP_HEAD);
+      uint16_t *kp = dev_z<uint16_t>(page * KV), *vp = dev_z<uint16_t>(page * KV);
+      int32_t *bt = dev_z<int32_t>(1), *dov = dev_z<int32_t>(1);
+      std::vector<float> hk(KV, 1.0f), hv(KV, 1.0f), hwk(INK2_MTP_HEAD, 1.0f);
+      hv[7] = 70000.0f;  // past f16 max (65504)
+      CHECK(hipMemcpy(dk, hk.data(), KV * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(dv, hv.data(), KV * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMemcpy(dwk, hwk.data(), INK2_MTP_HEAD * 4, hipMemcpyHostToDevice) == hipSuccess);
+      const Ink2MtpPagedRun rn = {kp, vp, bt, 0, 1, 0};
+      CHECK(!ink2_mtp_k_rms_rope_paged_runs(&rn, 1, page, dk, dv, KH, KV, dwk, 1e-6f, 1e6f, nullptr, nullptr));
+      CHECK(ink2_mtp_k_rms_rope_paged_runs(&rn, 1, page, dk, dv, KH, KV, dwk, 1e-6f, 1e6f, dov, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      int32_t hov = 0;
+      CHECK(hipMemcpy(&hov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && hov == 1);
+      for (void* p : {(void*) dk, (void*) dv, (void*) dwk, (void*) kp, (void*) vp, (void*) bt, (void*) dov})
+        CHECK(hipFree(p) == hipSuccess);
+    }
 
     // markov_in_many with negative prev (-1) must NOT fault and must zero the w1 half
     float *dstate = dev_z<float>(R), *dvec = dev_z<float>(2 * R);
@@ -351,6 +416,35 @@ static void check_kernel_validations_and_edge_cases() {
     uint16_t d0 = 0;
     std::memcpy(&d0, h5.data() + INK2_MAX_HEAD / 2 + INK2_MAX_HEAD / 8, 2);
     CHECK(d0 == 0);
+
+    // Block 0 partial-NaN -> NaN f16 scale and zero signed codes (q5==16, q8==0); Block 1 +/-Inf -> +Inf scale & +/-15/+/-127
+    std::fill(row.begin(), row.end(), 1.0f);
+    row[5] = (float) NAN;
+    row[32 + 2] = (float) INFINITY;
+    row[32 + 3] = -(float) INFINITY;
+    CHECK(hipMemcpy(dx, row.data(), row.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(ink2_to_kv5(dx, 1, yk5, nullptr));
+    CHECK(ink2_to_kv8(dx, 1, yk8, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(h5.data(), yk5, h5.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hipMemcpy(h8.data(), yk8, h8.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    uint16_t d5_0 = 0, d5_1 = 0, d8_0 = 0, d8_1 = 0;
+    std::memcpy(&d5_0, h5.data() + INK2_MAX_HEAD / 2 + INK2_MAX_HEAD / 8 + 0, 2);
+    std::memcpy(&d5_1, h5.data() + INK2_MAX_HEAD / 2 + INK2_MAX_HEAD / 8 + 2, 2);
+    std::memcpy(&d8_0, h8.data() + INK2_MAX_HEAD + 0, 2);
+    std::memcpy(&d8_1, h8.data() + INK2_MAX_HEAD + 2, 2);
+    // f16 NaN has exp == 0x1f and mant != 0; +Inf is 0x7c00
+    CHECK((d5_0 & 0x7c00u) == 0x7c00u && (d5_0 & 0x03ffu) != 0u);
+    CHECK((d8_0 & 0x7c00u) == 0x7c00u && (d8_0 & 0x03ffu) != 0u);
+    CHECK(d5_1 == 0x7c00u && d8_1 == 0x7c00u);
+    for (int i = 0; i < 32; i++) {
+      const int q5 = ((i & 1) ? (h5[i / 2] >> 4) : (h5[i / 2] & 15)) | (((h5[INK2_MAX_HEAD / 2 + i / 8] >> (i & 7)) & 1) << 4);
+      CHECK(q5 == 16 && (int8_t) h8[i] == 0);
+    }
+    const int q5_pos = ((h5[(32 + 2) / 2] & 15)) | (((h5[INK2_MAX_HEAD / 2 + (32 + 2) / 8] >> 2) & 1) << 4);
+    const int q5_neg = ((h5[(32 + 3) / 2] >> 4)) | (((h5[INK2_MAX_HEAD / 2 + (32 + 3) / 8] >> 3) & 1) << 4);
+    CHECK(q5_pos == 31 && q5_neg == 1);
+    CHECK((int8_t) h8[32 + 2] == 127 && (int8_t) h8[32 + 3] == -127);
     CHECK(hipFree(dx) == hipSuccess && hipFree(yk5) == hipSuccess && hipFree(yk8) == hipSuccess);
   }
 

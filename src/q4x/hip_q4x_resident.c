@@ -162,14 +162,13 @@ bool q4x_room_left_past(Q4xForward *f, uint64_t more, const char *after, char *e
     return osmos_fail(err, "a GPU call failed (the memory left)");
   if (left >= more && left - more >= FIT_HEADROOM)
     return true;
-  if (err)
-    snprintf(err, OSMOS_ERR,
-             "GPU memory: %.2f GiB left after %s, under the %.0f GiB its kernels need loaded as they first run (the "
-             "GPU's memory, or the system's RAM past what --fill keeps): stream the n-gram table, or a smaller max_tokens "
-             "or max_context",
-             left >= more ? (double)(left - more) / (1ull << 30) : -(double)(more - left) / (1ull << 30), after,
-             (double)FIT_HEADROOM / (1ull << 30));
-  return false;
+  return osmos_fail(
+      err,
+      "GPU memory: %.2f GiB left after %s, under the %.0f GiB its kernels need loaded as they first run (the "
+      "GPU's memory, or the system's RAM past what --fill keeps): stream the n-gram table, or a smaller max_tokens "
+      "or max_context",
+      left >= more ? (double)(left - more) / (1ull << 30) : -(double)(more - left) / (1ull << 30), after,
+      (double)FIT_HEADROOM / (1ull << 30));
 }
 
 bool q4x_room_left(Q4xForward *f, const char *after, char *err) { return q4x_room_left_past(f, 0, after, err); }

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_common.h"
 #include "chat_parse_impl.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/err.h"
@@ -64,6 +65,7 @@ static bool special_in(const char *p, size_t n)
 
 bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!text || !shape || !out)
     return osmos_fail(err, "no completion or output");
   const size_t ne = strlen(ICHAT_EOS), nm = strlen(ICHAT_MODEL);
@@ -118,8 +120,13 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
       json_put(&content, text + body0, body_n);
     else
     {
+      if (!chat_ink2_name_ok(text + name0, name_n))
+      {
+        ok = osmos_fail(err, "a call's header name holds control chars or '<'/'>'");
+        break;
+      }
       char jerr[OSMOS_ERR] = "";
-      Json *v = json_parse(text + body0, body_n, jerr);
+      Json *v = json_parse_within(text + body0, body_n, CHAT_ARGS_BUDGET, NULL, jerr);
       const Json *nm_v = v ? json_get(v, "name") : NULL, *args = v ? json_get(v, "args") : NULL;
       if (!v || v->type != JSON_OBJECT || v->n != 2 || !nm_v || nm_v->type != JSON_STRING || !args ||
           args->type != JSON_OBJECT || nm_v->len != name_n || memcmp(nm_v->s, text + name0, name_n))
@@ -155,6 +162,13 @@ bool ichat_parse(const char *text, size_t len, JsonBuf *out, char err[OSMOS_ERR]
 
 void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
 {
+  if (!out)
+    return;
+  if (!text || !shape)
+  {
+    out->oom = true;
+    return;
+  }
   JsonBuf reasoning = {0}, content = {0};
   const size_t ne = strlen(ICHAT_EOS);
   if (len >= ne && !memcmp(shape + len - ne, ICHAT_EOS, ne))
@@ -171,6 +185,9 @@ void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
     json_put(kind == ICHAT_BLOCK_THINKING ? &reasoning : &content, text + at, n);
     at += n + (e ? strlen(ICHAT_END) : 0);
   }
-  chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, NULL, 0);
+  if (reasoning.oom || content.oom)
+    out->oom = true;
+  else
+    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, NULL, 0);
   free(reasoning.p), free(content.p);
 }

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "api.h"
+#include "api_util.h"
 #include "osmos/model/gguf.h"
 
 void api_models_read(Api *a, const char *model, const char *engram, const char *overlay)
@@ -30,9 +31,11 @@ static void write_bpw(JsonBuf *b, const QuantPart *p)
 static void write_model_obj(Api *a, JsonBuf *b)
 {
   char t[160];
-  unsigned ctx = 0;
-  const bool ready = engine_ready(&a->engine, &ctx);
-  const uint64_t kvt = engine_kv_tokens(&a->engine);
+  EngineSnapshot snap;
+  engine_snapshot(&a->engine, &snap);
+  const unsigned ctx = snap.max_ctx;
+  const bool ready = snap.ready;
+  const uint64_t kvt = snap.kv_tokens;
   json_puts(b, "{\"id\": ");
   json_dump_string(b, a->model, strlen(a->model));
   snprintf(t, sizeof t, ", \"object\": \"model\", \"created\": %lld, \"owned_by\": \"osmos\"", a->started);
@@ -99,11 +102,6 @@ void api_models(Api *a, Http *h, bool head_only)
   finish_json(h, &b, head_only);
 }
 
-static int hex_val(int x)
-{
-  return x >= '0' && x <= '9' ? x - '0' : x >= 'a' && x <= 'f' ? x - 'a' + 10 : x >= 'A' && x <= 'F' ? x - 'A' + 10 : -1;
-}
-
 /* a path segment percent-decoded (%2F a '/', as a client encodes org/model); false: a malformed escape or a NUL */
 static bool url_decode(const char *in, char *out, size_t cap)
 {
@@ -116,7 +114,7 @@ static bool url_decode(const char *in, char *out, size_t cap)
       int v = 0;
       for (int k = 1; k <= 2; k++)
       {
-        const int d = hex_val((unsigned char)in[k]);
+        const int d = api_hex_val((unsigned char)in[k]);
         if (d < 0)
           return false;
         v = v * 16 + d;

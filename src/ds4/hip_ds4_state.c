@@ -76,7 +76,7 @@ static const char *header_check(const Forward *f, const Header *h, uint32_t magi
   /* H3: validate per-field and cross-field invariants */
   if (h->prompt_end < 0 || (uint32_t)h->prompt_end > f->max_ctx || h->dec_from < 0 || h->dec_from > h->pos ||
       h->n_last < 0 || h->n_last > STATE_LAST || h->n_last > h->pos || h->has_dring > 1 ||
-      (h->has_dring && !h->pos) || h->ahead > SEQ_MAX_BACK)
+      (h->has_dring && !h->pos) || (h->has_dring && !f->drafter) || h->ahead > SEQ_MAX_BACK)
     return magic == MARK_MAGIC ? "a mark whose fields are out of range" : "a state whose fields are out of range";
   return state_tokens_check(h->last, h->n_last, (uint32_t)f->g->n_vocab);
 }
@@ -212,6 +212,10 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   const int n = parts(s, p);
   if (state_parts_bytes(sizeof h, p, n) != bytes)
     return refuse(s, err, "a state whose size does not agree with its position");
+  if (!gpu_stream_drain(NULL))
+    return refuse(s, err, "a GPU call failed (before the state's load)");
+  drafter_note_settled(f->drafter);
+  fwd_scrub_taps(f, s, -1);
   kv_pool_trim(f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &f->kv_full, err))
     return fwd_seq_reset(s), false;
@@ -251,7 +255,7 @@ uint64_t seq_mark_bytes(const Seq *s)
   if (!s)
     return 0;
   StatePart p[MAX_PARTS];
-  return state_parts_bytes(sizeof(Header), p, mark_parts(s, p)) - sizeof(uint64_t);
+  return state_parts_bytes(sizeof(Header), p, mark_parts(s, p));
 }
 
 bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
@@ -261,13 +265,12 @@ bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its history past its position): no mark of it");
-  if (!gpu_stream_drain(NULL))
-    return osmos_fail(err, "a GPU call failed (before the mark's save)");
   Header h;
   header_fill(s, MARK_MAGIC, &h);
-  memcpy(out, &h, sizeof h);
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_to_host(p, mark_parts(s, p), (uint8_t *)out + sizeof h);
+  const char *why = state_parts_mark_save(&h, sizeof h, p, mark_parts(s, p), out, bytes, NULL);
+  if (!why)
+    drafter_note_settled(s->f->drafter);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -283,14 +286,16 @@ bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "%s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (!gpu_stream_drain(NULL))
-    return osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
-  if (state_parts_from_host(p, mark_parts(s, p), (const uint8_t *)in + sizeof h))
+  const char *why = state_parts_mark_load(&h, sizeof h, p, mark_parts(s, p), in, bytes, NULL);
+  if (why)
   {
-    fwd_seq_reset(s);
-    return osmos_fail(err, "a GPU copy failed (the mark's load): the sequence emptied");
+    if (!strstr(why, "checksum") && !strstr(why, "damaged") && !strstr(why, "size"))
+      fwd_seq_reset(s);
+    return osmos_fail(err, "%s", why);
   }
+  drafter_note_settled(s->f->drafter);
+  fwd_scrub_taps(s->f, s, -1);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   header_restore(s, &h);
   return true;

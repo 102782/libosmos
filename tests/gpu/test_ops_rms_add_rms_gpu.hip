@@ -3,9 +3,11 @@
 // width (2,048) and another (5,120), 1 and 7 rows; refusals
 #include <hip/hip_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -100,6 +102,30 @@ int main() {
     for (bool next : {true, false}) one(rng, 2048, rows, next), one(rng, 5120, rows, next);
   for (uint32_t rows : {1u, 7u})
     for (bool has_w1 : {false, true}) one_q8(rng, 2048, rows, has_w1), one_q8(rng, 5120, rows, has_w1);
+  // fused tap copy (vec4 dim=2048 and scalar dim=3072) + Q8 NaN propagation
+  for (uint32_t dim : {2048u, 3072u}) {
+    const uint32_t rows = 5, stride = dim * 3u;
+    std::vector<float> h((size_t) rows * dim, 1.25f), y((size_t) rows * dim, -0.5f), w(dim, 1.0f);
+    for (size_t i = 0; i < h.size(); i++) h[i] = (float) ((int) (i % 19) - 9) * 0.25f;
+    float *dh = up(h), *dy = up(y), *dw = up(w), *dxn = nullptr, *dtap = nullptr;
+    CHECK(hipMalloc(&dxn, h.size() * 4) == hipSuccess && hipMalloc(&dtap, (size_t) rows * stride * 4) == hipSuccess &&
+          hipMemset(dtap, 0, (size_t) rows * stride * 4) == hipSuccess);
+    CHECK(ops_rms_add_rms_tap(dh, dy, nullptr, dw, 1e-5f, dim, rows, dxn, dtap + dim, stride, nullptr));
+    const auto hh = down(dh, h.size()), ht = down(dtap, (size_t) rows * stride);
+    for (uint32_t r = 0; r < rows; r++)
+      CHECK(std::memcmp(hh.data() + (size_t) r * dim, ht.data() + (size_t) r * stride + dim, dim * 4) == 0);
+    // NaN propagation through ops_rms_add_rms_q8 (both vec4 and scalar)
+    h[3] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(hipMemcpy(dh, h.data(), h.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    int8_t* xq = nullptr;
+    float* xqd = nullptr;
+    CHECK(hipMalloc(&xq, h.size()) == hipSuccess && hipMalloc(&xqd, (h.size() / 32) * 4) == hipSuccess);
+    CHECK(ops_rms_add_rms_q8(dh, dy, nullptr, dw, 1e-5f, dim, 1, dxn, xq, xqd, nullptr));
+    const auto hd = down(xqd, dim / 32);
+    CHECK(std::isnan(hd[0]));
+    for (void* ptr : {(void*) dh, (void*) dy, (void*) dw, (void*) dxn, (void*) dtap, (void*) xq, (void*) xqd})
+      CHECK(hipFree(ptr) == hipSuccess);
+  }
   std::printf("[test_ops_rms_add_rms_gpu] ok\n");
   return 0;
 }

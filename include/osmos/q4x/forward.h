@@ -65,6 +65,7 @@ typedef struct Q4xOptions
   RecurOptions recur; /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h): its path and passes - {0}: none */
   bool vision; /* steps take image rows (q4x_step_spans): their rotary tables' and rows' buffers made with it */
   uint32_t df_vocab; /* DFlash2 shortlist vocab rows scored by the head (0: full valid_vocab; engine sets Q4X_DF_VOCAB) */
+  uint32_t logit_rows; /* logits rows allocated on device (0: max_tokens; < max_tokens caps kept rows per step) */
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32

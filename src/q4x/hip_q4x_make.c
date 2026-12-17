@@ -93,6 +93,7 @@ Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t 
 
 Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, const Q4xOptions *o, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   const uint32_t max_ctx = o ? o->max_ctx : 0, max_tokens = o ? o->max_tokens : 0;
   if (!w || !o || !max_ctx || max_ctx > OPS_Q4X_MAX_KEYS || !max_tokens || max_tokens > max_ctx)
     return osmos_fail(err, "no weights, or a context past the dense attention's reach, or no tokens a step"), NULL;
@@ -106,6 +107,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
   f->w = w, f->mtp = mtp, f->max_ctx = max_ctx, f->max_tokens = max_tokens, f->stream_ngram = o->stream_ngram;
+  f->logit_rows = o->logit_rows && o->logit_rows < max_tokens ? o->logit_rows : max_tokens;
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
@@ -242,6 +244,22 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     const Q4xLayer *L = &f->mtp->layer;
     f->mtp_q8_ok = L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type);
   }
+  if (f->df)
+  {
+    const Q4xDflashGeometry *dg = &f->df->geo;
+    const uint32_t D = (uint32_t)dg->n_embd, q = (uint32_t)(dg->n_heads * dg->head_dim), ff = (uint32_t)dg->ff;
+    const uint32_t kv = (uint32_t)(dg->n_kv_heads * dg->head_dim);
+    bool all_mm = dg->n_layers > 0;
+    for (int l = 0; all_mm && l < dg->n_layers; l++)
+    {
+      const Q4xDflashLayer *L = &f->df->layer[l];
+      all_mm = q4x_mm_takes(f, L->q, q, D, D, q) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
+               q4x_mm_takes(f, L->v, kv, D, D, kv) && q4x_mm_takes(f, L->out, D, q, q, D) &&
+               q4x_mm_takes(f, L->gate, ff, D, D, ff) && q4x_mm_takes(f, L->up, ff, D, D, ff) &&
+               q4x_mm_takes(f, L->down, D, ff, ff, D);
+    }
+    f->df_all_mm = all_mm;
+  }
   f->identity = q4x_compute_identity(f);
   return f;
 }
@@ -298,6 +316,7 @@ void q4x_seq_destroy(Q4xSeq *s)
 
 Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!f)
     return osmos_fail(err, "no forward"), NULL;
   const Q4xGeometry *g = &f->w->geo;

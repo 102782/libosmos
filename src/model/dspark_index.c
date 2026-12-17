@@ -91,7 +91,7 @@ static int cmp_dspark_off(const void *a, const void *b, void *arg)
   return (oa > ob) - (oa < ob);
 }
 
-static bool check_unique_disjoint(const DsparkIndex *x, char *err)
+static bool check_unique_disjoint(DsparkIndex *x, char *err)
 {
   if (x->n < 2)
     return true;
@@ -100,10 +100,6 @@ static bool check_unique_disjoint(const DsparkIndex *x, char *err)
     return osmos_fail(err, "out of memory");
   for (uint32_t i = 0; i < x->n; i++)
     ord[i] = i;
-  qsort_r(ord, x->n, sizeof *ord, cmp_dspark_name, x->t);
-  for (uint32_t i = 1; i < x->n; i++)
-    if (strcmp(x->t[ord[i - 1]].name, x->t[ord[i]].name) == 0)
-      return free(ord), osmos_fail(err, "dspark.json: duplicate tensor name");
   qsort_r(ord, x->n, sizeof *ord, cmp_dspark_off, x->t);
   for (uint32_t i = 1; i < x->n; i++)
   {
@@ -111,6 +107,10 @@ static bool check_unique_disjoint(const DsparkIndex *x, char *err)
     if (b->offset < a->offset + a->bytes)
       return free(ord), osmos_fail(err, "dspark.json: two tensors' bytes overlap");
   }
+  qsort_r(ord, x->n, sizeof *ord, cmp_dspark_name, x->t);
+  for (uint32_t i = 1; i < x->n; i++)
+    if (strcmp(x->t[ord[i - 1]].name, x->t[ord[i]].name) == 0)
+      return free(ord), osmos_fail(err, "dspark.json: duplicate tensor name");
   free(ord);
   return true;
 }
@@ -141,7 +141,7 @@ DsparkIndex *dspark_index(const char *dir, char err[OSMOS_ERR])
     const bool regular = f && fstat(fileno(f), &st_json) == 0 && S_ISREG(st_json.st_mode) && st_json.st_size > 0 &&
                          (uint64_t)st_json.st_size <= DSPARK_JSON_MAX;
     len = regular ? (size_t)st_json.st_size : 0;
-    ok = (regular && (text = malloc(len)) && fread(text, 1, len, f) == len && fgetc(f) == EOF) ||
+    ok = (regular && (text = malloc(len)) && fread(text, 1, len, f) == len && fgetc(f) == EOF && !ferror(f)) ||
          osmos_fail(err, "dspark.json could not be read");
     if (f)
       fclose(f);

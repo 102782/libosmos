@@ -11,40 +11,17 @@
 #include "q4x_impl.h"
 
 #define F sizeof(float)
-#define PART_ALIGN 256ull
 
 bool q4x_alloc(Q4xForward *f, void *p, uint64_t bytes) { return gpu_bufs_one(&f->bufs, f->ledger, p, bytes); }
 bool q4x_pinned(Q4xForward *f, void *p, uint64_t bytes) { return gpu_bufs_host(&f->bufs, f->ledger, p, bytes); }
 static bool q4x_mapped(Q4xForward *f, void *host_p, void *dev_p, uint64_t bytes)
 {
-  return gpu_bufs_mapped(&f->bufs, f->ledger, host_p, bytes) &&
-         hipHostGetDevicePointer((void **)dev_p, *(void **)host_p, 0) == hipSuccess;
+  return gpu_bufs_mapped_ptr(&f->bufs, f->ledger, host_p, dev_p, bytes);
 }
 bool q4x_seq_alloc(Q4xSeq *s, void *p, uint64_t bytes) { return gpu_bufs_one(&s->bufs, s->f->ledger, p, bytes); }
 
 /* a row of the n-gram table: its bytes in the file (the held table's row stride) */
 uint64_t q4x_ple_row_bytes(const Q4xForward *f) { return f->w->ple_table->bytes / f->w->ple_table->dims[1]; }
-
-typedef struct ScratchSlice
-{
-  void **p;
-  uint64_t bytes;
-} ScratchSlice;
-
-static uint64_t phase_bytes(const ScratchSlice *s, size_t n)
-{
-  uint64_t off = 0;
-  for (size_t i = 0; i < n; i++)
-    off = (off + PART_ALIGN - 1u) & ~(PART_ALIGN - 1u), off += s[i].bytes;
-  return off;
-}
-
-static void phase_carve(uint8_t *base, const ScratchSlice *s, size_t n)
-{
-  uint64_t off = 0;
-  for (size_t i = 0; i < n; i++)
-    off = (off + PART_ALIGN - 1u) & ~(PART_ALIGN - 1u), *s[i].p = base + off, off += s[i].bytes;
-}
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
@@ -135,17 +112,17 @@ bool q4x_buffers(Q4xForward *f, char *err)
      Phase A (PLE), Phase B (DeltaNet), Phase C (Attention + QSA), Phase D (Shared expert), Phase E (Mixer transient),
      and Phase M (MTP head_in / hin transient, carved in q4x_mtp_buffers). b.xn stays dedicated because inject_of on s2
      reads it concurrently with Phases B/C/D and q4x_moe. */
-  const ScratchSlice ph_ple[] = {
+  const GpuArenaSlice ph_ple[] = {
       {(void **)&b->emb, pn * D * F},     {(void **)&b->key, pn * hd * F},    {(void **)&b->val, pn * D * F},
       {(void **)&b->gated, pn * hd * F},  {(void **)&b->nrm, pn * hd * F},    {(void **)&b->conv, pn * hd * F},
   };
-  const ScratchSlice ph_ssm[] = {
+  const GpuArenaSlice ph_ssm[] = {
       {(void **)&b->qkv, pn * ch * F},    {(void **)&b->z, pn * in * F},      {(void **)&b->al, pn * vh * F},
       {(void **)&b->be, pn * vh * F},     {(void **)&b->g, pn * vh * F},      {(void **)&b->b, pn * vh * F},
       {(void **)&b->cv, pn * ch * F},     {(void **)&b->qkn, pn * 2 * (uint64_t)g->ssm_groups * g->ssm_state * F},
       {(void **)&b->ro, pn * in * F},     {(void **)&b->fo, pn * in * F},
   };
-  const ScratchSlice ph_attn[] = {
+  const GpuArenaSlice ph_attn[] = {
       {(void **)&b->qf, pn * 2 * q * F},  {(void **)&b->kr, pn * kv * F},     {(void **)&b->vr, pn * kv * F},
       {(void **)&b->q, pn * q * F},       {(void **)&b->iqr, pn * ixq * F},   {(void **)&b->iq, pn * ixq * F},
       {(void **)&b->ikr, pn * Q4X_IX_DIM * F},
@@ -153,25 +130,25 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {(void **)&b->sel, pn * blocks * 4}, {(void **)&b->npick, pn * 4},
       {(void **)&b->gt, pn * q * F},      {(void **)&b->ao, pn * q * F},
   };
-  const ScratchSlice ph_shared[] = {
+  const GpuArenaSlice ph_shared[] = {
       {(void **)&b->shg, pn * sff * F},   {(void **)&b->shu, pn * sff * F},
   };
-  const ScratchSlice ph_mix[] = {
+  const GpuArenaSlice ph_mix[] = {
       {(void **)&b->lo, pn * (uint64_t)g->hc_rank * F},
       {(void **)&b->gate, pn * hd * F},
   };
-  const ScratchSlice ph_mtp[] = {
+  const GpuArenaSlice ph_mtp[] = {
       {(void **)&f->m.hin, pn * hd * F},
       {(void **)&f->m.emb, pn * D * F},
       {(void **)&f->m.join, 2 * pn * hd * F},
   };
-  uint64_t pool = phase_bytes(ph_ple, sizeof ph_ple / sizeof *ph_ple);
-  pool = max_u64(pool, phase_bytes(ph_ssm, sizeof ph_ssm / sizeof *ph_ssm));
-  pool = max_u64(pool, phase_bytes(ph_attn, sizeof ph_attn / sizeof *ph_attn));
-  pool = max_u64(pool, phase_bytes(ph_shared, sizeof ph_shared / sizeof *ph_shared));
-  pool = max_u64(pool, phase_bytes(ph_mix, sizeof ph_mix / sizeof *ph_mix));
+  uint64_t pool = gpu_arena_bytes(0, ph_ple, sizeof ph_ple / sizeof *ph_ple);
+  pool = max_u64(pool, gpu_arena_bytes(0, ph_ssm, sizeof ph_ssm / sizeof *ph_ssm));
+  pool = max_u64(pool, gpu_arena_bytes(0, ph_attn, sizeof ph_attn / sizeof *ph_attn));
+  pool = max_u64(pool, gpu_arena_bytes(0, ph_shared, sizeof ph_shared / sizeof *ph_shared));
+  pool = max_u64(pool, gpu_arena_bytes(0, ph_mix, sizeof ph_mix / sizeof *ph_mix));
   if (f->mtp)
-    pool = max_u64(pool, phase_bytes(ph_mtp, sizeof ph_mtp / sizeof *ph_mtp));
+    pool = max_u64(pool, gpu_arena_bytes(0, ph_mtp, sizeof ph_mtp / sizeof *ph_mtp));
   b->part_scratch_bytes = pool;
   b->x16_bytes = x16;
   b->xe16_bytes = xe16;
@@ -228,18 +205,18 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->ple_iota, f->stream_ngram ? pn * (uint64_t)g->ple_heads * 4 : 0, 0},
       {&b->taps, n * (uint64_t)f->n_taps * D * F, 0},
       {&b->tok, n * 4, 0},
-      {&b->top_part, ops_argmax_scratch((uint32_t)n), 0},
-      {&b->logits, n * (uint64_t)g->n_vocab * F, 0},
+      {&b->top_part, ops_argmax_scratch(f->logit_rows), 0},
+      {&b->logits, (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * F, 0},
   };
   _Static_assert(sizeof want / sizeof *want <= Q4X_ROW_BUFS, "Q4X_ROW_BUFS: the table's");
   for (size_t i = 0; i < sizeof want / sizeof *want; i++)
     if (want[i].bytes && !q4x_alloc(f, want[i].p, want[i].bytes))
       return osmos_fail(err, "GPU memory refused (a step's buffers)");
-  phase_carve(b->part_scratch, ph_ple, sizeof ph_ple / sizeof *ph_ple);
-  phase_carve(b->part_scratch, ph_ssm, sizeof ph_ssm / sizeof *ph_ssm);
-  phase_carve(b->part_scratch, ph_attn, sizeof ph_attn / sizeof *ph_attn);
-  phase_carve(b->part_scratch, ph_shared, sizeof ph_shared / sizeof *ph_shared);
-  phase_carve(b->part_scratch, ph_mix, sizeof ph_mix / sizeof *ph_mix);
+  gpu_arena_carve(b->part_scratch, 0, ph_ple, sizeof ph_ple / sizeof *ph_ple);
+  gpu_arena_carve(b->part_scratch, 0, ph_ssm, sizeof ph_ssm / sizeof *ph_ssm);
+  gpu_arena_carve(b->part_scratch, 0, ph_attn, sizeof ph_attn / sizeof *ph_attn);
+  gpu_arena_carve(b->part_scratch, 0, ph_shared, sizeof ph_shared / sizeof *ph_shared);
+  gpu_arena_carve(b->part_scratch, 0, ph_mix, sizeof ph_mix / sizeof *ph_mix);
   f->n_rows = 0;
   for (size_t i = 0; i < sizeof want / sizeof *want; i++)
     if (want[i].per_token && want[i].bytes)
@@ -308,14 +285,14 @@ bool q4x_mtp_buffers(Q4xForward *f, char *err)
       htab[(uint64_t)i * E + e] = base + (uint64_t)e * stride;
   }
   Q4xMtpBuf *m = &f->m;
-  const ScratchSlice ph_mtp[] = {
+  const GpuArenaSlice ph_mtp[] = {
       {(void **)&m->hin, pn * hd * F},
       {(void **)&m->emb, pn * D * F},
       {(void **)&m->join, 2 * pn * hd * F},
   };
-  if (phase_bytes(ph_mtp, sizeof ph_mtp / sizeof *ph_mtp) > f->b.part_scratch_bytes)
+  if (gpu_arena_bytes(0, ph_mtp, sizeof ph_mtp / sizeof *ph_mtp) > f->b.part_scratch_bytes)
     return free(htab), osmos_fail(err, "internal error: part_scratch smaller than MTP transient buffers");
-  phase_carve(f->b.part_scratch, ph_mtp, sizeof ph_mtp / sizeof *ph_mtp);
+  gpu_arena_carve(f->b.part_scratch, 0, ph_mtp, sizeof ph_mtp / sizeof *ph_mtp);
   const uint64_t dpos = (uint64_t)Q4X_MAX_RUNS * (uint32_t)(g->ix_ratio > 0 ? g->ix_ratio : 1) * MROPE_AXES * 4;
   const bool ok = q4x_alloc(f, &f->mtp_exp_tab, tab_bytes) &&
                   hipMemcpy(f->mtp_exp_tab, htab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess &&

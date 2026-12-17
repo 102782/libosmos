@@ -1705,7 +1705,7 @@ __device__ inline void fa256_d4_body(const float* __restrict__ q_tok, const uint
     for (int c = 0; c < 4; c++) {
       if (hrow < G) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) smem.epi[wave][hrow][2 * j + hf] = o_tot[c][j] / l_tot;
+        for (int j = 0; j < 8; j++) smem.epi[wave][hrow][2 * j + hf] = l_tot == 0.0f ? 0.0f : o_tot[c][j] / l_tot;
       }
       osmos_wave_barrier();
 #pragma unroll

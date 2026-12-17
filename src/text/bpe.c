@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,11 @@ typedef struct Map /* text -> int, open addressing, keys borrowed from the arena
 struct Bpe
 {
   char *arena;
-  Map vocab, merge;
+  Map vocab;           /* every token (for bpe_id / tokenizer_find) */
+  Map normal;          /* TYPE_NORMAL tokens alone (for bpe_word / bpe_whole: never emits special tokens) */
+  Map merge;           /* "left right" -> rank */
+  int32_t single_byte[256]; /* O(1) normal token id for each single raw byte, or -1 */
+  size_t max_normal_len;    /* longest byte-level UTF-8 text of any normal token */
 };
 
 static uint16_t byte_cp[256];
@@ -103,16 +108,30 @@ static int32_t map_get_pair(const Map *m, const char *a, size_t alen, const char
   return -1;
 }
 
-Bpe *bpe_create(char **tokens, size_t n_tokens, char **merges, size_t n_merges)
+static size_t put_cp(char *out, uint16_t c) /* a stand-in's UTF-8: one byte below 128, else two (all below 0x800) */
+{
+  if (c < 0x80)
+    return out[0] = (char)c, 1;
+  out[0] = (char)(0xC0 | (c >> 6)), out[1] = (char)(0x80 | (c & 0x3F));
+  return 2;
+}
+
+Bpe *bpe_create(char **tokens, const uint8_t *types, uint8_t normal_type, size_t n_tokens, char **merges,
+                size_t n_merges)
 {
   pthread_once(&byte_once, byte_map);
   Bpe *b = calloc(1, sizeof *b);
-  size_t bytes = 0;
+  size_t bytes = 0, n_normal = 0;
   for (size_t i = 0; i < n_tokens; i++)
+  {
     bytes += strlen(tokens[i]) + 1;
+    if (!types || types[i] == normal_type)
+      n_normal++;
+  }
   for (size_t i = 0; i < n_merges; i++)
     bytes += strlen(merges[i]) + 1;
-  if (!b || !(b->arena = malloc(bytes + 1)) || !map_init(&b->vocab, n_tokens) || !map_init(&b->merge, n_merges))
+  if (!b || !(b->arena = malloc(bytes + 1)) || !map_init(&b->vocab, n_tokens) || !map_init(&b->normal, n_normal) ||
+      !map_init(&b->merge, n_merges))
     return bpe_destroy(b), NULL;
   char *at = b->arena;
   for (size_t i = 0; i < n_tokens; i++)
@@ -120,6 +139,12 @@ Bpe *bpe_create(char **tokens, size_t n_tokens, char **merges, size_t n_merges)
     const size_t n = strlen(tokens[i]);
     memcpy(at, tokens[i], n + 1);
     map_put(&b->vocab, at, n, (int32_t)i);
+    if (!types || types[i] == normal_type)
+    {
+      map_put(&b->normal, at, n, (int32_t)i);
+      if (n > b->max_normal_len)
+        b->max_normal_len = n;
+    }
     at += n + 1;
   }
   for (size_t i = 0; i < n_merges; i++)
@@ -129,6 +154,12 @@ Bpe *bpe_create(char **tokens, size_t n_tokens, char **merges, size_t n_merges)
     map_put(&b->merge, at, n, (int32_t)i); /* "left right": the rank its place */
     at += n + 1;
   }
+  for (int byte = 0; byte < 256; byte++)
+  {
+    char u[2];
+    const size_t ul = put_cp(u, byte_cp[byte]);
+    b->single_byte[byte] = map_get(&b->normal, u, ul);
+  }
   return b;
 }
 
@@ -136,31 +167,21 @@ void bpe_destroy(Bpe *b)
 {
   if (!b)
     return;
-  map_free(&b->vocab), map_free(&b->merge);
+  map_free(&b->vocab), map_free(&b->normal), map_free(&b->merge);
   free(b->arena);
   free(b);
 }
 
 int32_t bpe_id(const Bpe *b, const char *text, size_t len) { return map_get(&b->vocab, text, len); }
 
-static size_t put_cp(char *out, uint16_t c) /* a stand-in's UTF-8: one byte below 128, else two (all below 0x800) */
-{
-  if (c < 0x80)
-    return out[0] = (char)c, 1;
-  out[0] = (char)(0xC0 | c >> 6), out[1] = (char)(0x80 | (c & 0x3F));
-  return 2;
-}
-
-/* a pair of adjacent symbols that is a merge: its rank, its left symbol, both symbols' sizes when it was queued (a
-   pair whose either side has since grown is stale: skipped when it comes up) */
+/* compact 20-byte merge candidate: lowest rank first, leftmost among equals; stale if either side's size changed */
 typedef struct Pair
 {
-  int32_t rank;
-  long left, right;
-  size_t lsize, rsize;
+  int32_t rank, left, right;
+  uint32_t lsize, rsize;
 } Pair;
 
-static bool before(const Pair *a, const Pair *b) /* the lowest rank first, the leftmost among equals */
+static bool before(const Pair *a, const Pair *b)
 {
   return a->rank != b->rank ? a->rank < b->rank : a->left < b->left;
 }
@@ -194,8 +215,8 @@ static Pair heap_pop(Pair *h, size_t *n)
 }
 
 /* the pair (i, j) queued if it is a merge */
-static void queue(const Bpe *b, const char *buf, const size_t *start, const size_t *size, long i, long j, Pair *h,
-                  size_t *n)
+static void queue(const Bpe *b, const char *buf, const uint32_t *start, const uint32_t *size, int32_t i, int32_t j,
+                  Pair *h, size_t *n)
 {
   if (i < 0 || j < 0)
     return;
@@ -207,7 +228,11 @@ static void queue(const Bpe *b, const char *buf, const size_t *start, const size
 int32_t bpe_whole(const Bpe *b, const unsigned char *word, size_t len)
 {
   if (!len)
-    return map_get(&b->vocab, "", 0);
+    return map_get(&b->normal, "", 0);
+  if (len == 1)
+    return b->single_byte[word[0]];
+  if (len > b->max_normal_len)
+    return -1;
   char stack[129];
   char *buf = len <= 64 ? stack : malloc(2 * len + 1);
   if (!buf)
@@ -215,7 +240,7 @@ int32_t bpe_whole(const Bpe *b, const unsigned char *word, size_t len)
   size_t at = 0;
   for (size_t i = 0; i < len; i++)
     at += put_cp(buf + at, byte_cp[word[i]]);
-  const int32_t id = map_get(&b->vocab, buf, at);
+  const int32_t id = at <= b->max_normal_len ? map_get(&b->normal, buf, at) : -1;
   if (buf != stack)
     free(buf);
   return id;
@@ -225,15 +250,41 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
 {
   if (!len)
     return 0;
+  if (len == 1)
+  {
+    const int32_t id = b->single_byte[word[0]];
+    if (id >= 0)
+    {
+      if (cap)
+        ids[0] = id;
+      return 1;
+    }
+    char u[2];
+    const size_t ul = put_cp(u, byte_cp[word[0]]);
+    size_t n = 0;
+    for (size_t k = 0; k < ul; k++)
+    {
+      const int32_t one = map_get(&b->normal, u + k, 1);
+      if (one >= 0)
+      {
+        if (n < cap)
+          ids[n] = one;
+        n++;
+      }
+    }
+    return (int64_t)n;
+  }
+  if (len > (size_t)INT32_MAX / 2)
+    return -1;
   enum { SMALL = 64 };
   Pair s_heap[3 * SMALL + 1];
-  size_t s_start[SMALL], s_size[SMALL];
-  long s_next[SMALL], s_prev[SMALL];
+  uint32_t s_start[SMALL], s_size[SMALL];
+  int32_t s_next[SMALL], s_prev[SMALL];
   char s_buf[2 * SMALL + 1];
   void *arena = NULL;
   Pair *heap = s_heap;
-  size_t *start = s_start, *size = s_size;
-  long *next = s_next, *prev = s_prev;
+  uint32_t *start = s_start, *size = s_size;
+  int32_t *next = s_next, *prev = s_prev;
   char *buf = s_buf;
   if (len > SMALL)
   {
@@ -247,20 +298,21 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
       return -1;
     uint8_t *p = arena;
     heap = (Pair *)p, p += b_heap;
-    start = (size_t *)p, p += b_sz;
-    size = (size_t *)p, p += b_sz;
-    next = (long *)p, p += b_ln;
-    prev = (long *)p, p += b_ln;
+    start = (uint32_t *)p, p += b_sz;
+    size = (uint32_t *)p, p += b_sz;
+    next = (int32_t *)p, p += b_ln;
+    prev = (int32_t *)p, p += b_ln;
     buf = (char *)p;
   }
-  size_t at = 0, nh = 0;
+  uint32_t at = 0;
+  size_t nh = 0;
   for (size_t i = 0; i < len; i++) /* a symbol a byte: its stand-in's UTF-8, the symbols adjacent in buf */
   {
-    start[i] = at, size[i] = put_cp(buf + at, byte_cp[word[i]]), at += size[i];
-    next[i] = i + 1 < len ? (long)(i + 1) : -1, prev[i] = (long)i - 1;
+    start[i] = at, size[i] = (uint32_t)put_cp(buf + at, byte_cp[word[i]]), at += size[i];
+    next[i] = i + 1 < len ? (int32_t)(i + 1) : -1, prev[i] = (int32_t)i - 1;
   }
   for (size_t i = 0; i + 1 < len; i++)
-    queue(b, buf, start, size, (long)i, (long)i + 1, heap, &nh);
+    queue(b, buf, start, size, (int32_t)i, (int32_t)(i + 1), heap, &nh);
   /* the lowest-ranked pair merged, the leftmost among equals, until no pair is a merge - llama.cpp's queue: each
      merge's new pairs queued, a stale one skipped */
   while (nh)
@@ -276,9 +328,9 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
     queue(b, buf, start, size, p.left, next[p.left], heap, &nh);
   }
   size_t n = 0;
-  for (long i = 0; i >= 0; i = next[i])
+  for (int32_t i = 0; i >= 0; i = next[i])
   {
-    const int32_t id = map_get(&b->vocab, buf + start[i], size[i]);
+    const int32_t id = size[i] <= b->max_normal_len ? map_get(&b->normal, buf + start[i], size[i]) : -1;
     if (id >= 0)
     {
       if (n < cap)
@@ -286,9 +338,9 @@ int64_t bpe_word(const Bpe *b, const unsigned char *word, size_t len, int32_t *i
       n++;
       continue;
     }
-    for (size_t k = 0; k < size[i]; k++) /* llama.cpp's fallback: each byte of the symbol's text alone, if a token */
+    for (uint32_t k = 0; k < size[i]; k++) /* llama.cpp's fallback: each byte of the symbol's text alone, if a token */
     {
-      const int32_t one = map_get(&b->vocab, buf + start[i] + k, 1);
+      const int32_t one = map_get(&b->normal, buf + start[i] + k, 1);
       if (one >= 0)
       {
         if (n < cap)

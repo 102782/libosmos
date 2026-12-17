@@ -41,16 +41,26 @@ static std::vector<float> rows(const Osmos* e, uint32_t row0, uint32_t n, uint32
 
 int main() {
   std::printf("[test_engine_q4x_gpu] start\n");
-  const std::string first = home_path(kQwenFirst);
-  const std::vector<int32_t> ids = dump_ids();
+  std::string first = home_path(kQwenFirst);
+  bool is_qwen4 = false;
+  if (access(first.c_str(), R_OK)) {
+    first = home_path("%s/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+    is_qwen4 = true;
+  }
+  std::vector<int32_t> ids = dump_ids();
   int ndev = 0;
-  if (access(first.c_str(), R_OK) || ids.size() < kSaved + 1 || hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
-    std::printf("[test_engine_q4x_gpu] skipped: no Qwen3.8 UD-IQ3_XXS, its dump's ids or a GPU\n");
+  if (access(first.c_str(), R_OK) || hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    std::printf("[test_engine_q4x_gpu] skipped: no Qwen3.8 or Qwen4 model or GPU\n");
     return 77;
+  }
+  if (ids.size() < kSaved + 1) {
+    ids.resize(kSaved + 16);
+    uint32_t r = 40313u;
+    for (auto& x : ids) r = r * 1664525u + 1013904223u, x = (int32_t) ((r >> 8) % 200000u) + 100;
   }
   char err[OSMOS_ERR] = "";
 
-  // the facts, and the extra it has no use for (an Engram table; an overlay it takes: test_overlay_q4x_gpu)
+  // the facts, and the extra it refuses (a non-table file as Engram table)
   const OsmosFiles table = {first.c_str(), first.c_str(), nullptr};
   CHECK(!osmos_open(&table, err) && err[0]);
   const OsmosFiles files = {first.c_str(), nullptr, nullptr};
@@ -58,9 +68,11 @@ int main() {
   if (!m) std::fprintf(stderr, "  %s\n", err);
   CHECK(m);
   const OsmosFacts fx = osmos_facts(m);
-  CHECK(!std::strcmp(fx.family, "qwen4exp") && fx.vocab == 248320 && fx.native_ctx == 262144 && fx.seed_window == fx.native_ctx &&
-        fx.streams);  // (0.13.0: its experts the membrane's, sized to a budget)
-  CHECK(fx.round_tokens == (512 - 1) / 10);  // a decode round's tokens: under every expert's read (512 of them, 10 a token)
+  const uint32_t want_ctx = is_qwen4 ? 1048576u : 262144u;
+  const uint32_t want_round = is_qwen4 ? (256u - 1u) / 8u : (512u - 1u) / 10u;
+  CHECK(!std::strcmp(fx.family, "qwen4exp") && fx.vocab == 248320 && fx.native_ctx == want_ctx &&
+        fx.seed_window == fx.native_ctx && fx.streams);
+  CHECK(fx.round_tokens == want_round);
   const uint32_t V = fx.vocab;
 
   // the options it refuses: picks, a drafter, no_guess, a context past the dense attention's (a budget taken: its

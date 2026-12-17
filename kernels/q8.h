@@ -2,6 +2,7 @@
 // over q8_codes.h's per-block int8 decoders.
 #pragma once
 #include "q8_codes.h"
+#include "q8_round.h"
 
 namespace q8 {
 
@@ -28,12 +29,9 @@ __device__ inline float activate(int kind, float g, float u, const ActArgs& a, u
   return activate_lane(g, u, a, r);
 }
 
-// round one 32-value block across a wave (lane i holds value i) into q_blk[0..31] and *d_blk
+// round one 32-value block across a wave (lane i holds value i) into q_blk[0..31] and *d_blk (NaN-safe)
 __device__ inline void round_wave(float v, int lane, int8_t* q_blk, float* d_blk) {
-  float a = fabsf(v);
-  for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
-  q_blk[lane] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
-  if (lane == 0) *d_blk = lane_q8_scale(a);
+  q8r::wave_round(v, lane, q_blk, d_blk);
 }
 
 // a launch's NT input rows for output rows r0 .. r0 + NT - 1: row r's own (xin NULL), else row xin[r] (a token's row,

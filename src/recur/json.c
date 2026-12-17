@@ -223,10 +223,17 @@ const char *recur_shape_str(const GgufTensor *t, char buf[64])
 {
   if (t->type != QTYPE_F32 && t->type != QTYPE_BF16)
     return snprintf(buf, 64, "type %u, not F32 or BF16", t->type), buf;
-  int at = snprintf(buf, 64, "[");
-  for (uint32_t i = 0; i < t->n_dims && at < 60; i++)
-    at += snprintf(buf + at, 64 - at, "%s%llu", i ? ", " : "", (unsigned long long)t->dims[t->n_dims - 1 - i]);
-  snprintf(buf + at, 64 - at, "]");
+  size_t at = (size_t)snprintf(buf, 64, "[");
+  const uint32_t nd = t->n_dims <= GGUF_MAX_DIMS ? t->n_dims : GGUF_MAX_DIMS;
+  for (uint32_t i = 0; i < nd && at < 62; i++)
+  {
+    const int w = snprintf(buf + at, 63 - at, "%s%llu", i ? ", " : "", (unsigned long long)t->dims[nd - 1 - i]);
+    if (w < 0)
+      break;
+    at = at + (size_t)w < 62 ? at + (size_t)w : 62;
+  }
+  buf[at++] = ']';
+  buf[at] = '\0';
   return buf;
 }
 

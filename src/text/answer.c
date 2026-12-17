@@ -16,6 +16,9 @@ static bool blank_text(const char *s, int n)
 
 bool answer_rule_create(AnswerRule *r, const Tokenizer *t, int32_t after, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (!r)
+    return osmos_fail(err, "no answer rule"), false;
   *r = (AnswerRule){0};
   const int32_t v = t ? tokenizer_vocab(t) : 0;
   if (v <= 0 || after < 0 || after >= v)
@@ -32,6 +35,8 @@ bool answer_rule_create(AnswerRule *r, const Tokenizer *t, int32_t after, char e
 
 void answer_rule_destroy(AnswerRule *r)
 {
+  if (!r)
+    return;
   free(r->blank);
   *r = (AnswerRule){0};
 }
@@ -47,12 +52,16 @@ static bool last_other(const AnswerRule *r, const int32_t *x, uint32_t n, int32_
 
 bool answer_unbegun(const AnswerRule *r, const int32_t *a, uint32_t na, const int32_t *b, uint32_t nb)
 {
+  if (!r || !r->blank)
+    return false;
   int32_t t;
   return (last_other(r, b, nb, &t) || last_other(r, a, na, &t)) && t == r->after;
 }
 
 int32_t answer_best(const float *row, uint32_t vocab, const int32_t *except, uint32_t n_except)
 {
+  if (!row || !vocab)
+    return -1;
   int32_t best = -1;
   for (uint32_t id = 0; id < vocab; id++)
   {

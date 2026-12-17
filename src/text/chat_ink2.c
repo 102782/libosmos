@@ -2,15 +2,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_common.h"
+#include "osmos/err.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/text/chat_qwen.h"
-#include "osmos/err.h"
 
-/* the template's render (osmos/text/chat_ink2.h), its branches in its order; its refusals its own words */
+/* Inkling-2's template render (osmos/text/chat_ink2.h): direct-dumped tools block, indexed call-id lookup,
+   shared O(N log N) json_sort_keys, and strict header-name sanitization against special-token injection */
 
 static bool is_str(const Json *j) { return j && j->type == JSON_STRING; }
 static bool is_obj(const Json *j) { return j && j->type == JSON_OBJECT; }
-static bool str_is(const Json *j, const char *s) { return is_str(j) && !strcmp(j->s, s); }
 static void put_str(JsonBuf *b, const Json *s) { json_put(b, s->s, s->len); }
 
 static const JsonStyle kCompact = {true, false}, kSorted = {true, true};
@@ -29,17 +30,14 @@ static bool effort_line(const Json *e, JsonBuf *out, char *err)
   {
     if (e->type == JSON_STRING)
     {
-      const char *p = e->s + qchat_space_lead(e->s, e->len), *q = e->s + e->len; /* jinja's trim: str.strip */
+      const char *p = e->s + qchat_space_lead(e->s, e->len), *q = e->s + e->len;
       q -= q > p ? qchat_space_trail(p, (size_t)(q - p)) : 0;
       size_t i = 0;
       for (; i < sizeof map / sizeof *map; i++)
         if ((size_t)(q - p) == strlen(map[i].name) && !memcmp(p, map[i].name, (size_t)(q - p)))
           break;
       if (i == sizeof map / sizeof *map)
-      {
-        osmos_fail(err, "Unknown reasoning_effort: %.*s", (int)e->len, e->s);
-        return false;
-      }
+        return osmos_fail(err, "Unknown reasoning_effort: %.*s", (int)e->len, e->s);
       v = map[i].v;
     }
     else if (e->type == JSON_INT)
@@ -65,81 +63,146 @@ static bool effort_line(const Json *e, JsonBuf *out, char *err)
   return true;
 }
 
-static bool tools_block(const Json *tools, JsonBuf *out, char *err)
+/* direct-dump tool declarations without allocating a temporary Json tree (keys already in code-point order) */
+static bool tools_block(const Json *tools, const Json *btools, JsonBuf *out, char *err)
 {
   if (tools->type != JSON_ARRAY)
     return osmos_fail(err, "tools: an array");
-  /* each spec built as the template's dict, then the list dumped sorted and compact */
-  Json *specs = calloc(1, sizeof *specs);
-  bool ok = specs && (specs->item = calloc(tools->n, sizeof *specs->item));
-  if (ok)
-    specs->type = JSON_ARRAY;
-  static const char *const keys[4] = {"description", "name", "parameters", "type"};
-  static size_t klen[4] = {11, 4, 10, 4};
+  const Json *bt = btools && btools->type == JSON_ARRAY && btools->n == tools->n ? btools : tools;
   static const Json empty_str = {.type = JSON_STRING, .s = "", .len = 0};
   static const Json empty_obj = {.type = JSON_OBJECT};
   static const Json function = {.type = JSON_STRING, .s = "function", .len = 8};
-  for (size_t i = 0; ok && i < tools->n; i++)
+  json_puts(out, "<|message_system|>tool_declare<|content_xml|>[");
+  for (size_t i = 0; i < tools->n; i++)
   {
-    const Json *tool = tools->item[i];
+    const Json *tool = tools->item[i], *btool = bt->item[i];
     if (!is_obj(tool))
-      ok = osmos_fail(err, "a tool: an object");
-    const Json *fn = ok && json_get(tool, "function") ? json_get(tool, "function") : tool;
-    if (ok && !is_obj(fn))
-      ok = osmos_fail(err, "a tool's function: an object");
-    const Json *name = ok ? json_get(fn, "name") : NULL;
-    if (ok && !name)
-      ok = osmos_fail(err, "a tool's function without a name");
-    Json *spec = ok ? calloc(1, sizeof *spec) : NULL;
-    if (ok && !(spec && (spec->item = calloc(4, sizeof *spec->item))))
-      ok = osmos_fail(err, "out of memory"), free(spec), spec = NULL;
-    if (!ok)
-      break;
+      return osmos_fail(err, "a tool: an object");
+    const Json *fn = json_get(tool, "function") ? json_get(tool, "function") : tool;
+    const Json *bfn = is_obj(btool) && json_get(btool, "function") ? json_get(btool, "function") : btool;
+    if (!is_obj(fn))
+      return osmos_fail(err, "a tool's function: an object");
+    const Json *name = json_get(fn, "name");
+    if (!name)
+      return osmos_fail(err, "a tool's function without a name");
     const Json *d = json_get(fn, "description"), *p = json_get(fn, "parameters"), *t = json_get(tool, "type");
-    spec->type = JSON_OBJECT, spec->n = 4, spec->key = (char **)keys, spec->klen = klen;
-    spec->item[0] = (Json *)(json_truthy(d) ? d : &empty_str), spec->item[1] = (Json *)name;
-    spec->item[2] = (Json *)(json_truthy(p) ? p : &empty_obj), spec->item[3] = (Json *)(json_truthy(t) ? t : &function);
-    specs->item[specs->n++] = spec;
+    const Json *bd = is_obj(bfn) ? json_get(bfn, "description") : NULL;
+    const Json *bp = is_obj(bfn) ? json_get(bfn, "parameters") : NULL;
+    const Json *bt_v = is_obj(btool) ? json_get(btool, "type") : NULL;
+    json_puts(out, i ? ",{\"description\":" : "{\"description\":");
+    json_dump_with_branch(out, json_truthy(d) ? d : &empty_str, json_truthy(bd) ? bd : &empty_str, kSorted);
+    json_puts(out, ",\"name\":");
+    json_dump_with_branch(out, name, is_obj(bfn) ? json_get(bfn, "name") : name, kSorted);
+    json_puts(out, ",\"parameters\":");
+    json_dump_with_branch(out, json_truthy(p) ? p : &empty_obj, json_truthy(bp) ? bp : &empty_obj, kSorted);
+    json_puts(out, ",\"type\":");
+    json_dump_with_branch(out, json_truthy(t) ? t : &function, json_truthy(bt_v) ? bt_v : &function, kSorted);
+    json_puts(out, "}");
   }
-  if (ok)
-  {
-    json_puts(out, "<|message_system|>tool_declare<|content_xml|>");
-    json_dump_with(out, specs, kSorted);
-    json_puts(out, ICHAT_END);
-  }
-  for (size_t i = 0; specs && specs->item && i < specs->n; i++) /* the specs' values are the request's: theirs */
-    free(specs->item[i]->item), free(specs->item[i]);
-  if (specs)
-    free(specs->item);
-  free(specs);
-  return ok || ((err && err[0]) ? false : osmos_fail(err, "out of memory"));
+  json_puts(out, "]" ICHAT_END);
+  return true;
 }
 
-/* a tool result's header name: the name of each call (of every assistant's) whose id is its tool_call_id */
-static bool result_names(const Json *messages, const Json *id, JsonBuf *head, char *err)
+typedef struct CallRef
 {
-  if (!is_str(id))
-    return osmos_fail(err, "a tool message's tool_call_id: a string");
+  const Json *id; /* branch id (for exact matching) */
+  const Json *tc; /* message tool_call object (for name extraction & validation) */
+  size_t ord;
+} CallRef;
+
+typedef struct CallIndex
+{
+  CallRef *v;
+  size_t n;
+  bool built;
+} CallIndex;
+
+static int cmp_id(const Json *a, const Json *b)
+{
+  const size_t n = a->len < b->len ? a->len : b->len;
+  const int c = n ? memcmp(a->s, b->s, n) : 0;
+  return c ? c : (a->len > b->len) - (a->len < b->len);
+}
+
+static int cmp_call_ref(const void *pa, const void *pb)
+{
+  const CallRef *a = pa, *b = pb;
+  const int c = cmp_id(a->id, b->id);
+  return c ? c : (a->ord > b->ord) - (a->ord < b->ord);
+}
+
+static bool build_call_index(const Json *messages, const Json *branch, CallIndex *idx, char *err)
+{
+  if (idx->built)
+    return true;
+  size_t total = 0;
   for (size_t i = 0; i < messages->n; i++)
   {
-    const Json *prev = messages->item[i], *calls = json_get(prev, "tool_calls");
-    if (!str_is(json_get(prev, "role"), "assistant") || !json_truthy(calls))
+    const Json *prev = messages->item[i], *bprev = branch->item[i], *calls = json_get(prev, "tool_calls");
+    if (!is_jstr(json_get(bprev, "role"), "assistant") || !json_truthy(calls))
       continue;
     if (calls->type != JSON_ARRAY)
       return osmos_fail(err, "tool_calls: an array");
+    total += calls->n;
+  }
+  idx->built = true;
+  if (!total)
+    return true;
+  idx->v = malloc(total * sizeof *idx->v);
+  if (!idx->v)
+    return osmos_fail(err, "out of memory");
+  size_t ord = 0;
+  for (size_t i = 0; i < messages->n; i++)
+  {
+    const Json *prev = messages->item[i], *bprev = branch->item[i];
+    const Json *calls = json_get(prev, "tool_calls"), *bcalls = json_get(bprev, "tool_calls");
+    if (!is_jstr(json_get(bprev, "role"), "assistant") || !json_truthy(calls))
+      continue;
+    const Json *id_calls = bcalls && bcalls->type == JSON_ARRAY && bcalls->n == calls->n ? bcalls : calls;
     for (size_t k = 0; k < calls->n; k++)
     {
-      const Json *tc = calls->item[k], *tid = is_obj(tc) ? json_get(tc, "id") : NULL;
-      if (!is_str(tid) || tid->len != id->len || memcmp(tid->s, id->s, id->len))
-        continue;
-      const Json *fn = json_get(tc, "function");
-      if (!fn)
-        return osmos_fail(err, "a tool call without its function");
-      const Json *name = is_obj(fn) ? json_get(fn, "name") : NULL;
-      if (name && !is_str(name))
-        return osmos_fail(err, "a tool call's name: a string");
-      if (name)
-        put_str(head, name);
+      const Json *tc = calls->item[k], *btc = id_calls->item[k];
+      const Json *tid = is_obj(btc) ? json_get(btc, "id") : NULL;
+      if (is_str(tid))
+        idx->v[idx->n++] = (CallRef){tid, tc, ord++};
+    }
+  }
+  if (idx->n > 1)
+    qsort(idx->v, idx->n, sizeof *idx->v, cmp_call_ref);
+  return true;
+}
+
+/* a tool result's header name: the name of each call (of every assistant's) whose id is its tool_call_id */
+static bool result_names(const Json *messages, const Json *branch, CallIndex *idx, const Json *id, JsonBuf *head,
+                         char *err)
+{
+  if (!is_str(id))
+    return osmos_fail(err, "a tool message's tool_call_id: a string");
+  if (!build_call_index(messages, branch, idx, err))
+    return false;
+  /* lower_bound for id in idx->v */
+  size_t lo = 0, hi = idx->n;
+  while (lo < hi)
+  {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (cmp_id(idx->v[mid].id, id) < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  for (size_t k = lo; k < idx->n && cmp_id(idx->v[k].id, id) == 0; k++)
+  {
+    const Json *tc = idx->v[k].tc, *fn = is_obj(tc) ? json_get(tc, "function") : NULL;
+    if (!fn)
+      return osmos_fail(err, "a tool call without its function");
+    const Json *name = is_obj(fn) ? json_get(fn, "name") : NULL;
+    if (name && !is_str(name))
+      return osmos_fail(err, "a tool call's name: a string");
+    if (name)
+    {
+      if (!chat_ink2_name_ok(name->s, name->len))
+        return osmos_fail(err, "a tool call's name empty or holding control chars or '<'/'>'");
+      put_str(head, name);
     }
   }
   return true;
@@ -154,7 +217,7 @@ static bool parts(const Json *content, const char *role, const JsonBuf *head, Js
 {
   if (content->type != JSON_ARRAY)
     return osmos_fail(err, "%s", content->type == JSON_OBJECT ? "content an object: a string or a list of parts"
-                                                  : "content: a string or a list of parts");
+                                                              : "content: a string or a list of parts");
   for (size_t i = 0; i < content->n; i++)
   {
     const Json *part = content->item[i];
@@ -166,7 +229,7 @@ static bool parts(const Json *content, const char *role, const JsonBuf *head, Js
     if (!is_obj(part))
       return osmos_fail(err, "a content part: a string or an object");
     const Json *type = json_get(part, "type");
-    if (!type || str_is(type, "text") || str_is(type, "input_text"))
+    if (!type || is_jstr(type, "text") || is_jstr(type, "input_text"))
     {
       const Json *text = json_get(part, "text");
       if (is_str(text))
@@ -174,24 +237,21 @@ static bool parts(const Json *content, const char *role, const JsonBuf *head, Js
       else
         block(out, head, ICHAT_TEXT, "", 0);
     }
-    else if (str_is(type, "image") || str_is(type, "input_image") || str_is(type, "image_url"))
+    else if (is_jstr(type, "image") || is_jstr(type, "input_image") || is_jstr(type, "image_url"))
       return osmos_fail(err, "%s", strcmp(role, "user") && strcmp(role, "tool")
-                           ? "Image content is only supported for user and tool messages"
-                           : "an image part: this build reads text alone");
-    else if (str_is(type, "audio") || str_is(type, "input_audio") || str_is(type, "audio_url"))
+                                       ? "Image content is only supported for user and tool messages"
+                                       : "an image part: this build reads text alone");
+    else if (is_jstr(type, "audio") || is_jstr(type, "input_audio") || is_jstr(type, "audio_url"))
       return osmos_fail(err, "Inkling 2 does not accept audio input");
     else if (is_str(type))
-    {
-      osmos_fail(err, "Unsupported content part type: %.*s", (int)type->len, type->s);
-      return false;
-    }
+      return osmos_fail(err, "Unsupported content part type: %.*s", (int)type->len, type->s);
     else
       return osmos_fail(err, "a content part's type: a string");
   }
   return true;
 }
 
-static bool calls_blocks(const Json *msg, const Json *calls, JsonBuf *out, char *err)
+static bool calls_blocks(const Json *msg, const Json *calls, const Json *bcalls, JsonBuf *out, char *err)
 {
   if (calls->type != JSON_ARRAY)
     return osmos_fail(err, "tool_calls: an array");
@@ -199,16 +259,17 @@ static bool calls_blocks(const Json *msg, const Json *calls, JsonBuf *out, char 
   for (size_t i = 0; i < calls->n; i++)
   {
     const Json *tc = calls->item[i], *fn = is_obj(tc) ? json_get(tc, "function") : NULL;
+    const Json *btc = bcalls && bcalls->type == JSON_ARRAY && i < bcalls->n ? bcalls->item[i] : tc;
+    const Json *bfn = is_obj(btc) ? json_get(btc, "function") : NULL;
     const Json *name = is_obj(fn) ? json_get(fn, "name") : NULL;
     if (!is_str(name))
       return osmos_fail(err, "tool call function name must be a string");
+    if (!chat_ink2_name_ok(name->s, name->len))
+      return osmos_fail(err, "tool call function name must be non-empty without control chars or '<'/'>'");
     if (json_truthy(mname) && (!is_str(mname) || mname->len != name->len || memcmp(mname->s, name->s, name->len)))
-    {
-      osmos_fail(err, "assistant name %.*s does not match its tool call %.*s",
-               is_str(mname) ? (int)mname->len : 0, is_str(mname) ? mname->s : "", (int)name->len, name->s);
-      return false;
-    }
-    const Json *args = json_get(fn, "arguments");
+      return osmos_fail(err, "assistant name %.*s does not match its tool call %.*s",
+                        is_str(mname) ? (int)mname->len : 0, is_str(mname) ? mname->s : "", (int)name->len, name->s);
+    const Json *args = json_get(fn, "arguments"), *bargs = is_obj(bfn) ? json_get(bfn, "arguments") : NULL;
     static const Json none = {.type = JSON_OBJECT};
     if (!json_truthy(args))
       args = &none;
@@ -219,39 +280,34 @@ static bool calls_blocks(const Json *msg, const Json *calls, JsonBuf *out, char 
     json_puts(out, ICHAT_MODEL), put_str(out, name), json_puts(out, ICHAT_CALL "{\"name\":");
     json_dump_with(out, name, kSorted);
     json_puts(out, ",\"args\":{");
-    /* the keys sorted (dictsort, case-sensitive: code point order), each value compact and unsorted */
-    size_t stack[64], *order = args->n <= 64 ? stack : malloc(args->n * sizeof *order);
-    if (!order)
-      return osmos_fail(err, "out of memory");
-    for (size_t a = 0; a < args->n; a++)
+    if (args->n)
     {
-      size_t k = a;
-      for (; k > 0; k--)
+      const Json *key_src = is_obj(bargs) && bargs->n == args->n ? bargs : args;
+      size_t stack[64], *order = args->n <= 64 ? stack : malloc(args->n * sizeof *order);
+      if (!order || !json_sort_keys(key_src, order))
       {
-        const size_t o = order[k - 1], m = args->klen[o] < args->klen[a] ? args->klen[o] : args->klen[a];
-        const int c = memcmp(args->key[o], args->key[a], m);
-        if (c < 0 || (c == 0 && args->klen[o] <= args->klen[a]))
-          break;
-        order[k] = order[k - 1];
+        if (order && order != stack)
+          free(order);
+        return osmos_fail(err, "out of memory");
       }
-      order[k] = a;
+      for (size_t k = 0; k < args->n; k++)
+      {
+        if (k)
+          json_puts(out, ",");
+        json_dump_string(out, args->key[order[k]], args->klen[order[k]]);
+        json_puts(out, ":");
+        json_dump_with(out, args->item[order[k]], kCompact);
+      }
+      if (order != stack)
+        free(order);
     }
-    for (size_t k = 0; k < args->n; k++)
-    {
-      if (k)
-        json_puts(out, ",");
-      json_dump_string(out, args->key[order[k]], args->klen[order[k]]);
-      json_puts(out, ":");
-      json_dump_with(out, args->item[order[k]], kCompact);
-    }
-    if (order != stack)
-      free(order);
     json_puts(out, "}}" ICHAT_END);
   }
   return true;
 }
 
-static bool message(const Json *messages, const Json *msg, const char *role, JsonBuf *out, char *err)
+static bool message(const Json *messages, const Json *branch, CallIndex *idx, const Json *msg, const Json *bmsg,
+                    const char *role, JsonBuf *out, char *err)
 {
   static const char *const tokens[][2] = {{"user", "<|message_user|>"},
                                           {"assistant", ICHAT_MODEL},
@@ -262,16 +318,22 @@ static bool message(const Json *messages, const Json *msg, const char *role, Jso
     if (!strcmp(role, tokens[i][0]))
       json_puts(&head, tokens[i][1]);
   const bool assistant = !strcmp(role, "assistant");
-  const Json *name = json_get(msg, "name"), *id = json_get(msg, "tool_call_id");
+  const Json *name = json_get(msg, "name"), *id = json_get(bmsg, "tool_call_id");
   bool ok = true;
   if (!strcmp(role, "tool") && json_truthy(name))
-    ok = is_str(name) ? (put_str(&head, name), true) : osmos_fail(err, "a tool message's name: a string");
+    ok = is_str(name) && chat_ink2_name_ok(name->s, name->len)
+             ? (put_str(&head, name), true)
+             : osmos_fail(err, "a tool message's name: a non-empty string without control chars or '<'/'>'");
   else if (!strcmp(role, "tool") && json_truthy(id))
-    ok = result_names(messages, id, &head, err);
+    ok = result_names(messages, branch, idx, id, &head, err);
   else if (assistant && json_truthy(name))
-    ok = is_str(name) ? (put_str(&head, name), true) : osmos_fail(err, "an assistant's name: a string");
+    ok = is_str(name) && chat_ink2_name_ok(name->s, name->len)
+             ? (put_str(&head, name), true)
+             : osmos_fail(err, "an assistant's name: a non-empty string without control chars or '<'/'>'");
   const Json *reasoning = json_get(msg, "reasoning_content"), *content = json_get(msg, "content");
-  const Json *calls = json_get(msg, "tool_calls");
+  const Json *calls = json_get(msg, "tool_calls"), *bcalls = json_get(bmsg, "tool_calls");
+  if (ok && assistant && calls && calls->type != JSON_NULL && calls->type != JSON_ARRAY)
+    ok = osmos_fail(err, "tool_calls: an array");
   if (ok && assistant && json_truthy(reasoning))
   {
     if (is_str(reasoning))
@@ -284,45 +346,63 @@ static bool message(const Json *messages, const Json *msg, const char *role, Jso
   else if (ok && !is_str(content) && json_truthy(content))
     ok = parts(content, role, &head, out, err);
   if (ok && assistant && json_truthy(calls))
-    ok = calls_blocks(msg, calls, out, err);
+    ok = calls_blocks(msg, calls, bcalls, out, err);
   if (ok && assistant)
     json_puts(out, ICHAT_EOS);
   free(head.p);
   return ok && (!head.oom || osmos_fail(err, "out of memory"));
 }
 
-bool ichat_render(const Json *messages, const Json *tools, const Json *effort, JsonBuf *out, char err[OSMOS_ERR])
+bool ichat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *branch_tools,
+                       const Json *effort, JsonBuf *out, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!out)
     return osmos_fail(err, "no output");
   if (!messages || messages->type != JSON_ARRAY || !messages->n)
     return osmos_fail(err, "Cannot apply chat template to an empty conversation. Provide at least one message.");
-  if (tools && json_truthy(tools) && !tools_block(tools, out, err))
+  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
+    return osmos_fail(err, "branch: messages of another length");
+  const Json *br = branch ? branch : messages;
+  if (tools && json_truthy(tools) && !tools_block(tools, branch_tools, out, err))
     return false;
-  bool effort_done = false;
-  for (size_t i = 0; i < messages->n; i++)
+  CallIndex idx = {0};
+  bool effort_done = false, ok = true;
+  for (size_t i = 0; ok && i < messages->n; i++)
   {
-    const Json *msg = messages->item[i], *role = is_obj(msg) ? json_get(msg, "role") : NULL;
-    if (!is_obj(msg))
-      return osmos_fail(err, "a message: an object");
-    if (!str_is(role, "user") && !str_is(role, "assistant") && !str_is(role, "system") && !str_is(role, "tool"))
+    const Json *msg = messages->item[i], *bmsg = br->item[i];
+    if (!is_obj(msg) || !is_obj(bmsg))
+    {
+      ok = osmos_fail(err, "a message: an object");
+      break;
+    }
+    const Json *role = json_get(bmsg, "role");
+    if (!is_jstr(role, "user") && !is_jstr(role, "assistant") && !is_jstr(role, "system") && !is_jstr(role, "tool"))
     {
       if (is_str(role))
-        osmos_fail(err, "Unknown message role: %.*s", (int)role->len, role->s);
+        ok = osmos_fail(err, "Unknown message role: %.*s", (int)role->len, role->s);
       else
-        osmos_fail(err, "Unknown message role");
-      return false;
+        ok = osmos_fail(err, "Unknown message role");
+      break;
     }
-    if (!effort_done && !str_is(role, "system"))
+    if (!effort_done && !is_jstr(role, "system"))
     {
       if (!effort_line(effort, out, err))
-        return false;
+      {
+        ok = false;
+        break;
+      }
       effort_done = true;
     }
-    if (!message(messages, msg, role->s, out, err))
-      return false;
+    ok = message(messages, br, &idx, msg, bmsg, role->s, out, err);
   }
-  if (!effort_done && !effort_line(effort, out, err))
+  free(idx.v);
+  if (ok && !effort_done && !effort_line(effort, out, err))
     return false;
-  return !out->oom || osmos_fail(err, "out of memory");
+  return ok && (!out->oom || osmos_fail(err, "out of memory"));
+}
+
+bool ichat_render(const Json *messages, const Json *tools, const Json *effort, JsonBuf *out, char err[OSMOS_ERR])
+{
+  return ichat_render_with(messages, NULL, tools, NULL, effort, out, err);
 }

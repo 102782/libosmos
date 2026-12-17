@@ -17,8 +17,8 @@
 #include <cstring>
 #include <vector>
 
-extern "C" {
 #include "test_model.h"
+extern "C" {
 #include "osmos/mem/reads.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/arena.h"
@@ -88,7 +88,8 @@ int main() {
   std::printf("[test_pool_gpu] start\n");
   char path[512];
   int ndev = 0;
-  if (test_model(path, sizeof path) == TestModel::kNone || hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
+  const TestModel which = test_model(path, sizeof path);
+  if (which == TestModel::kNone || hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
     std::printf("[test_pool_gpu] skipped: no model (test_model.h) or no GPU\n");
     return 77;
   }
@@ -96,7 +97,7 @@ int main() {
   char serr[OSMOS_ERR] = "";
   CHECK(g_ledger && (g_slots = hip_slots_create(g_ledger, serr)));
   char gerr[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, gerr);
+  Gguf* g = test_open_model(path, which, gerr);
   CHECK(g);
   std::vector<int> fds(g->n_files);
   for (int i = 0; i < g->n_files; i++) CHECK((fds[i] = open(g->paths[i], O_RDONLY)) >= 0);

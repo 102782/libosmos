@@ -79,9 +79,14 @@ HipSlots *hip_slots_create(OsmosLedger *l, char err[OSMOS_ERR])
   if (!h)
     return osmos_fail(err, "out of memory (the GPU's slots)"), NULL;
   h->ledger = l;
-  /* the runtime up (HSA under it), then the pool and the CPU: without them every alloc is refused */
+  /* the runtime up (HSA under it), then the pool and the CPU: fail closed if unavailable */
   if (hipInit(0) == hipSuccess)
     (void)hsa_iterate_agents(agent, &h->where);
+  if (!h->where.has_pool || !h->where.has_cpu)
+  {
+    free(h);
+    return osmos_fail(err, "GPU memory pool or CPU agent not found (HSA/HIP init failed)"), NULL;
+  }
   return h;
 }
 

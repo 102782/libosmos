@@ -44,7 +44,7 @@ bool ink2_up_raw_of(Ink2Forward *f, const Gguf *g, const GgufTensor *t, bool all
   const bool q5 = allow_repack && ink2_repacks_q5k(t);
   void *b = malloc(t->bytes), *stage = NULL;
   const uint64_t rows = t->n_dims == 2 ? t->dims[1] : 1;
-  const uint64_t packed = q5 ? t->bytes / QUANT_Q5_K_BYTES * 180u : t->bytes;
+  const uint64_t packed = q5 ? t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK : t->bytes;
   bool ok = b && tensor_read(g, t, b) && ink2_dalloc(f, out, packed);
   if (ok && q5)
   {
@@ -156,10 +156,10 @@ static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
     if (!want[i] || t == f->w->embed || !ink2_repacks_q5k(t))
       continue;
     void *src = f->dense_dev[i], *dst = NULL;
-    const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * 180u;
+    const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
     if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
     {
-      ok = osmos_fail(err, "%s: GPU memory refused (Q5_K repack)", t->name);
+      ok = gpu_fail_alloc(f->ledger, err, "GPU memory refused (Q5_K repack)");
       break;
     }
     ok = quant_repack_q5k(src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) &&
@@ -172,6 +172,7 @@ static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
     }
     ledger_free(f->ledger, src);
     f->dense_dev[i] = dst;
+    f->dense_bytes += packed - t->bytes;
   }
   return ok;
 }
@@ -250,8 +251,12 @@ bool ink2_upload(Ink2Forward *f, char *err)
     }
   }
   RawMask rm = {m, want};
-  bool ok = gpu_upload_table(f->ledger, m, INK2_UPLOAD_PIECE, skip_non_raw, &rm, &f->dense_dev, err) &&
-            repack_dense_q5k(f, want, err);
+  bool ok = gpu_upload_table(f->ledger, m, INK2_UPLOAD_PIECE, skip_non_raw, &rm, &f->dense_dev, err);
+  if (ok)
+  {
+    f->dense_bytes = gpu_table_bytes(m, f->dense_dev, NULL);
+    ok = repack_dense_q5k(f, want, err);
+  }
   free(want);
   if (!ok)
     return false;
@@ -364,5 +369,5 @@ bool ink2_whole_tables(Ink2Forward *f, char *err)
     for (uint64_t l = 0; l < L; l++)
       for (int k = 0; k < 3; k++)
         free(f->L[l].scale[k]), f->L[l].scale[k] = NULL;
-  return ok || osmos_fail(err, "GPU memory refused (the experts' tables on the GPU)");
+  return ok || gpu_fail_alloc(f->ledger, err, "GPU memory refused (the experts' tables on the GPU)");
 }

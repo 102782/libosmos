@@ -146,7 +146,7 @@ void q4x_forward_reading(Q4xForward *f, bool on)
 
 bool q4x_forward_int8(const Q4xForward *f) { return f && f->q8_any && q8_enabled(); }
 
-bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
+bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -214,7 +214,8 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       q8n.x = NULL; /* b->mixed quantized in parallel with routing on idle CUs inside q4x_route_tok */
     const bool tables =
         fused_rt ? q4x_route_tok(b->rl, n, E, k, chunk, et.tab[0], b->ids, b->w, b->rows, b->q_gidx, b->q_sidx,
-                                 b->q_wsel, b->q_cnt, b->q_xrow, b->q_wptr, b->mixed, D, b->q_x, b->q_xd, NULL)
+                                 b->q_wsel, b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, b->mixed, D, b->q_x, b->q_xd,
+                                 NULL)
                  : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
                     (tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
                                      b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
@@ -265,11 +266,11 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                                         gxo, b->ga, et.yg, NULL) &&
                      mm_group_tile_runs(TY(t[1]), et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff, D, gx16,
                                         gxo, b->up, et.yg, NULL))) &&
-         (!npu || q4x_npu_gate_up(f, L, D, ff)) &&
+         (!npu || q4x_npu_gate_up(f, L, D, ff, err)) &&
          q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, NULL) &&
          (!npu || q4x_npu_pack_down(f, ff)) &&
          experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
-         (!npu || q4x_npu_down(f, L, D, ff)) &&
+         (!npu || q4x_npu_down(f, L, D, ff, err)) &&
          (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
          q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
 }

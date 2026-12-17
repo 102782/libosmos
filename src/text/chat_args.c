@@ -1,12 +1,13 @@
 #include <string.h>
 
 #include "chat_args.h"
+#include "chat_common.h"
 
 /* a function's parameter's schema, or NULL (no such tool or parameter) */
 const Json *chat_arg_schema(const Json *tools, const char *fn, size_t fn_n, const char *param, size_t param_n)
 {
   const Json *props = NULL;
-  for (size_t i = 0; tools && i < tools->n; i++)
+  for (size_t i = 0; tools && tools->type == JSON_ARRAY && i < tools->n; i++)
   {
     const Json *f = json_get(tools->item[i], "function") ? json_get(tools->item[i], "function") : tools->item[i];
     const Json *name = json_get(f, "name");
@@ -73,7 +74,7 @@ static const char *kind_of(const Json *v)
 void chat_arg_value(JsonBuf *args, const char *raw, size_t n, const Json *schema)
 {
   char jerr[OSMOS_ERR] = "";
-  Json *v = json_parse(raw, n, jerr);
+  Json *v = json_parse_within(raw, n, CHAT_ARGS_BUDGET, NULL, jerr);
   const char *kind = v ? kind_of(v) : "string";
   const bool typed = v && strcmp(kind, "string") &&
                      (allows(schema, kind) || (!strcmp(kind, "integer") && allows(schema, "number")));

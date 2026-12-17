@@ -196,7 +196,6 @@ typedef struct Hy4Run
 /* Allocation helpers (hip_hy4_resident.c / hip_hy4_bufs.c) */
 bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes);
-bool hy4_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes);
 bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err);
 bool hy4_stream_bufs_make(Hy4Forward *f, char *err);
 AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l);
@@ -221,12 +220,8 @@ bool hy4_engram_layer(Hy4Forward *f, int e, uint32_t n);
 bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read, bool dot_ready,
                const float *next_fn, uint32_t next_rows);
 bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const float *next_fn, uint32_t next_rows);
-uint64_t hy4_read_entries(uint64_t n, const Hy4Geometry *g);
-uint64_t hy4_read_slots(uint64_t n, const Hy4Geometry *g);
 
 /* DFly2 (hip_hy4_draft_make.c / hip_hy4_draft.c) */
-bool hy4_q8_up(GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev);
-bool hy4_head_quant_up(GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, void **dev);
 void hy4_dfly_free(Hy4Forward *f);
 uint64_t hy4_dfly_bytes(const Hy4Forward *f);
 bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]);

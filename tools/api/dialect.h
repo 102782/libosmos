@@ -39,8 +39,9 @@ typedef struct Dialect
   long (*header)(const char *p, size_t n, DialectField *field);
   const char *block_end;
   void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
-  bool preserves;  /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
-  bool has_format; /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */
+  bool preserves;    /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
+  bool has_preserve; /* true when the template supports chat_template_kwargs.preserve_thinking */
+  bool has_format;   /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */
   const char *image_pad; /* its image placeholder token's text, or NULL: no images */
   const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */
 } Dialect;

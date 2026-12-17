@@ -22,6 +22,9 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
                     const ExpertsPlan *p, uint64_t grain, int readers, membrane_copy_fn copy, void *copy_ctx,
                     uint64_t ahead_limit, bool warm_now, Experts *out, char err[OSMOS_ERR])
 {
+  if (!p || !out || p->largest > UINT64_MAX / 2 || p->room > UINT64_MAX - 2 * p->largest ||
+      p->stream_room > UINT64_MAX - 2 * p->largest)
+    return osmos_fail(err, "the experts' memory plan overflowed"), false;
   memset(out, 0, sizeof *out);
   char perr[OSMOS_ERR] = "";
   if (!(out->slots = host_slots_create(l, p->room + 2 * p->largest, p->huge_pages, perr)) ||
@@ -40,6 +43,8 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
 
 void experts_destroy(Experts *e)
 {
+  if (!e)
+    return;
   membrane_destroy(e->mem); /* its readers stopped, then its memory */
   host_slots_destroy(e->stream), host_slots_destroy(e->slots);
   memset(e, 0, sizeof *e);

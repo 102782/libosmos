@@ -77,11 +77,11 @@ static bool lay_out(Resident *r, char *err)
   for (size_t i = 0; i < r->n; i++)
   {
     const uint64_t size = sizes[i];
-    if (!cap || used + size > cap)
+    if (!cap || size > cap - used)
     {
       uint64_t need = size;
       if (need < RESIDENT_ARENA)
-        for (size_t j = i + 1; j < r->n && need + sizes[j] <= RESIDENT_ARENA; j++)
+        for (size_t j = i + 1; j < r->n && sizes[j] <= RESIDENT_ARENA - need; j++)
           need += sizes[j];
       cap = need;
       uint8_t *a = r->slots.alloc(cap, r->slots.ctx);
@@ -102,7 +102,7 @@ static bool lay_out(Resident *r, char *err)
 Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if ((n_units && !units) || !slots.alloc || !slots.free)
+  if ((n_units && !units) || n_units > UINT32_MAX || !slots.alloc || !slots.free)
     return osmos_fail(err, "resident: missing units or allocator"), NULL;
   Resident *r = calloc(1, sizeof *r);
   if (!r)

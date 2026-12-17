@@ -16,6 +16,8 @@
 #define ICHAT_CALL "<|content_invoke_tool_json|>"
 
 bool ichat_render(const Json *messages, const Json *tools, const Json *effort, JsonBuf *out, char err[OSMOS_ERR]);
+bool ichat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *branch_tools,
+                       const Json *effort, JsonBuf *out, char err[OSMOS_ERR]);
 bool ichat_parse(const char *text, size_t len, JsonBuf *out, char err[OSMOS_ERR]);
 bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR]);
 void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out);

@@ -47,8 +47,8 @@ static bool shape(GgufMeta *m, MmprojShape *s)
       if (deep[i])
         return meta_fail(m, "clip.vision.is_deepstack_layers", "a deepstack layer: not supported");
   }
-  if (!isfinite(s->eps))
-    return meta_fail(m, "clip.vision.attention.layer_norm_epsilon", "not finite");
+  if (!isfinite(s->eps) || s->eps < 0.0f)
+    return meta_fail(m, "clip.vision.attention.layer_norm_epsilon", "not finite or negative");
   for (int c = 0; c < 3; c++)
     if (!(s->std[c] > 0))
       return meta_fail(m, "clip.vision.image_std", "not positive");
@@ -101,6 +101,8 @@ static bool tensors(Claim *c)
   const GgufTensor *pos = gguf_tensor(m->g, "v.position_embd.weight");
   if (!pos || pos->n_dims != 2)
     return osmos_fail(c->err, "v.position_embd.weight: %s", pos ? "of another number of dims" : "missing");
+  if (!pos->dims[1] || pos->dims[1] > 1024ull * 1024ull)
+    return osmos_fail(c->err, "v.position_embd.weight: %llu rows, not a square grid", (unsigned long long)pos->dims[1]);
   const uint32_t side = (uint32_t)sqrt((double)pos->dims[1]);
   if (!side || side > 1024 || (uint64_t)side * side != pos->dims[1])
     return osmos_fail(c->err, "v.position_embd.weight: %llu rows, not a square grid", (unsigned long long)pos->dims[1]);

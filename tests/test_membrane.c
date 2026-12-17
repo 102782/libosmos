@@ -906,6 +906,269 @@ static void test_pump_wait_failed(void)
   printf("  a held unit's failed read, then a wait with nothing reading: refused (%s), never blocked\n", err);
 }
 
+/* membrane_begin on a decode guess in m->stream must not strand the unit in m->stream across membrane_commit */
+static void test_begin_guess_no_strand(void)
+{
+  char err[OSMOS_ERR] = "";
+  Membrane *m = make(12, 4, NULL, 0);
+  visit(m, 0, false);
+  const uint32_t g = 1 * E + 2; /* layer 1 unit 2: cold, guessed during layer 0 */
+  membrane_guess(m, g);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  /* settle the guess into m->stream, then acquire via membrane_begin (CPU lane path) */
+  while (membrane_reading(m, g))
+    assert(membrane_pump_wait(m, g, err));
+  assert(membrane_begin(m, g));
+  membrane_settle(m);
+  assert(membrane_commit(m, err));
+  assert(membrane_in_pool(m, g)); /* promoted to m->pool, not stranded in m->stream */
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  membrane_begin on a decode guess promotes to m->pool on commit (never stranded in m->stream)\n");
+}
+
+/* the same, begun while the guess's read is still in flight (ds4's CPU lane: begin, drop_stale, settle, commit): the
+   promotion decided at begin, not by when the SSD lands it - promoted either way, as when the read had landed */
+static void test_begin_guess_in_flight(void)
+{
+  char err[OSMOS_ERR] = "";
+  Membrane *m = make(12, 4, NULL, 0);
+  visit(m, 0, false);
+  const uint32_t g = 1 * E + 2;
+  membrane_guess(m, g);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  const bool in_flight = membrane_reading(m, g); /* nothing pumped since the guess: its end not yet seen */
+  assert(membrane_begin(m, g));
+  assert(membrane_drop_stale(m, err));
+  membrane_settle(m);
+  assert(membrane_commit(m, err));
+  assert(membrane_in_pool(m, g));
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  membrane_begin on a guess still reading (%s) promotes on commit, as one already read\n",
+         in_flight ? "in flight" : "landed");
+}
+
+/* eviction-order determinism for membrane_begin on an in-flight guess: holding [g0, r1] where g0 < r1 is an in-flight
+   guess (CPU lane via membrane_begin) and r1 is resident in m->pool (GPU lane via membrane_hold) must produce the exact
+   same m->pool release order and eviction victim as when g0 had already landed (both via membrane_hold) */
+static void test_begin_guess_order_deterministic(void)
+{
+  char err[OSMOS_ERR] = "";
+  const uint32_t warm[2] = {1 * E + 1, 2 * E + 1};
+  bool kept[2][L * E];
+  bool saw_in_flight = false;
+  for (int mode = 0; mode < 2; mode++) /* 0: settled (hold + hold), 1: in-flight (begin + hold) */
+  {
+    MembraneOptions o = options(2, 4, warm, 2);
+    o.readers = mode == 0 ? 4 : 1;
+    o.ahead_limit = mode == 0 ? 0 : 1;
+    Membrane *m = membrane_create(&o, err);
+    assert(m && membrane_warm(m, err));
+    visit(m, 0, false);
+    membrane_guess(m, 1 * E + 0);
+    assert(membrane_commit(m, err));
+    if (mode == 0)
+      usleep(4000);
+    visit(m, 1, false);
+    if (mode == 0)
+    {
+      while (membrane_reading(m, 1 * E + 0))
+        assert(membrane_pump_wait(m, 1 * E + 0, err));
+      assert(membrane_hold(m, 1 * E + 0, err));
+    }
+    else
+    {
+      saw_in_flight = membrane_reading(m, 1 * E + 0);
+      assert(membrane_begin(m, 1 * E + 0));
+    }
+    assert(membrane_hold(m, 1 * E + 1, err)); /* resident in m->pool, ascending id after 1*E+0 */
+    assert(membrane_drop_stale(m, err));
+    membrane_settle(m);
+    assert(membrane_commit(m, err));
+    assert(membrane_in_pool(m, 1 * E + 0) && membrane_in_pool(m, 1 * E + 1));
+    /* next visit: both 1*E+0 and 1*E+1 released with identical next; one cold pick must evict 1*E+0 in both modes */
+    visit(m, 2, false);
+    take(m, 2 * E + 0);
+    assert(!membrane_in_pool(m, 1 * E + 0) && membrane_in_pool(m, 1 * E + 1) && membrane_in_pool(m, 2 * E + 0));
+    for (uint32_t u = 0; u < L * E; u++)
+      kept[mode][u] = membrane_in_pool(m, u);
+    membrane_end(m);
+    membrane_destroy(m);
+  }
+  for (uint32_t u = 0; u < L * E; u++)
+    assert(kept[0][u] == kept[1][u]);
+  printf("  membrane_begin guess eviction rank matches membrane_hold (in_flight=%d)\n", saw_in_flight);
+}
+
+/* 32-visit mixed CPU/GPU guess-split trace: fast (8r settled -> every guess hit via membrane_hold) vs slow (1r bounded
+   -> in-flight guess hits via membrane_begin, matching ds4's fwd_cpu_takes split) must produce identical m->pool
+   residency on every single visit */
+static void run_begin_guess_trace(int readers, uint64_t bound, bool settle, bool pool_at[32][L * E], int *n_begin)
+{
+  char err[OSMOS_ERR] = "";
+  uint32_t warm[4] = {0, E + 0, 2 * E + 0, 3 * E + 0};
+  MembraneOptions o = options(6, 6, warm, 4);
+  o.readers = readers, o.ahead_limit = bound;
+  Membrane *m = membrane_create(&o, err);
+  assert(m && membrane_warm(m, err));
+  int nb = 0;
+  uint32_t seed = 13579u;
+#define BRND(n) ((seed = seed * 1664525u + 1013904223u) >> 8) % (n)
+  for (uint32_t v = 0; v < 32; v++)
+  {
+    const uint32_t l = v % L, next = (l + 1) % L;
+    uint32_t picks[3] = {l * E + BRND(E), l * E + BRND(E), l * E + BRND(E)};
+    for (int i = 0; i < 3; i++) /* ascending expert id order (matches moe_route) */
+      for (int j = i + 1; j < 3; j++)
+        if (picks[j] < picks[i])
+        {
+          const uint32_t t = picks[i];
+          picks[i] = picks[j], picks[j] = t;
+        }
+    const uint32_t g[4] = {next * E + BRND(E), next * E + BRND(E), next * E + BRND(E), next * E + BRND(E)};
+    visit(m, l, false);
+    bool on_cpu[3] = {false, false, false};
+    for (int i = 0; i < 3; i++)
+    {
+      if (membrane_in_stream(m, picks[i]))
+      {
+        on_cpu[i] = true, nb++;
+        assert(membrane_begin(m, picks[i]));
+      }
+      else
+        assert(membrane_hold(m, picks[i], err));
+    }
+    assert(membrane_drop_stale(m, err));
+    for (int i = 0; i < 3; i++)
+      if (!on_cpu[i])
+      {
+        const void *d[POOL_PARTS];
+        assert(membrane_wait(m, picks[i], d, err));
+        check_dev(picks[i], d);
+      }
+    membrane_settle(m);
+    assert(membrane_commit(m, err));
+    for (uint32_t u = 0; u < L * E; u++)
+      pool_at[v][u] = membrane_in_pool(m, u);
+    for (int i = 0; i < 4; i++)
+      membrane_guess(m, g[i]);
+    if (settle)
+      usleep(4000);
+  }
+#undef BRND
+  membrane_end(m);
+  membrane_destroy(m);
+  if (n_begin)
+    *n_begin = nb;
+}
+
+static void test_begin_guess_trace_deterministic(void)
+{
+  bool pa[32][L * E], pb[32][L * E];
+  int na = 0, nb = 0;
+  run_begin_guess_trace(8, 0, true, pa, &na);
+  run_begin_guess_trace(1, 1, false, pb, &nb);
+  assert(nb > 0); /* slow run genuinely exercised in-flight membrane_begin guess hits */
+  for (uint32_t v = 0; v < 32; v++)
+    for (uint32_t u = 0; u < L * E; u++)
+      assert(pa[v][u] == pb[v][u]);
+  printf("  membrane_begin mixed CPU/GPU guess split: bit-identical m->pool across all 32 visits (begin_hits: fast=%d slow=%d)\n",
+         na, nb);
+}
+
+/* a decode guess begun while reading, then a copy failure on another unit before commit: membrane_end still drains the
+   in-flight guess and drops its m->stream copy cleanly (no stray guess left in m->stream) */
+static void test_begin_guess_end_after_copy_fail(void)
+{
+  char err[OSMOS_ERR] = "";
+  MembraneOptions o = options(6, 4, NULL, 0);
+  o.readers = 1, o.ahead_limit = 1;
+  Membrane *m = membrane_create(&o, err);
+  assert(m);
+  visit(m, 0, true);
+  take(m, 1 * E + 1); /* non-guess unit pinned in m->stream so hold() hits synchronous promote() */
+  visit(m, 0, false);
+  membrane_guess(m, 1 * E + 0);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  assert(membrane_begin(m, 1 * E + 0));
+  copy_fails = true;
+  assert(!membrane_hold(m, 1 * E + 1, err) && err[0]); /* sets m->n_failed while 1*E+0 may still be reading */
+  membrane_end(m);
+  copy_fails = false;
+  assert(!membrane_in_memory(m, 1 * E + 0) && !membrane_reading(m, 1 * E + 0));
+  visit(m, 2, false); /* pumps any straggler; 1*E+0 must remain cold (never stranded in m->stream) */
+  assert(!membrane_in_memory(m, 1 * E + 0));
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  membrane_begin guess + copy failure before commit: membrane_end drains & drops stream copy cleanly\n");
+}
+
+/* a prompt read-ahead (membrane_ahead) still reading when decode holds it promotes to m->pool at commit, matching one
+   that had already landed before membrane_hold */
+static void test_ahead_reading_promotes(void)
+{
+  char err[OSMOS_ERR] = "";
+  MembraneOptions o = options(6, 4, NULL, 0);
+  o.readers = 1;
+  Membrane *m = membrane_create(&o, err);
+  assert(m);
+  visit(m, 0, true);
+  membrane_ahead(m, 1 * E + 3);
+  visit(m, 1, false);
+  const bool in_flight = membrane_reading(m, 1 * E + 3);
+  take(m, 1 * E + 3);
+  assert(membrane_commit(m, err));
+  assert(membrane_in_pool(m, 1 * E + 3));
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  prompt read-ahead held while reading (%s) promotes to m->pool on commit\n",
+         in_flight ? "in flight" : "landed");
+}
+
+/* a decode guess begun while reading whose file read fails: promote_pending terminates cleanly without hanging, skips
+   promotion, and end_holds releases its hold cleanly */
+static void test_begin_guess_failed_read(void)
+{
+  char path[512], err[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, "%s/short_guess.bin", dir);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  for (uint64_t i = 0; i < UNIT; i++)
+    fputc(byte_at(i), f);
+  fclose(f);
+  const int fd = open(path, O_RDWR);
+  assert(fd >= 0);
+  const uint32_t bad = 1 * E + 2;
+  const PoolUnit kept = units[bad];
+  for (int k = 0; k < PARTS; k++)
+    units[bad].part[k] = (PoolRange){fd, part_offset(0, k), part_bytes[k]};
+  MembraneOptions o = options(6, 4, NULL, 0);
+  o.readers = 1;
+  Membrane *m = membrane_create(&o, err);
+  assert(m);
+  assert(ftruncate(fd, 1) == 0);
+  alarm(10);
+  visit(m, 0, false);
+  membrane_guess(m, bad);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  assert(membrane_begin(m, bad));
+  assert(membrane_drop_stale(m, err));
+  membrane_settle(m);
+  assert(membrane_commit(m, err));
+  assert(!membrane_in_pool(m, bad) && !membrane_in_memory(m, bad));
+  membrane_end(m);
+  alarm(0);
+  units[bad] = kept;
+  membrane_destroy(m);
+  close(fd);
+  printf("  membrane_begin on a failed guess read: commit terminates cleanly, hold released, no hang\n");
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -963,6 +1226,13 @@ int main(void)
     test_early_guess_deterministic();
     test_parts_ready();
     test_pump_wait_failed();
+    test_begin_guess_no_strand();
+    test_begin_guess_in_flight();
+    test_begin_guess_order_deterministic();
+    test_begin_guess_trace_deterministic();
+    test_begin_guess_failed_read();
+    test_begin_guess_end_after_copy_fail();
+    test_ahead_reading_promotes();
     test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();

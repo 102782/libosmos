@@ -1,61 +1,23 @@
-/* DFly2 loader, chunked head quantizer (Q8_0 / Q4_0), and scratch borrowing (hy4_draft_impl.h) */
-#include <errno.h>
-#include <fcntl.h>
-#include <math.h>
+/* DFly2 loader and scratch borrowing (hy4_draft_impl.h) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include <hip/hip_runtime_api.h>
 
 #include "hy4_draft_impl.h"
-#include "osmos/cpu/par.h"
 #include "osmos/err.h"
+#include "osmos/gpu/bufs.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 #include "osmos/model/safetensors.h"
 #include "osmos/model/tensor.h"
+#include "osmos/run/gpu.h"
 
 #define DFLY_PREFIX "model.dfly_layers."
 #define DFLY_READ_PIECE (64u << 20)
-#define HEAD_CHUNK_ROWS 4096u
-#define DFLY_ALIGN 256ull
-
-typedef struct DflySlice
-{
-  void **p;
-  uint64_t bytes;
-} DflySlice;
-
-static uint64_t align256(uint64_t n) { return (n + DFLY_ALIGN - 1u) & ~(DFLY_ALIGN - 1u); }
-
-static uint64_t slices_bytes(const DflySlice *s, size_t n)
-{
-  uint64_t off = 0;
-  for (size_t i = 0; i < n; i++)
-    if (s[i].bytes)
-      off = align256(off) + s[i].bytes;
-  return align256(off);
-}
-
-static void slices_carve(uint8_t *base, const DflySlice *s, size_t n)
-{
-  uint64_t off = 0;
-  for (size_t i = 0; i < n; i++)
-  {
-    if (!s[i].bytes)
-    {
-      *s[i].p = NULL;
-      continue;
-    }
-    off = align256(off);
-    *s[i].p = base + off;
-    off += s[i].bytes;
-  }
-}
 
 static const GgufTensor *need(const Gguf *g, const char *name, uint64_t d0, uint64_t d1, char *err)
 {
@@ -84,203 +46,24 @@ static bool small(GpuBufs *b, const Gguf *g, const GgufTensor *t, float **dev)
   return ok;
 }
 
-/* ggml's quantize_row_q8_0_ref: d = amax / 127 (f16), codes round(x / d), guarded against subnormals & NaN */
-static void q8_block(const float v[32], uint8_t *o)
-{
-  float amax = 0.0f;
-  for (int i = 0; i < 32; i++)
-    amax = fmaxf(amax, fabsf(v[i]));
-  const float d = amax / 127.0f;
-  const float id = (d != 0.0f && isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
-  const _Float16 h = (_Float16)(id != 0.0f ? d : 0.0f);
-  memcpy(o, &h, 2);
-  for (int i = 0; i < 32; i++)
-  {
-    const float s = v[i] * id;
-    const int c = isfinite(s) ? (int)roundf(s) : 0;
-    o[2 + i] = (uint8_t)(int8_t)(c < -127 ? -127 : c > 127 ? 127 : c);
-  }
-}
-
-static void q8_row(const float *x, uint32_t n, uint8_t *out)
-{
-  for (uint32_t b = 0; b < n / 32; b++)
-    q8_block(x + b * 32, out + b * 34);
-}
-
-/* ggml's quantize_row_q4_0_ref: d = signed_max / -8 (f16), codes clamp([0, 15], x / d + 8.5), NaN/subnormal-safe */
-static void q4_block(const float v[32], uint8_t *o)
-{
-  float amax = 0.0f, mx = 0.0f;
-  for (int i = 0; i < 32; i++)
-  {
-    const float a = fabsf(v[i]);
-    if (a > amax)
-      amax = a, mx = v[i];
-  }
-  const float dd = mx / -8.0f;
-  const float id = (dd != 0.0f && isfinite(1.0f / dd)) ? 1.0f / dd : 0.0f;
-  const _Float16 h = (_Float16)(id != 0.0f ? dd : 0.0f);
-  memcpy(o, &h, 2);
-  for (int i = 0; i < 16; i++)
-  {
-    const float fa = v[i] * id + 8.5f, fc = v[i + 16] * id + 8.5f;
-    const int a = isfinite(fa) ? (int)fa : 8;
-    const int c = isfinite(fc) ? (int)fc : 8;
-    const int ca = a < 0 ? 0 : a > 15 ? 15 : a;
-    const int cc = c < 0 ? 0 : c > 15 ? 15 : c;
-    o[2 + i] = (uint8_t)(ca | (cc << 4));
-  }
-}
-
 /* kv_b [heads x (nope + v_dim)] x latent split into target's absorbed k_b ([latent][nope]) and v_b ([v_dim][latent]) */
 static bool split_kvb(GpuBufs *b, const Gguf *g, const GgufTensor *t, uint32_t H, uint32_t nope, uint32_t vd,
                       uint32_t lat, void **k_b, void **v_b)
 {
   float *kv = tensor_f32(g, t, &(uint64_t){0});
-  const uint64_t kb_row = (uint64_t)(nope / 32) * 34, vb_row = (uint64_t)(lat / 32) * 34;
-  const uint64_t kb = (uint64_t)H * lat * kb_row, vb = (uint64_t)H * vd * vb_row;
-  uint8_t *hk = malloc(kb), *hv = malloc(vb);
-  float *tmp = malloc((uint64_t)nope * sizeof *tmp);
-  bool ok = kv && hk && hv && tmp;
+  const uint64_t k_elems = (uint64_t)H * lat * nope, v_elems = (uint64_t)H * vd * lat;
+  float *fk = malloc(k_elems * F), *fv = malloc(v_elems * F);
+  bool ok = kv && fk && fv;
   for (uint32_t h = 0; ok && h < H; h++)
   {
     const float *base = kv + (uint64_t)h * (nope + vd) * lat;
     for (uint32_t j = 0; j < lat; j++)
-    {
       for (uint32_t i = 0; i < nope; i++)
-        tmp[i] = base[(uint64_t)i * lat + j];
-      q8_row(tmp, nope, hk + ((uint64_t)h * lat + j) * kb_row);
-    }
-    for (uint32_t r = 0; r < vd; r++)
-      q8_row(base + (uint64_t)(nope + r) * lat, lat, hv + ((uint64_t)h * vd + r) * vb_row);
+        fk[((uint64_t)h * lat + j) * nope + i] = base[(uint64_t)i * lat + j];
+    memcpy(fv + (uint64_t)h * vd * lat, base + (uint64_t)nope * lat, (uint64_t)vd * lat * F);
   }
-  ok = ok && hy4_alloc(b, k_b, kb) && hy4_alloc(b, v_b, vb) &&
-       hipMemcpy(*k_b, hk, kb, hipMemcpyHostToDevice) == hipSuccess &&
-       hipMemcpy(*v_b, hv, vb, hipMemcpyHostToDevice) == hipSuccess;
-  free(kv), free(hk), free(hv), free(tmp);
-  return ok;
-}
-
-typedef struct Q8Up
-{
-  const float *x;
-  uint32_t cols;
-  uint8_t *q;
-} Q8Up;
-
-static void q8_rows(void *ctx, uint64_t r0, uint64_t r1)
-{
-  const Q8Up *u = ctx;
-  const uint64_t rb = (uint64_t)(u->cols / 32) * 34;
-  for (uint64_t r = r0; r < r1; r++)
-    q8_row(u->x + r * u->cols, u->cols, u->q + r * rb);
-}
-
-bool hy4_q8_up(GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev)
-{
-  if (!b || !x || !dev || !cols || cols % 32 != 0 || !rows)
-    return false;
-  const uint64_t rb = (uint64_t)(cols / 32) * 34;
-  uint8_t *q = malloc(rows * rb);
-  if (q)
-    cpu_par_rows(rows, 256, q8_rows, &(Q8Up){x, cols, q});
-  const bool ok = q && hy4_alloc(b, dev, rows * rb) &&
-                  hipMemcpy(*dev, q, rows * rb, hipMemcpyHostToDevice) == hipSuccess;
-  free(q);
-  return ok;
-}
-
-/* Chunked BF16/F32 -> Q8_0 or Q4_0 head upload (~50 MiB host RAM peak instead of 2.6 GiB) */
-typedef struct HeadQuantCtx
-{
-  const uint8_t *raw;
-  uint8_t *q;
-  uint32_t cols, src_type;
-  bool q4;
-} HeadQuantCtx;
-
-static void head_quant_rows(void *ctx, uint64_t r0, uint64_t r1)
-{
-  const HeadQuantCtx *c = ctx;
-  const uint32_t nb = c->cols / 32;
-  const uint64_t es = c->src_type == QTYPE_F32 ? 4u : 2u;
-  const uint64_t src_rb = (uint64_t)c->cols * es;
-  const uint64_t dst_bb = c->q4 ? 18u : 34u;
-  const uint64_t dst_rb = (uint64_t)nb * dst_bb;
-  for (uint64_t r = r0; r < r1; r++)
-  {
-    const uint8_t *sr = c->raw + r * src_rb;
-    uint8_t *dr = c->q + r * dst_rb;
-    for (uint32_t bl = 0; bl < nb; bl++)
-    {
-      float v[32];
-      if (c->src_type == QTYPE_BF16)
-      {
-        const uint8_t *p = sr + (uint64_t)bl * 64;
-        for (int i = 0; i < 32; i++)
-        {
-          const uint16_t h = (uint16_t)(p[2 * i] | ((uint16_t)p[2 * i + 1] << 8));
-          const uint32_t u = (uint32_t)h << 16;
-          memcpy(&v[i], &u, 4);
-        }
-      }
-      else
-        memcpy(v, sr + (uint64_t)bl * 128, sizeof v);
-      if (c->q4)
-        q4_block(v, dr + (uint64_t)bl * 18);
-      else
-        q8_block(v, dr + (uint64_t)bl * 34);
-    }
-  }
-}
-
-static bool pread_all(int fd, void *buf, uint64_t bytes, uint64_t off)
-{
-  for (uint64_t at = 0; at < bytes;)
-  {
-    const ssize_t n = pread(fd, (uint8_t *)buf + at, bytes - at, (off_t)(off + at));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return false;
-    at += (uint64_t)n;
-  }
-  return true;
-}
-
-bool hy4_head_quant_up(GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, void **dev)
-{
-  if (!b || !g || !t || !dev || t->n_dims != 2)
-    return false;
-  const uint64_t es = t->type == QTYPE_F32 ? 4u : t->type == QTYPE_BF16 ? 2u : 0u;
-  if (!es || !t->dims[0] || t->dims[0] > UINT32_MAX || t->dims[0] % 32 != 0 || !t->dims[1])
-    return false;
-  const uint32_t cols = (uint32_t)t->dims[0];
-  const uint64_t rows = t->dims[1];
-  const uint64_t src_rb = (uint64_t)cols * es;
-  if (t->bytes != rows * src_rb || t->file < 0 || t->file >= g->n_files)
-    return false;
-  const uint64_t dst_rb = (uint64_t)(cols / 32) * (q4 ? 18u : 34u);
-  const uint64_t chunk = rows < HEAD_CHUNK_ROWS ? rows : HEAD_CHUNK_ROWS;
-  uint8_t *raw = malloc(chunk * src_rb);
-  uint8_t *qbuf = malloc(chunk * dst_rb);
-  int fd = raw && qbuf ? open(g->paths[t->file], O_RDONLY) : -1;
-  bool ok = raw && qbuf && fd >= 0 && hy4_alloc(b, dev, rows * dst_rb);
-  for (uint64_t r0 = 0; ok && r0 < rows; r0 += chunk)
-  {
-    const uint64_t n = rows - r0 < chunk ? rows - r0 : chunk;
-    ok = pread_all(fd, raw, n * src_rb, t->offset + r0 * src_rb);
-    if (ok)
-    {
-      cpu_par_rows(n, 128, head_quant_rows, &(HeadQuantCtx){raw, qbuf, cols, t->type, q4});
-      ok = hipMemcpy((uint8_t *)*dev + r0 * dst_rb, qbuf, n * dst_rb, hipMemcpyHostToDevice) == hipSuccess;
-    }
-  }
-  if (fd >= 0)
-    close(fd);
-  free(raw);
-  free(qbuf);
+  ok = ok && gpu_q8_up(b, fk, (uint64_t)H * lat, nope, k_b) && gpu_q8_up(b, fv, (uint64_t)H * vd, lat, v_b);
+  free(kv), free(fk), free(fv);
   return ok;
 }
 
@@ -293,7 +76,7 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
     if (d->q8)
     {
       float *x = tensor_f32(d->st, t, &(uint64_t){0});
-      const bool ok = hy4_q8_up(&d->bufs, x, t->dims[1], (uint32_t)t->dims[0], slot);
+      const bool ok = gpu_q8_up(&d->bufs, x, t->dims[1], (uint32_t)t->dims[0], slot);
       free(x);
       if (!ok)
         return false;
@@ -331,8 +114,7 @@ void hy4_dfly_free(Hy4Forward *f)
 
 static bool fail_dfly(Hy4Forward *f, char *err, const char *fallback)
 {
-  const char *why = ledger_why(f->ledger);
-  return osmos_fail(err, "%s", why ? why : fallback);
+  return gpu_fail_alloc(f->ledger, err, fallback);
 }
 
 bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR])
@@ -370,10 +152,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   void *pin = NULL;
   if (!(d->dev = calloc(d->st->n_tensors, sizeof *d->dev)) ||
       ledger_host_malloc(f->ledger, &pin, DFLY_READ_PIECE, 0) != hipSuccess)
-  {
-    const char *why = ledger_why(f->ledger);
-    return hy4_dfly_free(f), osmos_fail(err, "%s", why ? why : "out of memory (DFly2's table or a pinned piece)");
-  }
+    return hy4_dfly_free(f), fail_dfly(f, err, "out of memory (DFly2's table or a pinned piece)");
   bool ok = true;
   {
     const GgufTensor *gp = gguf_tensor(d->st, DFLY_PREFIX "0.mlp.gate_proj.weight");
@@ -431,7 +210,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       for (uint64_t c = 0; c < 2ull * D; c++)
         w[r * 2 * D + c] *= gv[r];
     ok = (w && gv &&
-          (q8 ? hy4_q8_up(&d->bufs, w, D, 2 * D, (void **)&d->eh)
+          (q8 ? gpu_q8_up(&d->bufs, w, D, 2 * D, (void **)&d->eh)
               : up_f32(&d->bufs, w, (uint64_t)D * 2 * D, &d->eh))) ||
          fail_dfly(f, err, "DFly2: the fusion not made");
     free(w), free(gv);
@@ -449,7 +228,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       float *both = xg && xu ? malloc(2 * one * F) : NULL;
       if (both)
         memcpy(both, xg, one * F), memcpy(both + one, xu, one * F);
-      ok = (both && hy4_q8_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu)) ||
+      ok = (both && gpu_q8_up(&d->bufs, both, 2ull * d->corr_ff, 2 * D, &d->corr_gu)) ||
            fail_dfly(f, err, "DFly2: corr_gu Q8_0 not made");
       free(both), free(xg), free(xu);
     }
@@ -472,7 +251,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   const GgufTensor *out = f->w->output;
   if (ok && q8 && (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
   { /* chunked BF16/F32 -> Q4_0 drafts' head (~45 MiB peak host RAM, parallel CPU quant) */
-    ok = hy4_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
+    ok = gpu_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
          fail_dfly(f, err, "DFly2: the head's Q4_0 copy");
   }
 
@@ -485,7 +264,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   if (ffm > wide)
     wide = ffm;
   const uint64_t X16 = (R + MM_TILE - 1) / MM_TILE * MM_TILE;
-  const DflySlice slices[] = {
+  const GpuArenaSlice slices[] = {
       {(void **)&d->sel, R * d->cap * 4},
       {(void **)&d->n_sel, R * 4},
       {(void **)&d->h, R * D * F},
@@ -513,7 +292,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   };
   if (ok)
   {
-    const uint64_t need_b = slices_bytes(slices, sizeof slices / sizeof *slices);
+    const uint64_t need_b = gpu_arena_align(gpu_arena_bytes(0, slices, sizeof slices / sizeof *slices));
     uint8_t *base = NULL;
     if (f->scratch && need_b <= f->attn_part_sp_off)
       base = f->scratch;
@@ -524,13 +303,16 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     if (!base)
       ok = false;
     else
-      slices_carve(base, slices, sizeof slices / sizeof *slices);
+      gpu_arena_carve(base, 0, slices, sizeof slices / sizeof *slices);
   }
   /* Coherent mapped host/device controls (zero H2D/D2H copies per draft pass) */
-  ok = ok && hy4_mapped(&d->bufs, &d->pin_ids, &d->ids, R * 4) &&
-       hy4_mapped(&d->bufs, &d->pin_pos, &d->pos, R * 4) && hy4_mapped(&d->bufs, &d->pin_y, &d->y_ids, N * 4) &&
-       hy4_mapped(&d->bufs, &d->pin_pick, &d->pick, R * 4) && hy4_mapped(&d->bufs, &d->pin_prob, &d->prob, R * F) &&
-       hy4_mapped(&d->bufs, &d->pin_overflow, &d->overflow, 4) && (d->ev = gpu_event_create()) != NULL;
+  ok = ok && gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_ids, &d->ids, R * 4) &&
+       gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_pos, &d->pos, R * 4) &&
+       gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_y, &d->y_ids, N * 4) &&
+       gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_pick, &d->pick, R * 4) &&
+       gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_prob, &d->prob, R * F) &&
+       gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->pin_overflow, &d->overflow, 4) &&
+       (d->ev = gpu_event_create()) != NULL;
   if (ok)
   {
     *d->pin_overflow = 0;

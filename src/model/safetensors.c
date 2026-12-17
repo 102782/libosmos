@@ -13,6 +13,7 @@
 #include "osmos/err.h"
 
 #define ST_MAX_HEADER (100u << 20) /* the header's bytes at most (the format's own limit: 100 MB) */
+#define ST_MAX_AST (256u << 20)    /* cap parsed JSON AST allocations against tiny-value blowup */
 
 static Gguf *fail(Gguf *g, char *err, const char *path, const char *why)
 {
@@ -62,9 +63,13 @@ Gguf *st_create(const char *path, char err[OSMOS_ERR])
     return fail(g, err, path, "out of memory");
   g->n_files = 1;
   struct stat st;
-  FILE *f = stat(path, &st) == 0 ? fopen(path, "rb") : NULL;
-  if (!f)
+  FILE *f = fopen(path, "rb");
+  if (!f || fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+  {
+    if (f)
+      fclose(f);
     return fail(g, err, path, "cannot open");
+  }
   g->sizes[0] = (uint64_t)st.st_size;
   uint8_t len8[8];
   uint64_t hn = 0;
@@ -84,7 +89,7 @@ Gguf *st_create(const char *path, char err[OSMOS_ERR])
   const bool got = head && fread(head, 1, hn, f) == hn;
   fclose(f);
   char jerr[OSMOS_ERR] = "";
-  Json *j = got ? json_parse_unique(head, hn, jerr) : NULL;
+  Json *j = got ? json_parse_unique_within(head, hn, ST_MAX_AST, NULL, jerr) : NULL;
   free(head);
   if (!j || j->type != JSON_OBJECT)
   {

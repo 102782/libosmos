@@ -468,18 +468,7 @@ __device__ inline void mla_kv_body(const float* in, const float* norm_w, uint32_
     for (uint32_t bl = wave; bl < nblk; bl += kThreads / 32) {
       const uint32_t d = bl * 32 + lane;
       const float v = norm_w[d] * (in[d] * r);
-      float amax = fabsf(v);
-      for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
-      const float dd = amax / 127.0f;
-      const float inv = dd != 0.0f ? 1.0f / dd : 0.0f;
-      const float id = isfinite(inv) ? inv : 0.0f;
-      uint8_t* blk = out + (uint64_t) bl * 34;
-      if (lane == 0) {
-        float dd_k = dd;
-        osmos_keep(dd_k);
-        *(__half*) blk = __float2half(dd_k);
-      }
-      blk[2 + lane] = (uint8_t) (int8_t) roundf(v * id);
+      q8_0_wave_store(v, out + (uint64_t) bl * 34, lane);
     }
   }
   for (uint32_t i = threadIdx.x; i < rope_dim / 2; i += kThreads) rope_pair(in + latent, rope_out, i, p, freqs);
@@ -1084,7 +1073,6 @@ __device__ inline void ix_score_persist_body(const float* q, const float* w, con
     float4 pre[kIxPLoads];
     fetch(pre, blockIdx.x);
     for (uint32_t tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
-      __syncthreads();
 #pragma unroll
       for (uint32_t j = 0; j < kIxPLoads; j++) {
         const uint32_t i = threadIdx.x + kThreads * j;
@@ -1570,7 +1558,7 @@ static bool hc_pre_impl(const float* h, const float* fn, const float* scale, con
   if (fn) {
     const uint64_t len64 = (uint64_t) hc * dim;
     if (len64 > UINT32_MAX || len64 % kHcParts) return false;
-    if ((uint64_t) 2 * HY4_HC_MAX * (len64 / kHcParts) * 4 > 48 * 1024) return false;
+    if ((uint64_t) rows * (len64 / kHcParts) * 4 + (uint64_t) (rows + 1) * kThreads * 4 > 48 * 1024) return false;
     const uint32_t len = (uint32_t) len64;
     const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
     if (rows == 2 * hc)
@@ -1653,7 +1641,7 @@ extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, 
   if (len64 > UINT32_MAX || len64 % kHcParts) return false;
   if (next_rows != hc && next_rows != 2 * hc) return false;
   const uint32_t len = (uint32_t) len64, seg = len / kHcParts;
-  if ((uint64_t) next_rows * seg * 4 > 48 * 1024) return false;
+  if ((uint64_t) next_rows * seg * 4 + (uint64_t) (next_rows + 1) * kThreads * 4 > 48 * 1024) return false;
   const hipStream_t s = st(stream);
   const uint32_t gy = launches::grid_y((uint32_t) (((uint64_t) n_tok + kHcTok - 1) / kHcTok));
   constexpr uint32_t kFusedMaxTok = 8;
@@ -2294,7 +2282,8 @@ __global__ __launch_bounds__(kPickThreads) void dfly_pick_kernel(const float* x,
   float s = 0;
   for (uint32_t i = threadIdx.x; i < n; i += kPickThreads) s += expf(row[i] - m);
   s = block_sum<kPickThreads>(s, lds);
-  if (threadIdx.x == 0) id[blockIdx.x] = best, p[blockIdx.x] = 1.0f / s;
+  const bool valid = isfinite(m) && s > 0.0f && isfinite(s);
+  if (threadIdx.x == 0) id[blockIdx.x] = valid ? best : -1, p[blockIdx.x] = valid ? 1.0f / s : 0.0f;
 }
 
 extern "C" bool hy4_dfly_pick(const float* logits, uint32_t n, int32_t* id, float* p, void* stream) {
@@ -2347,7 +2336,7 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float*
 #pragma unroll
       for (uint32_t j = 0; j < kPickRegs; j++) {
         const uint32_t i = lo + threadIdx.x + j * kPickBlock;
-        if (i < hi) s += m == -INFINITY ? 0.0f : expf(reg[j] - m);
+        if (i < hi) s += m == -INFINITY ? (isnan(reg[j]) ? NAN : 0.0f) : expf(reg[j] - m);
       }
       s = block_sum<kPickBlock>(s, lds);
       if (!threadIdx.x) {
@@ -2363,7 +2352,10 @@ __global__ __launch_bounds__(kPickBlock) void dfly_pick_part_kernel(const float*
       const int best = block_argmax<kPickBlock>(&bv, bi, lds, ldi);
       const float m = bv;
       float s = 0.0f;
-      for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) s += m == -INFINITY ? 0.0f : expf(row[i] - m);
+      for (uint32_t i = lo + threadIdx.x; i < hi; i += kPickBlock) {
+        const float v = row[i];
+        s += m == -INFINITY ? (isnan(v) ? NAN : 0.0f) : expf(v - m);
+      }
       s = block_sum<kPickBlock>(s, lds);
       if (!threadIdx.x) {
         pv[(uint64_t) r * kPickSplit + b] = m;
@@ -2385,9 +2377,11 @@ __global__ __launch_bounds__(kPickSplit) void dfly_pick_merge_kernel(const float
   const float mv = pv[(uint64_t) r * kPickSplit + t];
   float v = mv;
   const int best = block_argmax<kPickSplit>(&v, pi[(uint64_t) r * kPickSplit + t], lds, ldi);
-  const float scaled = (mv == -INFINITY || v == -INFINITY) ? 0.0f : ps[(uint64_t) r * kPickSplit + t] * expf(mv - v);
+  const float psv = ps[(uint64_t) r * kPickSplit + t];
+  const float scaled = isnan(psv) ? NAN : (mv == -INFINITY || v == -INFINITY) ? 0.0f : psv * expf(mv - v);
   const float s = block_sum<kPickSplit>(scaled, lds);
-  if (!t) id[r] = best, p[r] = 1.0f / s;
+  const bool valid = isfinite(v) && s > 0.0f && isfinite(s);
+  if (!t) id[r] = valid ? best : -1, p[r] = valid ? 1.0f / s : 0.0f;
 }
 
 extern "C" uint64_t hy4_dfly_pick_scratch(uint32_t rows) {

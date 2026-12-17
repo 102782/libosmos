@@ -182,6 +182,9 @@ int main(void)
   }
   refusals(&cs[0]);
   assert(mrope_fits(4, 8) && !mrope_fits(32, 8) && !mrope_fits(0, 8));
+  assert(!mrope_fits(UINT32_MAX, 1) && !mrope_fits(1, UINT32_MAX));
+  const int neg_sec[4] = {16, 16, -2, 0};
+  assert(!mrope_imrope(NULL, 32, axis) && !mrope_imrope(sections, 32, NULL) && !mrope_imrope(neg_sec, 32, axis));
   printf("[test_mrope] ok\n");
   return 0;
 }

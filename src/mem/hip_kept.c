@@ -32,3 +32,44 @@ const char *kept_greedy(const KeptView *k, uint32_t row0, uint32_t n, int32_t *i
       return "a NaN in a row's logits";
   return NULL;
 }
+
+const float *kept_gather_device(const float *h, uint32_t dim, const int32_t *slot, uint32_t n, uint32_t kept,
+                                float *scratch, void *stream)
+{
+  if (!h || !slot || !dim || !kept || kept > n)
+    return NULL;
+  if (kept == n)
+    return h;
+  uint32_t first = n, last = 0, cnt = 0;
+  for (uint32_t r = 0; r < n; r++)
+    if (slot[r] >= 0)
+    {
+      if (first == n)
+        first = r;
+      last = r, cnt++;
+    }
+  if (cnt != kept)
+    return NULL;
+  if (last - first + 1 == kept)
+    return h + (uint64_t)first * dim;
+  if (!scratch)
+    return NULL;
+  const hipStream_t st = (hipStream_t)stream;
+  for (uint32_t r = 0; r < n;)
+  {
+    if (slot[r] < 0)
+    {
+      r++;
+      continue;
+    }
+    const int32_t s0 = slot[r];
+    uint32_t run = 1;
+    while (r + run < n && slot[r + run] == s0 + (int32_t)run)
+      run++;
+    if (hipMemcpyAsync(scratch + (uint64_t)s0 * dim, h + (uint64_t)r * dim, (uint64_t)run * dim * sizeof(float),
+                       hipMemcpyDeviceToDevice, st) != hipSuccess)
+      return NULL;
+    r += run;
+  }
+  return scratch;
+}

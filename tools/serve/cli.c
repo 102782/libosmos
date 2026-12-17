@@ -124,21 +124,9 @@ static bool parse_gib_bytes(const char *s, bool allow_zero, uint64_t *bytes)
     return false;
   if (!allow_zero && !(gib > 0.0))
     return false;
-  const double b = gib * (double)(1ull << 30);
-  if (!allow_zero && b < 1.0)
+  if (!allow_zero && gib * SERVE_GIB < 1.0)
     return false;
-  *bytes = b >= (double)UINT64_MAX ? UINT64_MAX : (uint64_t)b;
-  return true;
-}
-
-static bool parse_whole_u32(const char *s, uint32_t dflt, uint32_t lo, uint32_t hi, uint32_t *out)
-{
-  if (!s)
-    return *out = dflt, true;
-  double v = 0;
-  if (!serve_parse_num(s, dflt, (double)lo, (double)hi, &v) || v != (double)(uint32_t)v)
-    return false;
-  *out = (uint32_t)v;
+  *bytes = serve_gib_to_bytes(gib);
   return true;
 }
 
@@ -299,13 +287,13 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return true;
   if (!a->model)
     return osmos_fail(err, "--model is required (try --help)");
-  if (!parse_whole_u32(slot_cap_s, SERVE_SLOT_CAP_DEFAULT, 1, SERVE_SLOT_CAP_MAX, &a->sf.cap))
+  if (!serve_parse_u32(slot_cap_s, SERVE_SLOT_CAP_DEFAULT, 1, SERVE_SLOT_CAP_MAX, &a->sf.cap))
     return osmos_fail(err, "--slot-cap '%s': whole integer in 1..%u", slot_cap_s, SERVE_SLOT_CAP_MAX);
   if (!serve_parse_num(slot_gb_s, SERVE_SLOT_GB_DEFAULT, SERVE_SLOT_GB_MIN, SERVE_GIB_MAX, &a->sf.gb))
     return osmos_fail(err, "--slot-gb '%s': number in %.3f..%.0f", slot_gb_s, SERVE_SLOT_GB_MIN, SERVE_GIB_MAX);
   if (!serve_parse_num(slot_ram_s, -1.0, 0.0, SERVE_GIB_MAX, &a->sf.ram_gb))
     return osmos_fail(err, "--slot-ram-gb '%s': number in 0..%.0f", slot_ram_s, SERVE_GIB_MAX);
-  if (!parse_whole_u32(slot_min_s, SERVE_SLOT_MIN_DEFAULT, 1, SERVE_SLOT_MIN_MAX, &a->sf.min))
+  if (!serve_parse_u32(slot_min_s, SERVE_SLOT_MIN_DEFAULT, 1, SERVE_SLOT_MIN_MAX, &a->sf.min))
     return osmos_fail(err, "--slot-min '%s': whole integer in 1..%u", slot_min_s, SERVE_SLOT_MIN_MAX);
   if (!serve_parse_num(slot_days_s, SERVE_SLOT_DAYS_DEFAULT, 0.0, SERVE_SLOT_DAYS_MAX, &a->sf.days))
     return osmos_fail(err, "--slot-days '%s': number in 0..%.0f", slot_days_s, SERVE_SLOT_DAYS_MAX);
@@ -313,7 +301,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--max-context '%s': integer (or Nk/Nm) in 1..%u", max_ctx_s, SERVE_CTX_LIMIT);
   if (!serve_parse_scaled_u32(max_tok_s, SERVE_MAX_TOK_DEFAULT, 1, SERVE_CTX_LIMIT, &a->max_tokens))
     return osmos_fail(err, "--max-tokens '%s': integer (or Nk/Nm) in 1..%u", max_tok_s, SERVE_CTX_LIMIT);
-  if (!parse_whole_u32(draft_max_s, 0, 0, OSMOS_MAX_BLOCK, &a->draft_max))
+  if (!serve_parse_u32(draft_max_s, 0, 0, OSMOS_MAX_BLOCK, &a->draft_max))
     return osmos_fail(err, "--draft-max '%s': whole count in 0..%u", draft_max_s, (unsigned)OSMOS_MAX_BLOCK);
   if (a->drafter_feature && strcmp(a->drafter_feature, "mean") && strcmp(a->drafter_feature, "hc_mixed"))
     return osmos_fail(err, "--drafter-feature '%s': expected 'mean' or 'hc_mixed'", a->drafter_feature);

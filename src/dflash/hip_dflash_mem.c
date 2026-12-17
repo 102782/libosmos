@@ -219,6 +219,14 @@ bool df_validate_taps(const Q4xDflashGeometry *dg, int n_layers, bool final_tap,
   return true;
 }
 
+uint64_t df_rings_bytes(const Q4xDflashGeometry *dg, uint32_t ring_rows)
+{
+  if (!dg || !ring_rows || dg->n_layers < 1 || dg->n_layers > Q4X_DFLASH_MAX_LAYERS)
+    return 0;
+  const uint64_t elem = df_ring_f16(dg, ring_rows) ? sizeof(uint16_t) : DF_F;
+  return 2ull * (uint64_t)dg->n_layers * (uint64_t)ring_rows * (uint64_t)dg->n_kv_heads * (uint64_t)dg->head_dim * elem;
+}
+
 bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, uint32_t ring_rows, float **dk,
                     float **dv)
 {

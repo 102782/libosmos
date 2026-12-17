@@ -5,9 +5,10 @@
    geo.c / weights.c        — GGUF metadata, stage parser, strict weight validation
    hip_lfm3_bufs.c          — KV pool, persistent buffers, coherent mapped controls, phase-aliased scratch arena
    hip_lfm3_draft_make.c    — DFlash2 validation, upload, arena-borrowed DfBuf setup
-   hip_lfm3_make.c          — forward create/destroy, cached identity, LSA map load, weight joints, Q8_0 head
+   hip_lfm3_make.c          — forward create/destroy, cached identity, weight joints, Q8_0 head, conv transpose
    hip_lfm3_mat.c           — matrix/FFN/NPU dispatch helpers
-   hip_lfm3_layer.c         — shortconv, attention, paged KV put, LSA prefill/decode & block closing
+   hip_lfm3_lsa.c           — LSA map loading, prefill/decode sparse read, and async block closing
+   hip_lfm3_layer.c         — shortconv, attention, paged KV put, FFN & fused taps
    hip_lfm3_step.c          — step orchestration, kept-row gather, head, greedy, LFM3_PROFILE=1/2
    hip_lfm3_seq.c           — sequence lifecycle, reset, rollback, reach
    hip_lfm3_state.c         — full state & checksummed lightweight mark save/load
@@ -33,8 +34,10 @@
 #include "osmos/q4x/dflash.h"
 
 #define F 4ull                               /* a float's bytes */
-#define LFM3_CONV_SLOTS (LFM3_MAX_BACK + 1)  /* a convolution's states a sequence keeps: current + rollback reach */
 #define LFM3_X16_ROWS_MAX MM_X16_ROWS_MAX    /* cap x16 slab at mm's max tiled rows */
+#define LFM3_YARN_MAX_FACTOR 64u             /* maximum YaRN scaling factor per stage */
+#define LFM3_NPU_D 2048                      /* osmos1.7b dense Q8_0 NPU width */
+#define LFM3_NPU_FF 7680                     /* osmos1.7b dense Q8_0 NPU FFN width */
 
 typedef DfBuf Lfm3DfBuf;
 
@@ -80,6 +83,7 @@ struct Lfm3Forward
   uint32_t lsa_in;
   float *wq[LFM3_MAX_LAYERS], *wk[LFM3_MAX_LAYERS];
   LsaCloser *closer;
+  bool closer_dirty; /* true only when deferred block close was queued (skips closer mutex on 511/512 decode steps) */
   uint32_t sparse_from, sub_n, max_buckets;
   float *iqb, *lsa_sc;    /* carved from f->scratch (Phase B) when lsa_sparse_bufs */
   uint32_t *lists;        /* carved from f->scratch (Phase B) when lsa_sparse_bufs */
@@ -113,13 +117,17 @@ struct Lfm3Forward
   /* DFlash2 drafter */
   const Q4xDflash *df;
   void **df_dev;
+  bool *df_in_joint;
+  void *df_joints[2 * Q4X_DFLASH_MAX_LAYERS];
   void *df_head; /* Q4_0 copy of tied head for DFlash2 only (halves drafter head read; target keeps Q8_0) */
   float *taps;
   int tap_of[LFM3_MAX_LAYERS];
   uint32_t df_ring;
   uint64_t steps;
+  uint64_t df_gen;
   bool df_all_mm;
   OverflowFlag df_ovf;
+  DfOvfTracker df_ovf_trk;
   int32_t *df_overflow, *df_pin_overflow;
   Lfm3DfBuf d;
   /* optional XDNA 2 dense Q8_0 FFN gate+up offload */
@@ -156,7 +164,7 @@ struct Lfm3Seq
   uint32_t step_n, step_t0;
   uint64_t step_id;
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
-  int32_t df_lo, df_pos;
+  DfCursor df;
 };
 
 typedef struct Lfm3Run
@@ -177,8 +185,24 @@ static inline const void *lfm3_dev(const Lfm3Forward *f, const GgufTensor *t)
 }
 static inline const float *lfm3_fv(const Lfm3Forward *f, const GgufTensor *t) { return (const float *)lfm3_dev(f, t); }
 
+static inline uint32_t lfm3_conv_ring(const Lfm3Geometry *g)
+{
+  return (uint32_t)(g->conv_taps - 1) + LFM3_MAX_BACK;
+}
+static inline uint64_t lfm3_conv_ring_bytes(const Lfm3Geometry *g)
+{
+  return (uint64_t)lfm3_conv_ring(g) * (uint64_t)g->n_embd * F;
+}
+static inline void lfm3_join_closer(Lfm3Forward *f)
+{
+  if (f && f->closer_dirty)
+  {
+    (void)lsa_closer_join(f->closer);
+    f->closer_dirty = false;
+  }
+}
+
 /* hip_lfm3_bufs.c */
-bool lfm3_fail_alloc(Lfm3Forward *f, char *err, const char *fallback);
 bool lfm3_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool lfm3_pinned(GpuBufs *b, void *p, uint64_t bytes);
 bool lfm3_mapped(GpuBufs *b, void *host_p, void *dev_p, uint64_t bytes);
@@ -204,6 +228,13 @@ bool lfm3_mat2_16(Lfm3Forward *f, const GgufTensor *t0, uint32_t r0, float *y0, 
                   float *y1, uint32_t cols, const float *x, uint32_t n, bool read, bool have16);
 bool lfm3_ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, uint32_t n, float *ga, float *up,
                  bool read, bool have16, char *err);
+
+/* hip_lfm3_lsa.c */
+bool lfm3_lsa_load(Lfm3Forward *f, const char *path, char *err);
+bool lfm3_lsa_read_attention(Lfm3Forward *f, const Lfm3Run *R, int l, const float *qf, const float *kf,
+                             const float *gt, bool att_x16, uint32_t *dense);
+bool lfm3_lsa_decode_runs(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, const float *qf, const float *kf,
+                          const float *gt, AttnStep *dsteps, uint32_t *n_dense);
 
 /* hip_lfm3_layer.c */
 bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool fuse_out,

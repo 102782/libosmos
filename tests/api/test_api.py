@@ -20,11 +20,29 @@ import threading
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import synth_gguf
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 API = os.path.join(ROOT, "bin", "osmos-api")
 FAKE = os.path.join(ROOT, "tests", "api", "fake_engine.py")
-MODEL = os.environ.get("OSMOS_TEST_SHARD") or os.path.expanduser(
-    "~/Models/ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf")
+_SYNTH_DIR = tempfile.mkdtemp(prefix="osmos-api-synth-")
+atexit.register(lambda: shutil.rmtree(_SYNTH_DIR, ignore_errors=True))
+
+
+def _first_existing(candidates):
+    for p in candidates:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+DS_REAL = _first_existing([
+    os.environ.get("OSMOS_TEST_SHARD"),
+    os.path.expanduser("~/Models/ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf"),
+    os.path.expanduser("~/Models/ds1214/UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf"),
+])
+MODEL = DS_REAL or synth_gguf.ensure_ds4_shard1(_SYNTH_DIR)
 EOS = "<｜end▁of▁sentence｜>"
 CALLS = ("hm</think>Checking.\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n"
          "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
@@ -42,8 +60,11 @@ TOOLS = [{"type": "function", "function": {"name": "get_weather", "description":
 
 
 
-QWEN = os.environ.get("OSMOS_TEST_QWEN") or os.path.expanduser(
-    "~/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf")
+QWEN_REAL = _first_existing([
+    os.environ.get("OSMOS_TEST_QWEN"),
+    os.path.expanduser("~/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf"),
+])
+QWEN = QWEN_REAL or synth_gguf.ensure_qwen38(_SYNTH_DIR)
 QWEN4 = os.environ.get("OSMOS_TEST_QWEN4") or os.path.expanduser(
     "~/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf")
 GGUF_PY = os.environ.get("OSMOS_GGUF_PY") or os.path.expanduser("~/Projects/llama.cpp/gguf-py")
@@ -903,7 +924,11 @@ def qwen_template():
 sys.path.insert(0, os.path.join(ROOT, "tools", "install"))
 from gguf_scan import scan_header  # noqa: E402  (the installer's stdlib reader: an oracle apart from gguf.c)
 
-OSMOS17 = os.environ.get("OSMOS_TEST_LFM3") or os.path.expanduser("~/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf")
+OSMOS17 = _first_existing([
+    os.environ.get("OSMOS_TEST_LFM3"),
+    os.path.expanduser("~/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf"),
+    os.path.expanduser("~/Models/osmos/osmos1.7b-q8/osmos1.7b-Q8_0.gguf"),
+]) or synth_gguf.ensure_lfm3_q8(_SYNTH_DIR)
 ENGRAM_TABLE = "per_layer_token_embd.weight"
 
 
@@ -966,15 +991,19 @@ def whole(model):
     return all(os.path.exists(f) for f in shards(model))
 
 
-@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+MODEL_WHOLE = MODEL if whole(MODEL) else synth_gguf.ensure_ds4_whole(_SYNTH_DIR)
+
+
+@unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
 class Models(Served, unittest.TestCase):
     """issue #88: GET /v1/models says the weights' quantization as stored, the Engram's table apart, the pack, the
     file's own general.file_type - known from the headers before the engine is up"""
+    model = MODEL_WHOLE
     settings = {"pack": "ud-iq1_m"}
 
     def test_quantization(self):
         loading = json.loads(self.get("/v1/models")[1])["data"][0]
-        (weights, wbpw), (engram, ebpw) = quant_oracle(MODEL)
+        (weights, wbpw), (engram, ebpw) = quant_oracle(MODEL_WHOLE)
         self.assertEqual(loading["quantization"], weights)
         self.assertEqual(loading["osmos"], {"ready": False, "pack": "ud-iq1_m", "bpw": wbpw, "file_type": 7,
                                             "engram": {"quantization": engram, "bpw": ebpw},
@@ -1019,7 +1048,7 @@ def serve_once(cfg):
     return None, p, port
 
 
-@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+@unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
 class ModelsOverlay(unittest.TestCase):
     """an overlay's types in place of the model's (an abliteration patch changes what is served); one that does not fit
     the model: no report (its fields left out, the reason said) - osmos-serve refuses such a model itself"""
@@ -1029,11 +1058,11 @@ class ModelsOverlay(unittest.TestCase):
         ov, cfg = os.path.join(d, "patch.gguf"), os.path.join(d, "osmos.json")
         overlay_file(ov, tensors)
         with open(cfg, "w") as f:
-            json.dump({"pack": "patched", "model": MODEL, "overlay": ov, "max_context": 4096}, f)
+            json.dump({"pack": "patched", "model": MODEL_WHOLE, "overlay": ov, "max_context": 4096}, f)
         return ov, serve_once(cfg)
 
     def test_overlay_counted(self):
-        name, dims = a_norm(MODEL)
+        name, dims = a_norm(MODEL_WHOLE)
         n = dims[0]
         ov, (code, p, port) = self.run_with([(name, dims, 2, b"\0" * (n // 32 * 18))])  # F32 -> Q4_0 (none in the model)
         self.assertIsNone(code, p if isinstance(p, str) else "")
@@ -1043,10 +1072,10 @@ class ModelsOverlay(unittest.TestCase):
             got = json.loads(c.getresponse().read())["data"][0]
         finally:
             p.kill(), p.communicate()
-        (weights, wbpw), _ = quant_oracle(MODEL, ov)
+        (weights, wbpw), _ = quant_oracle(MODEL_WHOLE, ov)
         self.assertEqual((got["quantization"], got["osmos"]["bpw"]), (weights, wbpw))
         self.assertIn("Q4_0", weights)
-        self.assertNotIn("Q4_0", quant_oracle(MODEL)[0][0])
+        self.assertNotIn("Q4_0", quant_oracle(MODEL_WHOLE)[0][0])
 
     def test_overlay_refused(self):
         _, (code, p, port) = self.run_with([("blk.999.not_a_tensor.weight", [32], 0, b"\0" * 128)])
@@ -1300,7 +1329,7 @@ class StreamNgram(Served, unittest.TestCase):
             self.assertIn("stream_ngram", r.stderr)
 
 
-@unittest.skipUnless(whole(MODEL), "not every UD-IQ1_M shard (CI fetches the first)")
+@unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
 class EngramConfig(unittest.TestCase):
     """osmos.json's engram: forwarded as --engram to osmos-serve, counted in GET /v1/models (shadowing the model's own
     table, or supplying it when a 2-shard model's table shard is absent); non-string / empty refused"""
@@ -1311,7 +1340,7 @@ class EngramConfig(unittest.TestCase):
             overlay_file(tab, [("per_layer_token_embd.weight", [128, 4], 30, b"\0" * (128 * 4 * 2))])
             cfg = os.path.join(d, "osmos.json")
             with open(cfg, "w") as f:
-                json.dump({"pack": "ext-engram", "model": MODEL, "engram": tab, "stream_ngram": True,
+                json.dump({"pack": "ext-engram", "model": MODEL_WHOLE, "engram": tab, "stream_ngram": True,
                            "max_context": 4096}, f)
             code, p, port = serve_once(cfg)
             self.assertIsNone(code, p if isinstance(p, str) else "")
@@ -1798,7 +1827,7 @@ QCALL = ("Checking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nPa
          "3\n</parameter>\n</function>\n</tool_call>" + IM_END)
 
 
-@unittest.skipUnless(os.path.exists(QWEN) and os.path.isdir(GGUF_PY), "no Qwen3.8 first shard, or no gguf-py")
+@unittest.skipUnless(QWEN_REAL and os.path.isdir(GGUF_PY), "no Qwen3.8 first shard, or no gguf-py")
 class QwenApi(Served, unittest.TestCase):
     model = QWEN
 
@@ -3566,8 +3595,11 @@ class IgnoreFieldsAny(Served, unittest.TestCase):
             r.read()
 
 
-HY4 = os.environ.get("OSMOS_TEST_HY4") or os.path.expanduser(
-    "~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf")
+HY4 = _first_existing([
+    os.environ.get("OSMOS_TEST_HY4"),
+    os.path.expanduser("~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf"),
+    os.path.expanduser("~/Models/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf"),
+]) or synth_gguf.ensure_hy4(_SYNTH_DIR)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
@@ -4357,6 +4389,79 @@ class Audit0290Hy4Preserve(Served, unittest.TestCase):
         self.assertEqual(r.status, 200)
         r.read()
         self.assertNotIn(ids("HY4_SECRET_THOUGHT", HY4), self.last_gen()[-1])
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")
+class Audit0313Api(Served, unittest.TestCase):
+    """0.31.3: thinking.type allowlist, preserve_thinking fail-closed, pre-route 404/405 without 100-Continue,
+    DONE prompt_ms capture without PP, error metric reclassification on parse fail, and --api-key cmdline scrub"""
+    model = MODEL
+
+    def test_1_thinking_and_preserve_validation(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "hi"}]
+        for bad in (
+            {"messages": msgs, "thinking": {"type": "off"}},
+            {"messages": msgs, "thinking": {"type": "enabled"}, "chat_template_kwargs": {"enable_thinking": False}},
+            {"messages": msgs, "chat_template_kwargs": {"preserve_thinking": True}},
+            {"messages": msgs, "chat_template_kwargs": {"preserve_thinking": 123}},
+        ):
+            r = self.post(bad)
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+        self.reply("ok</think>hi" + EOS)
+        r = self.post({"messages": msgs, "thinking": {"type": "enabled"}})
+        self.assertEqual(r.status, 200)
+        body = json.loads(r.read())
+        self.assertGreater(body["timings"]["prompt_ms"], 0.0)
+
+    def test_2_preroute_no_100_continue(self):
+        self.ready()
+        for raw, expect in (
+            (b"POST /missing HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10000000\r\nExpect: 100-continue\r\n\r\n", b"404"),
+            (b"PUT /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10000000\r\nExpect: 100-continue\r\n\r\n", b"405"),
+        ):
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+            try:
+                s.sendall(raw)
+                resp = s.recv(4096)
+            finally:
+                s.close()
+            self.assertIn(expect, resp)
+            self.assertNotIn(b"100 Continue", resp)
+
+    def test_3_parse_fail_counts_as_error_metric(self):
+        self.ready()
+        def _metric(reason):
+            txt = self.get("/metrics")[1].decode()
+            m = re.search(rf'vllm:request_success_total\{{[^}}]*finished_reason="{reason}"\}}\s+(\d+)', txt)
+            return int(m.group(1)) if m else 0
+        stop0, err0 = _metric("stop"), _metric("error")
+        self.reply(BAD_CALLS)
+        r = self.post({"messages": [{"role": "user", "content": "hi"}], "tools": TOOLS})
+        self.assertEqual(r.status, 500)
+        r.read()
+        self.assertEqual(_metric("stop"), stop0)
+        self.assertEqual(_metric("error"), err0 + 1)
+
+    def test_4_api_key_scrubbed_from_cmdline(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_scrub_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "scrub", "model": MODEL, "max_context": 4096}, f)
+            secret = "super-secret-osmos-key-98765"
+            proc, port = start_api(cfg, d, extra_args=["--api-key", secret])
+            try:
+                with open(f"/proc/{proc.pid}/cmdline", "rb") as f:
+                    cmd = f.read()
+                self.assertNotIn(secret.encode(), cmd)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models", headers={"Authorization": f"Bearer {secret}"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                r.read()
+            finally:
+                stop_api(proc)
 
 
 if __name__ == "__main__":
