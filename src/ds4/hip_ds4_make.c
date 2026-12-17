@@ -147,8 +147,7 @@ static bool scratch(Forward *f, bool has_npu)
   };
   _Static_assert(sizeof want / sizeof *want == sizeof(Scratch) / sizeof(void *), "every buffer of Scratch, once");
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
-      !fwd_mapped(&f->bufs, &f->ovf_host, 8) ||
-      hipHostGetDevicePointer((void **)&f->ovf_dev, f->ovf_host, 0) != hipSuccess)
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->ovf_host, &f->ovf_dev, 8))
     return false;
   f->ovf_host[0] = f->ovf_host[1] = 0;
   float pre0[FWD_MAX_BATCH * OPS_MAX_HC] = {0};
@@ -158,10 +157,8 @@ static bool scratch(Forward *f, bool has_npu)
   f->ovf = (OverflowFlag){f->ovf_dev, 8, false, NULL};
   return fwd_put(b->pre0, pre0, B * hc * F) && fwd_alloc(&f->bufs, &f->argmax_part, ops_argmax_scratch((uint32_t)B)) &&
          (!f->n_tap || fwd_alloc(&f->bufs, &f->taps, (uint64_t)f->step * f->n_tap * f->g->n_embd * F)) &&
-         fwd_mapped(&f->bufs, &f->r_ids, P * 4) &&
-         hipHostGetDevicePointer((void **)&f->r_ids_dev, f->r_ids, 0) == hipSuccess &&
-         fwd_mapped(&f->bufs, &f->r_guess, S * FWD_GUESS_K * 4) &&
-         hipHostGetDevicePointer((void **)&f->r_guess_dev, f->r_guess, 0) == hipSuccess &&
+         gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->r_ids, &f->r_ids_dev, P * 4) &&
+         gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->r_guess, &f->r_guess_dev, S * FWD_GUESS_K * 4) &&
          fwd_pinned(&f->bufs, &f->r_up, f->up_cap) &&
          (f->m_by = malloc(P * 4)) && (f->m_row = malloc(P * 4)) && (f->m_base = malloc(P * 4)) &&
          (f->m_slot0 = malloc(P * 4)) &&
@@ -238,11 +235,11 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
   f->eg_layers = fwd_engram_layers(w, n_layers);
   f->eg_hash_layers = fwd_engram_layers(w, geo->n_layers);
+  f->max_tokens = max_tokens;
   if (max_tokens < FWD_MAX_BATCH)
-    f->n_subs = 1, f->max_tokens = max_tokens, f->step = (max_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
+    f->n_subs = 1, f->step = (max_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
   else
-    f->n_subs = (max_tokens + FWD_MAX_BATCH - 1) / FWD_MAX_BATCH, f->max_tokens = f->n_subs * FWD_MAX_BATCH,
-    f->step = FWD_MAX_BATCH;
+    f->n_subs = (max_tokens + FWD_MAX_BATCH - 1) / FWD_MAX_BATCH, f->step = FWD_MAX_BATCH;
   f->slots = (uint32_t)geo->window + f->step;
   fwd_decoder(f);
   f->score_stride = 1;
@@ -442,7 +439,7 @@ void forward_destroy(Forward *f)
   if (f->xf0)
     f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
-  free(f->picks), free(f->picks_all), free(f->units), free(f->live);
+  free(f->picks), free(f->picks_all), free(f->picks_tmp), free(f->units), free(f->live);
   fwd_cpu_destroy(f);
   if (f->sub[0].h)
   {
@@ -503,15 +500,13 @@ void forward_kv_shuffle(Forward *f, uint64_t seed)
 }
 const uint64_t *forward_picks(const Forward *f)
 {
-  if (!f || !f->whole || !f->picks_d || !f->picks_all)
+  if (!f || !f->whole || !f->picks_d || !f->picks_all || !f->picks_tmp)
     return f ? f->picks : NULL;
   const size_t n = (size_t)f->n_layers * (size_t)f->g->n_experts;
-  uint32_t *d = malloc(n * sizeof *d);
-  if (!d || hipMemcpy(d, f->picks_d, n * sizeof *d, hipMemcpyDeviceToHost) != hipSuccess)
-    return free(d), NULL;
+  if (hipMemcpy(f->picks_tmp, f->picks_d, n * sizeof *f->picks_tmp, hipMemcpyDeviceToHost) != hipSuccess)
+    return NULL;
   for (size_t u = 0; u < n; u++)
-    f->picks_all[u] = f->picks[u] + d[u];
-  free(d);
+    f->picks_all[u] = f->picks[u] + f->picks_tmp[u];
   return f->picks_all;
 }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)

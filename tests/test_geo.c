@@ -113,15 +113,178 @@ static void rename_key(const char *from, const char *to)
   k->key = strdup(to);
 }
 
+/* self-contained synthetic deepseek41 GGUF so test_geo never skips even without disk models */
+static GgufKv mk_str(const char *k, const char *s)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_STRING};
+  r.v.s = strdup(s);
+  return r;
+}
+static GgufKv mk_u32(const char *k, uint32_t u)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_UINT32};
+  r.v.u = u;
+  return r;
+}
+static GgufKv mk_f32(const char *k, float f)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_FLOAT32};
+  r.v.f = f;
+  return r;
+}
+static GgufKv mk_bool(const char *k, bool b)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_BOOL};
+  r.v.u = b ? 1 : 0;
+  return r;
+}
+static GgufKv mk_u32a(const char *k, const uint32_t *a, size_t n)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_ARRAY, .item = GGUF_UINT32, .n = n};
+  r.v.items = malloc(n * sizeof *a);
+  memcpy(r.v.items, a, n * sizeof *a);
+  return r;
+}
+static GgufKv mk_u64a(const char *k, const uint64_t *a, size_t n)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_ARRAY, .item = GGUF_UINT64, .n = n};
+  r.v.items = malloc(n * sizeof *a);
+  memcpy(r.v.items, a, n * sizeof *a);
+  return r;
+}
+static GgufKv mk_f32a(const char *k, const float *a, size_t n)
+{
+  GgufKv r = {.key = strdup(k), .type = GGUF_ARRAY, .item = GGUF_FLOAT32, .n = n};
+  r.v.items = malloc(n * sizeof *a);
+  memcpy(r.v.items, a, n * sizeof *a);
+  return r;
+}
+
+static void free_synth_gguf(Gguf *g)
+{
+  for (size_t i = 0; i < g->n_kv; i++)
+  {
+    free(g->kv[i].key);
+    if (g->kv[i].type == GGUF_STRING)
+      free(g->kv[i].v.s);
+    else if (g->kv[i].type == GGUF_ARRAY)
+      free(g->kv[i].v.items);
+  }
+  free(g->kv);
+}
+
+static void test_synthetic(void)
+{
+  const uint32_t ratios[4] = {0, 2, 2, 1};
+  const uint32_t kv_src[2] = {1, 3}, ix_src[2] = {1, 3}, tgt[1] = {3};
+  const uint32_t ple_layers[1] = {0};
+  const uint64_t ple_off[2] = {0, 17}, ple_sz[2] = {17, 19};
+  const float cl[4] = {10.0f, 10.0f, 10.0f, 10.0f};
+  GgufKv kvs[64];
+  size_t n = 0;
+  kvs[n++] = mk_str("general.architecture", "deepseek41");
+  kvs[n++] = mk_u32(A "block_count", 4);
+  kvs[n++] = mk_u32(A "embedding_length", 256);
+  kvs[n++] = mk_u32(A "attention.head_count", 8);
+  kvs[n++] = mk_u32(A "attention.head_count_kv", 1);
+  kvs[n++] = mk_u32(A "attention.key_length", 64);
+  kvs[n++] = mk_u32(A "attention.value_length", 64);
+  kvs[n++] = mk_u32(A "rope.dimension_count", 32);
+  kvs[n++] = mk_u32(A "attention.q_lora_rank", 64);
+  kvs[n++] = mk_u32(A "attention.output_lora_rank", 64);
+  kvs[n++] = mk_u32(A "attention.output_group_count", 2);
+  kvs[n++] = mk_u32(A "attention.sliding_window", 32);
+  kvs[n++] = mk_u32(A "expert_count", 16);
+  kvs[n++] = mk_u32(A "expert_used_count", 2);
+  kvs[n++] = mk_u32(A "expert_feed_forward_length", 128);
+  kvs[n++] = mk_u32(A "expert_shared_count", 1);
+  kvs[n++] = mk_u32(A "hash_layer_count", 0);
+  kvs[n++] = mk_u32(A "expert_gating_func", 4);
+  kvs[n++] = mk_str(A "expert_scoring_func", "sqrtsoftplus");
+  kvs[n++] = mk_bool(A "expert_weights_norm", true);
+  kvs[n++] = mk_f32(A "expert_weights_scale", 1.5f);
+  kvs[n++] = mk_u32(A "hyper_connection.count", 4);
+  kvs[n++] = mk_u32(A "hyper_connection.sinkhorn_iterations", 20);
+  kvs[n++] = mk_f32(A "hyper_connection.epsilon", 1e-6f);
+  kvs[n++] = mk_u32(A "attention.indexer.head_count", 4);
+  kvs[n++] = mk_u32(A "attention.indexer.key_length", 32);
+  kvs[n++] = mk_u32(A "attention.indexer.top_k", 16);
+  kvs[n++] = mk_u32(A "attention.indexer.candidate_top_k_blocks", 8);
+  kvs[n++] = mk_u32(A "attention.indexer.candidate_block_size", 4);
+  kvs[n++] = mk_u32(A "attention.indexer.candidate_source_layer", 3);
+  kvs[n++] = mk_u32a(A "attention.kv_source_layers", kv_src, 2);
+  kvs[n++] = mk_u32a(A "attention.indexer.source_layers", ix_src, 2);
+  kvs[n++] = mk_u32a(A "dspark.target_layers", tgt, 1);
+  kvs[n++] = mk_u32a(A "attention.compress_ratios", ratios, 4);
+  kvs[n++] = mk_f32a(A "swiglu_clamp_exp", cl, 4);
+  kvs[n++] = mk_f32a(A "swiglu_clamp_shexp", cl, 4);
+  kvs[n++] = mk_f32(A "attention.layer_norm_rms_epsilon", 1e-6f);
+  kvs[n++] = mk_f32(A "rope.freq_base", 10000.0f);
+  kvs[n++] = mk_f32(A "attention.compress_rope_freq_base", 160000.0f);
+  kvs[n++] = mk_str(A "rope.scaling.type", "yarn");
+  kvs[n++] = mk_f32(A "rope.scaling.factor", 16.0f);
+  kvs[n++] = mk_u32(A "rope.scaling.original_context_length", 4096);
+  kvs[n++] = mk_f32(A "rope.scaling.yarn_beta_fast", 32.0f);
+  kvs[n++] = mk_f32(A "rope.scaling.yarn_beta_slow", 1.0f);
+  kvs[n++] = mk_u32a(A "ple.layers", ple_layers, 1);
+  kvs[n++] = mk_u32(A "ple.heads_per_ngram", 2);
+  kvs[n++] = mk_u32(A "ple.ngram_size", 2);
+  kvs[n++] = mk_u32(A "embedding_length_per_layer_input", 32);
+  kvs[n++] = mk_u32(A "engram.pad_token_id", 2);
+  kvs[n++] = mk_u32(A "engram.compressed_vocab_size", 64);
+  kvs[n++] = mk_u64a(A "ple.head_offsets", ple_off, 2);
+  kvs[n++] = mk_u64a(A "ple.head_vocab_sizes", ple_sz, 2);
+  Gguf sg = {.n_kv = n, .kv = malloc(n * sizeof *kvs)};
+  memcpy(sg.kv, kvs, n * sizeof *kvs);
+  model = &sg;
+  Geometry g1, g2;
+  char err[OSMOS_ERR] = "";
+  check(read(&g1, err) && g1.n_layers == 4 && g1.kv_from[2] == 1 && g1.kv_from[3] == 3 && g1.engram_rows[0] == 36,
+        "synthetic deepseek41 geometry");
+  for (size_t i = 0; i < N_PAIRS; i++)
+    rename_key(kPairs[i][1], kPairs[i][0]);
+  check(read(&g2, err), "synthetic ds1017 spelling");
+  same(&g2, &g1, "synthetic ds1017 spelling");
+  for (size_t i = 0; i < N_PAIRS; i++)
+    rename_key(kPairs[i][0], kPairs[i][1]);
+  /* overlapping ple.head_offsets refused */
+  uint64_t *po = kv(A "ple.head_offsets")->v.items;
+  po[1] = 10;
+  refused("synthetic ple.head_offsets overlap", "ple.head_offsets");
+  po[1] = 17;
+  /* gating != 4 refused */
+  kv(A "expert_gating_func")->v.u = 2;
+  refused("synthetic gating function 2", "expert_gating_func");
+  kv(A "expert_gating_func")->v.u = 4;
+  /* used > expert_count refused */
+  kv(A "expert_count")->v.u = 1;
+  refused("synthetic expert_used > expert_count", "expert_used_count");
+  kv(A "expert_count")->v.u = 16;
+  free_synth_gguf(&sg);
+  model = NULL;
+  printf("  synthetic deepseek41 geometry + aliases + refusals: ok\n");
+}
+
 int main(void)
 {
   printf("[test_geo] start\n");
+  test_synthetic();
   char path[512], err[OSMOS_ERR];
-  snprintf(path, sizeof path, "%s/Models/ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf",
-           getenv("HOME") ? getenv("HOME") : "");
-  if (!(model = gguf_create(path, err)))
+  const char *home = getenv("HOME") ? getenv("HOME") : "";
+  snprintf(path, sizeof path, "%s/Models/ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf", home);
+  model = gguf_create(path, err);
+  if (!model)
   {
-    printf("[test_geo] skipped: no UD-IQ1_M (%s)\n", err);
+    snprintf(path, sizeof path, "%s/Models/osmos/ud-iq1_m-1214/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+             home);
+    model = gguf_open_model(path, true, err);
+  }
+  if (!model)
+  {
+    printf("[test_geo] real UD-IQ1_M skipped (%s)\n", err);
+    if (failures)
+      return 1;
+    printf("[test_geo] ok\n");
     return 0;
   }
   const Geometry want = by_hand();

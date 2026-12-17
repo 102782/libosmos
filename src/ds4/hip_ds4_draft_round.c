@@ -133,8 +133,8 @@ bool drafter_blocks(Drafter *d, Seq *const *s, uint32_t lanes, char *err)
   const bool attn_x16 = T <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, g->q_lora, D) &&
                         mm_fits(QTYPE_Q8_0, g->head_dim, D);
   const bool sh_x16 = T <= MM_MAX_TOKENS && mm_known(QTYPE_Q8_0) && mm_fits(QTYPE_Q8_0, g->expert_ff, D);
-  const bool use_q8 = q8_takes(d->ex_type) && q8_enabled() && D % LANE_Q8_VALUES == 0 &&
-                      g->expert_ff % LANE_Q8_VALUES == 0;
+  const bool use_q8 = !f->no_int8 && d->q_x && q8_takes(d->ex_type) && D % LANE_Q8_VALUES == 0 &&
+                      g->expert_ff % LANE_Q8_VALUES == 0 && (q8_enabled() || !d->hh);
   bool ok = ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), D, d->ids, T, hc, d->h, NULL) &&
             ops_hc_dot(d->b[0].hca_fn, d->h, hc, D, T, d->hcp, NULL);
   const float *pre = d->pre0; /* the first block's: stream 0 */

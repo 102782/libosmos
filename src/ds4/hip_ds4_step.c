@@ -3,6 +3,7 @@
 #include <string.h>
 #include <hip/hip_runtime_api.h>
 
+#include "ds4_draft_impl.h"
 #include "ds4_impl.h"
 #include "lane.h"
 #include "osmos/err.h"
@@ -225,6 +226,7 @@ static bool fail_held(Forward *f)
   if (f->eg_layers)
     (void)rowstream_wait(&f->eg_rs);
   (void)hipDeviceSynchronize();
+  drafter_note_settled(f->drafter);
   if (f->cpu)
     (void)cpu_lane_wait(f->cpu);
   {
@@ -330,6 +332,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     return fail_held(f);
   if (!fwd_settle(f))
     return osmos_fail(err, "a GPU call failed (the step)"), fail_held(f);
+  drafter_note_settled(f->drafter);
   if (f->cpu && !cpu_lane_wait(f->cpu))
     return osmos_fail(err, "the CPU lane's experts failed"), fail_held(f);
   if (f->pf.on)

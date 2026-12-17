@@ -109,10 +109,11 @@ int main() {
   const char* home = std::getenv("HOME");
   char path[512];
   const TestModel which = test_model(path, sizeof path);
-  const std::string ddir = std::string(home ? home : "") + "/Models/ds1017/dspark-iq2xs";
+  const std::string ddir = test_dspark_dir(path, which);
+  const std::string egp = test_engram_path(path, which);
   const std::vector<int32_t> ids = prompt_ids(kPrompt), longp = prompt_ids(kLong);
   int ndev = 0;
-  if (which != TestModel::kUd || (int) longp.size() < kLong || access((ddir + "/dspark.bin").c_str(), R_OK) ||
+  if (which != TestModel::kUd || (int) longp.size() < kLong || ddir.empty() ||
       hipGetDeviceCount(&ndev) || !ndev) {
     std::printf("[test_engine_gpu] skipped: no UD-IQ1_M set, drafter, the bench's text or GPU\n");
     return 77;
@@ -135,7 +136,7 @@ int main() {
   OsmosFiles badtable = {path, "/nonexistent-table.gguf", nullptr};
   CHECK(!osmos_open(&badtable, err) && err[0]);
 
-  OsmosFiles files = {path, nullptr, nullptr};
+  OsmosFiles files = {path, egp.empty() ? nullptr : egp.c_str(), nullptr};
   OsmosModel* m = osmos_open(&files, err);
   if (!m) std::fprintf(stderr, "  %s\n", err);
   CHECK(m);
@@ -144,10 +145,9 @@ int main() {
   // the family's own calls, as osmos-serve made them before 0.4.0 (forward_lane 0: its decode's order)
   Run direct;
   {
-    char gerr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "", ferr[OSMOS_ERR] = "";
-    Gguf* g = gguf_create(path, gerr);
-    const WeightsOptions wo = {g, nullptr, nullptr};
-    Weights* w = g ? weights_create_with(&wo, werr) : nullptr;
+    char ferr[OSMOS_ERR] = "";
+    Gguf *g = nullptr, *eg = nullptr;
+    Weights* w = test_weights(path, which, &g, &eg);
     CHECK(w);
     CHECK(std::strcmp(fx.family, "deepseek41") == 0 && fx.vocab == (uint32_t) w->geo.n_vocab &&
           fx.round_tokens == (uint32_t) ((w->geo.n_experts - 1) / w->geo.n_used) &&
@@ -186,6 +186,7 @@ int main() {
     seq_destroy(s);
     forward_destroy(f); /* (its drafter with it) */
     weights_destroy(w);
+    gguf_destroy(eg);
     gguf_destroy(g);
   }
 

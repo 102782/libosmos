@@ -24,19 +24,12 @@ static void npu_free(Forward *f)
   if (f->npu_gpu_done)
     hipEventDestroy(f->npu_gpu_done), f->npu_gpu_done = NULL;
   if (f->npu_tok)
-    ledger_host_free(f->ledger, f->npu_tok);
-  if (f->npu_tails)
-    ledger_host_free(f->ledger, f->npu_tails);
-  if (f->npu_tail_c0)
-    ledger_free(f->ledger, f->npu_tail_c0);
-  if (f->npu_tail_c1)
-    ledger_free(f->ledger, f->npu_tail_c1);
-  f->npu_tok = NULL, f->npu_tails = NULL, f->npu_tail_c0 = f->npu_tail_c1 = NULL;
+    ledger_host_free(f->ledger, f->npu_tok), f->npu_tok = NULL;
+  npu_moe_tail_free(&f->npu_tail, f->ledger);
   free(f->npu_row), free(f->npu_valid), free(f->npu_s0);
   f->npu_row = f->npu_valid = f->npu_s0 = NULL, f->npu_gidx = NULL;
   free(f->npu_wg), free(f->npu_wu), f->npu_wg = f->npu_wu = NULL;
-  free(f->npu_c0), free(f->npu_c1), f->npu_c0 = f->npu_c1 = NULL;
-  f->npu_max = f->npu_cap = f->npu_tail_cap = f->npu_pack0 = 0;
+  f->npu_max = f->npu_cap = f->npu_pack0 = 0;
 }
 
 void fwd_npu_destroy(Forward *f) { npu_free(f); }
@@ -69,23 +62,17 @@ bool fwd_npu_make(Forward *f, const char *dir, float share, char *err)
   uint32_t tail_cap = e_npu < DS4_NPU_MAX_TAILS ? e_npu : DS4_NPU_MAX_TAILS;
   if (tail_cap > max)
     tail_cap = max;
-  const uint64_t tail_c0_bytes = (uint64_t)tail_cap * NPU_TOKENS * (uint64_t)g->n_embd * sizeof(float);
-  const uint64_t tail_c1_bytes = (uint64_t)tail_cap * NPU_TOKENS * (uint64_t)g->expert_ff * sizeof(float);
   const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent;
-  if (ledger_malloc(f->ledger, (void **)&f->npu_tail_c0, tail_c0_bytes) != hipSuccess ||
-      ledger_malloc(f->ledger, (void **)&f->npu_tail_c1, tail_c1_bytes) != hipSuccess ||
+  if (!npu_moe_tail_alloc(&f->npu_tail, f->ledger, max, tail_cap, (uint32_t)g->n_embd, (uint32_t)g->expert_ff, err) ||
       ledger_host_malloc(f->ledger, (void **)&f->npu_tok, (size_t)max * NPU_TOKENS * 4, mapped) != hipSuccess ||
-      ledger_host_malloc(f->ledger, (void **)&f->npu_tails, (size_t)tail_cap * sizeof *f->npu_tails, mapped) !=
-          hipSuccess ||
       !(f->npu_row = malloc(cap * sizeof *f->npu_row)) || !(f->npu_valid = malloc(cap * sizeof *f->npu_valid)) ||
       !(f->npu_s0 = malloc(cap * sizeof *f->npu_s0)) || !(f->npu_wg = malloc(cap * sizeof *f->npu_wg)) ||
-      !(f->npu_wu = malloc(cap * sizeof *f->npu_wu)) || !(f->npu_c0 = malloc(max * sizeof *f->npu_c0)) ||
-      !(f->npu_c1 = malloc(max * sizeof *f->npu_c1)) ||
+      !(f->npu_wu = malloc(cap * sizeof *f->npu_wu)) ||
       hipEventCreateWithFlags(&f->npu_packed, hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&f->npu_gpu_done, hipEventDisableTiming) != hipSuccess)
   {
     npu_free(f);
-    return osmos_fail(err, "the NPU: out of memory");
+    return (err && err[0]) ? false : osmos_fail(err, "the NPU: out of memory");
   }
   char nerr[OSMOS_ERR] = "";
   void *hb = host_slots_base(f->hs), *sb = host_slots_base(f->hs_stream);
@@ -97,13 +84,12 @@ bool fwd_npu_make(Forward *f, const char *dir, float share, char *err)
       !npu_device(f->npu, f->b.ga, pairs * g->expert_ff * sizeof(float), nerr) ||
       !npu_device(f->npu, f->b.upr, pairs * g->expert_ff * sizeof(float), nerr) ||
       !npu_device(f->npu, f->b.ye, pairs * g->n_embd * sizeof(float), nerr) ||
-      !npu_device(f->npu, f->npu_tail_c0, tail_c0_bytes, nerr) ||
-      !npu_device(f->npu, f->npu_tail_c1, tail_c1_bytes, nerr))
+      !npu_moe_tail_register(&f->npu_tail, f->npu, (uint32_t)g->n_embd, (uint32_t)g->expert_ff, nerr))
   {
     npu_free(f);
     return osmos_fail(err, "%s", nerr);
   }
-  f->npu_share = share, f->npu_max = max, f->npu_cap = cap, f->npu_tail_cap = tail_cap;
+  f->npu_share = share, f->npu_max = max, f->npu_cap = cap;
   return true;
 }
 
@@ -140,7 +126,7 @@ uint32_t fwd_npu_pick(const Forward *f, const uint32_t *expert, const int32_t *c
 /* how many parts starting at `off` fit into one NPU launch chunk (bounded by npu_max and npu_tail_cap) */
 static uint32_t ds4_chunk_len(const Forward *f, uint32_t off, uint32_t parts)
 {
-  return npu_chunk_from_valid(f->npu_valid, off, parts, f->npu_max, f->npu_tail_cap);
+  return npu_chunk_from_valid(f->npu_valid, off, parts, f->npu_max, f->npu_tail.tail_cap);
 }
 
 static bool pack_chunk(Forward *f, NpuKind kind, uint32_t off, uint32_t n)
@@ -192,7 +178,6 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
   const uint32_t qt = gu ? L->exp_gate->type : L->exp_down->type;
   const uint32_t cols = gu ? g->expert_ff : g->n_embd;
   const QTypeInfo *qi = qtype_info(qt);
-  char nerr[OSMOS_ERR] = "";
   if (!qi || hipEventRecord(f->npu_gpu_done, NULL) != hipSuccess)
     return osmos_fail(err, "the NPU's packing failed");
   const uint64_t w_bytes = (uint64_t)g->expert_ff * g->n_embd / qi->values * qi->bytes; /* either matrix: D x FF */
@@ -214,20 +199,14 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
       float *dst0 = gu ? f->b.ga + (uint64_t)f->npu_row[idx] * g->expert_ff
                        : f->b.ye + (uint64_t)f->npu_row[idx] * g->n_embd;
       float *dst1 = gu ? f->b.upr + (uint64_t)f->npu_row[idx] * g->expert_ff : NULL;
-      npu_stage_output(gu, valid, cols, dst0, dst1, f->npu_tail_c0, f->npu_tail_c1, f->npu_tails, &n_tails,
-                       &f->npu_c0[p], &f->npu_c1[p]);
+      npu_stage_output(gu, valid, cols, dst0, dst1, f->npu_tail.tail_c0, f->npu_tail.tail_c1, f->npu_tail.tails,
+                       &n_tails, &f->npu_tail.c0[p], &f->npu_tail.c1[p]);
     }
-    if (!npu_run(f->npu, kind, qt, chunk, f->npu_wg + off, f->npu_wu + off, w_bytes, f->npu_c0, f->npu_c1, nerr))
-      return osmos_fail(err, "%s", nerr);
-    if (n_tails && !npu_copy_tail(f->npu_tails, n_tails, cols, NULL))
-      return osmos_fail(err, "the NPU's tail copy failed");
+    const bool more = off + chunk < parts;
+    if (!npu_moe_run_staged(f->npu, &f->npu_tail, kind, qt, chunk, cols, w_bytes, f->npu_wg + off, f->npu_wu + off,
+                            n_tails, NULL, f->npu_packed, more, err))
+      return false;
     off += chunk;
-    if (off < parts && n_tails)
-    {
-      /* ensure tail staging buffers are copied before the next chunk overwrites them */
-      if (hipEventRecord(f->npu_packed, NULL) != hipSuccess || !gpu_event_wait(f->npu_packed, false))
-        return osmos_fail(err, "the NPU's tail sync failed");
-    }
   }
   f->npu_gpu_outlasted += (uint64_t)(ahead && hipEventQuery(f->npu_gpu_done) == hipErrorNotReady);
   return true;

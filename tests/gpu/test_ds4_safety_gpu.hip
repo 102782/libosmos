@@ -133,9 +133,8 @@ int main() {
 
   // H5: negative / NaN npu_share through Osmos engine must fail with share error, not default to OSMOS_NPU_SHARE_DS
   {
-    const std::string dir = std::string(path).substr(0, std::string(path).rfind('/') + 1);
-    const std::string egp = dir + "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf";
-    OsmosFiles files = {path, which == TestModel::kGsq ? egp.c_str() : nullptr, nullptr, nullptr};
+    const std::string egp = test_engram_path(path, which);
+    OsmosFiles files = {path, egp.empty() ? nullptr : egp.c_str(), nullptr, nullptr};
     OsmosModel* m = osmos_open(&files, err);
     CHECK(m);
     for (float bad_share : {-0.25f, (float) NAN}) {
@@ -211,10 +210,15 @@ int main() {
       std::vector<uint8_t> bad = mk;
       std::memcpy(bad.data() + off, &val, 4);
       osmos_clear(err);
-      CHECK(!seq_mark_load(s, bad.data(), bad.size(), err));
+      CHECK(!seq_mark_load(s, bad.data(), bad.size(), err));  // raw tamper: checksum mismatch
+      const uint64_t sum = fnv(bad.data(), bad.size() - 8);
+      std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
+      osmos_clear(err);
+      CHECK(!seq_mark_load(s, bad.data(), bad.size(), err));  // checksum-updated tamper: header check
     };
     tamper_mark(24, 2);  // dec_from > pos
     tamper_mark(28, 2);  // n_last > pos
+    tamper_mark(32 + (ENGRAM_MAX_NGRAM + SEQ_MAX_BACK) * 4, 1);  // has_dring == 1 on forward without drafter
     // pos == 0 with has_dring == 1 (offset: 32 + 24*4 = 128)
     {
       CHECK(seq_reset(s, err));
@@ -222,10 +226,12 @@ int main() {
       CHECK(seq_mark_save(s, mk0.data(), mk0.size(), err));
       uint32_t one = 1;
       std::memcpy(mk0.data() + 32 + (ENGRAM_MAX_NGRAM + SEQ_MAX_BACK) * 4, &one, 4);
+      const uint64_t sum = fnv(mk0.data(), mk0.size() - 8);
+      std::memcpy(mk0.data() + mk0.size() - 8, &sum, 8);
       osmos_clear(err);
       CHECK(!seq_mark_load(s, mk0.data(), mk0.size(), err));
     }
-    std::printf("  H3 cross-field state/mark header tampering refused: ok\n");
+    std::printf("  H3 cross-field state/mark header + checksum tampering refused: ok\n");
 
     // B5: fill the 1-page pool with seq s2, trigger kv_full, then verify non-KV failures clear forward_kv_full
     Seq* s2 = seq_create(f, err);
@@ -244,10 +250,27 @@ int main() {
     std::printf("  B5 stale kv_full cleared on early failures: ok\n");
   }
 
+  // Exact max_tokens preservation (> FWD_MAX_BATCH must not round up to 4096)
+  {
+    ForwardOptions o{};
+    o.n_layers = 1, o.max_ctx = 4096, o.max_tokens = 2500, o.no_guess = true, o.kv_tokens = 512;
+    osmos_clear(err);
+    Forward* f = forward_create_with(w, &o, err);
+    CHECK(f);
+    Seq* s = seq_create(f, err);
+    CHECK(s);
+    std::vector<Seq*> ss(2501, s);
+    std::vector<int32_t> toks(2501, 100);
+    osmos_clear(err);
+    CHECK(!forward_batch(f, ss.data(), toks.data(), 2501, err) && std::strstr(err, "max_tokens"));
+    seq_destroy(s);
+    forward_destroy(f);
+    std::printf("  exact max_tokens=2500 preserved (2501 refused): ok\n");
+  }
+
   // B6 + B8: drafter validation (straddling target layers & mismatched tensor dims)
-  const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
-  const std::string ddir = which == TestModel::kGsq ? home + "/models/dspark" : home + "/Models/ds1017/dspark-iq2xs";
-  if (access((ddir + "/dspark.bin").c_str(), R_OK) == 0) {
+  const std::string ddir = test_dspark_dir(path, which);
+  if (!ddir.empty()) {
     char tmp[] = "/tmp/test_ds4_safety_XXXXXX";
     CHECK(mkdtemp(tmp));
     const std::string tdir = tmp;

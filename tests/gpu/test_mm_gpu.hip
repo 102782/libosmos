@@ -1281,7 +1281,7 @@ int main() {
   q5kr_case();
   char err[OSMOS_ERR] = "";
   if (which != TestModel::kNone) {
-    Gguf* g = gguf_create(path, err);
+    Gguf* g = test_open_model(path, which, err);
     CHECK(g);
     for (size_t i = 0; i < n_shapes; i++) shape(g, shapes[i]);
     gguf_destroy(g);

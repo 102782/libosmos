@@ -71,8 +71,18 @@ struct Drafter
   DPin *pin;
   hipEvent_t tap_ev[DRAFTER_LANES]; /* H2D completion per tap_pos ring slot (zero-drain seeding) */
   bool tap_busy[DRAFTER_LANES];
+  bool seed_inflight;               /* true after async drafter_seed until NULL stream settles/drains */
   uint32_t tap_slot;
 };
+
+static inline void drafter_note_settled(Drafter *d)
+{
+  if (!d)
+    return;
+  d->seed_inflight = false;
+  for (uint32_t i = 0; i < DRAFTER_LANES; i++)
+    d->tap_busy[i] = false;
+}
 
 /* hip_ds4_draft_round.c: a pass's blocks on the d->ids rows (lane i's sequence s[i], its rows from i * BLOCK), into
    d->xc (the collapse) - the matrices once over every lane's rows, each lane's attention on its own ring */

@@ -66,6 +66,22 @@ inline Gguf* test_open_model(const char* path, TestModel which, char err[OSMOS_E
   return gguf_open_model(path, ext_engram, err);
 }
 
+inline std::string test_dspark_dir(const char* path, TestModel which) {
+  const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
+  std::vector<std::string> cand;
+  if (path && path[0]) {
+    std::string dir(path);
+    const size_t sl = dir.rfind('/');
+    if (sl != std::string::npos) cand.push_back(dir.substr(0, sl + 1) + "dspark");
+  }
+  if (which == TestModel::kGsq) cand.push_back(home + "/models/dspark");
+  cand.push_back(home + "/Models/osmos/osmos-evo-1214-s/dspark");
+  cand.push_back(home + "/Models/ds1017/dspark-iq2xs");
+  for (const auto& d : cand)
+    if (access((d + "/dspark.bin").c_str(), R_OK) == 0 && access((d + "/dspark.json").c_str(), R_OK) == 0) return d;
+  return "";
+}
+
 // the test model's weights (and its GGUFs, for the caller to destroy after them): ds1017's Engram and 1214's external
 // MXFP8 Engram are files of their own, bundled UD-IQ1_M's in its shards. NULL where they do not load
 inline Weights* test_weights(const char* path, TestModel which, Gguf** g, Gguf** eg) {

@@ -66,13 +66,8 @@ int main() {
     return 77;
   }
   const std::string dir = std::string(path).substr(0, std::string(path).rfind('/') + 1);
-  char gerr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, gerr);
-  CHECK(g);
-  Gguf* eg = which == TestModel::kGsq ? gguf_create((dir + "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf").c_str(), gerr)
-                                      : nullptr;
-  CHECK(which != TestModel::kGsq || eg);
-  Weights* w = weights_create(g, eg, werr);
+  Gguf *g = nullptr, *eg = nullptr;
+  Weights* w = test_weights(path, which, &g, &eg);
   CHECK(w);
   g_vocab = (uint32_t) w->geo.n_vocab;
   std::vector<uint64_t> picks((size_t) w->geo.n_layers * w->geo.n_experts);  // the bench's profile, where it is

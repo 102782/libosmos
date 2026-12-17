@@ -119,6 +119,70 @@ static void test_own(void)
   free(want);
 }
 
+static void test_synthetic(void)
+{
+  /* 1 layer, ngram=3 (2-gram & 3-gram), heads=2 => cols = (3 - 1) * 2 = 4; vocab = 8, compressed = 5 */
+  int32_t tmap[8] = {0, 1, 2, 3, 4, 2, 1, 0};
+  int64_t mult[3] = {13, 37, 73};
+  int64_t primes[4] = {11, 13, 17, 19};
+  int64_t offs[4] = {100, 111, 124, 141}; /* minus_first => 0, 11, 24, 41; total rows = 60 */
+  GgufKv kvs[4] = {
+      {.key = "testarch.engram.token_map", .type = GGUF_ARRAY, .item = GGUF_INT32, .n = 8, .v = {.items = tmap}},
+      {.key = "testarch.ple.layer_multipliers", .type = GGUF_ARRAY, .item = GGUF_INT64, .n = 3, .v = {.items = mult}},
+      {.key = "testarch.ple.head_vocab_sizes", .type = GGUF_ARRAY, .item = GGUF_INT64, .n = 4, .v = {.items = primes}},
+      {.key = "testarch.ple.head_offsets", .type = GGUF_ARRAY, .item = GGUF_INT64, .n = 4, .v = {.items = offs}},
+  };
+  Gguf g = {.n_kv = 4, .kv = kvs};
+  uint64_t rows_cap[1] = {60};
+  const EngramShape s = {.model = &g,
+                         .arch = "testarch",
+                         .rows = rows_cap,
+                         .n_layers = 1,
+                         .ngram = 3,
+                         .heads = 2,
+                         .n_vocab = 8,
+                         .covered = 8,
+                         .pad = 0,
+                         .compressed = 5};
+  char err[OSMOS_ERR] = "";
+  Engram *e = engram_create_shape(&s, err);
+  assert(e && engram_cols(e) == 4 && engram_ngram(e) == 3);
+  int32_t last[3] = {3, 2, 1};
+  int64_t out[4] = {0};
+  assert(engram_rows(e, last, 3, out));
+  for (int c = 0; c < 4; c++)
+    assert(out[c] >= (offs[c] - offs[0]) && out[c] < (offs[c] - offs[0]) + primes[c]);
+  /* verify exact XOR-multiply formula for 2-gram (s0=0,s1=1) and 3-gram */
+  const int64_t h2 = (tmap[3] * mult[0]) ^ (tmap[2] * mult[1]);
+  const int64_t h3 = h2 ^ (tmap[1] * mult[2]);
+  assert(out[0] == 0 + (h2 % primes[0]) && out[1] == 11 + (h2 % primes[1]));
+  assert(out[2] == 24 + (h3 % primes[2]) && out[3] == 41 + (h3 % primes[3]));
+  /* out-of-range token refused */
+  const int32_t bad_tok[1] = {8};
+  assert(!engram_rows(e, bad_tok, 1, out));
+  engram_destroy(e);
+  /* compressed = 0 infers max(map) + 1 = 5 and gives identical rows */
+  EngramShape s0 = s;
+  s0.compressed = 0;
+  e = engram_create_shape(&s0, err);
+  assert(e);
+  int64_t out0[4] = {0};
+  assert(engram_rows(e, last, 3, out0) && memcmp(out, out0, sizeof out) == 0);
+  engram_destroy(e);
+  /* map entry >= compressed refused */
+  tmap[4] = 5;
+  assert(!engram_create_shape(&s, err) && strstr(err, "map"));
+  tmap[4] = 4;
+  /* even multiplier refused */
+  mult[1] = 38;
+  assert(!engram_create_shape(&s, err) && strstr(err, "multiplier"));
+  mult[1] = 37;
+  /* column past table rows refused */
+  rows_cap[0] = 59;
+  assert(!engram_create_shape(&s, err) && strstr(err, "table"));
+  printf("  synthetic EngramShape: exact hash, compressed=0 inference, bounds & error refusals ok\n");
+}
+
 /* the oracle's hashes of the 32 real ids (oracle/ref_gguf.py's Hasher, ~/osmos-oracle/engram_hash32.i64,
    [T][layers][cols]) against engram_rows decoding them a token at a time, as the decode does */
 int main(void)
@@ -131,6 +195,7 @@ int main(void)
     assert(engram_create_shape(&bad, NULL) == NULL); /* NULL err allowed (osmos/err.h) */
     assert(engram_create(NULL, NULL, NULL) == NULL);
   }
+  test_synthetic();
   test_own();
   char p[512], err[OSMOS_ERR], werr[OSMOS_ERR], eerr[OSMOS_ERR] = "";
   const char *home = getenv("HOME");

@@ -133,13 +133,8 @@ int main() {
     return 77;
   }
   const std::string dir = std::string(path).substr(0, std::string(path).rfind('/') + 1);
-  char gerr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, gerr);
-  CHECK(g);
-  Gguf* eg = which == TestModel::kGsq ? gguf_create((dir + "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf").c_str(), gerr)
-                                      : nullptr;
-  CHECK(which != TestModel::kGsq || eg);
-  Weights* w = weights_create(g, eg, werr);
+  Gguf *g = nullptr, *eg = nullptr;
+  Weights* w = test_weights(path, which, &g, &eg);
   CHECK(w);
   g_vocab = (uint32_t) w->geo.n_vocab;
   std::vector<uint64_t> picks((size_t) w->geo.n_layers * w->geo.n_experts);  // the bench's profile, where it is
@@ -147,9 +142,8 @@ int main() {
   const bool ranked = pf && std::fread(picks.data(), 8, picks.size(), pf) == picks.size();
   if (pf) std::fclose(pf);
   ForwardOptions o = {(int) w->geo.n_layers, kMaxCtx, kBudget, ranked ? picks.data() : nullptr, kMaxTokens};
-  const char* home = std::getenv("HOME");
-  const std::string ddir = std::string(home ? home : "") + "/Models/ds1017/dspark-iq2xs";
-  const bool with_drafter = access((ddir + "/dspark.bin").c_str(), R_OK) == 0;
+  const std::string ddir = test_dspark_dir(path, which);
+  const bool with_drafter = !ddir.empty();
   Drafter* d = nullptr;
   o.lane = true, o.drafter = with_drafter ? ddir.c_str() : nullptr; /* (the forward whole: its lane, its drafter) */
   TestFit fit = {[&](uint64_t b) {

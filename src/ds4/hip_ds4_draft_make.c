@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "ds4_draft_impl.h"
+#include "lane.h"
 #include "osmos/err.h"
 #include "osmos/mem/hip_slots.h"
 
@@ -137,6 +138,9 @@ static bool scratch(Drafter *d)
     wide = (uint64_t)g->o_groups * g->o_lora;
   if (FF > wide)
     wide = FF;
+  const bool need_q8 = !d->f->no_int8 && q8_takes(d->ex_type) && q8_enabled() &&
+                       D % LANE_Q8_VALUES == 0 && FF % LANE_Q8_VALUES == 0;
+  const bool need_hh = !need_q8 || !q8_experts_round_fused(d->ex_type, d->ex_type, (uint32_t)D, (uint32_t)FF, Q8_ACT_LANE);
   const GpuWant want[] = {
       {&d->h, T * hc * D * F},
       {&d->mid, T * hc * D * F},
@@ -152,7 +156,6 @@ static bool scratch(Drafter *d)
       {&d->rw, P * F},
       {&d->ga, P * FF * F},
       {&d->up, P * FF * F},
-      {&d->hh, P * FF * F},
       {&d->ye, P * D * F},
       {&d->moe, T * D * F},
       {&d->sga, T * FF * F},
@@ -188,6 +191,8 @@ static bool scratch(Drafter *d)
       {&d->tab, 3 * P * sizeof(void *)},
       {&d->x16, X16 * wide * 2},
       {&d->oa_cnt, FWD_MAX_GROUPS * 4},
+  };
+  const GpuWant qwant[] = {
       {&d->q_gidx, P * 4},
       {&d->q_sidx, P * 4},
       {&d->q_cnt, P * 4},
@@ -199,12 +204,12 @@ static bool scratch(Drafter *d)
       {&d->q_hd, P * (FF / 32) * F},
   };
   if (!gpu_bufs_alloc(&d->bufs, d->bufs.ledger, want, sizeof want / sizeof *want) ||
-      !fwd_mapped(&d->bufs, &d->cval_h, L * F) || hipHostGetDevicePointer((void **)&d->cval, d->cval_h, 0) != hipSuccess ||
-      !fwd_mapped(&d->bufs, &d->margin_h, L * F) ||
-      hipHostGetDevicePointer((void **)&d->margin, d->margin_h, 0) != hipSuccess ||
-      !fwd_mapped(&d->bufs, &d->best_h, L * 4) || hipHostGetDevicePointer((void **)&d->best, d->best_h, 0) != hipSuccess ||
-      !fwd_mapped(&d->bufs, &d->overflow_h, 4) ||
-      hipHostGetDevicePointer((void **)&d->overflow, d->overflow_h, 0) != hipSuccess)
+      (need_hh && !fwd_alloc(&d->bufs, &d->hh, P * FF * F)) ||
+      (need_q8 && !gpu_bufs_alloc(&d->bufs, d->bufs.ledger, qwant, sizeof qwant / sizeof *qwant)) ||
+      !gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->cval_h, &d->cval, L * F) ||
+      !gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->margin_h, &d->margin, L * F) ||
+      !gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->best_h, &d->best, L * 4) ||
+      !gpu_bufs_mapped_ptr(&d->bufs, d->bufs.ledger, &d->overflow_h, &d->overflow, 4))
     return false;
   for (uint32_t i = 0; i < DRAFTER_LANES; i++)
     if (hipEventCreateWithFlags(&d->tap_ev[i], hipEventDisableTiming) != hipSuccess)

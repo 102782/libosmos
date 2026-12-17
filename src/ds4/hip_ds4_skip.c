@@ -131,7 +131,7 @@ bool fwd_head(Forward *f, char *err)
     const uint32_t first = f->cur * FWD_MAX_BATCH; /* the sub-batch's first row of the batch */
     memset(f->slot, 0xff, f->step_n * sizeof *f->slot); /* (the head's rows this sub-batch's alone: b.vocab its) */
     bool any = false;
-    const bool ready = !f->probe && mm_known(fwd_type(f, f->w->output));
+    const bool ready = !f->probe && fwd_mm_takes(fwd_type(f, f->w->output), V, D);
     for (uint32_t k = 0; ok && k < n;)
     {
       if (!f->want[k] || (uint32_t)f->row[k] < base)
