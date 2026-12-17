@@ -867,6 +867,45 @@ static void test_parts_ready(void)
   printf("  parts_ready + pump_wait: 4 units pumped to ready, parts 0+1 verified (early_hits=%d)\n", saw_partial);
 }
 
+/* a held unit whose read fails, then a wait for any read: nothing is reading, so nothing will ever wake it - refused
+   with the cause, never blocked (0.31.2: the lane's wave loop blocked on its pump before its failed-read check) */
+static void test_pump_wait_failed(void)
+{
+  char path[512], err[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, "%s/short_wait.bin", dir);
+  FILE *f = fopen(path, "wb");
+  assert(f);
+  for (uint64_t i = 0; i < UNIT; i++)
+    fputc(byte_at(i), f);
+  fclose(f);
+  const int fd = open(path, O_RDWR);
+  assert(fd >= 0);
+  const uint32_t bad = 2;
+  const PoolUnit kept = units[bad];
+  for (int k = 0; k < PARTS; k++)
+    units[bad].part[k] = (PoolRange){fd, part_offset(0, k), part_bytes[k]};
+  MembraneOptions o = options(6, 6, NULL, 0);
+  o.readers = 1;
+  Membrane *m = membrane_create(&o, err);
+  assert(m);
+  assert(ftruncate(fd, 1) == 0); /* the unit's read fails (cut short after create, as a warm start's) */
+  visit(m, 0, false);
+  assert(membrane_hold(m, bad, err));
+  const void *dev[POOL_PARTS];
+  alarm(10); /* a hang is this test's failure */
+  while (membrane_reading(m, bad))
+    assert(membrane_pump_wait(m, bad, err));
+  assert(!membrane_ready(m, bad, dev) && !membrane_reading(m, bad));
+  err[0] = 0;
+  assert(!membrane_pump_wait(m, bad, err) && err[0]);
+  alarm(0);
+  units[bad] = kept;
+  membrane_end(m);
+  membrane_destroy(m);
+  close(fd);
+  printf("  a held unit's failed read, then a wait with nothing reading: refused (%s), never blocked\n", err);
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -923,6 +962,7 @@ int main(void)
     test_guess_deterministic();
     test_early_guess_deterministic();
     test_parts_ready();
+    test_pump_wait_failed();
     test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();

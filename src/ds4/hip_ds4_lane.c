@@ -302,13 +302,14 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   ok = ok && entries(f, l, picks, 0, nr, q8); /* the ready ones, then the reading ones as their reads end */
   if (wave)
   {
-    /* stall-time GPU lookahead: runs while GPU would otherwise sit idle waiting 5-12 ms on >= 2 cold NVMe reads;
-       issues refined layer l+1 guesses to membrane_guess as soon as look_ev completes (100% deterministic!) */
-    bool look_pending = false;
+    /* stall-time GPU lookahead: runs while GPU would otherwise sit idle waiting 5-12 ms on >= 2 cold NVMe reads. its
+       layer l+1 guesses issued at one fixed point - after it, before the wave loop - never at a time the GPU's pace
+       picks; free: the waves' kernels would queue behind it on the one stream anyway */
     if (ok && lookahead)
     {
-      ok = fwd_lookahead_queue(f, l, picks, d->look_order);
-      look_pending = ok;
+      ok = fwd_lookahead_queue(f, l, picks, d->look_order) && fwd_wait(f, f->look_ev);
+      if (ok)
+        fwd_guess_want_from(f, l, f->r_guess_look, 4u);
     }
     /* sub-expert streaming + out-of-order wave launches: launch gate+up as soon as parts 0+1 land while part 2 (down)
        is still reading, and launch down (or full gu+dn) as soon as any cold expert finishes reading */
@@ -316,11 +317,6 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
     uint32_t gu_pos = 0;
     for (uint32_t k = nr; ok && k < ne;)
     {
-      if (look_pending && hipEventQuery(f->look_ev) == hipSuccess)
-      {
-        look_pending = false;
-        fwd_guess_want_from(f, l, f->r_guess_look, 4u);
-      }
       if (!membrane_pump(f->mem, err))
         return false;
       uint32_t z = k;
@@ -382,21 +378,17 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         ok = entries_gu(f, l, picks, gu0, gu_pos);
         continue;
       }
-      if (!membrane_pump_wait(f->mem, unit_of[k], err))
-        return false;
+      /* a unit neither in memory nor reading (its read failed): refused with the cause before any blocking wait -
+         with no read left in flight nothing would wake it */
       for (uint32_t j = k; j < ne; j++)
       {
         const void *jx[POOL_PARTS];
-        if (!membrane_ready(f->mem, unit_of[j], jx) && !membrane_reading(f->mem, unit_of[j]))
-          return membrane_wait(f->mem, unit_of[j], jx, err), false;
+        if (!membrane_ready(f->mem, unit_of[j], jx) && !membrane_reading(f->mem, unit_of[j]) &&
+            !membrane_wait(f->mem, unit_of[j], jx, err))
+          return false;
       }
-    }
-    if (ok && look_pending)
-    {
-      ok = fwd_wait(f, f->look_ev);
-      look_pending = false;
-      if (ok)
-        fwd_guess_want_from(f, l, f->r_guess_look, 4u);
+      if (!membrane_pump_wait(f->mem, unit_of[k], err))
+        return false;
     }
   }
   else

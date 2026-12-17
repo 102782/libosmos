@@ -517,6 +517,8 @@ bool membrane_pump_wait(Membrane *m, uint32_t unit_hint, char err[OSMOS_ERR])
     return osmos_fail(err, "the membrane: no handle");
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
+  if (!reads_out(m->reads)) /* no read in flight: no end will ever wake the wait (a failed read, its end pumped) */
+    return osmos_fail(err, "an expert's read from its file failed (nothing left reading to wait for)");
   const int k = unit_hint < m->n_units && m->guessed[unit_hint] == m->visits;
   const uint64_t t0 = now_ns();
   if (!pump(m, true, err))
