@@ -92,31 +92,41 @@ __device__ inline void pv_accum16(const _Float16* vt, osmos_fb pb, float alpha, 
   }
 }
 
-__device__ inline void store_partial16(float* ml, float* po, uint32_t kv_heads, uint32_t kvh, uint32_t hrow,
-                                       uint32_t hf, uint32_t chunk_base, uint32_t nc, uint32_t chunk, float m, float l,
-                                       const f8 o[kCols]) {
+__device__ inline void store_partial_g(float* ml, float* po, uint32_t kv_heads, uint32_t g_heads, uint32_t kvh,
+                                       uint32_t hrow, uint32_t hf, uint32_t chunk_base, uint32_t nc, uint32_t chunk,
+                                       float m, float l, const f8 o[kCols]) {
+  if (hrow >= g_heads) return;
   const uint32_t cb = (uint32_t) osmos_readfirstlane((int) chunk_base);
   const uint32_t nch = (uint32_t) osmos_readfirstlane((int) nc);
   const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
-  if (!hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(m, l);
-  float* base = po + cslot * (kHead * kTile);
-  const uint32_t voff = hf * kTile + hrow;
+  if (!hf) ((float2*) ml)[cslot * g_heads + hrow] = make_float2(m, l);
+  float* base = po + cslot * ((uint64_t) kHead * g_heads);
+  const uint32_t voff = hf * g_heads + hrow;
+  const uint32_t dstep = 2u * g_heads, cstep = (uint32_t) kTile * g_heads;
 #pragma unroll
   for (int c = 0; c < kCols; c++) {
-    float* bc = base + c * kTile * kTile;
+    float* bc = base + (uint64_t) c * cstep;
 #pragma unroll
-    for (int j = 0; j < 8; j++) bc[voff + j * (2 * kTile)] = o[c][j];
+    for (int j = 0; j < 8; j++) bc[voff + j * dstep] = o[c][j];
   }
 }
 
-// Zero-LDS, zero-barrier 1-wave/dim split-K merge over coalesced [tok][kvh][chunk][dim][hrow] partials:
+__device__ inline void store_partial16(float* ml, float* po, uint32_t kv_heads, uint32_t kvh, uint32_t hrow,
+                                       uint32_t hf, uint32_t chunk_base, uint32_t nc, uint32_t chunk, float m, float l,
+                                       const f8 o[kCols]) {
+  store_partial_g(ml, po, kv_heads, kTile, kvh, hrow, hf, chunk_base, nc, chunk, m, l, o);
+}
+
+// Zero-LDS, zero-barrier split-K merge over compact [tok][kvh][chunk][dim][hrow] partials (stride g_heads <= 16):
 // hf=0 and hf=1 load/exp2f even & odd chunks in parallel (8 chunks/iter pipelined) and accumulate in exact c = 0..nc-1
-// order. Valid in hf == 0 lanes (hrow = 0..15).
-__device__ inline float merge_wave16(const float* ml, const float* po, uint32_t kv_heads, uint32_t kvh, uint32_t dim,
-                                     uint32_t chunk_base, uint32_t nc, uint32_t hrow, uint32_t hf) {
+// order. Valid in hf == 0 lanes (hrow < g_heads).
+__device__ inline float merge_wave_g(const float* ml, const float* po, uint32_t kv_heads, uint32_t g_heads,
+                                     uint32_t kvh, uint32_t dim, uint32_t chunk_base, uint32_t nc, uint32_t hrow,
+                                     uint32_t hf) {
   const uint64_t cslot0 = (uint64_t) chunk_base * kv_heads + (uint64_t) kvh * nc;
-  const float2* ml_g = (const float2*) ml + cslot0 * kTile;
-  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) dim * kTile + hrow;
+  const uint64_t po_step = (uint64_t) kHead * g_heads;
+  const float2* ml_g = (const float2*) ml + cslot0 * g_heads;
+  const float* po_g = po + cslot0 * po_step + (uint64_t) dim * g_heads + hrow;
   if (nc == 1u) {
     if (!hf) {
       const float s = ml_g[hrow].y;
@@ -125,19 +135,19 @@ __device__ inline float merge_wave16(const float* ml, const float* po, uint32_t 
     return 0.0f;
   }
   float mx = -INFINITY;
-  for (uint32_t c = hf; c < nc; c += 2u) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
+  for (uint32_t c = hf; c < nc; c += 2u) mx = fmaxf(mx, ml_g[(uint64_t) c * g_heads + hrow].x);
   mx = fmaxf(mx, osmos_other_half(mx));
   float sum = 0.0f, acc = 0.0f;
   uint32_t c = 0;
   for (; c + 8u <= nc; c += 8u) {
-    const float2 p0 = ml_g[(uint64_t) (c + 0 + hf) * kTile + hrow];
-    const float2 p1 = ml_g[(uint64_t) (c + 2 + hf) * kTile + hrow];
-    const float2 p2 = ml_g[(uint64_t) (c + 4 + hf) * kTile + hrow];
-    const float2 p3 = ml_g[(uint64_t) (c + 6 + hf) * kTile + hrow];
-    const float v0 = po_g[(uint64_t) (c + 0 + hf) * (kHead * kTile)];
-    const float v1 = po_g[(uint64_t) (c + 2 + hf) * (kHead * kTile)];
-    const float v2 = po_g[(uint64_t) (c + 4 + hf) * (kHead * kTile)];
-    const float v3 = po_g[(uint64_t) (c + 6 + hf) * (kHead * kTile)];
+    const float2 p0 = ml_g[(uint64_t) (c + 0 + hf) * g_heads + hrow];
+    const float2 p1 = ml_g[(uint64_t) (c + 2 + hf) * g_heads + hrow];
+    const float2 p2 = ml_g[(uint64_t) (c + 4 + hf) * g_heads + hrow];
+    const float2 p3 = ml_g[(uint64_t) (c + 6 + hf) * g_heads + hrow];
+    const float v0 = po_g[(uint64_t) (c + 0 + hf) * po_step];
+    const float v1 = po_g[(uint64_t) (c + 2 + hf) * po_step];
+    const float v2 = po_g[(uint64_t) (c + 4 + hf) * po_step];
+    const float v3 = po_g[(uint64_t) (c + 6 + hf) * po_step];
     const float w0 = (mx == -INFINITY || p0.x == -INFINITY) ? 0.0f : osmos_exp2f(p0.x - mx);
     const float w1 = (mx == -INFINITY || p1.x == -INFINITY) ? 0.0f : osmos_exp2f(p1.x - mx);
     const float w2 = (mx == -INFINITY || p2.x == -INFINITY) ? 0.0f : osmos_exp2f(p2.x - mx);
@@ -156,20 +166,25 @@ __device__ inline float merge_wave16(const float* ml, const float* po, uint32_t 
     }
   }
   for (; c + 2u <= nc; c += 2u) {
-    const float2 p0 = ml_g[(uint64_t) (c + hf) * kTile + hrow];
-    const float v0 = po_g[(uint64_t) (c + hf) * (kHead * kTile)];
+    const float2 p0 = ml_g[(uint64_t) (c + hf) * g_heads + hrow];
+    const float v0 = po_g[(uint64_t) (c + hf) * po_step];
     const float w0 = (mx == -INFINITY || p0.x == -INFINITY) ? 0.0f : osmos_exp2f(p0.x - mx);
     const float s0 = p0.y * w0, a0 = v0 * w0;
     const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
     if (!hf) sum += s0, sum += s0o, acc += a0, acc += a0o;
   }
   if (c < nc && !hf) {
-    const float2 p = ml_g[(uint64_t) c * kTile + hrow];
+    const float2 p = ml_g[(uint64_t) c * g_heads + hrow];
     const float w = (mx == -INFINITY || p.x == -INFINITY) ? 0.0f : osmos_exp2f(p.x - mx);
     sum += p.y * w;
-    acc += po_g[(uint64_t) c * (kHead * kTile)] * w;
+    acc += po_g[(uint64_t) c * po_step] * w;
   }
   return (!hf && sum > 0.0f) ? acc / sum : 0.0f;
+}
+
+__device__ inline float merge_wave16(const float* ml, const float* po, uint32_t kv_heads, uint32_t kvh, uint32_t dim,
+                                     uint32_t chunk_base, uint32_t nc, uint32_t hrow, uint32_t hf) {
+  return merge_wave_g(ml, po, kv_heads, kTile, kvh, dim, chunk_base, nc, hrow, hf);
 }
 #endif  // !defined(__CUDACC__)
 

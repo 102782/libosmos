@@ -128,21 +128,24 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   Lfm3Forward *f = ((Lfm3DfCtx *)c)->f;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  if (v16 && (!rem || !(V % 8)) && df_mm_takes(c, f->head_type, v16, D))
+  const uint32_t htype = f->df_head ? QTYPE_Q4_0 : f->head_type;
+  const uint8_t *w = f->df_head ? (const uint8_t *)f->df_head : (const uint8_t *)f->head;
+  if (v16 && (!rem || !(V % 8)) && df_mm_takes(c, htype, v16, D))
   {
-    const uint8_t *w = f->head;
     const bool ok = ready && n <= f->x16_rows
-                        ? mm_tokens_x16(f->head_type, w, v16, logits, V, NULL, 0, NULL, 0, D, f->x16, n, f->st)
-                        : mm_tokens(f->head_type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16,
+                        ? mm_tokens_x16(htype, w, v16, logits, V, NULL, 0, NULL, 0, D, f->x16, n, f->st)
+                        : mm_tokens(htype, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16,
                                     f->df_overflow, false, f->st);
     if (!ok)
       return false;
     if (!rem)
       return true;
-    const uint64_t row_b = f->head_type == QTYPE_Q8_0 ? q4x_kv_row_bytes(D) : (uint64_t)f->w->embd->bytes / V;
-    return mv_strided(f->head_type, w + (uint64_t)v16 * row_b, rem, D, x, xs, n, logits + v16, V, f->st);
+    const uint64_t row_b = htype == QTYPE_Q4_0 ? (uint64_t)(D / 32u) * 18u
+                           : htype == QTYPE_Q8_0 ? q4x_kv_row_bytes(D)
+                                                 : (uint64_t)f->w->embd->bytes / V;
+    return mv_strided(htype, w + (uint64_t)v16 * row_b, rem, D, x, xs, n, logits + v16, V, f->st);
   }
-  return mv_strided(f->head_type, f->head, V, D, x, xs, n, logits, V, f->st);
+  return mv_strided(htype, w, V, D, x, xs, n, logits, V, f->st);
 }
 
 static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)

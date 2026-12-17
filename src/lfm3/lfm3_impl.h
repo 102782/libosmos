@@ -113,6 +113,7 @@ struct Lfm3Forward
   /* DFlash2 drafter */
   const Q4xDflash *df;
   void **df_dev;
+  void *df_head; /* Q4_0 copy of tied head for DFlash2 only (halves drafter head read; target keeps Q8_0) */
   float *taps;
   int tap_of[LFM3_MAX_LAYERS];
   uint32_t df_ring;

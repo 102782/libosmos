@@ -293,11 +293,17 @@ template <> __device__ inline void decode<kIQ4_XS>(const uint8_t* b, int k, floa
 }
 
 // d * (code - 8): IQ4_NL's layout (values 0-15 the low nibbles, 16-31 the high), the code itself for its table - an
-// f16 times a 4-bit integer, exact in F32 (ggml's dequantize_row_q4_0)
+// f16 times a 4-bit integer, exact in F32 (ggml's dequantize_row_q4_0); wide 64-bit load, 0-ULP identical to byte loads
 template <> __device__ inline void decode<kQ4_0>(const uint8_t* b, int k, float* v) {
   const float d = f16(ld16(b));
-  const uint8_t* qs = b + 2 + (k % 2) * kChunk;
-  for (int j = 0; j < kChunk; j++) v[j] = mul(d, (float) ((int) ((qs[j] >> (4 * (k / 2))) & 0x0F) - 8));
+  const uint64_t q = ld64_u(b + 2 + (k % 2) * kChunk);
+  const uint32_t sh = 4 * (k / 2);
+  const uint32_t w0 = ((uint32_t) q >> sh) & 0x0F0F0F0Fu;
+  const uint32_t w1 = ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu;
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
 }
 
 // d * (code - 1): 64 values, an f16 then 2-bit codes, value i bits 2 (i % 4) of byte i / 4

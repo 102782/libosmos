@@ -65,13 +65,32 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
     for (int t = 0; t < 4; t++) {
       const float4 a = xa0[t], b = xb0[t];
+      if constexpr (T == quant::kQ4_0 && R > 1) {
 #pragma unroll
-      for (int q = 0; q < R; q++) {
-        const float* vv = v[q];
-        float s = acc[q][t];
-        s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
-        s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
-        acc[q][t] = s;
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][1], a.y, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][2], a.z, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][3], a.w, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][4], b.x, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][5], b.y, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][6], b.z, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][7], b.w, acc[q][t]);
+      } else {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float* vv = v[q];
+          float s = acc[q][t];
+          s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
+          s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
+          acc[q][t] = s;
+        }
       }
     }
     float4 xa1[NT - 4], xb1[NT - 4];
@@ -83,13 +102,32 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
     for (int t = 4; t < NT; t++) {
       const float4 a = xa1[t - 4], b = xb1[t - 4];
+      if constexpr (T == quant::kQ4_0 && R > 1) {
 #pragma unroll
-      for (int q = 0; q < R; q++) {
-        const float* vv = v[q];
-        float s = acc[q][t];
-        s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
-        s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
-        acc[q][t] = s;
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][1], a.y, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][2], a.z, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][3], a.w, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][4], b.x, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][5], b.y, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][6], b.z, acc[q][t]);
+#pragma unroll
+        for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][7], b.w, acc[q][t]);
+      } else {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float* vv = v[q];
+          float s = acc[q][t];
+          s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
+          s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
+          acc[q][t] = s;
+        }
       }
     }
   } else {
@@ -204,17 +242,19 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
     const uint32_t c = s + lane;
-    // overlap Q8_0's DRAM weight fetch (3 VGPRs/row) with the xl LDS write + barrier (0-ULP identical FMA order)
-    uint16_t q8d[R];
-    uint64_t q8q[R];
-    if constexpr (T == quant::kQ8_0) {
+    // overlap Q8_0 / Q4_0 DRAM weight fetch (3 VGPRs/row) with the xl LDS write + barrier (0-ULP identical FMA order)
+    uint16_t qd[R];
+    uint64_t qq[R];
+    if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
       if (c < chunks) {
+        const uint32_t q_off = T == quant::kQ8_0 ? 2u + (uint32_t) (lane & 3) * quant::kChunk
+                                                 : 2u + (uint32_t) (lane & 1) * quant::kChunk;
 #pragma unroll
         for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
-          __builtin_memcpy(&q8d[q], b, sizeof q8d[q]);
-          __builtin_memcpy(&q8q[q], b + 2 + k * quant::kChunk, sizeof q8q[q]);
+          __builtin_memcpy(&qd[q], b, sizeof qd[q]);
+          __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
         }
       }
     }
@@ -224,10 +264,22 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       if constexpr (T == quant::kQ8_0) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
-          const float d = quant::f16(q8d[q]);
-          const int8_t* qs = (const int8_t*) &q8q[q];
+          const float d = quant::f16(qd[q]);
+          const int8_t* qs = (const int8_t*) &qq[q];
 #pragma unroll
           for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
+        }
+      } else if constexpr (T == quant::kQ4_0) {
+        const uint32_t sh = 4u * ((uint32_t) (lane & 3) >> 1);
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float d = quant::f16(qd[q]);
+          const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
+          const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
+#pragma unroll
+          for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+#pragma unroll
+          for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
         }
       } else {
         for (int q = 0; q < R; q++) {
@@ -239,7 +291,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
-        if constexpr (T == quant::kQ8_0) {
+        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);

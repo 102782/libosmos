@@ -30,10 +30,10 @@ using attn_g16::kStep;
 using attn_g16::kTile;
 #if !defined(__CUDACC__)
 using attn_g16::load_qg;
-using attn_g16::merge_wave16;
+using attn_g16::merge_wave_g;
 using attn_g16::pv_accum16;
 using attn_g16::softmax_pack16;
-using attn_g16::store_partial16;
+using attn_g16::store_partial_g;
 #endif
 
 static_assert(kHead == Q4X_DF_HEAD, "DF16 HD=128 geometry");
@@ -46,10 +46,9 @@ constexpr uint32_t kGrpMax = 8;        // waves/block: covers DSpark B = 7 in on
 constexpr uint32_t kGrpBatch = 16;     // lane groups per launch
 constexpr uint32_t kMergeBatch = 64;   // merged query tokens per launch
 
-inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t kv_heads, uint32_t max_keys) {
+inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {
   const uint64_t nc = (max_keys + kChunk - 1) / kChunk;
-  const uint64_t p_heads = (uint64_t) kv_heads * kTile;
-  return nc * max_tokens * p_heads * (kHead + 2) * sizeof(float);
+  return nc * max_tokens * (uint64_t) heads * (kHead + 2) * sizeof(float);
 }
 
 #if !defined(__CUDACC__)
@@ -232,7 +231,7 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
     }
     return;
   }
-  store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, m, l, o);
+  store_partial_g(ml, po, kv_heads, g_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, m, l, o);
 }
 
 struct DfMergeItem {
@@ -246,25 +245,32 @@ struct DfMergeBatch {
   DfMergeItem t[N];
 };
 
-// Zero-LDS, zero-barrier 1-wave/dim merge (256 blocks/token -> full GPU saturation); nc == 0 denotes x16 pad row.
+// Zero-LDS, zero-barrier wave32 split-K merge packing dims_per_blk = 16 / g_heads (for power-of-two g_heads) into one
+// coalesced 16-lane half-wave (100% lane utilization for G=1,2,4,8,16); nc == 0 denotes x16 pad row.
 template <uint32_t N>
 __global__ __launch_bounds__(32) void fa_df16_merge_kernel(DfMergeBatch<N> b, const float* ml, const float* po,
-                                                           uint32_t heads, uint32_t kv_heads) {
-  const uint32_t kvh = blockIdx.x >> 7, dim = blockIdx.x & 127u, ti = blockIdx.y;
-  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
+                                                           uint32_t heads, uint32_t kv_heads, uint32_t dims_per_blk) {
   const uint32_t g_heads = heads / kv_heads;
+  const uint32_t blk_per_kvh = kHead / dims_per_blk;
+  const uint32_t kvh = blockIdx.x / blk_per_kvh;
+  const uint32_t d0 = (blockIdx.x % blk_per_kvh) * dims_per_blk;
+  const uint32_t ti = blockIdx.y;
+  const uint32_t lane = threadIdx.x, hf = lane >> 4, lid = lane & 15u;
+  const uint32_t sub = lid / g_heads, hrow = lid % g_heads;
+  if (sub >= dims_per_blk) return;
+  const uint32_t dim = d0 + sub;
   const DfMergeItem& it = b.t[ti];
   const uint32_t oh = kvh * g_heads + hrow;
   const uint32_t hi = oh * kHead + dim;
   if (it.nc == 0u) {
-    if (!hf && hrow < g_heads && it.x16) {
+    if (!hf && it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
       x16_side_rc(side, 0u, hi, 0.0f);
     }
     return;
   }
-  const float val = merge_wave16(ml, po, kv_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
-  if (!hf && hrow < g_heads) {
+  const float val = merge_wave_g(ml, po, kv_heads, g_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
+  if (!hf) {
     if (it.out) it.out[hi] = val;
     if (it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
@@ -288,7 +294,9 @@ inline bool launch_merges(const DfMergeItem* items, uint32_t n, const float* ml,
                           uint32_t kv_heads, hipStream_t stream) {
   DfMergeBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_df16_merge_kernel<N><<<dim3(kv_heads * kHead, n), 32, 0, stream>>>(b, ml, po, heads, kv_heads);
+  const uint32_t g = heads / kv_heads;
+  const uint32_t dp = (g && !(kTile % g)) ? (kTile / g) : 1u;
+  fa_df16_merge_kernel<N><<<dim3(kv_heads * (kHead / dp), n), 32, 0, stream>>>(b, ml, po, heads, kv_heads, dp);
   return ok();
 }
 
@@ -299,7 +307,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     return false;
   const bool f16 = d.k_rows == ATTN_ROWS_F16;
   const uint64_t qs = (uint64_t) d.heads * kHead;
-  const uint64_t p_heads = (uint64_t) d.kv_heads * kTile;
+  const uint64_t p_heads = (uint64_t) d.heads;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / (p_heads * (kHead + 2));
   const float scale = d.scaling;
   for (uint32_t s = 0; s < n_steps; s++) {

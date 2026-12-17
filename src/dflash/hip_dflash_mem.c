@@ -34,7 +34,8 @@ static AttnCoreDesc df_attn_desc(const Q4xDflashGeometry *g, uint32_t ring)
                         .slots = ring,
                         .max_tokens = step_max,
                         .max_keys = ring + step_max,
-                        .causal = g->causal};
+                        .causal = g->causal,
+                        .df16 = f16};
 }
 
 /* Carve (when arena != NULL) or measure (when arena == NULL) DfBuf's phase-aliased device scratch:

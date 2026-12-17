@@ -103,6 +103,7 @@ static const Shape kInk9Shapes[] = {{"blk.46.ffn_gate_exps.weight", 7}, {"blk.47
 // osmos1.7b (LFM3-1.7B on the Q4_0 grid): every matrix Q4_0 - the FFN's, the convolution's, attention's (its gate 16
 // rows) - and the BF16 tied head
 constexpr const char* kVibes = "%s/Models/osmos1.7b/osmos1.7b-Q4_0.gguf";
+constexpr const char* kVibesQat = "%s/Models/osmos1.7b/v-r20/osmos1.7b-Q4_0-QAT.gguf";
 static const Shape kVibesShapes[] = {
   {"blk.0.ffn_gate.weight", -1},       {"blk.0.ffn_down.weight", -1}, {"blk.0.shortconv.in_proj.weight", -1},
   {"blk.0.shortconv.out_proj.weight", -1}, {"blk.2.attn_q.weight", -1},  {"blk.2.attn_k.weight", -1},
@@ -269,8 +270,8 @@ int main() {
   const Shape* shapes = which == TestModel::kUd ? kUdShapes : kShapes;
   const size_t n_shapes = which == TestModel::kUd ? sizeof kUdShapes / sizeof kUdShapes[0] : sizeof kShapes / sizeof kShapes[0];
   int ndev = 0;
-  if (which == TestModel::kNone || hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
-    std::printf("[test_mv_gpu] skipped: no ds1017 or UD-IQ1_M, or no GPU\n");
+  if (hipGetDeviceCount(&ndev) != hipSuccess || ndev == 0) {
+    std::printf("[test_mv_gpu] skipped: no GPU\n");
     return 77;
   }
   CHECK(!mv_run(99, nullptr, 8, 256, nullptr, 1, nullptr, nullptr));
@@ -279,10 +280,15 @@ int main() {
                                                                                 nullptr));
   std::printf("  refusals: unknown type, cols not whole blocks, 0 or 9 tokens\n");
   char err[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(path, err);
-  CHECK(g);
-  for (size_t i = 0; i < n_shapes; i++) shape(g, shapes[i]);
-  gguf_destroy(g);
+  Gguf* g = nullptr;
+  if (which != TestModel::kNone) {
+    g = gguf_create(path, err);
+    CHECK(g);
+    for (size_t i = 0; i < n_shapes; i++) shape(g, shapes[i]);
+    gguf_destroy(g);
+  } else {
+    std::printf("  ds1017 / UD-IQ1_M: not on this machine, its shapes not checked\n");
+  }
   char qwen[512];
   std::snprintf(qwen, sizeof qwen, kQwen, std::getenv("HOME") ? std::getenv("HOME") : "");
   if ((g = gguf_create(qwen, err))) {
@@ -309,7 +315,11 @@ int main() {
     std::printf("  Qwen4-35B-A3B GSQ-RCO IQ3_XXS: not on this machine, its shapes not checked\n");
   }
   std::snprintf(qwen, sizeof qwen, kVibes, std::getenv("HOME") ? std::getenv("HOME") : "");
-  if ((g = gguf_create(qwen, err))) {
+  if (!(g = gguf_create(qwen, err))) {
+    std::snprintf(qwen, sizeof qwen, kVibesQat, std::getenv("HOME") ? std::getenv("HOME") : "");
+    g = gguf_create(qwen, err);
+  }
+  if (g) {
     std::printf("  osmos1.7b (Q4_0):\n");
     for (const Shape& s : kVibesShapes) shape(g, s);
     gguf_destroy(g);
@@ -328,8 +338,11 @@ int main() {
                   std::strrchr(qwen, '/') + 1);
     }
   }
+  if (tok_shapes == 0) {
+    std::printf("[test_mv_gpu] skipped: no model files on this machine\n");
+    return 77;
+  }
   std::printf("  every shape: %d tokens at once (the wide tiles) the bits of each alone\n", kWideNt);
-  CHECK(tok_shapes > 0);
   std::printf("  %d shapes: matrices over their own 1 .. 8 tokens (mv_group_tok), each row the bits of its token "
               "alone\n", tok_shapes);
   {  // zero-size refusals: rows == 0 (incl. n_tok > MV_MAX_TOKENS narrow path) and cols == 0 must fail closed

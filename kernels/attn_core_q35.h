@@ -128,16 +128,43 @@ __device__ inline void decode_part(const float* q_tok, const uint8_t* kc, const 
     }
     row_vals_blk<L>(kc_blk, row, at, sub, kv);
     row_vals_blk<L>(vc_blk, row, at, sub, vv);
+    if constexpr (G > 1 && 2 * G <= 32) {
+      // Pack all 2*G uniform expf(m[h]-mn) / expf(s[h]-mn) inputs into lanes 0..2*G-1: 1 v_exp_f32 instead of 2*G (0-ULP exact)
+      float s[G], mn[G];
 #pragma unroll
-    for (int h = 0; h < G; h++) {
-      float s = 0.0f;
+      for (int h = 0; h < G; h++) {
+        float acc = 0.0f;
 #pragma unroll
-      for (int j = 0; j < L; j++) s = __fmaf_rn(qv[h][j], kv[j], s);
-      s = warp_sum_exact(s);
-      const float mn = fmaxf(m[h], s), a = expf(m[h] - mn), p = expf(s - mn);
-      l[h] = l[h] * a + p, m[h] = mn;
+        for (int j = 0; j < L; j++) acc = __fmaf_rn(qv[h][j], kv[j], acc);
+        s[h] = warp_sum_exact(acc);
+        mn[h] = fmaxf(m[h], s[h]);
+      }
+      float arg = 0.0f;
 #pragma unroll
-      for (int j = 0; j < L; j++) o[h][j] = __fmaf_rn(p, vv[j], o[h][j] * a);
+      for (int h = 0; h < G; h++) {
+        if (lane == (uint32_t) h) arg = m[h] - mn[h];
+        if (lane == (uint32_t) (G + h)) arg = s[h] - mn[h];
+      }
+      const float ev = expf(arg);
+#pragma unroll
+      for (int h = 0; h < G; h++) {
+        const float a = osmos_shfl_f(ev, h), pw = osmos_shfl_f(ev, G + h);
+        l[h] = l[h] * a + pw, m[h] = mn[h];
+#pragma unroll
+        for (int j = 0; j < L; j++) o[h][j] = __fmaf_rn(pw, vv[j], o[h][j] * a);
+      }
+    } else {
+#pragma unroll
+      for (int h = 0; h < G; h++) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < L; j++) s = __fmaf_rn(qv[h][j], kv[j], s);
+        s = warp_sum_exact(s);
+        const float mn = fmaxf(m[h], s), a = expf(m[h] - mn), p = expf(s - mn);
+        l[h] = l[h] * a + p, m[h] = mn;
+#pragma unroll
+        for (int j = 0; j < L; j++) o[h][j] = __fmaf_rn(p, vv[j], o[h][j] * a);
+      }
     }
   }
 }
