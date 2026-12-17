@@ -170,13 +170,18 @@ static bool read_experts(Mc5Forward *f, int l, uint32_t n, bool x16_ready, const
                       &tab, NULL))
     return false;
   *sidx = tab.sidx;
-  return mm_x16_rows(f->xn, D, tab.rgidx, rt.slots, D, f->xe16, f->overflow, f->st) &&
-         mm_group_runs(L->exp_gate->type, tab.wg, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_g_rd, tab.ry,
-                       ffe, f->st) &&
-         mm_group_runs(L->exp_up->type, tab.wu, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_u_rd, tab.ry,
-                       ffe, f->st) &&
-         ops_swiglu_x16_rows(f->eg_g_rd, f->eg_u_rd, ffe, INFINITY, tab.wsel, tab.rhidx, rt.slots, f->xe16, f->overflow,
-                             f->st) &&
+  const bool fused_gu = x16_ready && L->exp_gate->type == L->exp_up->type &&
+                        mm_group_swiglu_ok(L->exp_gate->type, ffe, D);
+  return (fused_gu
+              ? mm_group_runs_swiglu(L->exp_gate->type, tab.wg, tab.wu, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->x16,
+                                     tab.rx, tab.rgidx, tab.wsel, tab.ry, INFINITY, f->xe16, f->overflow, f->st)
+              : (mm_x16_rows(f->xn, D, tab.rgidx, rt.slots, D, f->xe16, f->overflow, f->st) &&
+                 mm_group_runs(L->exp_gate->type, tab.wg, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_g_rd,
+                               tab.ry, ffe, f->st) &&
+                 mm_group_runs(L->exp_up->type, tab.wu, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_u_rd,
+                               tab.ry, ffe, f->st) &&
+                 ops_swiglu_x16_rows(f->eg_g_rd, f->eg_u_rd, ffe, INFINITY, tab.wsel, tab.rhidx, rt.slots, f->xe16,
+                                     f->overflow, f->st))) &&
          mm_group_runs(L->exp_down->type, tab.wd, f->h_rcnt, tab.rcnt, e_n, D, ffe, f->xe16, tab.rxd, f->eg_y, tab.ryd,
                        D, f->st);
 }
@@ -193,6 +198,9 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(L->sh_down, D, sh);
   const bool sh_any_mm = mc5_mm_takes(L->sh_gate, sh, D) || mc5_mm_takes(L->sh_up, sh, D);
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  const bool fused_sh = ready && sw_x16 && L->sh_gate->type == L->sh_up->type &&
+                        mm_swiglu_x16_ok(L->sh_gate->type, sh, D) && n16 * sh * 2u <= (uint64_t)f->max_tokens * sh * F;
   const bool fuse_post = D <= OPS_RMS_ADD_MAX_DIM && K <= OPS_MAX_TOPK;
   if (post_done)
     *post_done = fuse_post;
@@ -207,13 +215,22 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
     const bool ok =
         hipEventRecord(f->e_sh_in, (hipStream_t)f->st) == hipSuccess &&
         hipStreamWaitEvent((hipStream_t)f->s2, f->e_sh_in, 0) == hipSuccess &&
-        (sh_any_mm ? mc5_mat_pair_on(f, L->sh_gate, sh, f->ga_sh, L->sh_up, sh, f->up_sh, f->xn, D, n, &sh_ready, f->s2)
-                   : mc5_joint_on(&f->j_ffn[l], D, f->xn, n, (float *const[]){f->ga_sh, f->up_sh}, f->s2)) &&
-        (sw_x16 ? ops_swiglu_x16(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->s2)
-                : ops_swiglu(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, f->act_sh, f->s2)) &&
-        (sw_x16 ? mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh, f->x16, n,
-                                f->s2)
-                : mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D, f->s2)) &&
+        (fused_sh
+             ? (mm_tokens_swiglu_x16(L->sh_gate->type, mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, f->x16, n,
+                                     INFINITY, f->ga_sh, f->overflow, f->s2) &&
+                mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh, f->ga_sh, n,
+                              f->s2))
+             : ((sh_any_mm
+                     ? mc5_mat_pair_on(f, L->sh_gate, sh, f->ga_sh, L->sh_up, sh, f->up_sh, f->xn, D, n, &sh_ready,
+                                       f->s2)
+                     : mc5_joint_on(&f->j_ffn[l], D, f->xn, n, (float *const[]){f->ga_sh, f->up_sh}, f->s2)) &&
+                (sw_x16 ? ops_swiglu_x16(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->s2)
+                        : ops_swiglu(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, f->act_sh, f->s2)) &&
+                (sw_x16
+                     ? mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
+                                     f->x16, n, f->s2)
+                     : mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D,
+                                  f->s2)))) &&
         hipEventRecord(f->e_sh_out, (hipStream_t)f->s2) == hipSuccess &&
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
@@ -235,11 +252,17 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
          mc5_part(f, 5, &t) &&
          (read ? read_experts(f, l, n, ready, &sidx) : decode_experts(f, l, n, &sidx, false)) &&
          mc5_part(f, 6, &t) &&
-         mc5_mat_pair(f, L->sh_gate, sh, f->ga_sh, L->sh_up, sh, f->up_sh, f->xn, D, n, &ready) &&
-         (sw_x16 ? ops_swiglu_x16(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st)
-                 : ops_swiglu(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, f->act_sh, f->st)) &&
-         mc5_seen(f, "sh_down_x", l, f->act_sh, (uint64_t)n * sh, false) &&
-         mc5_mat_ready(f, L->sh_down, D, sh, f->act_sh, n, f->sh, sw_x16) && mc5_part(f, 8, &t) &&
+         (fused_sh
+              ? (mm_tokens_swiglu_x16(L->sh_gate->type, mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, f->x16, n,
+                                      INFINITY, f->ga_sh, f->overflow, f->st) &&
+                 mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh, f->ga_sh, n,
+                               f->st))
+              : (mc5_mat_pair(f, L->sh_gate, sh, f->ga_sh, L->sh_up, sh, f->up_sh, f->xn, D, n, &ready) &&
+                 (sw_x16 ? ops_swiglu_x16(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st)
+                         : ops_swiglu(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, f->act_sh, f->st)) &&
+                 mc5_seen(f, "sh_down_x", l, f->act_sh, (uint64_t)n * sh, false) &&
+                 mc5_mat_ready(f, L->sh_down, D, sh, f->act_sh, n, f->sh, sw_x16))) &&
+         mc5_part(f, 8, &t) &&
          (fuse_post ? ops_gather_sum_add_rms_x16(f->h, f->eg_y, sidx, K, n, D, f->sh,
                                                  next_w ? mc5_fv(f, next_w) : NULL, g->rms_eps, next_xn,
                                                  next_x16 ? f->x16 : NULL, next_x16 ? f->overflow : NULL, tap_dst,

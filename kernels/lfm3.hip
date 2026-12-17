@@ -24,16 +24,17 @@ using launches::st;
 
 constexpr uint32_t kThreads = 256, kConvSmallThreads = 64, kRun = 8, kConvVecChunk = 32;
 
-// u = B * x of token t (its in_proj row: B, C, x), or of the state's row i (t < 0: hist[H + t])
-__device__ inline float u_at(const float* bcx, const float* hist, uint32_t dim, int64_t t, uint32_t h, uint32_t c) {
-  if (t < 0) return hist[(uint64_t) ((int64_t) h + t) * dim + c];
+// u = B * x of token t (its in_proj row: B, C, x), or from the flat circular row ring (t < 0: row (cur + slots + t) % slots)
+__device__ inline float u_at_ring(const float* bcx, const float* ring, uint32_t dim, int64_t t, uint32_t cur,
+                                  uint32_t slots, uint32_t c) {
+  if (t < 0) return ring[((uint64_t) ((int64_t) cur + (int64_t) slots + t) % slots) * dim + c];
   const float* r = bcx + (uint64_t) t * 3 * dim;
   return r[c] * r[2 * dim + c];
 }
 
-__device__ inline float4 u_at4(const float4* bcx4, const float4* hist4, uint32_t d4, int64_t t, uint32_t h,
-                               uint32_t c4) {
-  if (t < 0) return hist4[(uint64_t) ((int64_t) h + t) * d4 + c4];
+__device__ inline float4 u_at4_ring(const float4* bcx4, const float4* ring4, uint32_t d4, int64_t t, uint32_t cur,
+                                    uint32_t slots, uint32_t c4) {
+  if (t < 0) return ring4[((uint64_t) ((int64_t) cur + (int64_t) slots + t) % slots) * d4 + c4];
   const float4* r = bcx4 + (uint64_t) t * 3 * d4;
   const float4 b = r[c4], x = r[2u * d4 + c4];
   return make_float4(b.x * x.x, b.y * x.y, b.z * x.z, b.w * x.w);
@@ -45,7 +46,7 @@ struct ConvBatch {
 };
 
 // single-token decode across m sequences at once: 64 threads/block (32 blocks at D=2048 S=1 for high CU fill),
-// reads state once into registers, computes conv output, and writes shifted state to (cur + 1) % slots in one launch
+// reads h history rows + coalesced w[k * dim + c], computes conv output, and writes 1 new row u into ring[cur]
 template <int TAPS, uint32_t N, bool HAS_X16>
 __global__ __launch_bounds__(kConvSmallThreads) void conv1_runs_kernel(ConvBatch<N> b, uint32_t dim,
                                                                        const float* __restrict__ w, uint32_t slots,
@@ -54,25 +55,22 @@ __global__ __launch_bounds__(kConvSmallThreads) void conv1_runs_kernel(ConvBatch
   if (c >= dim) return;
   const Lfm3ConvRun& run = b.r[blockIdx.y];
   constexpr uint32_t h = TAPS - 1;
-  const uint64_t slot = (uint64_t) h * dim;
-  const float* hist = run.ring + (uint64_t) run.cur * slot;
   float win[TAPS];
 #pragma unroll
-  for (uint32_t k = 0; k < h; k++) win[k] = hist[(uint64_t) k * dim + c];
+  for (uint32_t k = 0; k < h; k++)
+    win[k] = run.ring[(((uint64_t) run.cur + slots - h + k) % slots) * dim + c];
   win[h] = run.bcx[c] * run.bcx[2 * dim + c];
   float s = 0.0f;
 #pragma unroll
-  for (int k = 0; k < TAPS; k++) s += w[(uint64_t) c * TAPS + k] * win[k];
+  for (int k = 0; k < TAPS; k++) s += w[(uint64_t) k * dim + c] * win[k];
   const float ov = run.bcx[dim + c] * s;
   if (run.out) run.out[c] = ov;
   if constexpr (HAS_X16) mm::x16_put((_Float16*) side.x16, side.row0 + run.x16_row0, c, side.cols, ov, side.overflow);
-  float* next = run.ring + (((uint64_t) run.cur + 1ull) % slots) * slot;
-#pragma unroll
-  for (uint32_t k = 0; k < h; k++) next[(uint64_t) k * dim + c] = win[k + 1];
+  run.ring[(uint64_t) run.cur * dim + c] = win[h];
 }
 
-// Multi-token verify / short runs (max_tok <= kRun): fuses state_runs_kernel directly using win[] already in registers
-// (-13 launches per verify step, zero extra bcx/ring DRAM reads, 64 threads/block for CU fill)
+// Multi-token verify / short runs (max_tok <= kRun): fuses flat ring writes directly using win[] already in registers
+// (-13 launches per verify step, 1 row written per token instead of h, coalesced w[k * dim + c])
 template <int TAPS, uint32_t N, bool HAS_X16>
 __global__ __launch_bounds__(kConvSmallThreads) void conv_small_runs_kernel(ConvBatch<N> b, uint32_t dim,
                                                                             const float* __restrict__ w,
@@ -81,16 +79,14 @@ __global__ __launch_bounds__(kConvSmallThreads) void conv_small_runs_kernel(Conv
   if (c >= dim) return;
   const Lfm3ConvRun& run = b.r[blockIdx.y];
   constexpr uint32_t h = TAPS - 1;
-  const uint64_t slot = (uint64_t) h * dim;
-  const float* hist = run.ring + (uint64_t) run.cur * slot;
   float wk[TAPS];
 #pragma unroll
-  for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) c * TAPS + k];
+  for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) k * dim + c];
   float win[kRun + h];
 #pragma unroll
   for (uint32_t i = 0; i < kRun + h; i++) {
     const int64_t t = (int64_t) i - (int64_t) h;
-    win[i] = t < (int64_t) run.n_tok ? u_at(run.bcx, hist, dim, t, h, c) : 0.0f;
+    win[i] = t < (int64_t) run.n_tok ? u_at_ring(run.bcx, run.ring, dim, t, run.cur, slots, c) : 0.0f;
   }
 #pragma unroll
   for (uint32_t r = 0; r < kRun; r++) {
@@ -104,18 +100,15 @@ __global__ __launch_bounds__(kConvSmallThreads) void conv_small_runs_kernel(Conv
       mm::x16_put((_Float16*) side.x16, side.row0 + run.x16_row0 + r, c, side.cols, ov, side.overflow);
   }
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++) {
-    float* dst = run.ring + (((uint64_t) run.cur + 1ull + t) % slots) * slot;
-#pragma unroll
-    for (uint32_t k = 0; k < h; k++) dst[(uint64_t) k * dim + c] = win[t + 1u + k];
-  }
+  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
+    run.ring[(((uint64_t) run.cur + t) % slots) * dim + c] = win[h + t];
 }
 
-// Vectorized float4 prefill shortconv with sliding register window (kConvVecChunk = 32 tokens/step: 4x fewer memory
-// ops, 4x fewer boundary reloads, optional out == NULL + direct tiled x16_put4, 0-ULP identical to scalar conv)
+// Vectorized float4 prefill shortconv with sliding register window and coalesced float4 transposed weights w[k][c4]
 template <int TAPS, uint32_t N, bool HAS_X16>
 __global__ __launch_bounds__(kThreads) void conv_runs_vec4_kernel(ConvBatch<N> b, uint32_t dim,
-                                                                  const float* __restrict__ w, Q4xX16 side) {
+                                                                  const float* __restrict__ w, uint32_t slots,
+                                                                  Q4xX16 side) {
   const uint32_t d4 = dim >> 2;
   const uint32_t c4 = blockIdx.x * kThreads + threadIdx.x;
   if (c4 >= d4) return;
@@ -123,16 +116,12 @@ __global__ __launch_bounds__(kThreads) void conv_runs_vec4_kernel(ConvBatch<N> b
   constexpr uint32_t h = TAPS - 1;
   const uint32_t c0 = c4 << 2;
   const float4* __restrict__ bcx4 = (const float4*) run.bcx;
-  const float4* __restrict__ hist4 = (const float4*) (run.ring + (uint64_t) run.cur * h * dim);
+  const float4* __restrict__ ring4 = (const float4*) run.ring;
+  const float4* __restrict__ w4 = (const float4*) w;
   float4* __restrict__ out4 = (float4*) run.out;
-  float wk0[TAPS], wk1[TAPS], wk2[TAPS], wk3[TAPS];
+  float4 wk[TAPS];
 #pragma unroll
-  for (int k = 0; k < TAPS; k++) {
-    wk0[k] = w[(uint64_t) (c0 + 0u) * TAPS + k];
-    wk1[k] = w[(uint64_t) (c0 + 1u) * TAPS + k];
-    wk2[k] = w[(uint64_t) (c0 + 2u) * TAPS + k];
-    wk3[k] = w[(uint64_t) (c0 + 3u) * TAPS + k];
-  }
+  for (int k = 0; k < TAPS; k++) wk[k] = w4[(uint64_t) k * d4 + c4];
   const uint32_t xrow0 = HAS_X16 ? (side.row0 + run.x16_row0) : 0u;
   for (uint64_t t0 = (uint64_t) blockIdx.y * kConvVecChunk; t0 < run.n_tok;
        t0 += (uint64_t) gridDim.y * kConvVecChunk) {
@@ -140,7 +129,7 @@ __global__ __launch_bounds__(kThreads) void conv_runs_vec4_kernel(ConvBatch<N> b
 #pragma unroll
     for (uint32_t k = 0; k < h; k++) {
       const int64_t src_t = (int64_t) t0 + (int64_t) k - (int64_t) h;
-      win[k] = u_at4(bcx4, hist4, d4, src_t, h, c4);
+      win[k] = u_at4_ring(bcx4, ring4, d4, src_t, run.cur, slots, c4);
     }
     const uint64_t t1 = t0 + kConvVecChunk < run.n_tok ? t0 + kConvVecChunk : run.n_tok;
     for (uint64_t t = t0; t < t1; t++) {
@@ -150,10 +139,10 @@ __global__ __launch_bounds__(kThreads) void conv_runs_vec4_kernel(ConvBatch<N> b
       float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
 #pragma unroll
       for (int k = 0; k < TAPS; k++) {
-        s0 += wk0[k] * win[k].x;
-        s1 += wk1[k] * win[k].y;
-        s2 += wk2[k] * win[k].z;
-        s3 += wk3[k] * win[k].w;
+        s0 += wk[k].x * win[k].x;
+        s1 += wk[k].y * win[k].y;
+        s2 += wk[k].z * win[k].z;
+        s3 += wk[k].w * win[k].w;
       }
       const float4 ov = make_float4(cv.x * s0, cv.y * s1, cv.z * s2, cv.w * s3);
       if (out4) out4[t * d4 + c4] = ov;
@@ -164,25 +153,23 @@ __global__ __launch_bounds__(kThreads) void conv_runs_vec4_kernel(ConvBatch<N> b
   }
 }
 
-// a thread a channel over kRun tokens, across m runs in blockIdx.z: u' read once into a window of registers, the
-// channel's taps once; each token's sum its taps in order (the oldest first), then C times it
+// a thread a channel over kRun tokens, across m runs in blockIdx.z (fallback for unaligned / dim % 4 != 0)
 template <int TAPS, uint32_t N, bool HAS_X16>
-__global__ void conv_runs_kernel(ConvBatch<N> b, uint32_t dim, const float* w, Q4xX16 side) {
+__global__ void conv_runs_kernel(ConvBatch<N> b, uint32_t dim, const float* w, uint32_t slots, Q4xX16 side) {
   const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   const Lfm3ConvRun& run = b.r[blockIdx.z];
   if (c >= dim) return;
   constexpr uint32_t h = TAPS - 1;
-  const float* hist = run.ring + (uint64_t) run.cur * h * dim;
   float wk[TAPS];
 #pragma unroll
-  for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) c * TAPS + k];
+  for (int k = 0; k < TAPS; k++) wk[k] = w[(uint64_t) k * dim + c];
   const uint32_t xrow0 = HAS_X16 ? (side.row0 + run.x16_row0) : 0u;
   for (uint64_t t0 = (uint64_t) blockIdx.y * kRun; t0 < run.n_tok; t0 += (uint64_t) gridDim.y * kRun) {
     float win[kRun + h];
 #pragma unroll
-    for (uint32_t i = 0; i < kRun + h; i++) {  // u' rows t0 .. t0 + kRun + h - 1: token t0 + i - h
+    for (uint32_t i = 0; i < kRun + h; i++) {
       const int64_t t = (int64_t) (t0 + i) - (int64_t) h;
-      win[i] = t < (int64_t) run.n_tok ? u_at(run.bcx, hist, dim, t, h, c) : 0.0f;
+      win[i] = t < (int64_t) run.n_tok ? u_at_ring(run.bcx, run.ring, dim, t, run.cur, slots, c) : 0.0f;
     }
 #pragma unroll
     for (uint32_t r = 0; r < kRun; r++) {
@@ -198,43 +185,33 @@ __global__ void conv_runs_kernel(ConvBatch<N> b, uint32_t dim, const float* w, Q
   }
 }
 
-// after each of a run's last `keep` tokens, u''s last h rows up to it into its ring slot, a channel a thread: the
-// slot read (cur) whole into registers first - a later token's slot may be it
+// Write only the last min(n_tok, slots) new u = B * x rows into the flat circular ring (zero ring reads, 6x fewer writes)
 template <uint32_t N>
-__global__ void state_runs_kernel(ConvBatch<N> b, uint32_t dim, uint32_t h, uint32_t slots) {
+__global__ void state_runs_kernel(ConvBatch<N> b, uint32_t dim, uint32_t slots) {
   const uint32_t c = blockIdx.x * kThreads + threadIdx.x;
   if (c >= dim) return;
   const Lfm3ConvRun& run = b.r[blockIdx.y];
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  const uint64_t slot = (uint64_t) h * dim;
-  float old[LFM3_CONV_TAPS_MAX - 1];
-  for (uint32_t k = 0; k < h; k++) old[k] = run.ring[(uint64_t) run.cur * slot + (uint64_t) k * dim + c];
-  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
-    for (uint32_t k = 0; k < h; k++) {
-      const int64_t at = (int64_t) t + 1 + (int64_t) k - (int64_t) h;  // token at's u (at < 0: the state's)
-      run.ring[((uint64_t) run.cur + 1ull + t) % slots * slot + (uint64_t) k * dim + c] =
-          at < 0 ? old[(int64_t) h + at] : u_at(run.bcx, nullptr, dim, at, h, c);
-    }
+  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++) {
+    const float* r = run.bcx + (uint64_t) t * 3 * dim;
+    run.ring[(((uint64_t) run.cur + t) % slots) * dim + c] = r[c] * r[2 * dim + c];
+  }
 }
 
 template <uint32_t N>
-__global__ void state_runs4_kernel(ConvBatch<N> b, uint32_t dim, uint32_t h, uint32_t slots) {
+__global__ void state_runs4_kernel(ConvBatch<N> b, uint32_t dim, uint32_t slots) {
   const uint32_t d4 = dim >> 2;
   const uint32_t c4 = blockIdx.x * kThreads + threadIdx.x;
   if (c4 >= d4) return;
   const Lfm3ConvRun& run = b.r[blockIdx.y];
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  const uint64_t slot4 = (uint64_t) h * d4;
   float4* ring4 = (float4*) run.ring;
   const float4* bcx4 = (const float4*) run.bcx;
-  float4 old[LFM3_CONV_TAPS_MAX - 1];
-  for (uint32_t k = 0; k < h; k++) old[k] = ring4[(uint64_t) run.cur * slot4 + (uint64_t) k * d4 + c4];
-  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
-    for (uint32_t k = 0; k < h; k++) {
-      const int64_t at = (int64_t) t + 1 + (int64_t) k - (int64_t) h;
-      ring4[((uint64_t) run.cur + 1ull + t) % slots * slot4 + (uint64_t) k * d4 + c4] =
-          at < 0 ? old[(int64_t) h + at] : u_at4(bcx4, nullptr, d4, at, h, c4);
-    }
+  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++) {
+    const float4* r = bcx4 + (uint64_t) t * 3 * d4;
+    const float4 bv = r[c4], xv = r[2u * d4 + c4];
+    ring4[(((uint64_t) run.cur + t) % slots) * d4 + c4] = make_float4(bv.x * xv.x, bv.y * xv.y, bv.z * xv.z, bv.w * xv.w);
+  }
 }
 
 template <uint32_t N, bool HAS_X16>
@@ -243,7 +220,7 @@ bool launch_conv_n(const Lfm3ConvRun* runs, uint32_t m, uint32_t dim, uint32_t t
   ConvBatch<N> b{};
   uint32_t max_tok = 0;
   bool all1 = true;
-  bool vec4 = (dim % 4u == 0);
+  bool vec4 = (dim % 4u == 0) && ((uintptr_t) w % 16u == 0);
   for (uint32_t i = 0; i < m; i++) {
     b.r[i] = runs[i];
     if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
@@ -280,26 +257,26 @@ bool launch_conv_n(const Lfm3ConvRun* runs, uint32_t m, uint32_t dim, uint32_t t
     const dim3 grid(bx4, launches::grid_y(((uint64_t) max_tok + kConvVecChunk - 1u) / kConvVecChunk), m);
     switch (taps) {
 #define TAPSV(n) \
-  case n: conv_runs_vec4_kernel<n, N, HAS_X16><<<grid, kThreads, 0, s>>>(b, dim, w, side); break;
+  case n: conv_runs_vec4_kernel<n, N, HAS_X16><<<grid, kThreads, 0, s>>>(b, dim, w, slots, side); break;
       TAPSV(2) TAPSV(3) TAPSV(4) TAPSV(5) TAPSV(6) TAPSV(7) TAPSV(8)
 #undef TAPSV
       default: return false;
     }
     if (!ok()) return false;
-    state_runs4_kernel<N><<<dim3(bx4, m), kThreads, 0, s>>>(b, dim, taps - 1u, slots);
+    state_runs4_kernel<N><<<dim3(bx4, m), kThreads, 0, s>>>(b, dim, slots);
     return ok();
   }
   const uint32_t blocks_x = (dim + kThreads - 1) / kThreads;
   const dim3 grid(blocks_x, launches::grid_y(((uint64_t) max_tok + kRun - 1u) / kRun), m);
   switch (taps) {
 #define TAPS(n) \
-  case n: conv_runs_kernel<n, N, HAS_X16><<<grid, kThreads, 0, s>>>(b, dim, w, side); break;
+  case n: conv_runs_kernel<n, N, HAS_X16><<<grid, kThreads, 0, s>>>(b, dim, w, slots, side); break;
     TAPS(2) TAPS(3) TAPS(4) TAPS(5) TAPS(6) TAPS(7) TAPS(8)
 #undef TAPS
     default: return false;
   }
   if (!ok()) return false;
-  state_runs_kernel<N><<<dim3(blocks_x, m), kThreads, 0, s>>>(b, dim, taps - 1u, slots);
+  state_runs_kernel<N><<<dim3(blocks_x, m), kThreads, 0, s>>>(b, dim, slots);
   return ok();
 }
 
@@ -307,7 +284,7 @@ bool launch_conv_n(const Lfm3ConvRun* runs, uint32_t m, uint32_t dim, uint32_t t
 
 extern "C" bool lfm3_shortconv_runs_x16(const Lfm3ConvRun* runs, uint32_t n_runs, uint32_t dim, uint32_t taps,
                                         const float* w, uint32_t slots, const Q4xX16* side, void* stream) {
-  if (!runs || !n_runs || !dim || taps < 2 || taps > LFM3_CONV_TAPS_MAX || !w || !slots) return false;
+  if (!runs || !n_runs || !dim || taps < 2 || taps > LFM3_CONV_TAPS_MAX || !w || slots < taps - 1u) return false;
   const bool has_x16 = side && side->x16;
   if (has_x16 && (!side->overflow || side->cols != dim || dim % mm::kTile)) return false;
   for (uint32_t r = 0; r < n_runs; r++) {
@@ -380,7 +357,8 @@ bool turn_rope_ok(const Q4xRope* r, uint32_t dim) {
   if (!r || !r->dim || r->dim > dim || r->dim % 2 || !r->pairs || r->pairs > r->dim / 2 ||
       (r->theta != Q4X_THETA_GGML && r->theta != Q4X_THETA_HF) || !std::isfinite(r->theta_scale) ||
       !std::isfinite(r->freq_scale) || !std::isfinite(r->ext_factor) || !std::isfinite(r->corr_lo) ||
-      !std::isfinite(r->corr_hi) || !std::isfinite(r->mscale) || !(r->mscale > 0.0f))
+      !std::isfinite(r->corr_hi) || !std::isfinite(r->mscale) || !(r->mscale > 0.0f) ||
+      !(r->mscale * r->mscale > 0.0f))
     return false;
   if (r->theta == Q4X_THETA_HF)
     for (uint32_t i = 0; i < r->pairs; i++)

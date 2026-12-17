@@ -196,6 +196,8 @@ typedef struct DfSeqView
   uint32_t step_t0;
   int32_t step_pos0;
   int32_t pos;
+  bool use_lane_cap; /* when true, lane_cap overrides DfBatchCtx.max_draft_cap for this lane */
+  uint32_t lane_cap;
   DfCursor *cursor;
   DfRings rings;
 } DfSeqView;
@@ -205,6 +207,7 @@ typedef struct DfBatchCtx
   const Q4xDflash *df;
   DfBuf *d;
   uint32_t df_ring;
+  uint32_t window_override; /* optional override for df->geo.window (0: use df->geo.window) */
   uint32_t max_ctx;
   uint32_t max_draft_cap; /* extra cap per draft round (e.g. max_tokens - 1 or UINT32_MAX) */
   uint32_t seed_mm_min;   /* 0: always use mm if supported (Q4x/Ink2); MV_MAX_TOKENS: mm iff n > MV_MAX_TOKENS (LFM3/MC5) */

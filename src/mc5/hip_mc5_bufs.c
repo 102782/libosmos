@@ -15,12 +15,6 @@
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
-static bool fail_alloc(Mc5Forward *f, char *err, const char *fallback)
-{
-  const char *why = ledger_why(f->ledger);
-  return osmos_fail(err, "%s", why ? why : fallback);
-}
-
 bool mc5_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
@@ -59,7 +53,7 @@ bool mc5_kv_make(Mc5Forward *f, uint32_t kv_tokens, char *err)
                         q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
   for (int l = 0; l < g->n_layers; l++)
     if (!mc5_alloc(&f->bufs, &f->kc[l], slab) || !mc5_alloc(&f->bufs, &f->vc[l], slab))
-      return fail_alloc(f, err, "GPU memory refused (the KV cache pool)");
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the KV cache pool)");
   f->kv_bytes = 2 * (uint64_t)g->n_layers * slab;
   return true;
 }
@@ -122,12 +116,12 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
       !mc5_pinned(&f->bufs, &f->pin_ids, lr * 4))
-    return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
 
   /* 2. Coherent mapped controls: tok, overflow+fault (zero H2D/D2H SDMA copies per step) */
   if (!mc5_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||
       !mc5_mapped(&f->bufs, &f->pin_flags, &f->overflow, 8))
-    return fail_alloc(f, err, "mapped host memory refused (step controls)");
+    return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (step controls)");
   f->pin_flags[0] = 0, f->pin_flags[1] = 0;
   f->fault = f->overflow + 1;
   f->ovf = (OverflowFlag){f->overflow, 8, false, NULL};
@@ -155,7 +149,6 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   const GpuArenaSlice s_dense[] = {
       {(void **)&f->ga, has_dense ? n * ff_dense * F : 0},
       {(void **)&f->up, has_dense ? n * ff_dense * F : 0},
-      {(void **)&f->act, has_dense ? n * ff_dense * F : 0},
   };
   const uint64_t eg_g_b = has_moe ? (nk + MV_MAX_TOKENS) * ffe * F : 0;
   const uint64_t eg_u_b = has_moe ? nk * ffe * F : 0;
@@ -164,7 +157,6 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
       {(void **)&f->sh, has_moe ? n * D * F : 0},
       {(void **)&f->ga_sh, has_moe ? n * sh * F : 0},
       {(void **)&f->up_sh, has_moe ? n * sh * F : 0},
-      {(void **)&f->act_sh, has_moe ? n * sh * F : 0},
       {(void **)&f->logit_r, has_moe ? n * E * F : 0},
       {(void **)&f->idx, has_moe ? nk * 4 : 0},
       {(void **)&f->wtok, has_moe ? nk * F : 0},
@@ -195,7 +187,7 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
 
   const uint64_t b_y = gpu_arena_bytes(0, s_y, 1);
   const uint64_t b_attn = gpu_arena_bytes(b_y, s_attn, 6);
-  const uint64_t b_dense = gpu_arena_bytes(b_y, s_dense, 3);
+  const uint64_t b_dense = gpu_arena_bytes(b_y, s_dense, sizeof s_dense / sizeof *s_dense);
   const uint64_t b_moe_c = gpu_arena_bytes(b_y, s_moe_c, sizeof s_moe_c / sizeof *s_moe_c);
   const uint64_t b_moe_rd = gpu_arena_bytes(b_moe_c, s_moe_rd, 1);
   const uint64_t b_moe_dec0 = gpu_arena_bytes(b_moe_c, s_moe_dec, 5);
@@ -206,11 +198,11 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   peak = max_u64(peak, df_scratch);
   f->scratch_bytes = gpu_arena_align(peak);
   if (!mc5_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
-    return fail_alloc(f, err, "GPU memory refused (the phase-aliased scratch arena)");
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the phase-aliased scratch arena)");
 
   gpu_arena_carve(f->scratch, 0, s_y, 1);
   gpu_arena_carve(f->scratch, b_y, s_attn, 6);
-  gpu_arena_carve(f->scratch, b_y, s_dense, 3);
+  gpu_arena_carve(f->scratch, b_y, s_dense, sizeof s_dense / sizeof *s_dense);
   gpu_arena_carve(f->scratch, b_y, s_moe_c, sizeof s_moe_c / sizeof *s_moe_c);
   gpu_arena_carve(f->scratch, b_moe_c, s_moe_rd, 1);
   gpu_arena_carve(f->scratch, b_moe_c, s_moe_dec, 5);
@@ -218,7 +210,9 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   gpu_arena_carve(f->scratch, b_moe_dec0, s_moe_q8, 2);
   gpu_arena_carve(f->scratch, b_y, s_head, 2);
 
-  /* Disjoint sub-phase aliases within Phase C */
+  /* Disjoint sub-phase aliases (in-place ops_swiglu on ga/ga_sh; Phase C routed aliases) */
+  f->act = f->ga;
+  f->act_sh = f->ga_sh;
   f->xg = f->eg_y;
   f->eg_h = f->eg_g;
   f->eg_g_rd = f->eg_y;
@@ -245,5 +239,5 @@ bool mc5_stream_bufs_make(Mc5Forward *f, char *err)
                   (f->h_run = malloc(E * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
                   mc5_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && mc5_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
                   mc5_pinned(&f->bufs, &f->pin_w, nk * F);
-  return ok || fail_alloc(f, err, "out of memory (streamed MoE staging)");
+  return ok || gpu_fail_alloc(f->ledger, err, "out of memory (streamed MoE staging)");
 }

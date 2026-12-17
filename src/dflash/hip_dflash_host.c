@@ -461,6 +461,7 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   uint32_t idx[DF_BATCH_MAX], ns[DF_BATCH_MAX], active = 0;
   DfRings rs[DF_BATCH_MAX];
   int32_t ys[DF_BATCH_MAX], pos0[DF_BATCH_MAX], cfrom[DF_BATCH_MAX];
+  const uint32_t win = b->window_override ? b->window_override : (uint32_t)g->window;
   for (uint32_t i = 0; i < n_lanes; i++)
   {
     DfCursor *c = lanes[i].cursor;
@@ -469,14 +470,15 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
       invalidate_cursor(b, c, lanes[i].pos);
       continue;
     }
-    const uint32_t n = df_draft_count(eff_block, b->max_ctx, lanes[i].pos, max_drafts, b->max_draft_cap);
+    const uint32_t cap = lanes[i].use_lane_cap ? lanes[i].lane_cap : b->max_draft_cap;
+    const uint32_t n = df_draft_count(eff_block, b->max_ctx, lanes[i].pos, max_drafts, cap);
     if (!n || c->pos != lanes[i].pos)
       continue;
     idx[active] = i;
     rs[active] = lanes[i].rings;
     ys[active] = y[i];
     pos0[active] = lanes[i].pos;
-    cfrom[active] = df_ctx_from(lanes[i].pos, (uint32_t)g->window, c->lo);
+    cfrom[active] = df_ctx_from(lanes[i].pos, win, c->lo);
     ns[active] = n;
     active++;
   }

@@ -120,13 +120,16 @@ struct Mc5Forward
   void **df_dev;
   uint32_t *df_type; /* each drafter tensor's type as held (Mc5Options' dspark_q8: its matrices' Q8_0) */
   bool *df_in_joint; /* drafter tensor's bytes inside a joint in f->bufs (not freed alone in gpu_free_table) */
-  void *df_kv_joint[Q4X_DFLASH_MAX_LAYERS]; /* contiguous (k, v) joint buffers recorded in f->bufs */
+  void *df_joints[2 * Q4X_DFLASH_MAX_LAYERS]; /* contiguous (k, v) and (gate, up) joint buffers in f->bufs */
+  bool df_all_mm;    /* true when every drafter layer matrix fits matrix cores (cached at create) */
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
   uint32_t df_ring, df_window;
   uint64_t df_bytes; /* actual device bytes of the drafter's tensors (BF16 or Q8_0) */
   int32_t *df_overflow, *df_pin_overflow; /* coherent mapped */
   OverflowFlag df_ovf;
+  DfOvfTracker df_ovf_trk;
+  uint64_t df_gen;
   uint64_t steps; /* the steps run: a sequence's taps its last step's (Mc5Seq.step_id) */
   DfBuf d;
   OsmosProbe probe;
@@ -157,7 +160,7 @@ struct Mc5Seq
   uint32_t step_n, step_t0;
   uint64_t step_id;
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
-  int32_t df_lo, df_pos;
+  DfCursor df;
 };
 
 /* a step's runs: each sequence's tokens at rows off .. off + len - 1 of the step */
@@ -194,7 +197,8 @@ bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, 
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
 /* hip_mc5_layer.c & hip_mc5_moe.c */
-bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool *tap_done);
+bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out,
+               bool head_x16, bool head_rem, bool *tap_done);
 bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
              float *tap_dst, uint32_t tap_stride, bool *post_done);
 bool mc5_moe_q8(const Mc5Forward *f, int l);

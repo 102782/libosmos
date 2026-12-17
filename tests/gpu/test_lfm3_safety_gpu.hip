@@ -2,11 +2,13 @@
 // Designed to fail on unpatched bugs before Wave A2 fixes land, then guard Waves B/C/D 0-ULP parity.
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern "C" {
@@ -16,11 +18,14 @@ extern "C" {
 #include "osmos/gpu/lsa_close.h"
 #include "osmos/gpu/lsa_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/lsa.h"
+#include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
+#include "osmos/q4x/dflash.h"
 }
 
 #define CHECK(c)                                                                       \
@@ -90,12 +95,16 @@ static void test_kv_turn_safety() {
     Q4xRope bad_ms = from;
     bad_ms.mscale = 0.0f;
     CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &bad_ms, &to, nullptr));
+    bad_ms.mscale = 1e-25f;  // mscale*mscale underflows to 0.0f -> 1/(mscale*mscale) == +INF!
+    CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &bad_ms, &to, nullptr));
     bad_ms.mscale = -1.0f;
     CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &bad_ms, &to, nullptr));
     bad_ms.mscale = NAN;
     CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &bad_ms, &to, nullptr));
     Q4xRope bad_to = to;
     bad_to.mscale = INFINITY;
+    CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &from, &bad_to, nullptr));
+    bad_to.mscale = 1e-25f;
     CHECK(!lfm3_kv_turn(dkc, ROWS, KV, HD, &from, &bad_to, nullptr));
   }
 
@@ -149,25 +158,26 @@ static void test_kv_turn_safety() {
   printf("  lfm3_kv_turn NaN/Inf propagation & rope guards ok\n");
 }
 
-// 3. C2: lfm3_shortconv_runs guards & 0-ULP parity vs CPU reference
+// 3. C2: lfm3_shortconv_runs guards & 0-ULP parity vs CPU reference (flat circular ring + transposed w[k][c])
 static void test_shortconv_safety() {
-  constexpr uint32_t D = 64, TAPS = 7, SLOTS = 4, NT = 12;
+  constexpr uint32_t D = 64, TAPS = 7, H = TAPS - 1, SLOTS = H + 4, NT = 12;
   float *dbcx, *dw, *dring, *dout;
   HIP_OK(hipMalloc(&dbcx, NT * 3 * D * sizeof(float)));
-  HIP_OK(hipMalloc(&dw, D * TAPS * sizeof(float)));
-  HIP_OK(hipMalloc(&dring, SLOTS * (TAPS - 1) * D * sizeof(float)));
+  HIP_OK(hipMalloc(&dw, TAPS * D * sizeof(float)));
+  HIP_OK(hipMalloc(&dring, SLOTS * D * sizeof(float)));
   HIP_OK(hipMalloc(&dout, NT * D * sizeof(float)));
 
   // Invalid guards
-  Lfm3ConvRun r = {dbcx, dring, dout, NT, 0};
+  Lfm3ConvRun r = {dbcx, dring, dout, NT, 0, 0};
   CHECK(!lfm3_shortconv_runs(&r, 1, D, 1, dw, SLOTS, nullptr));      // taps < 2
   CHECK(!lfm3_shortconv_runs(&r, 1, D, TAPS, dw, 0, nullptr));       // slots == 0
+  CHECK(!lfm3_shortconv_runs(&r, 1, D, TAPS, dw, H - 1, nullptr));   // slots < taps - 1
   r.cur = SLOTS;
   CHECK(!lfm3_shortconv_runs(&r, 1, D, TAPS, dw, SLOTS, nullptr));   // cur >= slots
   r.cur = 2;
 
-  // 0-ULP parity check (multi-token + single-token step with cur wrap)
-  std::vector<float> hbcx(NT * 3 * D), hw(D * TAPS), hring(SLOTS * (TAPS - 1) * D, 0.0f);
+  // 0-ULP parity check (multi-token step with cur wrap)
+  std::vector<float> hbcx(NT * 3 * D), hw(TAPS * D), hring(SLOTS * D, 0.0f);
   for (size_t i = 0; i < hbcx.size(); i++) hbcx[i] = detf((uint32_t) i * 13u + 5u);
   for (size_t i = 0; i < hw.size(); i++) hw[i] = detf((uint32_t) i * 7u + 1u);
   for (size_t i = 0; i < hring.size(); i++) hring[i] = detf((uint32_t) i * 19u + 3u) * 0.5f;
@@ -181,15 +191,14 @@ static void test_shortconv_safety() {
   HIP_OK(hipMemcpy(hout.data(), dout, hout.size() * sizeof(float), hipMemcpyDeviceToHost));
 
   // CPU exact reference
-  const uint32_t h = TAPS - 1;
   for (uint32_t t = 0; t < NT; t++) {
     for (uint32_t c = 0; c < D; c++) {
       float s = 0.0f;
       for (uint32_t k = 0; k < TAPS; k++) {
-        const int32_t at = (int32_t) t + (int32_t) k - (int32_t) h;
-        const float u = at < 0 ? hring[((size_t) r.cur * h + (size_t) (h + at)) * D + c]
+        const int32_t at = (int32_t) t + (int32_t) k - (int32_t) H;
+        const float u = at < 0 ? hring[(size_t) ((r.cur + SLOTS - H + (uint32_t) (H + at)) % SLOTS) * D + c]
                                : hbcx[(size_t) at * 3 * D + c] * hbcx[(size_t) at * 3 * D + 2 * D + c];
-        s += hw[(size_t) c * TAPS + k] * u;
+        s += hw[(size_t) k * D + c] * u;
       }
       const float want = hbcx[(size_t) t * 3 * D + D + c] * s;
       CHECK(fbits(hout[(size_t) t * D + c]) == fbits(want));
@@ -602,18 +611,18 @@ static void test_wave_b_parity() {
       HIP_OK(hipFree(p));
   }
 
-  // 7c. conv_small_runs_kernel (n_tok = 2, 5, 8; slots = 1, 3, 9) vs exact CPU reference
+  // 7c. conv_small_runs_kernel (n_tok = 1, 2, 5, 8; flat circular ring slots = 2, 5, 11) vs exact CPU reference
   {
     constexpr uint32_t D = 128, TAPS = 3, H = TAPS - 1;
-    std::vector<float> w(D * TAPS);
+    std::vector<float> w(TAPS * D);
     for (size_t i = 0; i < w.size(); i++) w[i] = detf((uint32_t) i * 31u + 17u);
     float* dw = nullptr;
     HIP_OK(hipMalloc(&dw, w.size() * 4));
     HIP_OK(hipMemcpy(dw, w.data(), w.size() * 4, hipMemcpyHostToDevice));
     for (uint32_t nt : {1u, 2u, 5u, 8u}) {
-      for (uint32_t slots : {1u, 3u, 9u}) {
+      for (uint32_t slots : {2u, 5u, 11u}) {
         const uint32_t cur = slots - 1u;
-        std::vector<float> bcx(nt * 3 * D), ring(slots * H * D);
+        std::vector<float> bcx(nt * 3 * D), ring(slots * D);
         for (size_t i = 0; i < bcx.size(); i++) bcx[i] = detf((uint32_t) i * 11u + nt * 3u + slots);
         for (size_t i = 0; i < ring.size(); i++) ring[i] = detf((uint32_t) i * 7u + 13u);
         std::vector<float> ref_out(nt * D), ref_ring = ring;
@@ -622,24 +631,18 @@ static void test_wave_b_parity() {
             float s = 0.0f;
             for (uint32_t k = 0; k < TAPS; k++) {
               int64_t src_t = (int64_t) t + (int64_t) k - (int64_t) H;
-              float u = src_t < 0 ? ring[(cur * H + (uint32_t) (H + src_t)) * D + c]
+              float u = src_t < 0 ? ring[(size_t) ((cur + slots - H + (uint32_t) (H + src_t)) % slots) * D + c]
                                   : bcx[(size_t) src_t * 3 * D + c] * bcx[(size_t) src_t * 3 * D + 2 * D + c];
-              s += w[c * TAPS + k] * u;
+              s += w[(size_t) k * D + c] * u;
             }
             ref_out[t * D + c] = bcx[t * 3 * D + D + c] * s;
           }
         }
         const uint32_t keep = nt < slots ? nt : slots;
         for (uint32_t t = nt - keep; t < nt; t++) {
-          uint32_t sl = (cur + 1u + t) % slots;
-          for (uint32_t k = 0; k < H; k++) {
-            int64_t at = (int64_t) t + 1 + (int64_t) k - (int64_t) H;
-            for (uint32_t c = 0; c < D; c++) {
-              ref_ring[(sl * H + k) * D + c] =
-                  at < 0 ? ring[(cur * H + (uint32_t) (H + at)) * D + c]
-                         : bcx[(size_t) at * 3 * D + c] * bcx[(size_t) at * 3 * D + 2 * D + c];
-            }
-          }
+          const uint32_t sl = (cur + t) % slots;
+          for (uint32_t c = 0; c < D; c++)
+            ref_ring[(size_t) sl * D + c] = bcx[(size_t) t * 3 * D + c] * bcx[(size_t) t * 3 * D + 2 * D + c];
         }
         float *dbcx, *dring, *dout;
         HIP_OK(hipMalloc(&dbcx, bcx.size() * 4));
@@ -647,7 +650,7 @@ static void test_wave_b_parity() {
         HIP_OK(hipMalloc(&dout, ref_out.size() * 4));
         HIP_OK(hipMemcpy(dbcx, bcx.data(), bcx.size() * 4, hipMemcpyHostToDevice));
         HIP_OK(hipMemcpy(dring, ring.data(), ring.size() * 4, hipMemcpyHostToDevice));
-        Lfm3ConvRun cr = {dbcx, dring, dout, nt, cur};
+        Lfm3ConvRun cr = {dbcx, dring, dout, nt, cur, 0};
         CHECK(lfm3_shortconv_runs(&cr, 1, D, TAPS, dw, slots, nullptr));
         HIP_OK(hipDeviceSynchronize());
         std::vector<float> got_out(ref_out.size()), got_ring(ref_ring.size());
@@ -767,15 +770,15 @@ static void test_wave_c_parity() {
 
   // 8b. lfm3_shortconv_runs_x16 (vec4 nt=40 & small nt=5, out==NULL) vs lfm3_shortconv_runs + mm_x16
   {
-    constexpr uint32_t D = 256, TAPS = 3, H = TAPS - 1, SLOTS = 4;
-    std::vector<float> hw(D * TAPS);
+    constexpr uint32_t D = 256, TAPS = 3, H = TAPS - 1, SLOTS = H + 4;
+    std::vector<float> hw(TAPS * D);
     for (size_t i = 0; i < hw.size(); i++) hw[i] = detf((uint32_t) i * 29u + 7u);
     float* dw;
     HIP_OK(hipMalloc(&dw, hw.size() * 4));
     HIP_OK(hipMemcpy(dw, hw.data(), hw.size() * 4, hipMemcpyHostToDevice));
     for (uint32_t nt : {5u, 40u}) {
       const uint32_t n16 = (nt + MM_TILE - 1u) / MM_TILE * MM_TILE;
-      std::vector<float> hbcx((size_t) nt * 3 * D), hring((size_t) SLOTS * H * D);
+      std::vector<float> hbcx((size_t) nt * 3 * D), hring((size_t) SLOTS * D);
       for (size_t i = 0; i < hbcx.size(); i++) hbcx[i] = detf((uint32_t) i * 11u + nt);
       for (size_t i = 0; i < hring.size(); i++) hring[i] = detf((uint32_t) i * 17u + 3u);
       float *dbcx, *dr0, *dr1, *dout0;
@@ -1093,6 +1096,343 @@ static void test_wave_d_parity() {
   printf("  Wave D 0-ULP parity (LsaWork, index_kq, scores/select/batch_select bitonic+ties+NaN) ok\n");
 }
 
+// 9. 0.31.3: mv_gate_up_swiglu (Q8_0/Q4_0/BF16/F32, n=1..16) + ops_rms_add_rms[_x16]_tap 0-ULP parity
+static void test_mv_swiglu_and_rms_tap_parity() {
+  // 9a. mv_gate_up_swiglu vs mv_strided(wg) + mv_strided(wu) + ops_swiglu
+  {
+    constexpr uint32_t R = 128, C = 256;
+    const uint32_t types[4] = {QTYPE_Q8_0, QTYPE_Q4_0, QTYPE_BF16, QTYPE_F32};
+    const uint32_t nts[7] = {1u, 2u, 4u, 7u, 8u, 12u, 16u};
+    for (uint32_t ty : types) {
+      CHECK(mv_gate_up_swiglu_ok(ty));
+      const size_t rb = ty == QTYPE_Q8_0   ? (size_t) (C / 32u) * 34u
+                        : ty == QTYPE_Q4_0 ? (size_t) (C / 32u) * 18u
+                        : ty == QTYPE_BF16 ? (size_t) C * 2u
+                                           : (size_t) C * 4u;
+      std::vector<uint8_t> hwg(R * rb), hwu(R * rb);
+      for (uint32_t r = 0; r < R; r++) {
+        if (ty == QTYPE_Q8_0) {
+          for (uint32_t b = 0; b < C / 32u; b++) {
+            uint8_t* pg = hwg.data() + ((size_t) r * (C / 32u) + b) * 34u;
+            uint8_t* pu = hwu.data() + ((size_t) r * (C / 32u) + b) * 34u;
+            const __half sg = __float2half(detf(r * 31u + b * 7u + 1u) * 0.04f);
+            const __half su = __float2half(detf(r * 37u + b * 11u + 2u) * 0.04f);
+            memcpy(pg, &sg, 2);
+            memcpy(pu, &su, 2);
+            for (int j = 0; j < 32; j++) {
+              pg[2 + j] = (uint8_t) (int8_t) ((int) (detf(r * 13u + b * 5u + j) * 90.0f));
+              pu[2 + j] = (uint8_t) (int8_t) ((int) (detf(r * 17u + b * 3u + j) * 90.0f));
+            }
+          }
+        } else if (ty == QTYPE_Q4_0) {
+          for (uint32_t b = 0; b < C / 32u; b++) {
+            uint8_t* pg = hwg.data() + ((size_t) r * (C / 32u) + b) * 18u;
+            uint8_t* pu = hwu.data() + ((size_t) r * (C / 32u) + b) * 18u;
+            const __half sg = __float2half(detf(r * 41u + b * 9u + 1u) * 0.1f);
+            const __half su = __float2half(detf(r * 43u + b * 13u + 2u) * 0.1f);
+            memcpy(pg, &sg, 2);
+            memcpy(pu, &su, 2);
+            for (int j = 0; j < 16; j++) {
+              pg[2 + j] = (uint8_t) ((r * 7u + b * 11u + j * 19u) & 0xffu);
+              pu[2 + j] = (uint8_t) ((r * 13u + b * 5u + j * 23u) & 0xffu);
+            }
+          }
+        } else if (ty == QTYPE_BF16) {
+          for (uint32_t c = 0; c < C; c++) {
+            const float fg = detf(r * 19u + c * 3u + 1u) * 0.4f;
+            const float fu = detf(r * 23u + c * 5u + 2u) * 0.4f;
+            const uint16_t bg = (uint16_t) (fbits(fg) >> 16), bu = (uint16_t) (fbits(fu) >> 16);
+            memcpy(hwg.data() + ((size_t) r * C + c) * 2u, &bg, 2);
+            memcpy(hwu.data() + ((size_t) r * C + c) * 2u, &bu, 2);
+          }
+        } else {
+          for (uint32_t c = 0; c < C; c++) {
+            const float fg = detf(r * 29u + c * 7u + 1u) * 0.4f;
+            const float fu = detf(r * 31u + c * 11u + 2u) * 0.4f;
+            memcpy(hwg.data() + ((size_t) r * C + c) * 4u, &fg, 4);
+            memcpy(hwu.data() + ((size_t) r * C + c) * 4u, &fu, 4);
+          }
+        }
+      }
+      uint8_t *dwg = nullptr, *dwu = nullptr;
+      HIP_OK(hipMalloc(&dwg, hwg.size()));
+      HIP_OK(hipMalloc(&dwu, hwu.size()));
+      HIP_OK(hipMemcpy(dwg, hwg.data(), hwg.size(), hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dwu, hwu.data(), hwu.size(), hipMemcpyHostToDevice));
+      for (uint32_t nt : nts) {
+        std::vector<float> hx((size_t) nt * C);
+        for (size_t i = 0; i < hx.size(); i++) hx[i] = detf((uint32_t) i * 17u + nt + ty) * 1.5f;
+        float *dx = nullptr, *dga = nullptr, *dup = nullptr, *dy0 = nullptr, *dy1 = nullptr;
+        HIP_OK(hipMalloc(&dx, hx.size() * 4));
+        HIP_OK(hipMalloc(&dga, (size_t) nt * R * 4));
+        HIP_OK(hipMalloc(&dup, (size_t) nt * R * 4));
+        HIP_OK(hipMalloc(&dy0, (size_t) nt * R * 4));
+        HIP_OK(hipMalloc(&dy1, (size_t) nt * R * 4));
+        HIP_OK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+        CHECK(mv_strided(ty, dwg, R, C, dx, C, nt, dga, R, nullptr));
+        CHECK(mv_strided(ty, dwu, R, C, dx, C, nt, dup, R, nullptr));
+        CHECK(ops_swiglu(dga, dup, R, INFINITY, nullptr, nt, dy0, nullptr));
+        CHECK(mv_gate_up_swiglu(ty, dwg, dwu, R, C, dx, C, nt, dy1, R, nullptr));
+        HIP_OK(hipDeviceSynchronize());
+        std::vector<float> o0((size_t) nt * R), o1((size_t) nt * R);
+        HIP_OK(hipMemcpy(o0.data(), dy0, o0.size() * 4, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(o1.data(), dy1, o1.size() * 4, hipMemcpyDeviceToHost));
+        for (size_t i = 0; i < o0.size(); i++) CHECK(fbits(o0[i]) == fbits(o1[i]));
+        for (void* p : {(void*) dx, (void*) dga, (void*) dup, (void*) dy0, (void*) dy1}) HIP_OK(hipFree(p));
+      }
+      HIP_OK(hipFree(dwg));
+      HIP_OK(hipFree(dwu));
+    }
+  }
+
+  // 9b. ops_rms_add_rms_tap & ops_rms_add_rms_x16_tap vs ops_rms_add_rms[_x16] + hipMemcpy2DAsync
+  {
+    constexpr uint32_t D = 2048, NTAPS = 5, TAP_IDX = 3, NT = 9, N16 = 16;
+    const uint32_t tstride = NTAPS * D;
+    std::vector<float> hh(NT * D), hy(NT * D), hwn(D);
+    for (size_t i = 0; i < hh.size(); i++) hh[i] = detf((uint32_t) i * 11u + 3u), hy[i] = detf((uint32_t) i * 19u + 7u);
+    for (uint32_t i = 0; i < D; i++) hwn[i] = 0.8f + 0.3f * detf(i * 5u + 1u);
+    float *dh0, *dh1, *dy, *dwn, *dx0, *dx1, *dt0, *dt1;
+    uint16_t *dx16_0, *dx16_1;
+    int32_t *dov0, *dov1;
+    HIP_OK(hipMalloc(&dh0, hh.size() * 4));
+    HIP_OK(hipMalloc(&dh1, hh.size() * 4));
+    HIP_OK(hipMalloc(&dy, hy.size() * 4));
+    HIP_OK(hipMalloc(&dwn, D * 4));
+    HIP_OK(hipMalloc(&dx0, hh.size() * 4));
+    HIP_OK(hipMalloc(&dx1, hh.size() * 4));
+    HIP_OK(hipMalloc(&dt0, (size_t) NT * tstride * 4));
+    HIP_OK(hipMalloc(&dt1, (size_t) NT * tstride * 4));
+    HIP_OK(hipMalloc(&dx16_0, (size_t) N16 * D * 2));
+    HIP_OK(hipMalloc(&dx16_1, (size_t) N16 * D * 2));
+    HIP_OK(hipMalloc(&dov0, 4));
+    HIP_OK(hipMalloc(&dov1, 4));
+    HIP_OK(hipMemcpy(dy, hy.data(), hy.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dwn, hwn.data(), D * 4, hipMemcpyHostToDevice));
+    for (bool x16 : {false, true}) {
+      HIP_OK(hipMemcpy(dh0, hh.data(), hh.size() * 4, hipMemcpyHostToDevice));
+      HIP_OK(hipMemcpy(dh1, hh.data(), hh.size() * 4, hipMemcpyHostToDevice));
+      HIP_OK(hipMemset(dt0, 0x33, (size_t) NT * tstride * 4));
+      HIP_OK(hipMemset(dt1, 0x33, (size_t) NT * tstride * 4));
+      HIP_OK(hipMemset(dx16_0, 0x55, (size_t) N16 * D * 2));
+      HIP_OK(hipMemset(dx16_1, 0x55, (size_t) N16 * D * 2));
+      HIP_OK(hipMemset(dov0, 0, 4));
+      HIP_OK(hipMemset(dov1, 0, 4));
+      if (x16) {
+        CHECK(ops_rms_add_rms_x16(dh0, dy, nullptr, dwn, 1e-6f, D, NT, dx0, dx16_0, dov0, nullptr));
+        HIP_OK(hipMemcpy2DAsync(dt0 + (size_t) TAP_IDX * D, (size_t) tstride * 4, dh0, (size_t) D * 4, (size_t) D * 4,
+                                NT, hipMemcpyDeviceToDevice, nullptr));
+        CHECK(ops_rms_add_rms_x16_tap(dh1, dy, nullptr, dwn, 1e-6f, D, NT, dx1, dx16_1, dov1,
+                                      dt1 + (size_t) TAP_IDX * D, tstride, nullptr));
+      } else {
+        CHECK(ops_rms_add_rms(dh0, dy, nullptr, dwn, 1e-6f, D, NT, dx0, nullptr));
+        HIP_OK(hipMemcpy2DAsync(dt0 + (size_t) TAP_IDX * D, (size_t) tstride * 4, dh0, (size_t) D * 4, (size_t) D * 4,
+                                NT, hipMemcpyDeviceToDevice, nullptr));
+        CHECK(ops_rms_add_rms_tap(dh1, dy, nullptr, dwn, 1e-6f, D, NT, dx1, dt1 + (size_t) TAP_IDX * D, tstride,
+                                  nullptr));
+      }
+      HIP_OK(hipDeviceSynchronize());
+      std::vector<float> o0(hh.size()), o1(hh.size()), t0((size_t) NT * tstride), t1((size_t) NT * tstride);
+      HIP_OK(hipMemcpy(o0.data(), dh0, o0.size() * 4, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(o1.data(), dh1, o1.size() * 4, hipMemcpyDeviceToHost));
+      CHECK(memcmp(o0.data(), o1.data(), o0.size() * 4) == 0);
+      HIP_OK(hipMemcpy(o0.data(), dx0, o0.size() * 4, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(o1.data(), dx1, o1.size() * 4, hipMemcpyDeviceToHost));
+      CHECK(memcmp(o0.data(), o1.data(), o0.size() * 4) == 0);
+      HIP_OK(hipMemcpy(t0.data(), dt0, t0.size() * 4, hipMemcpyDeviceToHost));
+      HIP_OK(hipMemcpy(t1.data(), dt1, t1.size() * 4, hipMemcpyDeviceToHost));
+      CHECK(memcmp(t0.data(), t1.data(), t0.size() * 4) == 0);
+      if (x16) {
+        std::vector<uint16_t> x0((size_t) N16 * D), x1((size_t) N16 * D);
+        HIP_OK(hipMemcpy(x0.data(), dx16_0, x0.size() * 2, hipMemcpyDeviceToHost));
+        HIP_OK(hipMemcpy(x1.data(), dx16_1, x1.size() * 2, hipMemcpyDeviceToHost));
+        CHECK(x0 == x1);
+      }
+    }
+    for (void* p : {(void*) dh0, (void*) dh1, (void*) dy, (void*) dwn, (void*) dx0, (void*) dx1, (void*) dt0,
+                    (void*) dt1, (void*) dx16_0, (void*) dx16_1, (void*) dov0, (void*) dov1})
+      HIP_OK(hipFree(p));
+  }
+  printf("  mv_gate_up_swiglu (Q8_0/Q4_0/BF16/F32) & ops_rms_add_rms[_x16]_tap 0-ULP parity ok\n");
+}
+
+// 10. 0.31.3 model-backed LFM3 E2E invariants (options refusal, stale stage state refusal, DFlash2 4-lane == 1-lane)
+static void test_lfm3_model_invariants() {
+  const char* home = getenv("HOME") ? getenv("HOME") : "";
+  const std::string model = getenv("OSMOS_TEST_LFM3")
+                                ? getenv("OSMOS_TEST_LFM3")
+                                : std::string(home) + "/Models/osmos1.7b/osmos1.7b-Q4_0.gguf";
+  const std::string draft = getenv("OSMOS_TEST_LFM3_DFLASH")
+                                ? getenv("OSMOS_TEST_LFM3_DFLASH")
+                                : std::string(home) + "/Models/osmos1.7b/osmos1.7b-dflash2-Q4_0.gguf";
+  if (access(model.c_str(), R_OK) != 0) {
+    printf("  lfm3 model-backed checks skipped (no %s)\n", model.c_str());
+    return;
+  }
+  char err[OSMOS_ERR] = "";
+  Gguf* g = gguf_create(model.c_str(), err);
+  CHECK(g != nullptr);
+  Lfm3Weights* w = lfm3_weights_create(g, err);
+  CHECK(w != nullptr);
+
+  // !yarn_static_ctx && !stages && n_stages != 0 MUST fail closed
+  {
+    Lfm3Options bad = {};
+    bad.max_ctx = 512, bad.max_tokens = 64, bad.stages = nullptr, bad.n_stages = 2;
+    CHECK(lfm3_forward_create(w, &bad, err) == nullptr && err[0] != '\0');
+  }
+
+  // Optional DFlash2 multi-lane == 1-lane parity + rollback + state round-trip
+  Gguf* dg = nullptr;
+  Q4xDflash* df = nullptr;
+  if (access(draft.c_str(), R_OK) == 0) {
+    dg = gguf_create(draft.c_str(), err);
+    CHECK(dg != nullptr);
+    const Q4xDflashTarget tgt = {w->geo.n_embd, w->geo.n_vocab, w->geo.n_layers, 0, false, false};
+    df = q4x_dflash_create_for(dg, &tgt, err);
+    CHECK(df != nullptr);
+  }
+  Lfm3Options o = {};
+  o.max_ctx = 512, o.max_tokens = 64, o.kv_tokens = 2048, o.dflash = df;
+  Lfm3Forward* f = lfm3_forward_create(w, &o, err);
+  CHECK(f != nullptr);
+
+  // State save/load round-trip across flat circular conv ring wrap + stale stage refusal
+  {
+    Lfm3Seq *a = lfm3_seq_create(f, err), *b = lfm3_seq_create(f, err);
+    CHECK(a && b);
+    int32_t prompt[23];
+    for (int i = 0; i < 23; i++) prompt[i] = 100 + i * 7;
+    const uint32_t len = 23;
+    CHECK(lfm3_step_read(f, &a, &len, 1, prompt, err));
+    int32_t y_a = -1, y_b = -1;
+    CHECK(lfm3_greedy(f, 22, 1, &y_a, err));
+    const uint64_t sb = lfm3_seq_state_bytes(a);
+    std::vector<uint8_t> buf(sb);
+    struct MemIo { uint8_t* p; uint64_t off, cap; };
+    auto sink = [](void* c, const void* src, uint64_t n) -> bool {
+      auto* m = (MemIo*) c;
+      if (m->off + n > m->cap) return false;
+      memcpy(m->p + m->off, src, (size_t) n);
+      m->off += n;
+      return true;
+    };
+    auto source = [](void* c, void* dst, uint64_t n) -> bool {
+      auto* m = (MemIo*) c;
+      if (m->off + n > m->cap) return false;
+      memcpy(dst, m->p + m->off, (size_t) n);
+      m->off += n;
+      return true;
+    };
+    MemIo wio = {buf.data(), 0, sb};
+    CHECK(lfm3_seq_save_to(a, sink, &wio, err) && wio.off == sb);
+    MemIo rio = {buf.data(), 0, sb};
+    CHECK(lfm3_seq_load_from(b, sb, source, &rio, err) && rio.off == sb);
+    // Step 1 token on both -> exact bit-identical logits & argmax
+    const uint32_t one = 1;
+    CHECK(lfm3_step_runs(f, &a, &one, 1, &y_a, err));
+    int32_t n_a = -1, n_b = -1;
+    CHECK(lfm3_greedy(f, 0, 1, &n_a, err));
+    CHECK(lfm3_step_runs(f, &b, &one, 1, &y_a, err));
+    CHECK(lfm3_greedy(f, 0, 1, &n_b, err));
+    CHECK(n_a == n_b);
+    (void) y_b;
+    lfm3_seq_destroy(a);
+    lfm3_seq_destroy(b);
+  }
+  // Stale h.stage state-load refusal on a multi-stage YaRN forward
+  {
+    const Lfm3Stage stg[2] = {{0u, 1u}, {16u, 2u}};
+    Lfm3Options os = {};
+    os.max_ctx = 64, os.max_tokens = 32, os.stages = stg, os.n_stages = 2;
+    Lfm3Forward* fs = lfm3_forward_create(w, &os, err);
+    CHECK(fs != nullptr);
+    Lfm3Seq* s = lfm3_seq_create(fs, err);
+    CHECK(s != nullptr);
+    int32_t p24[24];
+    for (int i = 0; i < 24; i++) p24[i] = 100 + i;
+    const uint32_t len24 = 24;
+    CHECK(lfm3_step_read(fs, &s, &len24, 1, p24, err));
+    const uint64_t sb = lfm3_seq_state_bytes(s);
+    std::vector<uint8_t> buf(sb);
+    struct MemIo { uint8_t* p; uint64_t off, cap; };
+    auto sink = [](void* c, const void* src, uint64_t n) -> bool {
+      auto* m = (MemIo*) c;
+      if (m->off + n > m->cap) return false;
+      memcpy(m->p + m->off, src, (size_t) n);
+      m->off += n;
+      return true;
+    };
+    auto source = [](void* c, void* dst, uint64_t n) -> bool {
+      auto* m = (MemIo*) c;
+      if (m->off + n > m->cap) return false;
+      memcpy(dst, m->p + m->off, (size_t) n);
+      m->off += n;
+      return true;
+    };
+    MemIo wio = {buf.data(), 0, sb};
+    CHECK(lfm3_seq_save_to(s, sink, &wio, err));
+    // Corrupt h.stage (offset 24 in 32-byte Header) from 1 -> 0 while pos=24 > stage[1].from=16 -> MUST refuse!
+    uint32_t zero_stage = 0;
+    memcpy(buf.data() + 24, &zero_stage, 4);
+    MemIo rio = {buf.data(), 0, sb};
+    CHECK(!lfm3_seq_load_from(s, sb, source, &rio, err) && err[0] != '\0');
+    lfm3_seq_destroy(s);
+    lfm3_forward_destroy(fs);
+  }
+
+  if (df) {
+    constexpr uint32_t kLanes = 4;
+    const uint32_t lens[kLanes] = {11, 17, 25, 31};
+    const uint32_t B = (uint32_t) df->geo.block - 1u;
+    Lfm3Seq* ls[kLanes];
+    int32_t y[kLanes];
+    std::vector<int32_t> alone(kLanes * B, 0), together(kLanes * B, 0);
+    std::vector<float> ac(kLanes * B, 0.0f), tc(kLanes * B, 0.0f);
+    int an[kLanes] = {}, tn[kLanes] = {};
+    for (uint32_t i = 0; i < kLanes; i++) {
+      ls[i] = lfm3_seq_create(f, err);
+      CHECK(ls[i] != nullptr);
+      std::vector<int32_t> tok(lens[i]);
+      for (uint32_t t = 0; t < lens[i]; t++) tok[t] = (int32_t) (200 + i * 50 + t * 3);
+      CHECK(lfm3_step_read(f, &ls[i], &lens[i], 1, tok.data(), err));
+      CHECK(lfm3_greedy(f, lens[i] - 1, 1, &y[i], err));
+      CHECK(lfm3_dflash_seed(f, ls[i], 0, (int32_t) lens[i], err));
+      an[i] = lfm3_dflash_draft(f, ls[i], y[i], B, 0.0f, 0.0f, &alone[i * B], &ac[i * B], err);
+      CHECK(an[i] > 0);
+    }
+    const uint32_t order[kLanes] = {2, 0, 3, 1};
+    Lfm3Seq* os[kLanes];
+    int32_t oy[kLanes];
+    for (uint32_t i = 0; i < kLanes; i++) os[i] = ls[order[i]], oy[i] = y[order[i]];
+    CHECK(lfm3_dflash_draft_all(f, os, oy, kLanes, B, 0.0f, 0.0f, together.data(), tc.data(), B, tn, err));
+    for (uint32_t i = 0; i < kLanes; i++) {
+      const uint32_t j = order[i];
+      CHECK(tn[i] == an[j]);
+      CHECK(memcmp(&together[i * B], &alone[j * B], (size_t) an[j] * 4) == 0);
+      CHECK(memcmp(&tc[i * B], &ac[j * B], (size_t) an[j] * 4) == 0);
+    }
+    // Step + rollback + re-draft parity on lane 0
+    const uint32_t step3 = 3;
+    int32_t s3[3] = {y[0], alone[0], alone[1]};
+    CHECK(lfm3_step_runs(f, &ls[0], &step3, 1, s3, err));
+    CHECK(lfm3_dflash_seed(f, ls[0], (int32_t) lens[0], (int32_t) lens[0] + 3, err));
+    CHECK(lfm3_seq_rollback(ls[0], 3));
+    std::vector<int32_t> d_rb(B, 0);
+    std::vector<float> c_rb(B, 0.0f);
+    CHECK(lfm3_dflash_draft(f, ls[0], y[0], B, 0.0f, 0.0f, d_rb.data(), c_rb.data(), err) == an[0]);
+    CHECK(memcmp(d_rb.data(), &alone[0], (size_t) an[0] * 4) == 0);
+    CHECK(memcmp(c_rb.data(), &ac[0], (size_t) an[0] * 4) == 0);
+    for (uint32_t i = 0; i < kLanes; i++) lfm3_seq_destroy(ls[i]);
+  }
+  lfm3_forward_destroy(f);
+  q4x_dflash_destroy(df);
+  gguf_destroy(dg);
+  lfm3_weights_destroy(w);
+  gguf_destroy(g);
+  printf("  lfm3 model-backed invariants (stages guard, flat-ring state roundtrip, 4-lane DFlash2 parity) ok\n");
+}
+
 int main() {
   printf("[test_lfm3_safety_gpu] start\n");
   int ndev = 0;
@@ -1109,6 +1449,8 @@ int main() {
   test_wave_b_parity();
   test_wave_c_parity();
   test_wave_d_parity();
+  test_mv_swiglu_and_rms_tap_parity();
+  test_lfm3_model_invariants();
   printf("[test_lfm3_safety_gpu] ok\n");
   return 0;
 }

@@ -37,69 +37,48 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
                                  f->overflow, f->st)
                    : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
             mc5_part(f, 10, &t);
+  const GgufTensor *ot = f->w->output;
+  const uint32_t v16 = V & ~15u, rem = V - v16;
+  const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
+  const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;
+  const bool fuse_out = kept == n && !f->probe && !f->tap && g->n_layers > 0;
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     bool tap_done = false;
-    ok = mc5_layer(f, run, runs, n, l, read, &tap_done);
+    ok = mc5_layer(f, run, runs, n, l, read, fuse_out && l + 1 == g->n_layers, head_x16, rem != 0, &tap_done);
     if (ok && f->df && f->tap_of[l] >= 0 && !tap_done) /* fallback copy if layer didn't fuse the tap write */
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * F, f->h, (uint64_t)D * F, (uint64_t)D * F, n,
                             hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
     if (ok && f->tap && (ok = gpu_stream_drain((void *)f->st)))
       f->tap(f->tap_arg, l, f->h, n, D);
   }
-  const float *hk = kept == n ? f->h : f->hk;
-  if (kept && kept < n)
-  {
-    uint32_t first = n, last = 0;
-    for (uint32_t row = 0; row < n; row++)
-      if (f->slot[row] >= 0)
-      {
-        if (first == n)
-          first = row;
-        last = row;
-      }
-    if (last - first + 1 == kept)
-      hk = f->h + (uint64_t)first * D;
-    else
-      for (uint32_t row = 0; ok && row < n;)
-      {
-        if (f->slot[row] < 0)
-        {
-          row++;
-          continue;
-        }
-        uint32_t end = row + 1;
-        while (end < n && f->slot[end] == f->slot[row] + (int32_t)(end - row))
-          end++;
-        ok = hipMemcpyAsync(f->hk + (uint64_t)f->slot[row] * D, f->h + (uint64_t)row * D,
-                            (uint64_t)(end - row) * D * F, hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
-        row = end;
-      }
-  }
+  const float *hk = f->h;
+  if (ok && kept && kept < n)
+    ok = (hk = kept_gather_device(f->h, D, f->slot, n, kept, f->hk, f->st)) != NULL;
   t = f->pf.on > 1 ? mc5_now() : 0;
   if (ok && kept)
   {
-    const GgufTensor *ot = f->w->output;
-    const uint32_t v16 = V & ~15u, rem = V - v16;
-    const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
-    const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;
-    float *xf_dst = (head_x16 && !rem) ? NULL : f->xf;
-    ok = (head_x16 ? ops_rms_x16(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, xf_dst, D, f->x16,
-                                 f->overflow, f->st)
-                   : ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
-         mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false);
+    const float *head_in = fuse_out ? f->xn : f->xf;
+    if (!fuse_out)
+    {
+      float *xf_dst = (head_x16 && !rem) ? NULL : f->xf;
+      ok = (head_x16 ? ops_rms_x16(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, xf_dst, D, f->x16,
+                                   f->overflow, f->st)
+                     : ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
+           mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false);
+    }
     if (ok && head_mm)
     {
       const uint8_t *ow = mc5_dev(f, ot);
       ok = (head_x16 ? mm_tokens_x16(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
-                     : mm_tokens(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->xf, D, kept, f->x16,
+                     : mm_tokens(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, head_in, D, kept, f->x16,
                                  f->overflow, false, f->st)) &&
-           (!rem || mv_strided(ot->type, ow + (uint64_t)v16 * (ot->bytes / V), rem, D, f->xf, D, kept, f->logits + v16,
-                               V, f->st));
+           (!rem || mv_strided(ot->type, ow + (uint64_t)v16 * (ot->bytes / V), rem, D, head_in, D, kept,
+                               f->logits + v16, V, f->st));
     }
     else if (ok)
-      ok = mc5_mat(f, ot, V, D, f->xf, kept, f->logits);
+      ok = mc5_mat(f, ot, V, D, head_in, kept, f->logits);
   }
   return ok && mc5_part(f, 10, &t);
 }
@@ -147,9 +126,14 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
   { /* every run's pages reserved before any state moves: a full pool refuses, no sequence broken */
     KvSeqPages *sp[MC5_MAX_RUNS];
     uint64_t need[MC5_MAX_RUNS];
+    bool need_reserve = false;
     for (uint32_t r = 0; r < runs; r++)
+    {
       sp[r] = &run[r].s->kv, need[r] = (uint64_t)run[r].s->pos + run[r].len;
-    if (!kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
+      if (kv_pages_for(need[r], KV_PAGE_TOKENS) > sp[r]->n_pages)
+        need_reserve = true;
+    }
+    if (need_reserve && !kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
       return false;
   }
   /* stage slot map only after every pre-check and KV reservation succeeded */
@@ -248,7 +232,7 @@ bool mc5_step(Mc5Forward *f, Mc5Seq *s, const int32_t *tokens, uint32_t n, uint3
   {
     const uint64_t before = f->bufs.bytes;
     if (!mc5_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
-      return osmos_fail(err, "out of memory (the logits' pinned buffer)");
+      return gpu_fail_alloc(f->ledger, err, "out of memory (the logits' pinned buffer)");
     f->fixed_bytes += f->bufs.bytes - before;
   }
   if (!step(f, &s, &n, 1, tokens, n > MC5_MV_TOKENS, n - rows, err))

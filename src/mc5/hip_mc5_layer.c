@@ -79,6 +79,15 @@ static bool dense(Mc5Forward *f, uint32_t n, int l)
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(L->ffn_down, D, ff);
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  const bool fused_gu = ready && sw_x16 && L->ffn_gate->type == L->ffn_up->type &&
+                        mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
+  if (fused_gu)
+    return mm_tokens_swiglu_x16(L->ffn_gate->type, mc5_dev(f, L->ffn_gate), mc5_dev(f, L->ffn_up), ff, D, f->x16, n,
+                                INFINITY, f->ga, f->overflow, f->st) &&
+           mm_tokens_x16(L->ffn_down->type, mc5_dev(f, L->ffn_down), D, f->y, D, NULL, 0, NULL, 0, ff, f->ga, n,
+                         f->st) &&
+           mc5_part(f, 9, &t);
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mc5_mat_pair(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, f->xn, D, n, &ready) &&
          (sw_x16 ? ops_swiglu_x16(f->ga, f->up, ff, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st)
@@ -111,14 +120,16 @@ static bool residual(Mc5Forward *f, uint32_t n, const GgufTensor *w, bool read, 
   return ok && mc5_part(f, 4, &t);
 }
 
-bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool *tap_done)
+bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out,
+               bool head_x16, bool head_rem, bool *tap_done)
 {
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd;
-  const GgufTensor *next = l + 1 < g->n_layers ? f->w->layer[l + 1].attn_norm : NULL;
-  const bool next_x16 = !f->probe && next != NULL && n <= f->x16_rows && mc5_attn_x16(f, l + 1);
-  const bool next_all_mm = next != NULL && mc5_attn_all_mm(f, l + 1);
+  const bool last = l + 1 == g->n_layers;
+  const GgufTensor *next = !last ? f->w->layer[l + 1].attn_norm : (fuse_out ? f->w->output_norm : NULL);
+  const bool next_x16 = !f->probe && next != NULL && n <= f->x16_rows && (last ? head_x16 : mc5_attn_x16(f, l + 1));
+  const bool next_all_mm = next != NULL && (last ? !head_rem : mc5_attn_all_mm(f, l + 1));
   const bool moe_q8 = l >= g->n_dense && mc5_moe_q8(f, l);
   /* on resident non-probe/non-profile decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
   const bool defer_q8 = moe_q8 && !read && !f->probe && f->pf.on < 2 && f->whole;
@@ -129,9 +140,10 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
                 l < g->n_dense && mc5_dense_all_mm(f, l)))
     return false;
   if (l < g->n_dense)
-    return dense(f, n, l) && residual(f, n, next, read, next != NULL && mc5_attn_x16(f, l + 1), false, next_all_mm);
+    return dense(f, n, l) && residual(f, n, next, read, next_x16, false, next_all_mm);
   float *tap_dst = f->df && f->tap_of[l] >= 0 ? f->taps + (uint64_t)f->tap_of[l] * D : NULL;
   const uint32_t tap_stride = tap_dst ? (uint32_t)f->df->geo.n_taps * D : 0;
+  /* next_xn uses persistent f->xn (never f->xf, which aliases f->sh in Phase C!) */
   float *next_xn = (!next || (next_x16 && next_all_mm)) ? NULL : f->xn;
   bool post_done = false;
   if (!mc5_moe(f, n, l, read, next, next_xn, next_x16, tap_dst, tap_stride, &post_done))
@@ -142,5 +154,5 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
       *tap_done = true;
     return true;
   }
-  return residual(f, n, next, read, next != NULL && mc5_attn_x16(f, l + 1), false, next_all_mm);
+  return residual(f, n, next, read, next_x16, false, next_all_mm);
 }

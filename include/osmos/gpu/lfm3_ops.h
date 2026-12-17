@@ -14,10 +14,10 @@
 typedef struct Lfm3ConvRun
 {
   const float *bcx; /* this run's slice: n_tok rows of 3 * dim */
-  float *ring;      /* this sequence's state ring: slots x (taps - 1) x dim */
+  float *ring;      /* this sequence's flat circular row ring: slots x dim (slots >= taps - 1) */
   float *out;       /* this run's output: n_tok rows of dim (may be NULL in _x16 when side != NULL) */
   uint32_t n_tok;
-  uint32_t cur;      /* current ring slot (< slots) */
+  uint32_t cur;      /* next-write ring row (< slots); history k=0..taps-2 lives at (cur + slots - (taps-1) + k) % slots */
   uint32_t x16_row0; /* starting token row offset inside side->x16 (ignored when side == NULL) */
 } Lfm3ConvRun;
 
@@ -39,11 +39,12 @@ bool lfm3_kv_turn_paged(void *kc, uint32_t rows, uint32_t kv_heads, uint32_t dim
 /*
 lfm3_shortconv
   the short convolution's operator between its projections: bcx a token's in_proj output (B, C, x: dim each, a row
-  3 dim), u = B * x, out[t][c] = C[t][c] * (sum over k < taps, in order, of w[c taps + k] u'[t + k][c]), u' the
-  (taps - 1) rows before (the state: ring slot cur, [taps - 1][dim], oldest first) then the step's u - a depthwise
-  causal conv, no activation (Liquid's Lfm3ShortConv). after token t, u''s last taps - 1 rows up to it into slot
-  (cur + 1 + t) % slots, for the step's last min(n_tok, slots) tokens (q4x_conv's ring: a rollback reads an earlier
-  slot). a token's bits its own, whatever the step.
+  3 dim), u = B * x, out[t][c] = C[t][c] * (sum over k < taps, in order, of w[k * dim + c] * u'[t + k][c]), w stored
+  transposed [taps][dim] for coalesced channel reads, u' the (taps - 1) rows before (ring rows (cur + slots - (taps-1)
+  + k) % slots, oldest first) then the step's u - a depthwise causal conv, no activation (Liquid's Lfm3ShortConv).
+  for the step's last min(n_tok, slots) tokens, writes u[t] into ring row (cur + t) % slots; caller advances cur by
+  n_tok mod slots (a rollback retreats cur by n mod slots, up to slots - (taps - 1) tokens). a token's bits its own,
+  whatever the step.
 
 lfm3_kv_turn
   a full layer's cached keys turned from one rotation to another (a YaRN stage's crossing: DESIGN.md, "vibes-flash:

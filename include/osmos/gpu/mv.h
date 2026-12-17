@@ -28,6 +28,11 @@ bool mv_strided(uint32_t type, const void *w, uint32_t rows, uint32_t cols, cons
    exact bits of calling mv_strided on each slice alone */
 bool mv_joint(uint32_t type, const void *w, uint32_t cols, const float *x, uint32_t x_stride, uint32_t n_tok,
               const MvOut *out, uint32_t n_out, void *stream);
+/* fused gate + up + SwiGLU (silu(wg x) * (wu x)) on the same x in one launch:
+   exact 0-ULP bits of mv_strided(wg) + mv_strided(wu) + ops_swiglu(lim = INFINITY) */
+bool mv_gate_up_swiglu_ok(uint32_t type);
+bool mv_gate_up_swiglu(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const float *x,
+                       uint32_t x_stride, uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
 
 #endif
 

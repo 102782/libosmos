@@ -68,7 +68,7 @@ bool lfm3_ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, ui
   {
     const uint32_t nc = NPU_DENSE_LFM3_COLS, gpu_r = ff - nc;
     const uint32_t slices = (n + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS;
-    const uint64_t row_bytes = (uint64_t)(D / 32u) * 34u;
+    const uint64_t row_bytes = q4x_kv_row_bytes(D);
     const uint64_t w_npu_bytes = (uint64_t)nc * row_bytes;
     const uint8_t *wg = (const uint8_t *)lfm3_dev(f, L->ffn_gate);
     const uint8_t *wu = (const uint8_t *)lfm3_dev(f, L->ffn_up);
@@ -79,7 +79,7 @@ bool lfm3_ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, ui
         !mm_tokens_x16(QTYPE_Q8_0, wg + w_npu_bytes, gpu_r, ga + nc, ff, wu + w_npu_bytes, gpu_r, up + nc, ff, D,
                        f->x16, n, f->st) ||
         !gpu_event_wait(f->npu_packed, false))
-      return false;
+      return osmos_fail(err, "lfm3: the NPU: GPU pack or stream handoff failed");
     for (uint32_t s = 0; s < slices; s++)
     {
       f->npu_wg[s] = wg, f->npu_wu[s] = wu;
