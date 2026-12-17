@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_test.h"
 #include "osmos/text/chat_qwen.h"
 #include "osmos/text/json.h"
 
@@ -10,38 +11,6 @@
    transformers renders it - tools/gen_chat_fixtures_qwen.py): each chat's prompt byte for byte or its refusal, an
    image its vision placeholder as the template's, a video refused here; each completion's parse the same message (its JSON as Python writes it) or its
    refusal - every assistant turn the template renders read back to the message it rendered. */
-
-static char *slurp_line(FILE *f, size_t *n)
-{
-  size_t cap = 1 << 16, len = 0;
-  char *b = malloc(cap);
-  int c;
-  while (b && (c = fgetc(f)) != EOF && c != '\n')
-  {
-    if (len + 1 == cap)
-      b = realloc(b, cap *= 2);
-    if (b)
-      b[len++] = (char)c;
-  }
-  if (!b || (c == EOF && !len))
-    return free(b), NULL;
-  *n = len;
-  return b;
-}
-
-static void expect(const char *what, int i, const char *got, size_t gn, const char *want, size_t wn)
-{
-  if (gn == wn && memcmp(got, want, wn) == 0)
-    return;
-  size_t k = 0;
-  while (k < gn && k < wn && got[k] == want[k])
-    k++;
-  printf("  %s %d: differs at byte %zu of %zu (ours %zu)\n   ours: ...%.*s\n   want: ...%.*s\n", what, i, k, wn, gn,
-         (int)(gn - k < 200 ? gn - k : 200), got + k, (int)(wn - k < 200 ? wn - k : 200), want + k);
-  exit(1);
-}
-
-static const Json *or_null(const Json *v) { return v && v->type != JSON_NULL ? v : NULL; }
 
 int main(void)
 {
@@ -51,21 +20,21 @@ int main(void)
   char err[OSMOS_ERR] = "", cerr[OSMOS_ERR] = "";
   int renders = 0, parses = 0, refused = 0;
   size_t n;
-  for (char *line; (line = slurp_line(f, &n));)
+  for (char *line; (line = chat_slurp_line(f, &n));)
   {
     Json *c = json_parse(line, n, err);
     free(line);
     assert(c);
     const bool render = !strcmp(json_str(c, "kind"), "render");
     const ChatMode mode = json_get(c, "thinking")->type == JSON_TRUE ? CHAT_THINKING : CHAT_PLAIN;
-    const Json *tools = or_null(json_get(c, "tools")), *want = json_get(c, "out");
+    const Json *tools = chat_or_null(json_get(c, "tools")), *want = json_get(c, "out");
     const bool refuse = !want || json_get(c, "text_only");
     JsonBuf b = {0};
     cerr[0] = 0;
     bool ok;
     if (render)
     {
-      const Json *effort = or_null(json_get(c, "effort")), *preserve = json_get(c, "preserve");
+      const Json *effort = chat_or_null(json_get(c, "effort")), *preserve = json_get(c, "preserve");
       ok = qchat_render(json_get(c, "messages"), tools, mode, effort ? effort->s : NULL,
                         !preserve || preserve->type != JSON_FALSE, &b, cerr);
     }
@@ -86,14 +55,14 @@ int main(void)
     else if (!ok)
       printf("  %s %d refused: %s\n", render ? "render" : "parse", i, cerr), exit(1);
     else if (render)
-      expect("render", i, b.p, b.n, want->s, want->len);
+      chat_expect("render", i, b.p, b.n, want->s, want->len);
     else
     {
       Json *got = json_parse(b.p, b.n, err);
       assert(got);
       JsonBuf g = {0}, w = {0};
       json_dump(&g, got), json_dump(&w, want);
-      expect("parse", i, g.p, g.n, w.p, w.n);
+      chat_expect("parse", i, g.p, g.n, w.p, w.n);
       free(g.p), free(w.p), json_free(got);
     }
     free(b.p);
@@ -125,6 +94,42 @@ int main(void)
     free(b.p), json_free(m);
   }
   printf("  a call's name or argument key holding '<' or a newline refused; a value holding it rendered\n");
+  /* 0.31.3: qchat_space_lead/trail, lstrip NUL refusal, distinct-heap real-text validation, branch/tool_calls checks */
+  {
+    const char *ws = " \t\xc2\xa0\xe3\x80\x80hi\xe2\x80\x83\n";
+    assert(qchat_space_lead(ws, strlen(ws)) == 7 && qchat_space_trail(ws, strlen(ws)) == 4);
+    assert(qchat_space_lead("\xff", 1) == 0 && qchat_space_trail("\xff", 1) == 0);
+
+    /* NUL byte between <tool_call> and <function= must NOT be eaten by lstrip */
+    const char nul_call[] = "<tool_call>\0<function=f></function></tool_call>" QCHAT_EOS;
+    JsonBuf b = {0};
+    assert(!qchat_parse(nul_call, sizeof nul_call - 1, CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+    free(b.p);
+
+    /* distinct heap buffers with real '<' defused to '=' in tool name must be rejected */
+    const char *pt = "<tool_call><function=f<x></function></tool_call>" QCHAT_EOS;
+    const char *ps = "<tool_call><function=f=x></function></tool_call>" QCHAT_EOS;
+    const size_t plen = strlen(pt);
+    char *ht = malloc(plen + 1), *hs = malloc(plen + 1);
+    assert(ht && hs);
+    memcpy(ht, pt, plen + 1), memcpy(hs, ps, plen + 1);
+    b = (JsonBuf){0};
+    assert(!qchat_parse_shaped(ht, hs, plen, CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+    free(b.p), free(ht), free(hs);
+
+    /* branch element non-object & non-array tool_calls rejected */
+    Json *m = json_parse("[{\"role\":\"user\",\"content\":\"x\"}]", 31, err);
+    Json *bad_br = json_parse("[123]", 5, err);
+    b = (JsonBuf){0};
+    assert(m && bad_br && !qchat_render_with(m, bad_br, NULL, CHAT_PLAIN, NULL, true, &b, cerr) && cerr[0]);
+    free(b.p), json_free(m), json_free(bad_br);
+    const char *bad_tc = "[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":\"bad\"}]";
+    m = json_parse(bad_tc, strlen(bad_tc), err);
+    b = (JsonBuf){0};
+    assert(m && !qchat_render(m, NULL, CHAT_PLAIN, NULL, true, &b, cerr) && cerr[0]);
+    free(b.p), json_free(m);
+    printf("  0.31.3: qchat_space_*, lstrip NUL refusal, distinct shaped parse, branch/tool_calls checks ok\n");
+  }
   printf("[test_chat_qwen] ok\n");
   return 0;
 }

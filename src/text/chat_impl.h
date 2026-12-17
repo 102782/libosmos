@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "chat_common.h"
 #include "osmos/text/chat.h"
 #include "osmos/text/json.h"
 
@@ -35,12 +36,14 @@ typedef struct Block
   int kind;
   const Json *v; /* a text's string, a tool result's content (a string or parts), another's block */
   const char *id;
+  size_t idlen;
 } Block;
 
 typedef struct Msg
 {
   const char *role;
   const Json *src;
+  const Json *bsrc;    /* branch message for control-flow / id matching (equals src when unbranched) */
   const char *content; /* NULL: none */
   size_t clen;
   char *joined; /* (owned: a list content's text parts joined) */
@@ -50,9 +53,9 @@ typedef struct Msg
   size_t nb, cap;
 } Msg;
 
-/* the messages read and merged (chat_read.c): *n_out of them; err set (and the array still returned) on a refusal.
+/* the messages read and merged (chat_read.c): *n_out of them; err set (and NULL returned) on a refusal.
    free each one's blocks and joined, then the array */
-Msg *chat_read(const Json *src, size_t *n_out, char *err);
+Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err);
 
 /* a system message's tools: the encoding's "## Tools" section (render_tools over tools_from_openai_format) */
 bool chat_tools(JsonBuf *b, const Json *tools, char *err);
@@ -61,4 +64,4 @@ bool chat_tools(JsonBuf *b, const Json *tools, char *err);
 bool chat_calls(JsonBuf *b, const Json *calls, char *err);
 
 /* a tool name and its namespace (encoding.py's _split_tool_name): the qualified "ns::name" into out, or why not */
-bool chat_tool_name(const char *name, const char *ns, JsonBuf *out, char *err);
+bool chat_tool_name(const char *name, size_t nlen, const char *ns, size_t nslen, JsonBuf *out, char *err);

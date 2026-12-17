@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_test.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/text/json.h"
 
@@ -10,36 +11,6 @@
    the checkpoint's tokenizer - tools/gen_chat_fixtures_ink2.py): each chat's prompt byte for byte or its refusal (an
    image refused here too: this build reads text alone); each completion's parse the same message (its JSON as Python
    writes it) or its refusal - the template's assistant turns read back to the messages they render */
-
-static char *slurp_line(FILE *f, size_t *n)
-{
-  size_t cap = 1 << 16, len = 0;
-  char *b = malloc(cap);
-  int c;
-  while (b && (c = fgetc(f)) != EOF && c != '\n')
-  {
-    if (len + 1 == cap)
-      b = realloc(b, cap *= 2);
-    if (b)
-      b[len++] = (char)c;
-  }
-  if (!b || (c == EOF && !len))
-    return free(b), NULL;
-  *n = len;
-  return b;
-}
-
-static void expect(int i, const char *got, size_t gn, const char *want, size_t wn)
-{
-  if (gn == wn && memcmp(got, want, wn) == 0)
-    return;
-  size_t k = 0;
-  while (k < gn && k < wn && got[k] == want[k])
-    k++;
-  printf("  render %d: differs at byte %zu of %zu (ours %zu)\n   ours: ...%.*s\n   want: ...%.*s\n", i, k, wn, gn,
-         (int)(gn - k < 200 ? gn - k : 200), got + k, (int)(wn - k < 200 ? wn - k : 200), want + k);
-  exit(1);
-}
 
 int main(void)
 {
@@ -49,7 +20,7 @@ int main(void)
   char err[OSMOS_ERR] = "", cerr[OSMOS_ERR] = "";
   int renders = 0, refused = 0, parses = 0, parse_refused = 0, i = 0;
   size_t n;
-  for (char *line; (line = slurp_line(f, &n)); i++)
+  for (char *line; (line = chat_slurp_line(f, &n)); i++)
   {
     Json *c = json_parse(line, n, err);
     free(line);
@@ -84,7 +55,7 @@ int main(void)
     {
       if (!ok)
         printf("  render %d: refused (%s), the template's renders it\n", i, cerr), exit(1);
-      expect(i, b.p, b.n, want->s, want->len);
+      chat_expect("render", i, b.p, b.n, want->s, want->len);
       renders++;
     }
     else
@@ -101,6 +72,73 @@ int main(void)
   printf("  %d chats rendered the template's bytes, %d refused as it refuses them\n", renders, refused);
   printf("  %d completions read as Python reads them (the template's assistant turns among them), %d refused\n",
          parses, parse_refused);
+  /* 0.31.3: special-token injection in tool/assistant/result names refused, ichat_header/ichat_loose,
+     distinct-heap ichat_parse_shaped, branch key-order stability, indexed result_names */
+  {
+    const char *inject[] = {
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\","
+        "\"function\":{\"name\":\"f<|content_text|>hack\",\"arguments\":{}}}]}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\","
+        "\"function\":{\"name\":\"\",\"arguments\":{}}}]}]",
+        "[{\"role\":\"assistant\",\"name\":\"bot<|end_message|>\",\"content\":\"hi\"}]",
+        "[{\"role\":\"tool\",\"name\":\"t>x\",\"content\":\"ok\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":\"bad\"}]",
+    };
+    for (size_t k = 0; k < sizeof inject / sizeof *inject; k++)
+    {
+      Json *m = json_parse(inject[k], strlen(inject[k]), err);
+      JsonBuf b = {0};
+      assert(m && !ichat_render(m, NULL, NULL, &b, cerr) && cerr[0]);
+      free(b.p), json_free(m);
+    }
+    /* ichat_header & ichat_loose */
+    IchatBlock bk = ICHAT_BLOCK_OTHER;
+    assert(ichat_header("<|message_model", 15, &bk) == ICHAT_HOLD);
+    assert(ichat_header(ICHAT_MODEL ICHAT_THINKING "abc", strlen(ICHAT_MODEL ICHAT_THINKING) + 3, &bk) ==
+               (long)strlen(ICHAT_MODEL ICHAT_THINKING) &&
+           bk == ICHAT_BLOCK_THINKING);
+    assert(ichat_header(ICHAT_MODEL ICHAT_TEXT "hi", strlen(ICHAT_MODEL ICHAT_TEXT) + 2, &bk) ==
+               (long)strlen(ICHAT_MODEL ICHAT_TEXT) &&
+           bk == ICHAT_BLOCK_TEXT);
+    assert(ichat_header(ICHAT_MODEL "fn" ICHAT_CALL, strlen(ICHAT_MODEL "fn" ICHAT_CALL), &bk) == 0 &&
+           bk == ICHAT_BLOCK_CALL);
+    assert(ichat_header(ICHAT_EOS, strlen(ICHAT_EOS), &bk) == 0 && bk == ICHAT_BLOCK_END);
+
+    const char *lt = ICHAT_MODEL ICHAT_THINKING "a<b" ICHAT_END ICHAT_MODEL ICHAT_TEXT "cut";
+    const char *ls = ICHAT_MODEL ICHAT_THINKING "a=b" ICHAT_END ICHAT_MODEL ICHAT_TEXT "cut";
+    JsonBuf lb = {0};
+    ichat_loose(lt, ls, strlen(lt), &lb);
+    assert(!lb.oom && strstr(lb.p, "\"reasoning_content\": \"a<b\"") && strstr(lb.p, "\"content\": \"cut\""));
+    free(lb.p);
+    lb = (JsonBuf){0};
+    ichat_loose(NULL, ls, 1, &lb);
+    assert(lb.oom);
+    free(lb.p);
+
+    /* distinct-heap ichat_parse_shaped: keeps real '<' in content, rejects '<' in call header name */
+    const char *pt = ICHAT_MODEL ICHAT_TEXT "hi<|end_message|>" ICHAT_END ICHAT_EOS;
+    const char *ps = ICHAT_MODEL ICHAT_TEXT "hi=|end_message|>" ICHAT_END ICHAT_EOS;
+    const size_t plen = strlen(pt);
+    char *ht = malloc(plen + 1), *hs = malloc(plen + 1);
+    assert(ht && hs);
+    memcpy(ht, pt, plen + 1), memcpy(hs, ps, plen + 1);
+    JsonBuf pb = {0};
+    assert(ichat_parse_shaped(ht, hs, plen, &pb, cerr) && strstr(pb.p, "hi<|end_message|>"));
+    free(pb.p), free(ht), free(hs);
+
+    /* ichat_render_with keeps branch key order when defused key flips '<' -> '=' */
+    const char *o_s = "[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\","
+                      "\"function\":{\"name\":\"f\",\"arguments\":{\"<z\":1,\"=a\":2}}}]}]";
+    const char *d_s = "[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"1\","
+                      "\"function\":{\"name\":\"f\",\"arguments\":{\"=z\":1,\"=a\":2}}}]}]";
+    Json *mo = json_parse(o_s, strlen(o_s), err), *md = json_parse(d_s, strlen(d_s), err);
+    JsonBuf bo = {0}, bd = {0};
+    assert(mo && md && ichat_render_with(mo, mo, NULL, NULL, NULL, &bo, cerr) &&
+           ichat_render_with(md, mo, NULL, NULL, NULL, &bd, cerr));
+    assert(bo.n == bd.n && strstr(bo.p, "{\"<z\":1,\"=a\":2}") && strstr(bd.p, "{\"=z\":1,\"=a\":2}"));
+    free(bo.p), free(bd.p), json_free(mo), json_free(md);
+    printf("  0.31.3: injection guards, ichat_header/loose, distinct shaped parse, branch sort ok\n");
+  }
   printf("[test_chat_ink2] ok\n");
   return 0;
 }

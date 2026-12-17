@@ -23,13 +23,7 @@ const char *const mchat_refused[] = {"<|im_start|>", MCHAT_BOS, "</s>", "<tool_c
                                      "</tool_response>", "<unk>", "<|thought_begin|>", "<|thought_end|>",
                                      "<|tool_call|>", "<|execute_start|>", "<|execute_end|>", NULL};
 
-/* map a span within `shape` onto the corresponding slice of `text` without cross-allocation pointer subtraction */
-static inline Span span_on(Span s, const char *shape, const char *text)
-{
-  return s.n ? (Span){text + (size_t)(s.p - shape), s.n} : s;
-}
-
-/* name"> from rest: the name (not empty, no NUL, CR, newline, '"' or '<') */
+/* name"> from rest: extract raw attribute span (name validity checked on real text after cspan_on) */
 static bool attr(Span *rest, Span *name)
 {
   const char *q = memchr(rest->p, '"', rest->n);
@@ -37,23 +31,43 @@ static bool attr(Span *rest, Span *name)
     return false;
   *name = (Span){rest->p, (size_t)(q - rest->p)};
   *rest = cspan_past(*rest, name->n + 1);
-  return name->n && !memchr(name->p, '\n', name->n) && !memchr(name->p, '<', name->n) &&
-         !memchr(name->p, '\0', name->n) && !memchr(name->p, '\r', name->n) && cspan_take(rest, ">");
+  return cspan_take(rest, ">");
 }
 
-/* &lt; &gt; &quot; &apos; &amp; unescaped (vLLM's minicpm5xml parser's), into u */
+static bool mc5_name_ok(Span s) { return qchat_name_ok(s.p, s.n) && !memchr(s.p, '"', s.n); }
+
+/* &lt; &gt; &quot; &apos; &amp; unescaped (vLLM's minicpm5xml parser's), zero-copy when no '&', bulk-copied between hits */
 static Span unescape(Span s, JsonBuf *u)
 {
-  static const char *const ent[][2] = {{"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"}};
-  for (size_t i = 0; i < s.n;)
+  const char *amp = memchr(s.p, '&', s.n);
+  if (!amp)
+    return s;
+  static const struct
   {
+    const char *ent;
+    size_t len;
+    char ch;
+  } map[5] = {{"&lt;", 4, '<'}, {"&gt;", 4, '>'}, {"&quot;", 6, '"'}, {"&apos;", 6, '\''}, {"&amp;", 5, '&'}};
+  size_t i = 0;
+  while (i < s.n)
+  {
+    const char *hit = memchr(s.p + i, '&', s.n - i);
+    if (!hit)
+    {
+      json_put(u, s.p + i, s.n - i);
+      break;
+    }
+    const size_t at = (size_t)(hit - s.p);
+    if (at > i)
+      json_put(u, s.p + i, at - i);
     size_t e = 0;
-    for (; e < 5 && !cspan_starts(cspan_past(s, i), ent[e][0]); e++)
-      ;
+    for (; e < 5; e++)
+      if (s.n - at >= map[e].len && !memcmp(s.p + at, map[e].ent, map[e].len))
+        break;
     if (e < 5)
-      json_puts(u, ent[e][1]), i += strlen(ent[e][0]);
+      json_put(u, &map[e].ch, 1), i = at + map[e].len;
     else
-      json_put(u, s.p + i++, 1);
+      json_put(u, "&", 1), i = at + 1;
   }
   return (Span){u->p ? u->p : "", u->n};
 }
@@ -63,7 +77,9 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
   Span fn, names[MAX_PARAMS];
   if (!cspan_take(rest, CALL_OPEN) || !attr(rest, &fn))
     return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
-  fn = span_on(fn, shape, text);
+  fn = cspan_on(fn, shape, text);
+  if (!mc5_name_ok(fn))
+    return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
   JsonBuf args = {0};
   size_t n = 0;
   bool ok = true;
@@ -73,27 +89,28 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
     Span key, raw;
     JsonBuf u = {0};
     ok = attr(rest, &key) && n < MAX_PARAMS;
+    if (ok)
+      key = cspan_on(key, shape, text), ok = mc5_name_ok(key);
     for (size_t i = 0; ok && i < n; i++)
-      ok = !(names[i].n == key.n && !memcmp(names[i].p, span_on(key, shape, text).p, key.n));
+      ok = !(names[i].n == key.n && !memcmp(names[i].p, key.p, key.n));
     if (ok && cspan_take(rest, "<![CDATA["))
     {
       Span inner;
       ok = cspan_upto(rest, "]]>", &inner) && cspan_take(rest, "</param>");
       if (ok)
-        raw = span_on(inner, shape, text);
+        raw = cspan_on(inner, shape, text);
     }
     else if (ok)
     {
       Span inner;
       ok = cspan_upto(rest, "</param>", &inner);
       if (ok)
-        raw = unescape(span_on(inner, shape, text), &u);
+        raw = unescape(cspan_on(inner, shape, text), &u);
     }
     if (ok && u.oom)
       return free(u.p), free(args.p), osmos_fail(err, "out of memory");
     if (ok)
     {
-      key = span_on(key, shape, text);
       json_puts(&args, n ? ", " : ""), json_dump_string(&args, key.p, key.n), json_puts(&args, ": ");
       chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, key.p, key.n));
       names[n++] = key;
@@ -128,7 +145,7 @@ bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMod
     return osmos_fail(err, "no </think> in a thinking completion");
   const char *at = memmem(body.p, body.n, "<function", 9);
   Span content = {body.p, at ? (size_t)(at - body.p) : body.n}, rest = cspan_past(body, content.n);
-  content = span_on(qchat_trim(content), shape, text), reasoning = span_on(qchat_trim(reasoning), shape, text);
+  content = cspan_on(qchat_trim(content), shape, text), reasoning = cspan_on(qchat_trim(reasoning), shape, text);
   JsonBuf calls = {0};
   json_puts(&calls, "[");
   for (size_t k = 0; rest.n; k++)

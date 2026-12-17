@@ -6,7 +6,7 @@
 /* encoding.py's messages read for text: process_image_messages' text parts joined (an image refused), and
    merge_tool_messages - a tool message a user turn's tool result, consecutive user turns one */
 
-static bool add_block(Msg *m, int kind, const Json *v, const char *id)
+static bool add_block(Msg *m, int kind, const Json *v, const char *id, size_t idlen)
 {
   if (m->nb == m->cap)
   {
@@ -15,7 +15,7 @@ static bool add_block(Msg *m, int kind, const Json *v, const char *id)
       return false;
     m->blocks = b;
   }
-  m->blocks[m->nb++] = (Block){kind, v, id};
+  m->blocks[m->nb++] = (Block){kind, v, id, idlen};
   return true;
 }
 
@@ -36,8 +36,8 @@ static bool placeholder(const Json *c)
 
 static bool image(const Json *part) /* an image part: text-only here */
 {
-  const char *t = json_str(part, "type");
-  return t && (strcmp(t, "image") == 0 || strcmp(t, "image_url") == 0);
+  const Json *t = json_get(part, "type");
+  return is_jstr(t, "image") || is_jstr(t, "image_url");
 }
 
 /* a message's content as text: a string, or text parts joined by blank lines (none for null) */
@@ -61,9 +61,8 @@ static bool text_of(Msg *m, const Json *c, char *err)
   {
     if (image(c->item[i]))
       return free(b.p), chat_fail(err, m->role, "an image part (images: not taken yet)");
-    const char *t = json_str(c->item[i], "type");
-    const Json *x = json_get(c->item[i], "text");
-    if (t && strcmp(t, "text") == 0) /* by its length: a NUL in it kept */
+    const Json *t = json_get(c->item[i], "type"), *x = json_get(c->item[i], "text");
+    if (is_jstr(t, "text")) /* by its length: a NUL in it kept */
       json_puts(&b, k++ ? "\n\n" : ""),
           json_put(&b, x && x->type == JSON_STRING ? x->s : "", x && x->type == JSON_STRING ? x->len : 0);
   }
@@ -88,7 +87,7 @@ static Msg *read_fail(Msg *ms, size_t n)
   return NULL;
 }
 
-Msg *chat_read(const Json *src, size_t *n_out, char *err)
+Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
 {
   *n_out = 0;
   Msg *ms = calloc(src->n + 1, sizeof *ms);
@@ -97,26 +96,28 @@ Msg *chat_read(const Json *src, size_t *n_out, char *err)
     return chat_fail(err, "messages", "out of memory"), NULL;
   for (size_t i = 0; i < src->n; i++)
   {
-    const Json *s = src->item[i], *c = json_get(s, "content");
-    const char *role = json_str(s, "role");
-    if (!role)
+    const Json *s = src->item[i], *bs = branch ? branch->item[i] : s, *c = json_get(s, "content");
+    const Json *rj_role = json_get(bs, "role");
+    if (!rj_role || rj_role->type != JSON_STRING)
       return chat_fail(err, "a message", "no role"), read_fail(ms, n);
+    const char *role = rj_role->s;
     if (json_get(s, "task") || json_get(s, "content_blocks"))
       return chat_fail(err, role, "an internal field (task, content_blocks)"), read_fail(ms, n);
-    const char *rc = json_str(s, "reasoning_content");
-    if (rc && memmem(rc, json_get(s, "reasoning_content")->len, CHAT_IMAGE, strlen(CHAT_IMAGE)))
+    const Json *rj = json_get(s, "reasoning_content");
+    const char *rc = rj && rj->type == JSON_STRING ? rj->s : NULL;
+    if (rc && memmem(rc, rj->len, CHAT_IMAGE, strlen(CHAT_IMAGE)))
       return chat_fail(err, role, "the image placeholder in its reasoning"), read_fail(ms, n);
-    if (strcmp(role, "tool") == 0 || strcmp(role, "user") == 0)
+    if (is_jstr(rj_role, "tool") || is_jstr(rj_role, "user"))
     {
       if (c && c->type == JSON_NULL)
         return chat_fail(err, role, "content null"), read_fail(ms, n);
       Msg *u = last_user_turn(ms, n), *m = u ? u : &ms[n];
       if (!u)
-        *m = (Msg){.role = "user", .src = s}, n++;
+        *m = (Msg){.role = "user", .src = s, .bsrc = bs}, n++;
       bool ok = true;
       if (placeholder(c))
         return chat_fail(err, role, "the image placeholder in its text"), read_fail(ms, n);
-      if (strcmp(role, "tool") == 0)
+      if (is_jstr(rj_role, "tool"))
       {
         if (c && c->type == JSON_ARRAY)
           for (size_t k = 0; k < c->n; k++)
@@ -124,31 +125,31 @@ Msg *chat_read(const Json *src, size_t *n_out, char *err)
               return chat_fail(err, role, "an image part (images: not taken yet)"), read_fail(ms, n);
         if (c && c->type == JSON_OBJECT) /* encoding.py writes its Python repr ({'a': 1}): refused, not guessed */
           return chat_fail(err, role, "content an object (a string, text parts or a number)"), read_fail(ms, n);
-        const char *id = json_str(s, "tool_call_id");
-        ok = add_block(m, BLK_TOOL, c, id ? id : "");
+        const Json *idj = json_get(bs, "tool_call_id");
+        const char *id = idj && idj->type == JSON_STRING ? idj->s : "";
+        const size_t idlen = idj && idj->type == JSON_STRING ? idj->len : 0;
+        ok = add_block(m, BLK_TOOL, c, id, idlen);
       }
       else if (c && c->type == JSON_ARRAY)
         for (size_t k = 0; ok && k < c->n; k++)
         {
-          const char *t = json_str(c->item[k], "type");
           if (image(c->item[k]))
             return chat_fail(err, role, "an image part (images: not taken yet)"), read_fail(ms, n);
-          const bool is_text = t && strcmp(t, "text") == 0;
-          ok = add_block(m, is_text ? BLK_TEXT : BLK_OTHER, is_text ? json_get(c->item[k], "text") : c->item[k], NULL);
+          const bool is_text = is_jstr(json_get(c->item[k], "type"), "text");
+          ok = add_block(m, is_text ? BLK_TEXT : BLK_OTHER, is_text ? json_get(c->item[k], "text") : c->item[k], NULL, 0);
         }
       else
-        ok = add_block(m, BLK_TEXT, c, NULL);
+        ok = add_block(m, BLK_TEXT, c, NULL, 0);
       if (!ok)
         return chat_fail(err, role, "out of memory"), read_fail(ms, n);
       continue;
     }
-    if (strcmp(role, "system") && strcmp(role, "assistant") && strcmp(role, "latest_reminder"))
+    if (!is_jstr(rj_role, "system") && !is_jstr(rj_role, "assistant") && !is_jstr(rj_role, "latest_reminder"))
       return chat_fail(err, role, "a role the encoding does not take"), read_fail(ms, n);
-    const Json *rj = json_get(s, "reasoning_content");
-    ms[n] = (Msg){.role = role, .src = s, .reasoning = rc, .rlen = rc ? rj->len : 0};
+    ms[n] = (Msg){.role = role, .src = s, .bsrc = bs, .reasoning = rc, .rlen = rc ? rj->len : 0};
     if (!text_of(&ms[n++], c, err))
       return read_fail(ms, n);
-    if (strcmp(role, "latest_reminder") == 0 && !ms[n - 1].content)
+    if (is_jstr(rj_role, "latest_reminder") && !ms[n - 1].content)
       return chat_fail(err, role, "no content"), read_fail(ms, n);
   }
   *n_out = n;

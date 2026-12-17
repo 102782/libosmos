@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "chat_test.h"
 #include "osmos/text/chat_hy4.h"
 #include "osmos/text/json.h"
 
@@ -10,38 +11,6 @@
    as transformers renders it - tools/gen_chat_fixtures_hy4.py): each chat's prompt byte for byte or its refusal;
    each completion's parse the message the template rendered it from (its JSON as Python writes it) or its refusal.
    then osmos's own refusals: a call's name or argument key holding '<' (a forged special token's text) */
-
-static char *slurp_line(FILE *f, size_t *n)
-{
-  size_t cap = 1 << 16, len = 0;
-  char *b = malloc(cap);
-  int c;
-  while (b && (c = fgetc(f)) != EOF && c != '\n')
-  {
-    if (len + 1 == cap)
-      b = realloc(b, cap *= 2);
-    if (b)
-      b[len++] = (char)c;
-  }
-  if (!b || (c == EOF && !len))
-    return free(b), NULL;
-  *n = len;
-  return b;
-}
-
-static void expect(const char *what, int i, const char *got, size_t gn, const char *want, size_t wn)
-{
-  if (gn == wn && memcmp(got, want, wn) == 0)
-    return;
-  size_t k = 0;
-  while (k < gn && k < wn && got[k] == want[k])
-    k++;
-  printf("  %s %d: differs at byte %zu of %zu (ours %zu)\n   ours: ...%.*s\n   want: ...%.*s\n", what, i, k, wn, gn,
-         (int)(gn - k < 240 ? gn - k : 240), got + k, (int)(wn - k < 240 ? wn - k : 240), want + k);
-  exit(1);
-}
-
-static const Json *or_null(const Json *v) { return v && v->type != JSON_NULL ? v : NULL; }
 
 /* a fixtures file's cases against its template's dialect: renders, parses, refusals */
 static void cases(const char *name, const char *suffix, bool low)
@@ -64,20 +33,20 @@ static void cases(const char *name, const char *suffix, bool low)
   assert(f);
   int renders = 0, parses = 0, refused = 0;
   size_t n;
-  for (char *line; (line = slurp_line(f, &n));)
+  for (char *line; (line = chat_slurp_line(f, &n));)
   {
     Json *c = json_parse(line, n, err);
     free(line);
     assert(c);
     const bool render = !strcmp(json_str(c, "kind"), "render");
-    const Json *tools = or_null(json_get(c, "tools")), *want = json_get(c, "out");
-    const Json *effort = or_null(json_get(c, "effort"));
+    const Json *tools = chat_or_null(json_get(c, "tools")), *want = json_get(c, "out");
+    const Json *effort = chat_or_null(json_get(c, "effort"));
     JsonBuf b = {0};
     cerr[0] = 0;
     bool ok;
     if (render)
     {
-      const Json *preserve = or_null(json_get(c, "preserve"));
+      const Json *preserve = chat_or_null(json_get(c, "preserve"));
       ok = hchat_render(json_get(c, "messages"), tools, effort ? effort->s : NULL,
                         !preserve ? -1 : preserve->type == JSON_TRUE, &t, &b, cerr);
     }
@@ -96,14 +65,14 @@ static void cases(const char *name, const char *suffix, bool low)
     else if (!ok)
       printf("  %s %d refused: %s\n", render ? "render" : "parse", i, cerr), exit(1);
     else if (render)
-      expect("render", i, b.p, b.n, want->s, want->len);
+      chat_expect("render", i, b.p, b.n, want->s, want->len);
     else
     {
       Json *got = json_parse(b.p, b.n, err);
       assert(got);
       JsonBuf g = {0}, w = {0};
       json_dump(&g, got), json_dump(&w, want);
-      expect("parse", i, g.p, g.n, w.p, w.n);
+      chat_expect("parse", i, g.p, g.n, w.p, w.n);
       free(g.p), free(w.p), json_free(got);
     }
     free(b.p);
@@ -152,6 +121,44 @@ int main(void)
     assert(rt && rt->type == JSON_OBJECT);
     json_free(rt), free(b.p), json_free(tools), json_free(m);
     assert(!hchat_parse_shaped(NULL, "x", 1, false, NULL, &t, &b, cerr)); /* NULL text with non-NULL shape refused */
+  }
+  /* 0.31.3: 32-char max tag fits resp_end[64], bad effort lists, role_ok, empty tool name, real-text shaped validation */
+  {
+    HchatTokens t32;
+    const char *max32 = "0123456789abcdef0123456789abcdef";
+    assert(strlen(max32) == HCHAT_TAG_MAX && hchat_tokens(max32, &t32, cerr));
+    assert(strlen(t32.resp_end) == strlen("</tool_response:>") + HCHAT_TAG_MAX &&
+           t32.resp_end[strlen(t32.resp_end) - 1] == '>');
+    assert(!hchat_from_template("set HYTK = ':abc' reasoning_effort not in ['high', '']", &t32, cerr));
+    assert(!hchat_from_template("set HYTK = ':abc' reasoning_effort not in ['a','b','c','d','e','f','g','h','i']", &t32,
+                                cerr));
+    const char *bad_msgs[] = {
+        "[{\"role\":\"user<x>\",\"content\":\"hi\"}]",
+        "[{\"role\":\"user\\u0000x\",\"content\":\"hi\"}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":"
+        "{\"name\":\"\",\"arguments\":{}}}]}]",
+        "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":false}]",
+    };
+    for (size_t i = 0; i < 4; i++)
+    {
+      Json *m = json_parse(bad_msgs[i], strlen(bad_msgs[i]), err);
+      JsonBuf b = {0};
+      assert(m && !hchat_render(m, NULL, NULL, -1, &t, &b, cerr) && cerr[0]);
+      free(b.p), json_free(m);
+    }
+    /* distinct heap buffers with defused '<' -> '=' in tool call name: MUST reject real '<' in text */
+    char raw_t[256], raw_s[256];
+    const size_t n1 = (size_t)snprintf(raw_t, sizeof raw_t, "%s%sfoo<bar%s%s%s", t.calls, t.call, t.call_end, t.calls_end,
+                                       t.end);
+    const size_t n2 = (size_t)snprintf(raw_s, sizeof raw_s, "%s%sfoo=bar%s%s%s", t.calls, t.call, t.call_end, t.calls_end,
+                                       t.end);
+    assert(n1 == n2);
+    char *ht = malloc(n1 + 1), *hs = malloc(n1 + 1);
+    assert(ht && hs);
+    memcpy(ht, raw_t, n1 + 1), memcpy(hs, raw_s, n1 + 1);
+    JsonBuf b = {0};
+    assert(!hchat_parse_shaped(ht, hs, n1, false, NULL, &t, &b, cerr) && cerr[0]);
+    free(b.p), free(ht), free(hs);
   }
   printf("[test_chat_hy4] ok\n");
   return 0;

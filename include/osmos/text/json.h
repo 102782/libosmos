@@ -60,6 +60,10 @@ typedef struct JsonStyle
 
 void json_dump(JsonBuf *b, const Json *j);
 void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style);
+/* json_dump_with using branch's keys to decide sorted key order (so defused shape matches text's key ordering) */
+void json_dump_with_branch(JsonBuf *b, const Json *j, const Json *branch, JsonStyle style);
+/* fill order[0..obj->n-1] with obj's keys sorted in code point order (O(N log N) stable); false on OOM */
+bool json_sort_keys(const Json *obj, size_t *order);
 void json_dump_string(JsonBuf *b, const char *s, size_t len);
 size_t json_utf8_len(const unsigned char *p, size_t left);
 void json_put(JsonBuf *b, const char *s, size_t len);

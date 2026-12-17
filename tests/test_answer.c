@@ -48,21 +48,32 @@ static void hand(void)
   assert(answer_best(nan_row, V, ends, 1) == -1);
   const float with_nan[V] = {NAN, 0.0f, NAN, NAN, -1.0f, 5.0f};
   assert(answer_best(with_nan, V, ends, 1) == END);
-  printf("  by hand: unbegun past blanks, begun at a word, a and b one sequence; the best outside a set\n");
+  /* 0.31.3 NULL guards */
+  char err[OSMOS_ERR] = "";
+  assert(!answer_rule_create(NULL, NULL, 0, err) && err[0]);
+  answer_rule_destroy(NULL);
+  assert(!answer_unbegun(NULL, closed, 2, NULL, 0));
+  assert(answer_best(NULL, 0, NULL, 0) == -1);
+  printf("  by hand: unbegun past blanks, begun at a word, a and b one sequence; the best outside a set; NULL guards\n");
 }
 
-static Tokenizer *of(const char *shard, Gguf **g)
+static Tokenizer *of_any(const char *const *shards, Gguf **g)
 {
   char path[512], err[OSMOS_ERR], terr[OSMOS_ERR] = "";
-  snprintf(path, sizeof path, "%s/Models/%s", getenv("HOME") ? getenv("HOME") : "", shard);
-  *g = gguf_header(path, err);
-  return *g ? tokenizer_create(*g, terr) : NULL;
+  for (size_t i = 0; shards[i]; i++)
+  {
+    snprintf(path, sizeof path, "%s/Models/%s", getenv("HOME") ? getenv("HOME") : "", shards[i]);
+    *g = gguf_header(path, err);
+    if (*g)
+      return tokenizer_create(*g, terr);
+  }
+  return NULL;
 }
 
-static void real(const char *name, const char *shard)
+static void real(const char *name, const char *const *shards)
 {
   Gguf *g = NULL;
-  Tokenizer *t = of(shard, &g);
+  Tokenizer *t = of_any(shards, &g);
   if (!t)
   {
     printf("  %s skipped: no first shard\n", name);
@@ -100,8 +111,18 @@ int main(void)
 {
   printf("[test_answer] start\n");
   hand();
-  real("DeepSeek", "ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf");
-  real("Qwen3.8", "qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf");
+  static const char *const ds_shards[] = {
+      "osmos/ud-q2_k_xl-1214/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
+      "osmos/osmos-evo-1214/DeepSeek-V4.1-Flash-1214-osmos-evo-00001-of-00006.gguf",
+      "ds1017/UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf",
+      NULL};
+  static const char *const qwen_shards[] = {
+      "osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+      "osmos/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+      NULL};
+  real("DeepSeek", ds_shards);
+  real("Qwen", qwen_shards);
   printf("[test_answer] ok\n");
   return 0;
 }

@@ -11,34 +11,13 @@
 
 #define IM_START "<|im_start|>"
 
-const char *const lchat_refused[] = {IM_START, LCHAT_EOS, LCHAT_BOS, "<|endoftext|>", NULL};
-
-static bool is_jstr(const Json *v, const char *lit)
-{
-  const size_t n = strlen(lit);
-  return v && v->type == JSON_STRING && v->len == n && !memcmp(v->s, lit, n);
-}
-
-static bool role_ok(const Json *v)
-{
-  if (!v || v->type != JSON_STRING || !v->len)
-    return false;
-  for (size_t i = 0; i < v->len; i++)
-  {
-    const unsigned char c = (unsigned char)v->s[i];
-    if (c < 0x20u || c == '<' || c == '>')
-      return false;
-  }
-  return true;
-}
-
 /* parse_content: a string as is; a list's strings and text parts' text, in order (another mapping its JSON); a
    mapping a text part's text or its JSON; null nothing; anything else its JSON. an image or a video refused */
 static bool media(const Json *it)
 {
   const Json *type = json_get(it, "type");
-  return is_jstr(type, "image") || is_jstr(type, "video") || is_jstr(type, "image_url") || json_get(it, "image") ||
-         json_get(it, "image_url") || json_get(it, "video");
+  return is_jstr(type, "image") || is_jstr(type, "video") || is_jstr(type, "image_url") || is_jstr(type, "video_url") ||
+         json_get(it, "image") || json_get(it, "image_url") || json_get(it, "video") || json_get(it, "video_url");
 }
 
 static bool part(JsonBuf *b, const Json *it, char *err)
@@ -157,19 +136,8 @@ static bool calls(JsonBuf *b, const Json *list, char *err)
       return osmos_fail(err, "Tool call arguments must be a mapping");
     json_puts(b, k ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function="), json_put(b, name->s, name->len);
     json_puts(b, ">\n");
-    if (args && args->type == JSON_OBJECT)
-      for (size_t i = 0; i < args->n; i++)
-      {
-        if (!qchat_name_ok(args->key[i], args->klen[i]))
-          return osmos_fail(err, "a tool call's argument name holds a newline or '<' (the format's own markup)");
-        json_puts(b, "<parameter="), json_put(b, args->key[i], args->klen[i]), json_puts(b, ">\n");
-        const Json *v = args->item[i];
-        if (v->type == JSON_STRING)
-          json_put(b, v->s, v->len);
-        else
-          json_dump(b, v); /* render_value: true / false / null and a number or a container as its JSON */
-        json_puts(b, "\n</parameter>\n");
-      }
+    if (args && args->type == JSON_OBJECT && !qchat_emit_params(b, args, err))
+      return false;
     json_puts(b, "</function>\n</tool_call>");
   }
   return true;
@@ -301,7 +269,7 @@ static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode m
   {
     const Json *m = ms->item[i], *bm = br ? br->item[i] : m;
     const Json *rv = json_get(m, "role");
-    if (!role_ok(rv))
+    if (!chat_role_ok(rv))
     {
       ok = osmos_fail(err, "a message's role: a non-empty string without control characters or '<'/'>'");
       break;
@@ -394,25 +362,4 @@ bool lchat_render(const Json *messages, const Json *tools, ChatMode mode, bool p
                   char err[OSMOS_ERR])
 {
   return lchat_render_with(messages, NULL, tools, mode, preserve, out, err);
-}
-
-bool lchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
-                        JsonBuf *out, char err[OSMOS_ERR])
-{
-  osmos_clear(err);
-  if (!text || !shape || !out)
-    return osmos_fail(err, "no completion or output");
-  const size_t en = strlen(LCHAT_EOS);
-  if (len < en || memcmp(shape + len - en, LCHAT_EOS, en))
-    return osmos_fail(err, "%s", "no end of turn (" LCHAT_EOS ")");
-  const size_t body = len - en;
-  for (int i = 0; lchat_refused[i]; i++)
-    if (memmem(shape, body, lchat_refused[i], strlen(lchat_refused[i])))
-      return osmos_fail(err, "a special token in the completion's text");
-  return qchat_parse_shaped(text, shape, len, mode, tools, out, err);
-}
-
-bool lchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR])
-{
-  return lchat_parse_shaped(text, text, len, mode, tools, out, err);
 }

@@ -5,6 +5,7 @@
 
 #include "osmos/text/json.h"
 #include "osmos/err.h"
+#include "utf8.h"
 
 /* the reader: RFC 8259 by recursive descent, Python's json.loads' meaning for what it reads (json.h) */
 
@@ -71,35 +72,7 @@ static int hex4(const char *p)
   return v;
 }
 
-static size_t put_utf8(char *o, uint32_t c)
-{
-  if (c < 0x80)
-    return o[0] = (char)c, 1;
-  if (c < 0x800)
-    return o[0] = (char)(0xC0 | c >> 6), o[1] = (char)(0x80 | (c & 0x3F)), 2;
-  if (c < 0x10000)
-    return o[0] = (char)(0xE0 | c >> 12), o[1] = (char)(0x80 | (c >> 6 & 0x3F)), o[2] = (char)(0x80 | (c & 0x3F)), 3;
-  o[0] = (char)(0xF0 | c >> 18), o[1] = (char)(0x80 | (c >> 12 & 0x3F)), o[2] = (char)(0x80 | (c >> 6 & 0x3F));
-  o[3] = (char)(0x80 | (c & 0x3F));
-  return 4;
-}
-
-size_t json_utf8_len(const unsigned char *p, size_t left)
-{
-  const unsigned char b = p[0];
-  const size_t n = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
-  if (!n || n > left)
-    return 0;
-  uint32_t c = n == 1 ? b : b & (0x7F >> n);
-  for (size_t i = 1; i < n; i++)
-  {
-    if ((p[i] & 0xC0) != 0x80)
-      return 0;
-    c = c << 6 | (p[i] & 0x3F);
-  }
-  const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
-  return c < least[n] || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF ? 0 : n;
-}
+size_t json_utf8_len(const unsigned char *p, size_t left) { return utf8_decode(p, left, NULL); }
 
 /* a string's text (after its opening quote) into a new buffer of its own bytes: *len them. its span to the closing
    quote sized first (an escape only shrinks it), never the input's whole rest */
@@ -168,7 +141,7 @@ static char *string(Cur *c, size_t *len)
                                               JSON.stringify writes it): U+FFFD, as lenient decoders take it - refused,
                                               the conversation's every later request would be */
       cp = 0xFFFD;
-    n += put_utf8(o + n, cp);
+    n += utf8_encode(o + n, cp);
   }
   if (c->p >= c->end)
     return free(o), fail(c, "an unterminated string"), NULL;
@@ -216,23 +189,37 @@ static Json *number(Cur *c)
   Json *j = node(c, flt ? JSON_FLOAT : JSON_INT);
   if (!j)
     return NULL; /* (its cause said) */
-  if (!spend(c, n + 1))
-    return free(j), fail(c, "past its memory budget");
-  char *text = malloc(n + 1);
-  if (!text)
-    return free(j), fail(c, "out of memory");
-  memcpy(text, s, n), text[n] = 0;
   if (flt)
   {
-    j->f = strtod(text, NULL), free(text);
+    char sbuf[64], *text = sbuf;
+    if (n >= sizeof sbuf)
+    {
+      if (!spend(c, n + 1))
+        return free(j), fail(c, "past its memory budget");
+      text = malloc(n + 1);
+      if (!text)
+        return free(j), fail(c, "out of memory");
+    }
+    memcpy(text, s, n), text[n] = 0;
+    j->f = strtod(text, NULL);
+    if (text != sbuf)
+      free(text);
     if (isinf(j->f)) /* Python's inf, written back as Infinity: JSON no reader takes (json.h) */
       return free(j), fail(c, "a number past a double's range");
+    return j;
   }
-  else if (strcmp(text, "-0") == 0) /* Python's int: no negative zero */
-    j->s = (free(text), strdup("0")), j->len = 1;
+  if (!spend(c, n + 1))
+    return free(j), fail(c, "past its memory budget");
+  if (n == 2 && s[0] == '-' && s[1] == '0') /* Python's int: no negative zero */
+    j->s = strdup("0"), j->len = 1;
   else
+  {
+    char *text = malloc(n + 1);
+    if (text)
+      memcpy(text, s, n), text[n] = 0;
     j->s = text, j->len = n;
-  if (!flt && !j->s)
+  }
+  if (!j->s)
     return free(j), fail(c, "out of memory");
   return j;
 }
@@ -417,12 +404,18 @@ static Json *value(Cur *c)
 static Json *parse_opt(const char *text, size_t len, size_t budget, size_t *used, bool reject_dup, char err[OSMOS_ERR])
 {
   osmos_clear(err);
+  if (!text)
+  {
+    if (used)
+      *used = 0;
+    return osmos_fail(err, "json: no value at byte 0"), NULL;
+  }
   Cur c = {text, text, text + len, err, 0, budget, 0, reject_dup};
-  Json *j = text ? value(&c) : NULL;
+  Json *j = value(&c);
   if (used)
     *used = c.used;
   if (!j)
-    return fail(&c, "no value");
+    return NULL;
   ws(&c);
   if (c.p != c.end)
     return json_free(j), fail(&c, "data after the value");
@@ -465,7 +458,7 @@ void json_free(Json *j)
 
 const Json *json_get(const Json *obj, const char *key)
 {
-  if (!obj || obj->type != JSON_OBJECT)
+  if (!obj || obj->type != JSON_OBJECT || !key)
     return NULL;
   const size_t n = strlen(key);
   for (size_t i = 0; i < obj->n; i++)

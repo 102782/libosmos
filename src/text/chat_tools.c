@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,28 +19,32 @@ static const char kToolsHead[] =
 static const char kToolsTail[] =
     "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 
-bool chat_tool_name(const char *name, const char *ns, JsonBuf *out, char *err)
+bool chat_tool_name(const char *name, size_t nlen, const char *ns, size_t nslen, JsonBuf *out, char *err)
 {
-  if (!name)
+  if (!name || !nlen || memchr(name, '\0', nlen))
     return chat_fail(err, "a tool", "no name");
-  const char *sep = strstr(name, "::");
-  size_t plen = 0;
+  if (ns && nslen && memchr(ns, '\0', nslen))
+    return chat_fail(err, "a tool", "a NUL byte in its namespace");
+  if (ns && !nslen)
+    ns = NULL;
+  const char *sep = memmem(name, nlen, "::", 2);
   if (sep)
   {
-    plen = (size_t)(sep - name);
-    if (ns && (strlen(ns) != plen || strncmp(ns, name, plen)))
+    const size_t plen = (size_t)(sep - name), rlen = nlen - plen - 2;
+    if (!plen || !rlen)
+      return chat_fail(err, "a tool", "empty tool namespace or name around '::'");
+    if (ns && (nslen != plen || memcmp(ns, name, plen)))
       return chat_fail(err, name, "conflicting tool namespaces");
-    ns = NULL; /* the prefix is the namespace */
-    if (strstr(sep + 2, "::"))
+    if (memmem(sep + 2, rlen, "::", 2))
       return chat_fail(err, name, "a tool name with '::' in it");
-    json_put(out, name, plen), json_puts(out, "::"), json_puts(out, sep + 2);
+    json_put(out, name, plen), json_puts(out, "::"), json_put(out, sep + 2, rlen);
     return true;
   }
-  if (ns && strstr(ns, "::"))
+  if (ns && memmem(ns, nslen, "::", 2))
     return chat_fail(err, ns, "a tool namespace with '::' in it");
   if (ns)
-    json_puts(out, ns), json_puts(out, "::");
-  json_puts(out, name);
+    json_put(out, ns, nslen), json_puts(out, "::");
+  json_put(out, name, nlen);
   return true;
 }
 
@@ -53,16 +58,20 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
   const Json *ns = json_get(tool, "namespace");
   if (!ns || ns->type == JSON_NULL)
     ns = json_get(fn, "namespace");
-  const char *ns_name = !ns                       ? NULL
-                        : ns->type == JSON_STRING ? ns->s
-                        : ns->type == JSON_OBJECT ? json_str(ns, "name")
+  const Json *ns_name = !ns                       ? NULL
+                        : ns->type == JSON_STRING ? ns
+                        : ns->type == JSON_OBJECT ? json_get(ns, "name")
                                                   : NULL;
-  const char *ns_desc = ns && ns->type == JSON_OBJECT ? json_str(ns, "description") : NULL;
-  if (ns_desc && !ns_desc[0])
+  if (ns_name && (ns_name->type != JSON_STRING || !ns_name->len))
+    ns_name = NULL;
+  const Json *ns_desc = ns && ns->type == JSON_OBJECT ? json_get(ns, "description") : NULL;
+  if (ns_desc && (ns_desc->type != JSON_STRING || !ns_desc->len))
     ns_desc = NULL;
+  const Json *fn_name = json_get(fn, "name");
   JsonBuf q = {0};
-  if (!chat_tool_name(json_str(fn, "name"), ns && ns->type != JSON_NULL ? ns_name : NULL, &q, err))
-    return free(q.p), false;
+  if (!fn_name || fn_name->type != JSON_STRING ||
+      !chat_tool_name(fn_name->s, fn_name->len, ns_name ? ns_name->s : NULL, ns_name ? ns_name->len : 0, &q, err))
+    return free(q.p), (!err || !err[0]) ? chat_fail(err, "a tool", "no name") : false;
   if (q.oom)
     return free(q.p), chat_fail(err, "a tool", "out of memory");
   json_puts(b, "{");
@@ -70,16 +79,16 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
   for (size_t i = 0; i < fn->n; i++)
   {
     const char *k = fn->key[i];
-    if (strcmp(k, "namespace") == 0)
+    if (fn->klen[i] == 9 && !memcmp(k, "namespace", 9))
       continue;
     json_puts(b, first ? "" : ", "), first = false;
     json_dump_string(b, k, fn->klen[i]), json_puts(b, ": ");
-    if (strcmp(k, "name") == 0)
+    if (fn->klen[i] == 4 && !memcmp(k, "name", 4))
       json_dump_string(b, q.p, q.n);
-    else if (strcmp(k, "description") == 0 && ns_desc)
+    else if (fn->klen[i] == 11 && !memcmp(k, "description", 11) && ns_desc)
     {
       JsonBuf d = {0};
-      json_puts(&d, ns_desc), json_puts(&d, "\n");
+      json_put(&d, ns_desc->s, ns_desc->len), json_puts(&d, "\n");
       if (fn->item[i]->type == JSON_STRING)
         json_put(&d, fn->item[i]->s, fn->item[i]->len);
       oom |= d.oom;
@@ -91,7 +100,7 @@ static bool function(JsonBuf *b, const Json *tool, char *err)
   if (ns_desc && !had_desc)
   {
     JsonBuf d = {0};
-    json_puts(&d, ns_desc), json_puts(&d, "\n");
+    json_put(&d, ns_desc->s, ns_desc->len), json_puts(&d, "\n");
     oom |= d.oom;
     json_puts(b, first ? "" : ", "), json_puts(b, "\"description\": "), json_dump_string(b, d.p ? d.p : "", d.n),
         free(d.p);
@@ -118,9 +127,7 @@ bool chat_tools(JsonBuf *b, const Json *tools, char *err)
 }
 
 /* a call's arguments as encode_arguments_to_dsml takes them: an object, or a JSON string of one (read twice, for a
-   double-encoded one), else {"arguments": as given}; bounded to match osmos-api's API_TREE_MAX so defuse() and
-   chat_tools.c never disagree on oversized argument trees */
-#define CHAT_ARGS_BUDGET (34u << 20)
+   double-encoded one), else {"arguments": as given}; bounded to CHAT_ARGS_BUDGET (chat_common.h) */
 static void arguments(JsonBuf *b, const Json *args)
 {
   Json *own = NULL;
@@ -164,16 +171,20 @@ bool chat_calls(JsonBuf *b, const Json *calls, char *err)
   for (size_t i = 0; i < calls->n; i++)
   {
     const Json *c = calls->item[i], *fn = json_get(c, "function"), *args = json_get(fn, "arguments");
-    const char *ns = json_str(c, "namespace");
-    if (!ns || !ns[0])
-      ns = json_str(fn, "namespace");
+    const Json *ns = json_get(c, "namespace");
+    if (!ns || ns->type != JSON_STRING || !ns->len)
+      ns = json_get(fn, "namespace");
+    if (ns && (ns->type != JSON_STRING || !ns->len))
+      ns = NULL;
+    const Json *fn_name = json_get(fn, "name");
     if (!fn || !args)
       return chat_fail(err, "a tool call", "no function or no arguments");
     if (i)
       json_puts(b, "\n");
     json_puts(b, CHAT_INVOKE_OPEN " name=\"");
-    if (!chat_tool_name(json_str(fn, "name"), ns && ns[0] ? ns : NULL, b, err))
-      return false;
+    if (!fn_name || fn_name->type != JSON_STRING ||
+        !chat_tool_name(fn_name->s, fn_name->len, ns ? ns->s : NULL, ns ? ns->len : 0, b, err))
+      return (!err || !err[0]) ? chat_fail(err, "a tool call", "no name") : false;
     json_puts(b, "\">\n");
     arguments(b, args);
     json_puts(b, "\n" CHAT_INVOKE_CLOSE ">");

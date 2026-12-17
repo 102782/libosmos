@@ -14,9 +14,9 @@
 
 const char *const qchat_refused[] = {"<|im_start|>", QCHAT_EOS, "<|endoftext|>", NULL};
 
-static Span lstrip(Span s) /* the format's own whitespace between its tags */
+static Span lstrip(Span s) /* the format's own whitespace between its tags (never eats NUL) */
 {
-  while (s.n && strchr(" \t\r\n", *s.p))
+  while (s.n && (*s.p == ' ' || *s.p == '\t' || *s.p == '\r' || *s.p == '\n'))
     s.p++, s.n--;
   return s;
 }
@@ -31,20 +31,15 @@ static bool take_ws(Span *rest, const char *lit)
   return true;
 }
 
-/* map a slice of shape to the corresponding slice of text without cross-allocation pointer subtraction UB */
-static inline Span span_on(const char *text, const char *shape, Span s)
-{
-  return (Span){text + (size_t)(s.p - shape), s.n};
-}
-
 /* one <tool_call> block from rest: its call's JSON into calls */
 static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text, const char *shape, char *err)
 {
   Span fn, names[MAX_PARAMS];
-  if (!take_ws(rest, QCHAT_CALL_OPEN) || !take_ws(rest, "<function=") || !cspan_upto(rest, ">", &fn) ||
-      !qchat_name_ok(fn.p, fn.n))
+  if (!take_ws(rest, QCHAT_CALL_OPEN) || !take_ws(rest, "<function=") || !cspan_upto(rest, ">", &fn))
     return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
-  fn = span_on(text, shape, fn);
+  fn = cspan_on(fn, shape, text);
+  if (!qchat_name_ok(fn.p, fn.n))
+    return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
   JsonBuf args = {0};
   size_t n = 0;
   json_puts(&args, "{");
@@ -52,10 +47,9 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text
   {
     Span name, raw;
     *rest = cspan_past(r, strlen("<parameter="));
-    bool ok = cspan_upto(rest, ">", &name) && qchat_name_ok(name.p, name.n) && cspan_upto(rest, "</parameter>", &raw) &&
-              n < MAX_PARAMS;
+    bool ok = cspan_upto(rest, ">", &name) && cspan_upto(rest, "</parameter>", &raw) && n < MAX_PARAMS;
     if (ok)
-      name = span_on(text, shape, name), raw = span_on(text, shape, raw);
+      name = cspan_on(name, shape, text), raw = cspan_on(raw, shape, text), ok = qchat_name_ok(name.p, name.n);
     for (size_t i = 0; ok && i < n; i++)
       ok = !(names[i].n == name.n && !memcmp(names[i].p, name.p, name.n));
     if (!ok)
@@ -99,8 +93,8 @@ bool qchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMod
   const char *at = memmem(body.p, body.n, QCHAT_CALL_OPEN, strlen(QCHAT_CALL_OPEN));
   Span content = {body.p, at ? (size_t)(at - body.p) : body.n};
   Span rest = cspan_past(body, content.n);
-  content = span_on(text, shape, qchat_trim(content));
-  reasoning = reasoning.n ? span_on(text, shape, qchat_trim(reasoning)) : (Span){"", 0};
+  content = cspan_on(qchat_trim(content), shape, text);
+  reasoning = reasoning.n ? cspan_on(qchat_trim(reasoning), shape, text) : (Span){"", 0};
   JsonBuf calls = {0};
   json_puts(&calls, "[");
   for (size_t k = 0; lstrip(rest).n; k++)

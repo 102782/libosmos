@@ -225,6 +225,68 @@ int main(void)
     }
     json_free(sorted), free(b.p), json_free(j), free(in_s);
   }
+  /* 0.31.3: json_parse_unique[_within], json_truthy, NULL/overflow guards, json_dump_with_branch, float binary search */
+  {
+    assert(!json_parse(NULL, 5, err) && err[0]);
+    size_t used = 99;
+    assert(!json_parse_within(NULL, 5, 1024, &used, err) && used == 0);
+    assert(json_utf8_len(NULL, 5) == 0 && json_utf8_len((const unsigned char *)"a", 0) == 0);
+    assert(!json_get(NULL, "a"));
+    Json *u = json_parse_unique("{\"a\":1,\"b\":2}", 13, err);
+    assert(u && u->n == 2 && !json_get(u, NULL));
+    json_free(u);
+    assert(!json_parse_unique("{\"a\":1,\"a\":2}", 13, err) && strstr(err, "duplicate"));
+    assert(!json_parse_unique_within("{\"a\":1,\"b\":2}", 13, 16, &used, err) && strstr(err, "budget"));
+
+    /* json_truthy across all types */
+    const char *tr_s = "[null,false,true,0,1,0.0,-0.0,1.5,\"\",\"x\",[],[0],{},{\"a\":0}]";
+    Json *tr = json_parse(tr_s, strlen(tr_s), err);
+    assert(tr && tr->n == 14);
+    const bool want_t[14] = {false, false, true, false, true, false, false, true, false, true, false, true, false, true};
+    for (size_t i = 0; i < 14; i++)
+      assert(json_truthy(tr->item[i]) == want_t[i]);
+    assert(!json_truthy(NULL));
+    json_free(tr);
+
+    /* json_put NULL+0 (valid), NULL+nonzero (oom), SIZE_MAX overflow (oom) */
+    JsonBuf jb = {0};
+    json_put(&jb, NULL, 0);
+    assert(!jb.oom && jb.n == 0 && jb.p && jb.p[0] == '\0');
+    json_put(&jb, NULL, 3);
+    assert(jb.oom);
+    free(jb.p);
+    jb = (JsonBuf){0};
+    json_puts(&jb, "hi");
+    json_put(&jb, "x", SIZE_MAX);
+    assert(jb.oom && jb.n == 2);
+    free(jb.p);
+
+    /* json_dump_with_branch preserves original key order when defused key flips '<' -> '=' */
+    Json *orig = json_parse("{\"<z\":1,\"=a\":2}", 15, err);
+    Json *defu = json_parse("{\"=z\":1,\"=a\":2}", 15, err);
+    assert(orig && defu);
+    JsonBuf bo = {0}, bd = {0};
+    json_dump_with_branch(&bo, orig, orig, (JsonStyle){true, true});
+    json_dump_with_branch(&bd, defu, orig, (JsonStyle){true, true});
+    assert(!bo.oom && !bd.oom && bo.n == bd.n && !strcmp(bo.p, "{\"<z\":1,\"=a\":2}") &&
+           !strcmp(bd.p, "{\"=z\":1,\"=a\":2}"));
+    free(bo.p), free(bd.p), json_free(orig), json_free(defu);
+
+    /* float binary-search round-trip on boundary IEEE-754 values */
+    const double fs[] = {0.0, -0.0, 0.1, 0.2, 0.1 + 0.2, 1.0 / 3.0, 1e-4, 1e-5, 1e15, 1e16, 1.7976931348623157e308,
+                         2.2250738585072014e-308, 5e-324, 1.0, 2.0, 4.0, 1024.0, -123456.789012345};
+    for (size_t i = 0; i < sizeof fs / sizeof *fs; i++)
+    {
+      const Json fv = {.type = JSON_FLOAT, .f = fs[i]};
+      JsonBuf fb = {0};
+      json_dump(&fb, &fv);
+      assert(!fb.oom && fb.p);
+      Json *rt = json_parse(fb.p, fb.n, err);
+      assert(rt && rt->type == JSON_FLOAT && rt->f == fs[i]);
+      json_free(rt), free(fb.p);
+    }
+    printf("  0.31.3: unique/within, truthy, NULL/overflow guards, branch sort, float binary-search round-trip ok\n");
+  }
   printf("[test_json] ok\n");
   return 0;
 }

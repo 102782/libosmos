@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "chat_common.h"
 #include "chat_parse_impl.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_qwen.h"

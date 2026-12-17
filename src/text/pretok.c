@@ -4,6 +4,7 @@
 
 #include "pretok.h"
 #include "unicode_data.h"
+#include "utf8.h"
 
 /* the classes as llama.cpp's regex sees them: a code point below 128 by the ASCII lists its collapse maps the
    categories to; above, by its Unicode category - whitespace first (collapsed to \v: \s), then N L P M S, any other
@@ -195,23 +196,13 @@ int64_t pretok_split(const uint32_t *cp, size_t n, size_t *cuts)
 
 uint32_t pretok_utf8(const unsigned char *s, size_t left, size_t *used)
 {
-  const unsigned char b = s[0];
-  *used = 1;
-  if (b < 0x80)
-    return b;
-  int len = (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 0;
-  const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
-  if (!len || (size_t)len > left)
-    return 0xFFFD;
-  uint32_t c = b & (0x7F >> len);
-  for (int i = 1; i < len; i++)
+  uint32_t c = 0xFFFD;
+  const size_t n = utf8_decode(s, left, &c);
+  if (!n)
   {
-    if ((s[i] & 0xC0) != 0x80)
-      return 0xFFFD;
-    c = c << 6 | (s[i] & 0x3F);
-  }
-  if (c < least[len])
+    *used = left ? 1 : 0;
     return 0xFFFD;
-  *used = (size_t)len;
+  }
+  *used = n;
   return c;
 }

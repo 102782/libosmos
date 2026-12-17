@@ -71,47 +71,54 @@ static bool param(Span s, Param *p)
 }
 
 /* one DSML call into out (OpenAI's form): {"type": "function", "function": {"name", "arguments"}[, "namespace"]} */
-static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, ptrdiff_t off, char *err)
+static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, const char *shape, const char *text, char *err)
 {
-  name = cspan_real(name, off);
-  char *nm = strndup(name.p, name.n);
-  if (!nm)
-    return chat_fail(err, "a tool call", "out of memory");
-  const char *sep = strstr(nm, "::");
+  name = cspan_on(name, shape, text);
   JsonBuf q = {0};
-  const bool ok = chat_tool_name(nm, NULL, &q, err); /* (validates: one '::' at most) */
+  const bool ok = chat_tool_name(name.p, name.n, NULL, 0, &q, err); /* validates: non-empty, no NUL, one '::' at most */
+  const bool qoom = q.oom;
   free(q.p);
   if (!ok)
-    return free(nm), false;
+    return false;
+  if (qoom)
+    return chat_fail(err, "a tool call", "out of memory");
+  const char *sep = memmem(name.p, name.n, "::", 2);
   JsonBuf args = {0};
   json_puts(&args, "{");
   for (size_t i = 0; i < np; i++)
   {
     json_puts(&args, i ? ", " : "");
-    const Span pn = cspan_real(ps[i].name, off), pv = cspan_real(ps[i].value, off);
+    const Span pn = cspan_on(ps[i].name, shape, text), pv = cspan_on(ps[i].value, shape, text);
     json_dump_string(&args, pn.p, pn.n), json_puts(&args, ": ");
     if (ps[i].string)
       json_dump_string(&args, pv.p, pv.n);
     else
-      json_put(&args, pv.p, pv.n); /* as written (decode_dsml_to_arguments) */
+    {
+      char jerr[OSMOS_ERR] = "";
+      Json *parsed = json_parse_within(pv.p, pv.n, CHAT_ARGS_BUDGET, NULL, jerr);
+      if (!parsed)
+        return free(args.p), chat_fail(err, "a tool call", "a non-string parameter not valid JSON");
+      json_free(parsed);
+      json_put(&args, pv.p, pv.n); /* valid JSON: written verbatim (decode_dsml_to_arguments) */
+    }
   }
   json_puts(&args, "}");
   if (args.oom)
-    return free(args.p), free(nm), chat_fail(err, "a tool call", "out of memory");
+    return free(args.p), chat_fail(err, "a tool call", "out of memory");
   json_puts(out, "{\"type\": \"function\", \"function\": {\"name\": ");
   if (sep)
-    json_dump_string(out, sep + 2, strlen(sep + 2));
+    json_dump_string(out, sep + 2, name.n - (size_t)(sep - name.p) - 2);
   else
-    json_dump_string(out, nm, strlen(nm));
+    json_dump_string(out, name.p, name.n);
   json_puts(out, ", \"arguments\": "), json_dump_string(out, args.p ? args.p : "", args.n), json_puts(out, "}");
   if (sep)
-    json_puts(out, ", \"namespace\": "), json_dump_string(out, nm, (size_t)(sep - nm));
+    json_puts(out, ", \"namespace\": "), json_dump_string(out, name.p, (size_t)(sep - name.p));
   json_puts(out, "}");
-  free(args.p), free(nm);
+  free(args.p);
   return true;
 }
 
-static bool calls(const char *t, size_t len, size_t *i, int *last, JsonBuf *out, ptrdiff_t off, char *err)
+static bool calls(const char *shape, const char *text, size_t len, size_t *i, int *last, JsonBuf *out, char *err)
 {
   const char *outer[] = {CHAT_INVOKE_OPEN, CHAT_CALLS_CLOSE}, *inner[] = {CHAT_PARAM_OPEN, CHAT_INVOKE_CLOSE};
   const char *pend[] = {"/" CHAT_DSML " parameter"};
@@ -119,7 +126,7 @@ static bool calls(const char *t, size_t len, size_t *i, int *last, JsonBuf *out,
   json_puts(out, "[");
   for (int k = 0; *i < len; k++)
   {
-    const int stop = until(t, len, i, outer, 2, &s);
+    const int stop = until(shape, len, i, outer, 2, &s);
     if (!is(s, ">\n"))
       return chat_fail(err, "a tool call", "not '>\\n' before it");
     if (stop == 1)
@@ -129,7 +136,7 @@ static bool calls(const char *t, size_t len, size_t *i, int *last, JsonBuf *out,
     }
     if (stop < 0)
       return chat_fail(err, "tool calls", "a missing special token");
-    int at = until(t, len, i, inner, 2, &s); /* ^\s*name="(.*?)">\n$ (tail_at) */
+    int at = until(shape, len, i, inner, 2, &s); /* ^\s*name="(.*?)">\n$ (tail_at) */
     size_t w = 0;
     while (w < s.n && (s.p[w] == ' ' || (s.p[w] >= '\t' && s.p[w] <= '\r')))
       w++;
@@ -141,20 +148,23 @@ static bool calls(const char *t, size_t len, size_t *i, int *last, JsonBuf *out,
     size_t np = 0;
     while (at == 0)
     {
-      until(t, len, i, pend, 1, &s);
-      if (np == MAX_PARAMS || !param(s, &ps[np]))
+      if (until(shape, len, i, pend, 1, &s) != 0 || np == MAX_PARAMS || !param(s, &ps[np]))
         return chat_fail(err, "a tool call",
                          np == MAX_PARAMS ? "more parameters than this reads" : "a malformed parameter");
+      const Span rn = cspan_on(ps[np].name, shape, text);
       for (size_t d = 0; d < np; d++)
-        if (ps[d].name.n == ps[np].name.n && memcmp(ps[d].name.p, ps[np].name.p, ps[np].name.n) == 0)
+      {
+        const Span rd = cspan_on(ps[d].name, shape, text);
+        if (rd.n == rn.n && memcmp(rd.p, rn.p, rd.n) == 0)
           return chat_fail(err, "a tool call", "a parameter twice");
+      }
       np++;
-      at = until(t, len, i, inner, 2, &s);
+      at = until(shape, len, i, inner, 2, &s);
       if (!is(s, ">\n"))
         return chat_fail(err, "a tool call", "not '>\\n' after a parameter");
     }
     json_puts(out, k ? ", " : "");
-    if (!call(out, name, ps, np, off, err))
+    if (!call(out, name, ps, np, shape, text, err))
       return false;
     *last = at < 0 ? -1 : 2;
   }
@@ -176,22 +186,20 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
   osmos_clear(err);
   if (!text || !shape || !out)
     return chat_fail(err, "the completion", "no text, shape or output");
-  const ptrdiff_t off = text - shape; /* the parse reads the shape; what it gives is the text's */
-  text = shape;
   const char *start = CHAT_CALLS_START;
   const char *think_stops[] = {CHAT_THINK_END, start}, *body_stops[] = {CHAT_EOS, start}, *eos[] = {CHAT_EOS};
   Span reasoning = {"", 0}, content, rest;
   size_t i = 0;
-  if (mode == CHAT_THINKING && until(text, len, &i, think_stops, 2, &reasoning) != 0)
+  if (mode == CHAT_THINKING && until(shape, len, &i, think_stops, 2, &reasoning) != 0)
     return chat_fail(err, "the completion", "no </think>");
-  const int stop = until(text, len, &i, body_stops, 2, &content);
+  const int stop = until(shape, len, &i, body_stops, 2, &content);
   JsonBuf tc = {0};
   int last = stop;
   if (stop == 1)
   {
-    if (!calls(text, len, &i, &last, &tc, off, err))
+    if (!calls(shape, text, len, &i, &last, &tc, err))
       return free(tc.p), false;
-    last = until(text, len, &i, eos, 1, &rest);
+    last = until(shape, len, &i, eos, 1, &rest);
     if (rest.n)
       return free(tc.p), chat_fail(err, "the completion", "text after its tool calls");
     if (last != 0)
@@ -203,7 +211,7 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
     return free(tc.p), chat_fail(err, "the completion", "text after its end");
   if (!cspan_clean(content, chat_refused) || !cspan_clean(reasoning, chat_refused))
     return free(tc.p), chat_fail(err, "the completion", "a special token in its text");
-  content = cspan_real(content, off), reasoning = cspan_real(reasoning, off);
+  content = cspan_on(content, shape, text), reasoning = cspan_on(reasoning, shape, text);
   /* the image placeholder's text (its token, or its text in plain pieces): encoding.py refuses it in a message's
      content and reasoning (chat_read's check, as its), so an answer holding it could never be sent back - refused
      here, the completion with the error */

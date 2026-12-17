@@ -8,7 +8,10 @@
    symbol left looked up whole. its own copies of the vocabulary and the merges */
 typedef struct Bpe Bpe;
 
-Bpe *bpe_create(char **tokens, size_t n_tokens, char **merges, size_t n_merges);
+/* types (optional, length n_tokens): only tokens with types[i] == normal_type are emitted by bpe_word / bpe_whole,
+   while bpe_id searches all tokens */
+Bpe *bpe_create(char **tokens, const uint8_t *types, uint8_t normal_type, size_t n_tokens, char **merges,
+                size_t n_merges);
 void bpe_destroy(Bpe *b);
 /* the id of a token's exact text, or -1 */
 int32_t bpe_id(const Bpe *b, const char *text, size_t len);

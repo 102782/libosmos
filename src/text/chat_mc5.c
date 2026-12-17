@@ -18,19 +18,11 @@
   "it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>"
 #define DEF_SEP "<tool_def_sep>"
 
-static bool is_jstr(const Json *v, const char *lit)
-{
-  const size_t n = strlen(lit);
-  return v && v->type == JSON_STRING && v->len == n && !memcmp(v->s, lit, n);
-}
 static const Json *role_of(const Json *m) { return json_get(m, "role"); }
 static bool has(Span s, const char *lit) { return memmem(s.p, s.n, lit, strlen(lit)) != NULL; }
 
-/* a call's name or key as its markup can hold it: not empty, no NUL, CR, newline, '"' or '<' */
-static bool name_ok(const char *p, size_t n)
-{
-  return qchat_name_ok(p, n) && !memchr(p, '"', n) && !memchr(p, '\0', n) && !memchr(p, '\r', n);
-}
+/* a call's name or key as its markup can hold it: not empty, no NUL, CR, newline, '"', '<' or '>' */
+static bool name_ok(const char *p, size_t n) { return qchat_name_ok(p, n) && !memchr(p, '"', n); }
 
 /* a message's content as the template reads it, text parts joined (osmos's): *s its text, *str whether it is a
    string to the template (a list joined counts; null or another value not) */
@@ -222,7 +214,9 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, char *err)
   if (ok && (joined.oom || bjoined.oom))
     ok = osmos_fail(err, "out of memory");
   const Json *tc = json_get(m, "tool_calls"), *btc = json_get(bm, "tool_calls");
-  if (ok && tc && tc->type == JSON_ARRAY && tc->n)
+  if (ok && tc && tc->type != JSON_NULL && tc->type != JSON_ARRAY)
+    ok = osmos_fail(err, "tool_calls: a list of tool calls is needed");
+  else if (ok && tc && tc->type == JSON_ARRAY && tc->n)
     ok = calls(b, tc, btc ? btc : tc, body.n > 0, err);
   json_puts(b, MCHAT_EOS "\n");
   free(joined.p), free(bjoined.p);
