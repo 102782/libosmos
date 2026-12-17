@@ -28,8 +28,6 @@ static const char *const kConfigKeys[] = {"rank", "alpha", "wo_a_groups", "adapt
 static const char *const kIdent[] = {"loop.json", "entry.safetensors", "core/adapter.safetensors",
                                      "core/adapter_config.json", "coda/adapter.safetensors", "coda/adapter_config.json"};
 
-static bool pow2_rank(int64_t r) { return r >= 1 && r <= RECUR_RANK_MAX && !(r & (r - 1)); }
-
 /* a part (core/ or coda/): its adapter_config.json agreeing with loop.json, then its tensors */
 static bool part(RecurSpec *s, const RecurModel *m, const char *name, const Json *spec, int rank, float scale,
                  char *err)
@@ -61,6 +59,8 @@ static bool part(RecurSpec *s, const RecurModel *m, const char *name, const Json
   double alpha = 0;
   const Json *ex = json_get(c, "expert_adapter_layers");
   const int oa = recur_site_of(m, "attn.o_a");
+  if (oa < 0)
+    return json_free(c), osmos_fail(err, "%s: model has no attn.o_a site", cfg_name);
   bool ok = recur_keys(c, kConfigKeys, cfg_name, R5A_FORMAT, err) &&
             recur_jint(c, "rank", 1, RECUR_RANK_MAX, &r, cfg_name, err) && recur_jnum(c, "alpha", &alpha, cfg_name, err) &&
             recur_jint(c, "wo_a_groups", 1, RECUR_GROUPS_MAX, &groups, cfg_name, err) &&
@@ -97,7 +97,7 @@ static bool scalars(RecurSpec *s, const RecurModel *m, const Json *j, int64_t *e
       !recur_jint(j, "lora_rank", 1, RECUR_RANK_MAX, r, "loop.json", err) ||
       !recur_jnum(j, "lora_scale", scale, "loop.json", err))
     return false;
-  if (!pow2_rank(*er) || !pow2_rank(*r))
+  if (!recur_rank_ok((uint64_t)*er) || !recur_rank_ok((uint64_t)*r))
     return osmos_fail(err, "%s/loop.json: entry_rank, lora_rank: powers of two (the kernels' split of a block)", dir);
   if (!(*scale > 0))
     return osmos_fail(err, "%s/loop.json: lora_scale: a positive number", dir);

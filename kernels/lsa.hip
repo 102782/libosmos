@@ -239,7 +239,7 @@ __device__ inline void index_run_body(const LsaIndexRun& run, uint32_t psh, uint
     double n = 0.0;
     for (int k = 0; k < LSA_DIM; k++) n = __dadd_rn(n, __dmul_rn(y[k], y[k]));
     n = sqrt(n);
-    *norm = n > 1e-12 ? n : 1e-12;
+    *norm = n < 1e-12 ? 1e-12 : n;
   }
   __syncthreads();
   const float v = (float) (y[d] / *norm);

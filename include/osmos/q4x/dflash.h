@@ -83,12 +83,79 @@ typedef struct DfCursor
 {
   int32_t lo, pos, hi;
   uint64_t gen;
+  uint64_t seed_gen; /* generation of this sequence's latest async seed (0 when verified or reset) */
 } DfCursor;
+
+/* Clamp a seed range [from, to) to the drafter's ring capacity: older positions would wrap and be overwritten */
+static inline int32_t df_seed_clamp_from(int32_t from, int32_t to, uint32_t ring)
+{
+  return ring && (int64_t)to - (int64_t)from > (int64_t)ring ? to - (int32_t)ring : from;
+}
+
+/* Tracks asynchronous F16 seed overflow windows across concurrent sequences with zero fast-path GPU syncs.
+   Any sequence whose seed_gen falls inside a recorded overflow window (clean_gen, next_gen] has its ring
+   invalidated before use, while already-verified sequences remain intact. */
+#define DF_OVF_BAD_MAX 16
+typedef struct DfOvfTracker
+{
+  uint64_t next_gen;
+  uint64_t clean_gen;
+  uint64_t bad_all_below;
+  uint64_t bad_lo[DF_OVF_BAD_MAX];
+  uint64_t bad_hi[DF_OVF_BAD_MAX];
+  uint32_t n_bad;
+} DfOvfTracker;
+
+static inline bool df_ovf_is_poisoned(const DfOvfTracker *t, uint64_t seed_gen)
+{
+  if (!t || !seed_gen)
+    return false;
+  if (seed_gen <= t->bad_all_below)
+    return true;
+  for (uint32_t i = 0; i < t->n_bad; i++)
+    if (seed_gen > t->bad_lo[i] && seed_gen <= t->bad_hi[i])
+      return true;
+  return false;
+}
+
+static inline bool df_ovf_has_unverified(const DfOvfTracker *t) { return t && t->next_gen > t->clean_gen; }
+
+static inline void df_ovf_mark_seeded(DfOvfTracker *t, uint64_t *seq_seed_gen)
+{
+  if (!t || !seq_seed_gen)
+    return;
+  *seq_seed_gen = ++t->next_gen;
+}
+
+static inline void df_ovf_mark_clean(DfOvfTracker *t)
+{
+  if (t)
+    t->clean_gen = t->next_gen;
+}
+
+static inline void df_ovf_record_overflow(DfOvfTracker *t)
+{
+  if (!t || t->next_gen <= t->clean_gen)
+    return;
+  if (t->n_bad < DF_OVF_BAD_MAX)
+  {
+    t->bad_lo[t->n_bad] = t->clean_gen;
+    t->bad_hi[t->n_bad] = t->next_gen;
+    t->n_bad++;
+  }
+  else
+  {
+    t->bad_all_below = t->next_gen;
+    t->n_bad = 0;
+  }
+  t->clean_gen = t->next_gen;
+}
 
 static inline void df_cursor_reset(DfCursor *c, int32_t pos, uint64_t next_gen)
 {
   c->lo = c->pos = c->hi = pos;
   c->gen = next_gen;
+  c->seed_gen = 0;
 }
 
 static inline void df_cursor_seed(DfCursor *c, uint32_t ring, int32_t from, int32_t to)

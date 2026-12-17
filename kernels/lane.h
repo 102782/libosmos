@@ -24,8 +24,8 @@
    >= -lim) */
 LANE_FN float lane_exp(float x)
 {
-  if (x > LANE_EXP_HI)
-    return INFINITY;
+  if (!(x <= LANE_EXP_HI))
+    return x > LANE_EXP_HI ? INFINITY : x; /* +Inf for overflow, preserves NaN without (int)NaN UB */
   if (x < -104.0f)
     return 0.0f;
   const float k = rintf(x * LANE_LOG2E);
@@ -77,7 +77,9 @@ LANE_FN float lane_q8_part_min(float d, int sc8, int isum, float dmin, int m8, i
 /* the expert's activation: silu(min(g, lim)) clamp(u, -lim, lim), times scale (a routed expert's weight) */
 LANE_FN float lane_swiglu(float g, float u, float lim, float scale)
 {
-  const float gv = fminf(g, lim), uv = fminf(fmaxf(u, -lim), lim);
+  const float gv = g > lim ? lim : g;
+  const float u1 = u < -lim ? -lim : u;
+  const float uv = u1 > lim ? lim : u1;
   return gv / (1.0f + lane_exp(-gv)) * uv * scale;
 }
 

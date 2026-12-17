@@ -7,6 +7,7 @@
 #include "block.h"
 #include "lane.h"
 #include "launch.h"
+#include "q8_round.h"
 #include "x16side.h"
 #include "moe_tiles.h"
 
@@ -141,10 +142,7 @@ __device__ inline void round_x_block(uint32_t bid, const float* __restrict__ x, 
   if (blk >= (uint64_t) rows * nblk) return;
   const uint32_t r = (uint32_t) (blk / nblk), s = (uint32_t) (blk % nblk);
   const float v = x[(uint64_t) r * cols + (uint64_t) s * kWave + lane];
-  float a = fabsf(v);
-  for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
-  q[(uint64_t) r * cols + (uint64_t) s * kWave + lane] = (int8_t) lane_q8_round(v, lane_q8_inv(a));
-  if (lane == 0) d[(uint64_t) r * nblk + s] = lane_q8_scale(a);
+  q8r::wave_round(v, lane, q + (uint64_t) r * cols + (uint64_t) s * kWave, d + (uint64_t) r * nblk + s);
 }
 
 // n_tok == 1 fast path: one 32-lane wave, zero LDS, zero barriers; all k experts strictly distinct

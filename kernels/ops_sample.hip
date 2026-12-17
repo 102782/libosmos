@@ -189,10 +189,26 @@ __device__ inline float samp_from_ord(uint32_t ord) {
   return __uint_as_float(u);
 }
 
+__device__ inline uint32_t samp_sum_u32(uint32_t v, uint32_t* lds) {
+  lds[threadIdx.x] = v;
+  __syncthreads();
+  for (int h = kSampThreads / 2; h > 0; h >>= 1) {
+    if ((int) threadIdx.x < h) lds[threadIdx.x] += lds[threadIdx.x + h];
+    __syncthreads();
+  }
+  const uint32_t r = lds[0];
+  __syncthreads();
+  return r;
+}
+
 __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const float* x, uint32_t n, uint32_t stride,
                                                                           float temp, float top_p, uint32_t top_k,
                                                                           SampU su, int32_t* out) {
-  __shared__ float lds[kSampThreads];
+  __shared__ union {
+    float f[kSampThreads];
+    uint32_t u[kSampThreads];
+  } lds_u;
+  float* lds = lds_u.f;
   __shared__ float pre[kSampThreads + 1];
   __shared__ int bad;
   const uint32_t row_id = blockIdx.x;
@@ -227,9 +243,9 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
     while (b - a > 1) {
       const uint32_t mid = a + (b - a) / 2;
       const float tau = samp_from_ord(mid);
-      float c = 0;
-      for (uint32_t i = lo; i < hi; i++) c += row[i] >= tau ? 1.0f : 0.0f;
-      if (samp_sum(c, lds) >= (float) top_k) a = mid;
+      uint32_t c = 0;
+      for (uint32_t i = lo; i < hi; i++) c += row[i] >= tau ? 1u : 0u;
+      if (samp_sum_u32(c, lds_u.u) >= top_k) a = mid;
       else b = mid;
     }
     kb = __float_as_uint(expf((samp_from_ord(a) - m) / temp));
@@ -537,8 +553,8 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_sum_kernel(const float
   }
 }
 
-__global__ __launch_bounds__(64) void samp_pick_kernel(const float* x, uint32_t n, uint32_t stride, float temp,
-                                                       SampU su, const SampState* st, int32_t* out) {
+__global__ __launch_bounds__(1) void samp_pick_kernel(const float* x, uint32_t n, uint32_t stride, float temp,
+                                                      SampU su, const SampState* st, int32_t* out) {
   if (threadIdx.x != 0) return;
   const uint32_t r = blockIdx.x;
   if (st[r].bad) {
@@ -716,7 +732,7 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
     }
     samp_sum_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, sst);
     if (!ok()) return false;
-    samp_pick_kernel<<<nr, 64, 0, s>>>(xr, n, stride, temperature, su, sst, orow);
+    samp_pick_kernel<<<nr, 1, 0, s>>>(xr, n, stride, temperature, su, sst, orow);
     if (!ok()) return false;
   }
   return true;

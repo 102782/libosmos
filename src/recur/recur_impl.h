@@ -78,6 +78,8 @@ const char *recur_shape_str(const GgufTensor *t, char buf[64]);
 /* a decimal index without sign or leading zero at *p, advanced past it; false if none or past max */
 bool recur_index(const char **p, int max, int *v);
 
-/* fmt_v3.c, fmt_v3_map.c: an alesha-v3 checkpoint (st_path and its sidecar) into s; fmt_l4hc.c: a Loop4-HC v3.0 one */
-bool recur_v3_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err);
-bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err);
+/* fmt_v3.c, fmt_v3_map.c: an alesha-v3 checkpoint (st_path and its parsed sidecar) into s; fmt_l4hc.c: Loop4-HC */
+bool recur_v3_read(RecurSpec *s, const RecurModel *m, const char *st_path, const Json *root, const char *name,
+                   const char *side, char *err);
+bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, const Json *root, const char *name,
+                     const char *side, char *err);

@@ -20,38 +20,19 @@ namespace {
 
 constexpr int kBlockBytes = 36;
 
-// a 16's E4M3 scale (amax / 6 / gs, to nearest, saturating at 448), as nvfp4.py's act_quant
+// a 16's E4M3 scale (amax / 6 / gs, to nearest, saturating at 448), via round.h's e4m3/e4m3_code
 __device__ inline uint32_t e4m3_bits(float v) {
-  const float a = fminf(v, 448.0f);
+  if (isnan(v)) return rnd::kE4m3Nan;
+  const float a = v > rnd::kFp8Max ? rnd::kFp8Max : v;
   if (!(a > 0.0f)) return 0;
-  int e;
-  const float m = frexpf(a, &e);  // a = m 2^e, m in [0.5, 1)
-  // normal E4M3: 1.xxx 2^(E - 7), E 1 .. 15; subnormal 0.xxx 2^-6
-  int E = e - 1 + 7;
-  if (E >= 1) {
-    float f = m * 2.0f;                             // 1.xxx
-    float q = rintf((f - 1.0f) * 8.0f);             // 3 mantissa bits, ties to even (rintf: the current mode, nearest)
-    if (q >= 8.0f) q = 0.0f, E++;
-    if (E > 15 || (E == 15 && q > 6.0f)) return 0x7E;  // 448, the largest finite
-    return (uint32_t) (E << 3) | (uint32_t) q;
-  }
-  const float q = rintf(a / 0.001953125f);            // subnormal: m 2^-9
-  return q >= 8.0f ? 0x08u : (uint32_t) q;
+  const float r = rnd::e4m3(a);
+  return r > rnd::kFp8Max ? 0x7Eu : rnd::e4m3_code(r);
 }
 
-// E2M1's code of x (|x| <= 6): nearest of 0, .5, 1, 1.5, 2, 3, 4, 6, ties to the even index (nvfp4.py's e2m1_idx)
+// E2M1's code of x (|x| <= 6): nearest via round.h's e2m1/e2m1_code (zero always +0 code 0)
 __device__ inline uint32_t e2m1_code(float x) {
-  const float a = fabsf(x);
-  uint32_t i;
-  if (a <= 0.25f) i = 0;
-  else if (a < 0.75f) i = 1;
-  else if (a <= 1.25f) i = 2;
-  else if (a < 1.75f) i = 3;
-  else if (a <= 2.5f) i = 4;
-  else if (a < 3.5f) i = 5;
-  else if (a <= 5.0f) i = 6;
-  else i = 7;
-  return i ? (x < 0.0f ? 8u : 0u) | i : 0u;
+  const float q = rnd::e2m1(x);
+  return q == 0.0f ? 0u : rnd::e2m1_code(q);
 }
 
 __device__ inline float load(const float* x, uint64_t i) { return x[i]; }
@@ -89,9 +70,14 @@ __global__ void act_kernel(const T* __restrict__ x, uint32_t xs, uint32_t cols, 
   for (uint32_t b = threadIdx.x; b < cols / 16; b += blockDim.x) {
     const uint64_t at = (uint64_t) t * xs + b * 16;
     float v[16], amax = 0.0f;
-    for (int j = 0; j < 16; j++) v[j] = load(x, at + j), amax = fmaxf(amax, fabsf(v[j]));
-    const uint32_t s = e4m3_bits(amax / 6.0f / gs);
-    const float sf = rnd::e4m3_value(s) * gs;
+    bool has_nan = isnan(gs);
+    for (int j = 0; j < 16; j++) {
+      v[j] = load(x, at + j);
+      has_nan |= isnan(v[j]);
+      amax = fmaxf(amax, fabsf(v[j]));
+    }
+    const uint32_t s = has_nan ? rnd::kE4m3Nan : e4m3_bits(amax / 6.0f / gs);
+    const float sf = has_nan ? 0.0f : rnd::e4m3_value(s) * gs;
     sc[(uint64_t) t * (cols / 16) + b] = (uint8_t) s;
     uint8_t* o = q + (uint64_t) t * (cols / 2) + b * 8;
     for (int j = 0; j < 16; j += 2) {

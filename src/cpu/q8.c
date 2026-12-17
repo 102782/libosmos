@@ -482,10 +482,16 @@ AVX512 static void round_rows(const float *x, uint32_t rows, uint32_t cols, uint
     {
       const float *xb = x + (uint64_t)r * xs + (uint64_t)s * LANE_Q8_VALUES;
       const __m512 a = _mm512_loadu_ps(xb), b = _mm512_loadu_ps(xb + GROUP);
+      int8_t *qb = q + (uint64_t)r * cols + (uint64_t)s * LANE_Q8_VALUES;
+      if (_mm512_cmp_ps_mask(a, a, _CMP_UNORD_Q) | _mm512_cmp_ps_mask(b, b, _CMP_UNORD_Q))
+      {
+        memset(qb, 0, LANE_Q8_VALUES);
+        d[(uint64_t)r * nb + s] = NAN;
+        continue;
+      }
       const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
       const __m512 inv = _mm512_set1_ps(lane_q8_inv(amax));
       const int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-      int8_t *qb = q + (uint64_t)r * cols + (uint64_t)s * LANE_Q8_VALUES;
       _mm_storeu_si128((__m128i *)qb, _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(a, inv), rn)));
       _mm_storeu_si128((__m128i *)(qb + GROUP),
                        _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(b, inv), rn)));

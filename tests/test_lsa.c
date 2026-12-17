@@ -68,6 +68,14 @@ static void synthetic(void)
   }
   printf("  random keys, %d blocks: every key in one bucket of at most %d, ascending; every read its window and sinks, "
          "no position twice\n", B, LSA_CAP);
+  {
+    float x[LSA_IN] = {0}, W[LSA_IN * LSA_DIM] = {0}, out[LSA_DIM] = {0};
+    x[0] = 1.0f;
+    W[0] = NAN;
+    W[1] = 1.0f;
+    lsa_index(x, LSA_IN, W, false, out);
+    assert(isnan(out[0]) && isnan(out[1]));
+  }
   free(ik), free(cent), free(mem), free(read);
 }
 

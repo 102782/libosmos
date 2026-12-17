@@ -7,6 +7,7 @@
 #include "quant.h"
 #include "round.h"
 #include "lane.h"
+#include "q8_round.h"
 #include "x16.h"
 #include "router.h"
 
@@ -340,7 +341,8 @@ __global__ void engram_gate_kernel(float* h, const float* kv, const float* gw, u
     if (threadIdx.x == 0) {
       const float rstd = (1.0f / sqrtf(sh / (float) dim + eps)) * (1.0f / sqrtf(sk / (float) dim + eps));
       const float x = dot * rstd * scale;
-      gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(x), kEngramDotFloor)), x));
+      const float ax = fabsf(x);
+      gate = sigmoid(copysignf(sqrtf(ax < kEngramDotFloor ? kEngramDotFloor : ax), x));
     }
     __syncthreads();
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) hk[d] = hk[d] + gate * value[d];
@@ -376,7 +378,10 @@ __global__ void swiglu_kernel(const float* g, const float* u, uint32_t n, float 
       continue;
     }
     const uint64_t i = (uint64_t) t * n + c;
-    const float gv = fminf(g[i], lim), uv = fminf(fmaxf(u[i], -lim), lim);
+    const float gi = g[i], ui = u[i];
+    const float gv = gi > lim ? lim : gi;
+    const float u1 = ui < -lim ? -lim : ui;
+    const float uv = u1 > lim ? lim : u1;
     const float v = silu(gv) * uv, o = scale ? v * scale[t] : v;
     if (h) h[i] = o;
     if (x16) mm::x16_put(x16, t, c, n, o, overflow);
@@ -627,7 +632,8 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
                                                                const float* __restrict__ w_next, float eps, uint32_t n,
                                                                uint32_t rows, float* __restrict__ xn,
                                                                _Float16* __restrict__ x16, int32_t* __restrict__ overflow,
-                                                               int8_t* __restrict__ xq, float* __restrict__ xqd) {
+                                                               int8_t* __restrict__ xq, float* __restrict__ xqd,
+                                                               float* __restrict__ tap_dst, uint32_t tap_stride) {
   if constexpr (X16) {
     if (blockIdx.x >= rows) {
       for (uint32_t i = threadIdx.x; i < n; i += kThreads) mm::x16_put(x16, blockIdx.x, i, n, 0.0f, overflow);
@@ -637,6 +643,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
   __shared__ float lds[kThreads];
   float* yr = y + (uint64_t) blockIdx.x * n;
   float* hr = h + (uint64_t) blockIdx.x * n;
+  float* tr = tap_dst ? tap_dst + (uint64_t) blockIdx.x * tap_stride : nullptr;
   float hv[REGS];
   float ss2 = 0.0f;
   if constexpr (POST) {
@@ -657,6 +664,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
       hv[j] += o;
       yr[i] = o;
       hr[i] = hv[j];
+      if (tr) tr[i] = hv[j];
       ss2 += hv[j] * hv[j];
     }
   } else {
@@ -675,6 +683,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
           const float nv = hv[j] + yv[j];
           hv[j] = nv;
           hr[i] = nv;
+          if (tr) tr[i] = nv;
           ss2 += nv * nv;
         }
       }
@@ -686,6 +695,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
           const float nv = hr[i] + yr[i];
           hv[j] = nv;
           hr[i] = nv;
+          if (tr) tr[i] = nv;
           ss2 += nv * nv;
         }
       }
@@ -708,13 +718,9 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
         const float nv = (hv[j] * r2) * wv[j];
         if (xr) xr[i] = nv;
         if constexpr (X16) mm::x16_put(x16, blockIdx.x, i, n, nv, overflow);
-        if constexpr (Q8) {
-          float a = fabsf(nv);
-          for (int o = LANE_Q8_VALUES / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, LANE_Q8_VALUES));
-          xq[(uint64_t) blockIdx.x * n + i] = (int8_t) lane_q8_round(nv, lane_q8_inv(a));
-          if ((threadIdx.x & (LANE_Q8_VALUES - 1)) == 0)
-            xqd[(uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES)] = lane_q8_scale(a);
-        }
+        if constexpr (Q8)
+          q8r::wave_round(nv, (int) (threadIdx.x & 31u), xq + (uint64_t) blockIdx.x * n + (i & ~31u),
+                          xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES));
       }
     }
   } else {
@@ -725,14 +731,9 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms_kernel(float* __restrict
         const float nv = (hv[j] * r2) * w_next[i];
         if (xr) xr[i] = nv;
         if constexpr (X16) mm::x16_put(x16, blockIdx.x, i, n, nv, overflow);
-        if constexpr (Q8) {
-          // n % 32 == 0 and kThreads == 256 (8 waves of 32): every wave holds one contiguous 32-value q8_round block
-          float a = fabsf(nv);
-          for (int o = LANE_Q8_VALUES / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, LANE_Q8_VALUES));
-          xq[(uint64_t) blockIdx.x * n + i] = (int8_t) lane_q8_round(nv, lane_q8_inv(a));
-          if ((threadIdx.x & (LANE_Q8_VALUES - 1)) == 0)
-            xqd[(uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES)] = lane_q8_scale(a);
-        }
+        if constexpr (Q8)
+          q8r::wave_round(nv, (int) (threadIdx.x & 31u), xq + (uint64_t) blockIdx.x * n + (i & ~31u),
+                          xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES));
       }
     }
   }
@@ -747,7 +748,8 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
                                                                 const float4* __restrict__ w_next, float eps,
                                                                 uint32_t n, uint32_t rows, float4* __restrict__ xn,
                                                                 _Float16* __restrict__ x16, int32_t* __restrict__ overflow,
-                                                                uint32_t* __restrict__ xq, float* __restrict__ xqd) {
+                                                                uint32_t* __restrict__ xq, float* __restrict__ xqd,
+                                                                float4* __restrict__ tap_dst, uint32_t tap_stride4) {
   constexpr uint32_t kV4 = kRmsAddNarrow / 4u;  // 2 float4s/thread = 2048 floats
   const uint32_t dim4 = n >> 2;
   if constexpr (X16) {
@@ -765,6 +767,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
   __shared__ float lds[kThreads];
   float4* hr = h + (uint64_t) blockIdx.x * dim4;
   float4* yr = y + (uint64_t) blockIdx.x * dim4;
+  float4* tr = tap_dst ? tap_dst + (uint64_t) blockIdx.x * tap_stride4 : nullptr;
   float4 hv[kV4], yv[kV4];
 #pragma unroll
   for (uint32_t v = 0; v < kV4; v++) {
@@ -804,6 +807,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
         yr[i4] = ov;
         hv[v] = nv;
         hr[i4] = nv;
+        if (tr) tr[i4] = nv;
         if (w_next) {
           const uint32_t c0 = i4 << 2;
           sq_lds[c0] = nv.x * nv.x;
@@ -821,6 +825,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
         const float4 nv = make_float4(hv[v].x + yv[v].x, hv[v].y + yv[v].y, hv[v].z + yv[v].z, hv[v].w + yv[v].w);
         hv[v] = nv;
         hr[i4] = nv;
+        if (tr) tr[i4] = nv;
         if (w_next) {
           const uint32_t c0 = i4 << 2;
           sq_lds[c0] = nv.x * nv.x;
@@ -850,81 +855,87 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
 #pragma unroll
   for (uint32_t v = 0; v < kV4; v++) {
     const uint32_t i4 = threadIdx.x + v * kThreads;
-    if (i4 < dim4) {
-      const float4 ov = make_float4((hv[v].x * r2) * wv[v].x, (hv[v].y * r2) * wv[v].y,
-                                    (hv[v].z * r2) * wv[v].z, (hv[v].w * r2) * wv[v].w);
+    const bool act = i4 < dim4;
+    const float4 ov = act ? make_float4((hv[v].x * r2) * wv[v].x, (hv[v].y * r2) * wv[v].y,
+                                        (hv[v].z * r2) * wv[v].z, (hv[v].w * r2) * wv[v].w)
+                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (act) {
       if (xr) xr[i4] = ov;
       if constexpr (X16) mm::x16_put4(x16, blockIdx.x, i4 << 2, n, ov, overflow);
-      if constexpr (Q8) {
-        // 8 consecutive lanes hold 8 * 4 = 32 contiguous floats = one q8_round block
-        float a = fmaxf(fmaxf(fabsf(ov.x), fabsf(ov.y)), fmaxf(fabsf(ov.z), fabsf(ov.w)));
-        a = fmaxf(a, __shfl_xor(a, 4, 8));
-        a = fmaxf(a, __shfl_xor(a, 2, 8));
-        a = fmaxf(a, __shfl_xor(a, 1, 8));
-        const float inv = lane_q8_inv(a);
-        const uint32_t pk = ((uint32_t) (uint8_t) (int8_t) lane_q8_round(ov.x, inv)) |
-                            ((uint32_t) (uint8_t) (int8_t) lane_q8_round(ov.y, inv) << 8) |
-                            ((uint32_t) (uint8_t) (int8_t) lane_q8_round(ov.z, inv) << 16) |
-                            ((uint32_t) (uint8_t) (int8_t) lane_q8_round(ov.w, inv) << 24);
-        xq[(uint64_t) blockIdx.x * dim4 + i4] = pk;
-        if ((threadIdx.x & 7u) == 0) xqd[(uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i4 >> 3)] = lane_q8_scale(a);
-      }
     }
+    if constexpr (Q8)
+      q8r::vec4_round(ov, act, (int) (threadIdx.x & 31u), act ? xq + (uint64_t) blockIdx.x * dim4 + i4 : nullptr,
+                      act ? xqd + (uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i4 >> 3) : nullptr);
   }
 }
 
 template <bool X16, bool Q8>
 static bool launch_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
                                uint32_t rows, uint32_t grid_rows, float* xn, _Float16* x16, int32_t* overflow,
-                               int8_t* xq, float* xqd, hipStream_t s) {
+                               int8_t* xq, float* xqd, float* tap_dst, uint32_t tap_stride, hipStream_t s) {
   const bool vec4 = dim <= kRmsAddNarrow * kThreads && (dim % 4u == 0) && ((uintptr_t) h % 16u == 0) &&
                     ((uintptr_t) y % 16u == 0) && (!w_post || (uintptr_t) w_post % 16u == 0) &&
                     (!w_next || (uintptr_t) w_next % 16u == 0) && (!xn || (uintptr_t) xn % 16u == 0) &&
-                    (!Q8 || (uintptr_t) xq % 4u == 0);
+                    (!Q8 || (uintptr_t) xq % 4u == 0) &&
+                    (!tap_dst || (((uintptr_t) tap_dst % 16u == 0) && (tap_stride % 4u == 0)));
   if (w_post) {
     if (vec4)
       rms_add_rms4_kernel<true, X16, Q8><<<grid_rows, kThreads, 0, s>>>(
           (float4*) h, (float4*) y, (const float4*) w_post, (const float4*) w_next, eps, dim, rows, (float4*) xn, x16,
-          overflow, (uint32_t*) xq, xqd);
+          overflow, (uint32_t*) xq, xqd, (float4*) tap_dst, tap_stride >> 2);
     else if (dim <= kRmsAddNarrow * kThreads)
       rms_add_rms_kernel<true, X16, Q8, kRmsAddNarrow><<<grid_rows, kThreads, 0, s>>>(
-          h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
+          h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd, tap_dst, tap_stride);
     else
       rms_add_rms_kernel<true, X16, Q8, kRmsAddRegs><<<grid_rows, kThreads, 0, s>>>(
-          h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
+          h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd, tap_dst, tap_stride);
   } else {
     if (vec4)
       rms_add_rms4_kernel<false, X16, Q8><<<grid_rows, kThreads, 0, s>>>(
           (float4*) h, (float4*) y, nullptr, (const float4*) w_next, eps, dim, rows, (float4*) xn, x16, overflow,
-          (uint32_t*) xq, xqd);
+          (uint32_t*) xq, xqd, (float4*) tap_dst, tap_stride >> 2);
     else if (dim <= kRmsAddNarrow * kThreads)
       rms_add_rms_kernel<false, X16, Q8, kRmsAddNarrow><<<grid_rows, kThreads, 0, s>>>(
-          h, y, nullptr, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
+          h, y, nullptr, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd, tap_dst, tap_stride);
     else
       rms_add_rms_kernel<false, X16, Q8, kRmsAddRegs><<<grid_rows, kThreads, 0, s>>>(
-          h, y, nullptr, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd);
+          h, y, nullptr, w_next, eps, dim, rows, xn, x16, overflow, xq, xqd, tap_dst, tap_stride);
   }
   return ok();
 }
 
-extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
-                                uint32_t rows, float* xn, void* stream) {
+extern "C" bool ops_rms_add_rms_tap(float* h, float* y, const float* w_post, const float* w_next, float eps,
+                                    uint32_t dim, uint32_t rows, float* xn, float* tap_dst, uint32_t tap_stride,
+                                    void* stream) {
   if (!h || !y || (w_next && !xn) || !dim || !rows || dim > kRmsAddRegs * kThreads || !std::isfinite(eps) ||
-      eps < 0.0f)
+      eps < 0.0f || (tap_dst && rows > 1 && tap_stride < dim))
     return false;
   return launch_rms_add_rms<false, false>(h, y, w_post, w_next, eps, dim, rows, rows, xn, nullptr, nullptr, nullptr,
-                                          nullptr, st(stream));
+                                          nullptr, tap_dst, tap_stride, st(stream));
+}
+
+extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
+                                uint32_t rows, float* xn, void* stream) {
+  return ops_rms_add_rms_tap(h, y, w_post, w_next, eps, dim, rows, xn, nullptr, 0, stream);
+}
+
+extern "C" bool ops_rms_add_rms_x16_tap(float* h, float* y, const float* w_post, const float* w_next, float eps,
+                                        uint32_t dim, uint32_t rows, float* xn, void* x16, int32_t* overflow,
+                                        float* tap_dst, uint32_t tap_stride, void* stream) {
+  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads || !std::isfinite(eps) || eps < 0.0f ||
+      (tap_dst && rows > 1 && tap_stride < dim))
+    return false;
+  if (!x16) return ops_rms_add_rms_tap(h, y, w_post, w_next, eps, dim, rows, xn, tap_dst, tap_stride, stream);
+  if (!w_next || !overflow || dim % mm::kTile || rows > MM_X16_ROWS_MAX) return false;
+  const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;
+  return launch_rms_add_rms<true, false>(h, y, w_post, w_next, eps, dim, rows, trows, xn, (_Float16*) x16, overflow,
+                                         nullptr, nullptr, tap_dst, tap_stride, st(stream));
 }
 
 extern "C" bool ops_rms_add_rms_x16(float* h, float* y, const float* w_post, const float* w_next, float eps,
                                     uint32_t dim, uint32_t rows, float* xn, void* x16, int32_t* overflow,
                                     void* stream) {
-  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads || !std::isfinite(eps) || eps < 0.0f) return false;
-  if (!x16) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
-  if (!w_next || !overflow || dim % mm::kTile || rows > MM_X16_ROWS_MAX) return false;
-  const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;
-  return launch_rms_add_rms<true, false>(h, y, w_post, w_next, eps, dim, rows, trows, xn, (_Float16*) x16, overflow,
-                                         nullptr, nullptr, st(stream));
+  return ops_rms_add_rms_x16_tap(h, y, w_post, w_next, eps, dim, rows, xn, x16, overflow, nullptr, 0, stream);
 }
 
 extern "C" bool ops_rms_add_rms_q8(float* h, float* y, const float* w_post, const float* w_next, float eps,
@@ -935,7 +946,7 @@ extern "C" bool ops_rms_add_rms_q8(float* h, float* y, const float* w_post, cons
   if (!xq) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
   if (!w_next || dim % LANE_Q8_VALUES) return false;
   return launch_rms_add_rms<false, true>(h, y, w_post, w_next, eps, dim, rows, rows, xn, nullptr, nullptr, xq, xqd,
-                                         st(stream));
+                                         nullptr, 0, st(stream));
 }
 
 extern "C" bool ops_rms_add_rms_x16_q8(float* h, float* y, const float* w_post, const float* w_next, float eps,
@@ -949,7 +960,7 @@ extern "C" bool ops_rms_add_rms_x16_q8(float* h, float* y, const float* w_post, 
   if (!w_next || !overflow || dim % LANE_Q8_VALUES || rows > MM_X16_ROWS_MAX) return false;
   const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;
   return launch_rms_add_rms<true, true>(h, y, w_post, w_next, eps, dim, rows, trows, xn, (_Float16*) x16, overflow, xq,
-                                        xqd, st(stream));
+                                        xqd, nullptr, 0, st(stream));
 }
 
 extern "C" bool ops_rms(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, uint32_t rows, float* y,

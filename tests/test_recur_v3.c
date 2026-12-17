@@ -124,6 +124,17 @@ static void refusals(void)
   refused("a coda pass gate", &m, SIDECAR, "coda.0.linear_attn.in_proj_z.pass_delta: not a tensor");
   m = l, ta_find(&m, "core_steps.0.layer.mlp.gate.lora_a")->shape[0] = 3;
   refused("a LoRA rank not a power of two", &m, SIDECAR, "rank 3");
+  /* invalid core_start / core_end values must be refused, never silently accepted via inverted have || ... */
+  refused("negative core_start", &l,
+          "{\"version\":3,\"loop_config\":{\"core_start\":-1,\"core_end\":4,\"num_passes\":3,\"entry_rank\":2,"
+          "\"mixer_rank\":2,\"lora_rank\":2,\"coda_lora_rank\":2,\"lora_alpha\":8.0,\"coda_lora_layers\":2,"
+          "\"mixer_layers\":[3],\"hc_count\":2,\"hidden_size\":16}}",
+          "core_start");
+  refused("out-of-range core_end", &l,
+          "{\"version\":3,\"loop_config\":{\"core_start\":2,\"core_end\":999,\"num_passes\":3,\"entry_rank\":2,"
+          "\"mixer_rank\":2,\"lora_rank\":2,\"coda_lora_rank\":2,\"lora_alpha\":8.0,\"coda_lora_layers\":2,"
+          "\"mixer_layers\":[3],\"hc_count\":2,\"hidden_size\":16}}",
+          "core_end");
 }
 
 /* the toy adapter accepted, its forms and slots the reference's */

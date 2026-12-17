@@ -37,7 +37,8 @@ __device__ inline void token(const float* logits, const float* bias, uint32_t n_
       float wt[OPS_MAX_TOPK], sum = 0;
       for (uint32_t s = 0; s < k; s++) sum += (wt[s] = (uint32_t) pick[s] < n_exp ? sc[pick[s]] : 0.0f);
       for (uint32_t s = 0; s < k; s++) {
-        if (idx) idx[t * k + s] = pick[s], w[t * k + s] = wt[s] / (sum + kRouteEps) * scale;
+        if (idx) idx[t * k + s] = pick[s];
+        if (w) w[t * k + s] = wt[s] / (sum + kRouteEps) * scale;
         if (idx_lds) idx_lds[t * k + s] = pick[s];
       }
     }
@@ -78,7 +79,8 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
   for (uint32_t s = 0; s < k; s++) sum += wt[s];
   for (uint32_t s = 0; s < k; s++) {
     const float ws = wt[s] / (sum + kRouteEps) * scale;
-    if (idx) idx[t * k + s] = pick[s], w[t * k + s] = ws;
+    if (idx) idx[t * k + s] = pick[s];
+    if (w) w[t * k + s] = ws;
     if (idx_lds) idx_lds[t * k + s] = pick[s];
     if (w_lds) w_lds[t * k + s] = ws;
   }

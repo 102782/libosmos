@@ -355,18 +355,21 @@ inline bool launch(const float* q, const uint8_t* k8, const uint8_t* v8, uint32_
     parts = (len_t + per - 1) / per > parts ? (len_t + per - 1) / per : parts;
   }
   const uint32_t g = heads / kv_heads;
-  if constexpr (HD == kHeadNarrow) {
-    if (parts <= 16u && (g == 1u || g == 2u || g == 4u)) {
+  if (g == 1u || g == 2u || g == 4u) {
+    // static LDS: G * NW * (HD + 3) * 4 bytes; keep <= 48 KiB on both HIP and CUDA (HD=256 G=4 caps at NW=8)
+    const uint32_t max_fused_parts = (HD == kHeadWide && g == 4u) ? 8u : 16u;
+    if (parts <= max_fused_parts) {
       const dim3 fgrid(kv_heads, n_tok);
 #define Q35_FUSED(G, NW)                                                                                          \
   decode_merge_kernel<HD, G, NW><<<fgrid, 32 * NW, 0, s>>>(q, k8, v8, heads, kv_heads, pos0, window, slots,       \
                                                            pages, page_shift, gate_span, scale, list_max, list,   \
                                                            list_len, gate, out)
-#define Q35_FUSED_G(G)                         \
-  do {                                         \
-    if (parts <= 4u) Q35_FUSED(G, 4);          \
-    else if (parts <= 8u) Q35_FUSED(G, 8);     \
-    else Q35_FUSED(G, 16);                     \
+#define Q35_FUSED_G(G)                                            \
+  do {                                                            \
+    if (parts <= 4u) Q35_FUSED(G, 4);                             \
+    else if (parts <= 8u) Q35_FUSED(G, 8);                        \
+    else if constexpr (!(HD == kHeadWide && G == 4))              \
+      Q35_FUSED(G, 16);                                           \
   } while (0)
       if (g == 1u) Q35_FUSED_G(1);
       else if (g == 2u) Q35_FUSED_G(2);
@@ -477,17 +480,19 @@ inline bool launch_many_n(const Q35Batch<N>& b, uint32_t n_tok, uint32_t heads, 
                           uint32_t slots, uint32_t page_shift, uint32_t gate_span, float scale, uint32_t parts,
                           float* scratch, hipStream_t s) {
   const uint32_t g = heads / kv_heads;
-  if constexpr (HD == kHeadNarrow) {
-    if (parts <= 16u && (g == 1u || g == 2u || g == 4u)) {
+  if (g == 1u || g == 2u || g == 4u) {
+    const uint32_t max_fused_parts = (HD == kHeadWide && g == 4u) ? 8u : 16u;
+    if (parts <= max_fused_parts) {
       const dim3 fgrid(kv_heads, n_tok);
 #define Q35_FUSED_MANY(G, NW)                                                                                     \
   decode_merge_many_kernel<HD, G, N, NW><<<fgrid, 32 * NW, 0, s>>>(b, kv_heads, window, slots, page_shift,        \
                                                                    gate_span, scale)
-#define Q35_FUSED_MANY_G(G)                       \
-  do {                                            \
-    if (parts <= 4u) Q35_FUSED_MANY(G, 4);        \
-    else if (parts <= 8u) Q35_FUSED_MANY(G, 8);   \
-    else Q35_FUSED_MANY(G, 16);                   \
+#define Q35_FUSED_MANY_G(G)                                       \
+  do {                                                            \
+    if (parts <= 4u) Q35_FUSED_MANY(G, 4);                        \
+    else if (parts <= 8u) Q35_FUSED_MANY(G, 8);                   \
+    else if constexpr (!(HD == kHeadWide && G == 4))              \
+      Q35_FUSED_MANY(G, 16);                                      \
   } while (0)
       if (g == 1u) Q35_FUSED_MANY_G(1);
       else if (g == 2u) Q35_FUSED_MANY_G(2);
@@ -539,7 +544,8 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const uint64_t qs = (uint64_t) d.heads * d.dk, os = (uint64_t) d.heads * d.dv;
   const uint64_t gs = (uint64_t) d.heads * d.dv / span;
   const auto parts_of = [&](uint32_t pos, bool has_list, uint32_t list_max) -> uint32_t {
-    const uint32_t len_t = has_list ? list_max : (d.window && pos + 1 > d.window ? d.window : pos + 1);
+    const uint64_t len64 = has_list ? (uint64_t) list_max : (uint64_t) pos + 1ull;
+    const uint32_t len_t = (uint32_t) (!has_list && d.window && len64 > d.window ? (uint64_t) d.window : len64);
     uint32_t per = (len_t + Q35_ATTN_PARTS - 1) / Q35_ATTN_PARTS;
     per = per < 16 ? 16 : per;
     return (len_t + per - 1) / per;
@@ -550,6 +556,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   for (uint32_t r = 0; r < n_steps; r++) {
     const AttnStep& st = steps[r];
     const bool has_list = st.keys.lists != nullptr;
+    if (!has_list && (uint64_t) st.pos0 + st.n_tok > UINT32_MAX) return false;
     for (uint32_t t = 0; t < st.n_tok; t++)
       if (!fits(1, parts_of(has_list ? 0u : st.pos0 + t, has_list, has_list ? st.keys.stride : 0u))) return false;
   }

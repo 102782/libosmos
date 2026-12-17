@@ -186,7 +186,7 @@ __device__ inline void index_score_body(
             if (fallbacks) atomicAdd(fallbacks, 1u);
           }
         }
-        vs[m][c] = real ? fmaxf(sdot, 0.0f) * wv : 0.0f;
+        vs[m][c] = real ? (sdot < 0.0f ? 0.0f : sdot) * wv : 0.0f;
       }
   }
   __syncthreads();

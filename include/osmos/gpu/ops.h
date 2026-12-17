@@ -27,10 +27,16 @@ bool ops_rms_ptrs(const float *const *xs, uint32_t rows, uint32_t n, const float
 #define OPS_RMS_ADD_MAX_DIM 6144 /* ops_rms_add_rms's widest row: 24 values a thread of 256 (held in registers) */
 bool ops_rms_add_rms(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim, uint32_t rows,
                      float *xn, void *stream);
+/* ops_rms_add_rms[_x16], optionally copying each updated h row into tap_dst + r * tap_stride (0-ULP fused tap) */
+bool ops_rms_add_rms_tap(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                         uint32_t rows, float *xn, float *tap_dst, uint32_t tap_stride, void *stream);
 /* ops_rms_add_rms, writing beside (or instead of, when xn is NULL) xn the tiled f16 mm_x16_whole would make of it
    (rows past `rows` to a whole tile zeroed; *overflow set past f16) when w_next and x16 are non-NULL */
 bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                          uint32_t rows, float *xn, void *x16, int32_t *overflow, void *stream);
+bool ops_rms_add_rms_x16_tap(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                             uint32_t rows, float *xn, void *x16, int32_t *overflow, float *tap_dst,
+                             uint32_t tap_stride, void *stream);
 /* ops_rms_add_rms, writing beside xn the int8 blocks q8_round(xn) would make (lane.h's contract, dim % 32 == 0) */
 bool ops_rms_add_rms_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                         uint32_t rows, float *xn, int8_t *xq, float *xqd, void *stream);

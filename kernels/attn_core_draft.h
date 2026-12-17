@@ -571,11 +571,28 @@ inline size_t tiled_static_lds(uint32_t gb) {
 }
 
 inline uint32_t pick_gb(uint32_t heads, uint32_t kv_heads, uint32_t score_stride) {
+#if defined(__CUDACC__)
+  constexpr size_t kMaxLds = 49152u;
+#else
+  constexpr size_t kMaxLds = 65536u;
+#endif
   const uint32_t G = heads / kv_heads;
-  if (G % 4u == 0 && tiled_static_lds(4u) + 4ull * score_stride * sizeof(float) <= 65536u) return 4u;
-  if (G % 2u == 0 && tiled_static_lds(2u) + 2ull * score_stride * sizeof(float) <= 65536u) return 2u;
-  if (tiled_static_lds(1u) + (size_t) score_stride * sizeof(float) <= 65536u) return 1u;
+  if (G % 4u == 0 && tiled_static_lds(4u) + 4ull * score_stride * sizeof(float) <= kMaxLds) return 4u;
+  if (G % 2u == 0 && tiled_static_lds(2u) + 2ull * score_stride * sizeof(float) <= kMaxLds) return 2u;
+  if (tiled_static_lds(1u) + (size_t) score_stride * sizeof(float) <= kMaxLds) return 1u;
   return 0u;
+}
+
+template <class Fn>
+inline bool allow_dyn_lds(Fn fn, size_t bytes) {
+#if defined(__CUDACC__)
+  if (bytes > 49152u)
+    return cudaFuncSetAttribute((const void*) fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) ==
+           cudaSuccess;
+#else
+  (void) fn, (void) bytes;
+#endif
+  return true;
 }
 
 inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb, const float* kr,
@@ -597,9 +614,12 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
   else if (gb == 1u)
     attn_tiled_kernel<1u><<<dim3(n_q, heads), kThreads, (size_t) stride * sizeof(float), ss>>>(
         q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, stride, out);
-  else
-    attn_plain_kernel<<<dim3(n_q, heads), kThreads, (size_t) stride * sizeof(float), ss>>>(
+  else {
+    const size_t dyn = (size_t) stride * sizeof(float);
+    if (!allow_dyn_lds(attn_plain_kernel, dyn)) return false;
+    attn_plain_kernel<<<dim3(n_q, heads), kThreads, dyn, ss>>>(
         q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, scale, causal, out);
+  }
   return ok();
 }
 
@@ -644,9 +664,12 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     else if (gb == 1u)
       attn_tiled_many_kernel<kManyMax, 1u><<<dim3(max_nq, d.heads, m), kThreads, (size_t) stride * sizeof(float), ss>>>(
           b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal, stride);
-    else
-      attn_plain_many_kernel<kManyMax><<<dim3(max_nq, d.heads, m), kThreads, (size_t) stride * sizeof(float), ss>>>(
+    else {
+      const size_t dyn = (size_t) stride * sizeof(float);
+      if (!allow_dyn_lds(attn_plain_many_kernel<kManyMax>, dyn)) return false;
+      attn_plain_many_kernel<kManyMax><<<dim3(max_nq, d.heads, m), kThreads, dyn, ss>>>(
           b, d.slots, d.heads, d.kv_heads, d.window, d.scaling, d.causal);
+    }
     if (!ok()) return false;
   }
   return true;

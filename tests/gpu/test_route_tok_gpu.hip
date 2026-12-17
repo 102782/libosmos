@@ -306,6 +306,26 @@ int main() {
         }
   CHECK(!route_tok_scored(nullptr, nullptr, 1, 8, 128, 1.0f, OPS_SCORE_SIGMOID, 16, t, p, nullptr, p, p, nullptr, p, p,
                           nullptr, p, nullptr));
+  // route_tok_scored_q8 with idx != NULL && wtok == NULL (small nk <= 1024): must not NULL-deref wtok
+  {
+    const uint32_t n = 4, k = 8, E = 64, nk = n * k;
+    std::vector<float> h_lg((size_t) n * E, 0.1f), h_bias(E, 0.0f);
+    std::vector<const void*> tab_h(3 * (size_t) E, (const void*) 0x10000000ull);
+    float *d_lg = dev<float>(h_lg.size()), *d_bias = dev<float>(E), *ws = dev<float>(nk);
+    int32_t *id = dev<int32_t>(nk), *gi = dev<int32_t>(nk), *si = dev<int32_t>(nk), *c = dev<int32_t>(nk),
+            *xr = dev<int32_t>(nk), *flt = dev<int32_t>(1);
+    const void **tab = dev<const void*>(3 * (size_t) E), **wp = dev<const void*>(3 * nk);
+    CHECK(hipMemset(flt, 0, 4) == hipSuccess &&
+          hipMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(d_bias, h_bias.data(), E * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(tab, tab_h.data(), tab_h.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(route_tok_scored_q8(d_lg, d_bias, n, k, E, 1.0f, OPS_SCORE_SIGMOID, 16, tab, id, nullptr, gi, si, ws, c, xr,
+                              wp, flt, nullptr, nullptr, 0, nullptr, nullptr, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess && down(flt, 1)[0] == 0);
+    for (void* ptr : {(void*) d_lg, (void*) d_bias, (void*) ws, (void*) id, (void*) gi, (void*) si, (void*) c,
+                      (void*) xr, (void*) flt, (void*) tab, (void*) wp})
+      CHECK(hipFree(ptr) == hipSuccess);
+  }
   std::printf("[test_route_tok_gpu] %u fused route_tok_scored cases: bit for bit ops_router_scored + route_tok\n",
               scored_cases);
   std::printf("[test_route_tok_gpu] ok\n");

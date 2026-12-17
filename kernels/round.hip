@@ -107,6 +107,14 @@ __global__ void fp4_kernel_16(float* x, uint64_t blocks, bool e4m3_scale, uint8_
   float amax = active ? fabsf(vj) : 0.0f;
 #pragma unroll
   for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 16));
+  const float s = (active && !has_nan)
+                      ? (e4m3_scale
+                             ? e4m3(fmaxf(amax, kFp4Max * ldexpf(1.0f, kE4m3ScaleFloorExp)) / kFp4Max)
+                             : exp2f(ceilf(log2f(fmaxf(amax, kFp4Max * ldexpf(1.0f, kPow2ScaleFloorExp)) / kFp4Max))))
+                      : 1.0f;
+  const float q = (active && !has_nan) ? e2m1(fminf(fmaxf(vj / s, -kFp4Max), kFp4Max)) : 0.0f;
+  const uint32_t code = (active && !has_nan) ? e2m1_code(q) : 0u;
+  const uint32_t pair = __shfl_xor(code, 1, kWave);
   if (!active) return;
   if (has_nan) {
     x[b * 16u + sl] = __builtin_nanf("");
@@ -118,14 +126,8 @@ __global__ void fp4_kernel_16(float* x, uint64_t blocks, bool e4m3_scale, uint8_
     if (sl == 0u) row[dim / 2 + j / 16u] = (uint8_t) (e4m3_scale ? kE4m3Nan : kUe8m0Nan);
     return;
   }
-  const float s = e4m3_scale
-                      ? e4m3(fmaxf(amax, kFp4Max * ldexpf(1.0f, kE4m3ScaleFloorExp)) / kFp4Max)
-                      : exp2f(ceilf(log2f(fmaxf(amax, kFp4Max * ldexpf(1.0f, kPow2ScaleFloorExp)) / kFp4Max)));
-  const float q = e2m1(fminf(fmaxf(vj / s, -kFp4Max), kFp4Max));
   x[b * 16u + sl] = q * s;
   if (!packed) return;
-  const uint32_t code = e2m1_code(q);
-  const uint32_t pair = __shfl_xor(code, 1, kWave);
   const uint64_t i = b * 16u + sl;
   uint8_t* row = packed + i / dim * kv_row_bytes(e4m3_scale ? KV_FP4_E4M3 : KV_FP4_POW2, dim);
   const uint32_t j = (uint32_t) (i % dim);
@@ -180,18 +182,21 @@ __global__ void rms_rope_fp4_kernel(const float* __restrict__ x, uint32_t dim, c
       float amax = active ? fabsf(vj) : 0.0f;
 #pragma unroll
       for (int off = 8; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, 16));
+      const float s =
+          (active && !has_nan)
+              ? (e4m3_scale
+                     ? e4m3(fmaxf(amax, kFp4Max * ldexpf(1.0f, kE4m3ScaleFloorExp)) / kFp4Max)
+                     : exp2f(ceilf(log2f(fmaxf(amax, kFp4Max * ldexpf(1.0f, kPow2ScaleFloorExp)) / kFp4Max))))
+              : 1.0f;
+      const float q = (active && !has_nan) ? e2m1(fminf(fmaxf(vj / s, -kFp4Max), kFp4Max)) : 0.0f;
+      const uint32_t code = (active && !has_nan) ? e2m1_code(q) : 0u;
+      const uint32_t pair = __shfl_xor(code, 1, kWave);
       if (!active) continue;
       if (has_nan) {
         if ((sl & 1u) == 0u) out[j / 2] = 0;
         if (sl == 0u) out[dim / 2 + blk] = (uint8_t) (e4m3_scale ? kE4m3Nan : kUe8m0Nan);
         continue;
       }
-      const float s = e4m3_scale
-                          ? e4m3(fmaxf(amax, kFp4Max * ldexpf(1.0f, kE4m3ScaleFloorExp)) / kFp4Max)
-                          : exp2f(ceilf(log2f(fmaxf(amax, kFp4Max * ldexpf(1.0f, kPow2ScaleFloorExp)) / kFp4Max)));
-      const float q = e2m1(fminf(fmaxf(vj / s, -kFp4Max), kFp4Max));
-      const uint32_t code = e2m1_code(q);
-      const uint32_t pair = __shfl_xor(code, 1, kWave);
       if ((sl & 1u) == 0u) out[j / 2] = (uint8_t) (code | pair << 4);
       if (sl == 0u)
         out[dim / 2 + blk] = (uint8_t) (e4m3_scale ? (s > kFp8Max ? kE4m3Nan : e4m3_code(s)) : ue8m0_code(s));

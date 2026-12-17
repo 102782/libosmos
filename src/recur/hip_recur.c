@@ -30,7 +30,7 @@ struct Recur
   GpuBufs bufs;
   RecurFormat format;
   int T, trained;
-  uint32_t hc, d, aux, subs, entry_rank;
+  uint32_t hc, d, aux, subs, rows, entry_rank;
   uint32_t cd_width; /* LoopCD's RMS row: d (a stream's: R5-A, per_stream) or hc d (a token's: alesha-v3's global) */
   float omega;
   RecurLoraDev lora[RECUR_LAYERS_MAX][RECUR_SITES_MAX]; /* R5-A's (a NULL: the site not adapted on the layer) */
@@ -199,6 +199,7 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   for (int v = 0; v < r->sch.n_visits && !r->hist; v++) /* (Loop4-HC's exits: its history's) */
     exits = exits || (r->sch.v[v].out & RECUR_OUT_EXIT);
   const uint64_t B = b->rows, hc = m->hc, D = m->d, F = sizeof(float);
+  r->rows = b->rows;
   r->anchor = calloc(b->subs, sizeof *r->anchor), r->anchor_aux = calloc(b->subs, sizeof *r->anchor_aux);
   r->ref_h = calloc(b->subs, sizeof *r->ref_h), r->exit = calloc(b->subs, sizeof *r->exit);
   if (!r->anchor || !r->anchor_aux || !r->ref_h || !r->exit)
@@ -232,9 +233,16 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
 
 bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b, Recur **out, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
+  if (!out)
+    return osmos_fail(err, "recur: no output pointer");
   *out = NULL;
+  if (!o)
+    return true;
   if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first && !o->prompt_split)
     return true;
+  if (!m || !b)
+    return osmos_fail(err, "recur: missing model or build specification");
   if (!o->path)
     return osmos_fail(err, "recur: passes or LoopCD options without an adapter");
   if (o->passes < 1 || o->passes > RECUR_PASSES_MAX)
@@ -292,8 +300,14 @@ const RecurSchedule *recur_schedule_of(const Recur *r) { return r ? &r->sch : NU
 
 bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR])
 {
-  if (!r || !x->n || !v->in)
+  if (!r)
     return true;
+  if (!v || !x)
+    return osmos_fail(err, "recur: missing visit or rows");
+  if (!x->n || !v->in)
+    return true;
+  if (x->sub >= r->subs || x->n > r->rows)
+    return osmos_fail(err, "recur: sub-batch or row count out of bounds");
   if (k && k->flush && !k->flush(k->fam, err))
     return false;
   const uint64_t n = x->n, hc = r->hc, D = r->d, F = sizeof(float);
@@ -310,6 +324,8 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
   }
   else if (v->in & RECUR_IN_ENTRY) /* the pass's slot (the last trained past them), the anchor's aux */
   {
+    if (v->pass < 1)
+      return osmos_fail(err, "recur: entry visit at invalid pass %d", (int)v->pass);
     const EntryDev *e = &r->entry[(v->pass < r->trained ? v->pass : r->trained - 1) - 1];
     ok = (e->zero ? copy(x->h, r->anchor[sub], n * hc * D * F)
                   : recur_entry_r5a(r->anchor[sub], x->h, e->gs, e->gm, e->a, e->b, r->hc, r->d, r->entry_rank,
@@ -327,8 +343,14 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
 
 bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR])
 {
-  if (!r || !x->n || !v->out)
+  if (!r)
     return true;
+  if (!v || !x)
+    return osmos_fail(err, "recur: missing visit or rows");
+  if (!x->n || !v->out)
+    return true;
+  if (x->sub >= r->subs || x->n > r->rows)
+    return osmos_fail(err, "recur: sub-batch or row count out of bounds");
   if (k && k->flush && !k->flush(k->fam, err)) /* (h read whole) */
     return false;
   const uint64_t n = x->n, hc = r->hc, D = r->d, F = sizeof(float);

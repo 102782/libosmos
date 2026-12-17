@@ -34,28 +34,14 @@ bool recur_core_fits(const RecurSpec *s, const RecurModel *m, const char *file, 
 }
 
 /* a checkpoint file's format by its sidecar's "version" (alesha-v3, Loop4-HC): RECUR_FMT_*, or -1 (why in err) */
-static int sidecar_format(const char *path, char *err)
+static int sidecar_format(const Json *j, const char *dir, const char *side, char *err)
 {
-  const size_t n = strlen(path), ext = strlen(".safetensors");
-  if (n >= RECUR_PATH_MAX)
-    return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1), -1;
-  if (n <= ext || strcmp(path + n - ext, ".safetensors"))
-    return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES), -1;
-  char dir[RECUR_PATH_MAX], name[RECUR_PATH_MAX];
-  const char *slash = strrchr(path, '/');
-  snprintf(dir, sizeof dir, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
-  snprintf(name, sizeof name, "%.*s.json", (int)(n - ext - (slash ? (size_t)(slash + 1 - path) : 0)),
-           slash ? slash + 1 : path);
-  Json *j = recur_read_json(dir[0] ? dir : "/", name, err);
-  if (!j)
-    return -1;
   const Json *v = json_get(j, "version");
   const bool v3 = v && v->type == JSON_INT && !strcmp(v->s, "3");
   const bool hc = v && v->type == JSON_STRING && !strncmp(v->s, "loop4-hc", 8);
-  json_free(j);
   if (v3 || hc)
     return v3 ? RECUR_FMT_V3 : RECUR_FMT_L4HC;
-  return osmos_fail(err, "%s/%s: version: not one this build knows (%s)", dir, name, RECUR_RULES), -1;
+  return osmos_fail(err, "%s/%s: version: not one this build knows (%s)", dir, side, RECUR_RULES), -1;
 }
 
 /* the checks every format shares, past its loader */
@@ -72,6 +58,7 @@ static bool shared(const RecurSpec *s, const RecurModel *m, char *err)
 
 RecurSpec *recur_spec_open(const char *path, const RecurModel *m, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!path || !m || !m->n_layers || m->n_layers > RECUR_LAYERS_MAX || m->n_sites > RECUR_SITES_MAX)
     return osmos_fail(err, "recur: no adapter, or no model it can run on"), NULL;
   struct stat st;
@@ -79,16 +66,32 @@ RecurSpec *recur_spec_open(const char *path, const RecurModel *m, char err[OSMOS
     return osmos_fail(err, "%s: not there", path), NULL;
   if (!S_ISDIR(st.st_mode))
   {
-    const int f = sidecar_format(path, err);
-    if (f >= 0 && strcmp(m->arch, "qwen4exp")) /* (both formats' adapters are Qwen4's and Qwen3.8-Flash-Next's) */
-      return osmos_fail(err, "%s: %s - an adapter for qwen4exp models, not %s", path,
-                        f == RECUR_FMT_V3 ? "alesha-v3 (version 3)" : "Loop4-HC", m->arch), NULL;
-    RecurSpec *s = f < 0 ? NULL : calloc(1, sizeof *s);
-    if (f >= 0 && !s)
-      osmos_fail(err, "out of memory");
+    const size_t n = strlen(path), ext = strlen(".safetensors");
+    if (n >= RECUR_PATH_MAX)
+      return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1), NULL;
+    if (n <= ext || strcmp(path + n - ext, ".safetensors"))
+      return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES), NULL;
+    RecurSpec *s = calloc(1, sizeof *s);
     if (!s)
-      return NULL;
-    if (!(f == RECUR_FMT_V3 ? recur_v3_read(s, m, path, err) : recur_l4hc_read(s, m, path, err)) || !shared(s, m, err))
+      return osmos_fail(err, "out of memory"), NULL;
+    char name[RECUR_PATH_MAX], side[RECUR_PATH_MAX];
+    Json *root = recur_sidecar(s, path, name, side, err);
+    if (!root)
+      return recur_spec_close(s), NULL;
+    const int f = sidecar_format(root, s->dir, side, err);
+    if (f < 0)
+      return json_free(root), recur_spec_close(s), NULL;
+    if (strcmp(m->arch, "qwen4exp")) /* (both formats' adapters are Qwen4's and Qwen3.8-Flash-Next's) */
+      return json_free(root), recur_spec_close(s),
+             osmos_fail(err, "%s: %s - an adapter for qwen4exp models, not %s", path,
+                        f == RECUR_FMT_V3 ? "alesha-v3 (version 3)" : "Loop4-HC", m->arch),
+             NULL;
+    const bool ok =
+        (f == RECUR_FMT_V3 ? recur_v3_read(s, m, path, root, name, side, err)
+                           : recur_l4hc_read(s, m, path, root, name, side, err)) &&
+        shared(s, m, err);
+    json_free(root);
+    if (!ok)
       return recur_spec_close(s), NULL;
     return s;
   }

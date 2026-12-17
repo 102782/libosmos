@@ -6,9 +6,15 @@
 
 void recur_schedule_stock(int n_layers, RecurSchedule *out)
 {
+  if (!out)
+    return;
+  if (n_layers < 0)
+    n_layers = 0;
+  if (n_layers > RECUR_LAYERS_MAX)
+    n_layers = RECUR_LAYERS_MAX;
   memset(out, 0, sizeof *out);
   out->n_layers = n_layers, out->T = 1, out->n_visits = out->n_slots = n_layers;
-  for (int v = 0; v < n_layers && v < RECUR_LAYERS_MAX; v++)
+  for (int v = 0; v < n_layers; v++)
     out->v[v] = (RecurVisit){.layer = (int16_t)v, .slot = (int16_t)v, .core_step = -1};
 }
 

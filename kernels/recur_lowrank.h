@@ -11,9 +11,9 @@ extern "C" {
 
 namespace recur {
 
-// scratch: the normalized inputs [n][in], the chunks' parts [chunks][n][rank], mid [n][rank], delta [n][hc d], s [n][hc d]
+// scratch: the normalized inputs [n][in], the chunks' parts [chunks][n][rank], delta [n][hc d], s [n][hc d]
 struct Scratch {
-  float *xin, *parts, *mid, *delta, *s;
+  float *xin, *parts, *delta, *s;
 };
 Scratch carve(float* scratch, uint32_t n, uint32_t hc, uint32_t d, uint32_t in, uint32_t rank);
 inline uint32_t chunks(uint32_t in) { return (in + RECUR_CHUNK - 1) / RECUR_CHUNK; }

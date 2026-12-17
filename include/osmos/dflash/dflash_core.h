@@ -150,6 +150,88 @@ static inline int32_t df_ctx_from(int32_t pos0, uint32_t window, int32_t df_lo)
   return lo > df_lo ? lo : df_lo;
 }
 
+/* Concatenate each layer's (k, v) and (gate, up) drafter matrices into contiguous device slices for mv_joint.
+   types (optional): per-tensor uploaded qtype overriding model tensor type; in_joint[idx] set true on concatenated
+   tensors; slots[0..slots_cap-1]: caller-owned pointer slots (must outlive gpu_bufs_free(bufs), >= 2 * n_layers). */
+bool df_join_kv(GpuBufs *bufs, OsmosLedger *l, const Q4xDflash *df, void **dev, const uint32_t *types, bool *in_joint,
+                void **slots, uint32_t slots_cap, char err[OSMOS_ERR]);
+
+/* Check once at init whether every drafter layer matrix is taken by the caller's matrix-core predicate */
+bool df_all_mm_ok(const Q4xDflash *df, const uint32_t *types,
+                  bool (*takes)(void *ctx, uint32_t type, uint32_t rows, uint32_t cols), void *ctx);
+
+/* Standard DfHost implementation shared by families storing drafter tensors in df_dev[] (+ optional df_type[]) */
+typedef struct DfStdHost
+{
+  const Q4xDflash *df;
+  void *const *df_dev;
+  const uint32_t *df_type; /* optional per-tensor qtype overrides (NULL: tensor's GGUF type) */
+  void *stream;
+  void *x16;
+  uint32_t x16_rows;
+  int32_t *df_overflow;
+  const int32_t *df_pin_overflow;
+  bool mm;
+  bool all_mm;
+  bool ovf_hit;
+  void *fam_ctx;
+  bool (*embed)(void *fam_ctx, const int32_t *tok, uint32_t n, float *h);
+  bool (*head)(void *fam_ctx, const float *x, uint32_t xs, uint32_t n, float *logits);
+  bool (*head_ready)(void *fam_ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);
+  void (*seen)(void *fam_ctx, const float *hn, uint64_t n);
+  uint32_t head_vocab;
+  DfHost host;
+} DfStdHost;
+
+void df_std_host_init(DfStdHost *s);
+
+/* Per-sequence view passed to shared df_seed_all_exec / df_draft_all_exec orchestration */
+typedef struct DfSeqView
+{
+  const void *id;   /* unique sequence pointer for duplicate-lane rejection */
+  bool broken;
+  uint64_t step_id;
+  uint32_t step_n;
+  uint32_t step_t0;
+  int32_t step_pos0;
+  int32_t pos;
+  DfCursor *cursor;
+  DfRings rings;
+} DfSeqView;
+
+typedef struct DfBatchCtx
+{
+  const Q4xDflash *df;
+  DfBuf *d;
+  uint32_t df_ring;
+  uint32_t max_ctx;
+  uint32_t max_draft_cap; /* extra cap per draft round (e.g. max_tokens - 1 or UINT32_MAX) */
+  uint32_t seed_mm_min;   /* 0: always use mm if supported (Q4x/Ink2); MV_MAX_TOKENS: mm iff n > MV_MAX_TOKENS (LFM3/MC5) */
+  bool seed_mm_retry;     /* true (LFM3/MC5): sync+check+F32-retry when seed uses mm; false (Q4x/Ink2): async seed */
+  bool draft_mm_retry;    /* true (LFM3/MC5): retry draft on F32 matvec on F16 overflow; false (Q4x/Ink2): 0 drafts */
+  uint64_t f_steps;
+  const float *taps_base;
+  float *stage_buf;       /* optional device scratch for non-contiguous multi-lane tap gather */
+  uint64_t stage_floats;
+  void *stream;
+  bool *st_busy;          /* optional stream-busy flag updated on launch/wait */
+  const int32_t *df_pin_overflow;
+  DfOvfTracker *ovf;
+  void *host_ctx;
+  bool (*make_host)(void *host_ctx, bool use_mm, DfHost *out);
+  bool (*ovf_hit)(void *host_ctx);
+  bool (*settle_ovf)(void *host_ctx, char err[OSMOS_ERR]);
+  bool (*reset_ovf)(void *host_ctx, char err[OSMOS_ERR]);
+  void (*cleanup_err)(void *host_ctx);
+  uint64_t (*next_gen)(void *host_ctx); /* optional: lineage generator when invalidating poisoned cursor */
+} DfBatchCtx;
+
+bool df_seed_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t *from, const int32_t *to,
+                      uint32_t n_lanes, char err[OSMOS_ERR]);
+bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t *y, uint32_t n_lanes,
+                       uint32_t max_drafts, float conf_min, float cum_min, int32_t *drafts, float *conf,
+                       uint32_t stride, int *counts, char err[OSMOS_ERR]);
+
 #endif
 
 /*

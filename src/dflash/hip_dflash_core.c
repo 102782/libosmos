@@ -75,10 +75,12 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
     return false;
   const Q4xDflashGeometry *g = &df->geo;
   const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), kh = (uint32_t)g->n_kv_heads, T = (uint32_t)g->n_taps * D;
+  const bool f16 = df_ring_f16(g, r[0].ring);
   uint64_t total64 = 0;
   for (uint32_t i = 0; i < lanes; i++)
   {
-    if (!n[i] || from[i] < 0 || (uint64_t)from[i] + n[i] > (uint64_t)INT32_MAX || !r[i].ring)
+    if (!n[i] || from[i] < 0 || (uint64_t)from[i] + n[i] > (uint64_t)INT32_MAX || !r[i].ring || !r[i].k || !r[i].v ||
+        df_ring_f16(g, r[i].ring) != f16)
       return false;
     total64 += n[i];
   }
@@ -86,9 +88,9 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
     return false;
   const uint32_t total = (uint32_t)total64;
   hipStream_t s = (hipStream_t)h->stream;
-  const bool f16 = df_ring_f16(g, r[0].ring);
   const uint32_t x16_cap = h->x16_rows ? h->x16_rows : MM_MAX_TOKENS;
-  const bool th_x16 = h->x16 && h->overflow && h->mat_n && total <= x16_cap;
+  const bool th_x16 = h->x16 && h->overflow && h->mat_n && D % MM_TILE == 0 && total <= x16_cap &&
+                      total <= MM_X16_ROWS_MAX;
   bool ok = true;
   if (!f16 && lanes > 1)
   {
@@ -101,7 +103,7 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
          hipEventRecord((hipEvent_t)d->seed_ev, s) == hipSuccess;
   }
   ok = ok && h->mat(h->ctx, df->fc, D, T, taps, T, total, d->th, D) &&
-       (th_x16 ? ops_rms_x16(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, NULL, D, h->x16, h->overflow, s)
+       (th_x16 ? ops_rms_x16(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, h->x16, h->overflow, s)
                : ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s));
   for (int l = 0; ok && l < g->n_layers; l++)
   {
@@ -331,7 +333,8 @@ static bool spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t
   const uint32_t n_rows = lanes == 1 ? most : lanes * B;
   const uint32_t lstride = lanes == 1 ? V : B * V;
   const GgufTensor *w1 = df->sel_pred, *w2 = df->sel_succ, *cp = df->conf_proj;
-  const uint64_t cp_value = cp->bytes / (uint64_t)(D + R); /* (a type of one value a block: the loader's check) */
+  const uint32_t t_cp = ty(h, cp);
+  const uint64_t cp_off = gguf_bytes(t_cp, D);
   hipStream_t s = (hipStream_t)h->stream;
   bool ok = hn_ready || ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, n_rows, d->hn, D, s);
   if (ok && h->seen)
@@ -364,12 +367,12 @@ static bool spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t
   const bool load_bias = ok && d->conf_bias_dev != bias_dev;
   if (load_bias)
     ok = hipMemcpyAsync(&d->conf_bias, bias_dev, DF_F, hipMemcpyDeviceToHost, s) == hipSuccess;
-  const bool fused_conf = (cp->type == QTYPE_BF16 || cp->type == QTYPE_F32) && D % 8 == 0 && R % 8 == 0;
+  const bool fused_conf = (t_cp == QTYPE_BF16 || t_cp == QTYPE_F32) && D % 8 == 0 && R % 8 == 0;
   ok = ok &&
-       (fused_conf ? q4x_df_conf_dots(cp->type, cpw, D, d->hn, n_rows, d->c1, cpw + cp_value * D, R, d->mrow,
-                                      most * lanes, d->c2, s)
-                   : mv_strided(cp->type, cpw, 1, D, d->hn, D, n_rows, d->c1, 1, s) &&
-                         mv_strided(cp->type, cpw + cp_value * D, 1, R, d->mrow, R, most * lanes, d->c2, 1, s)) &&
+       (fused_conf ? q4x_df_conf_dots(t_cp, cpw, D, d->hn, n_rows, d->c1, cpw + cp_off, R, d->mrow, most * lanes,
+                                      d->c2, s)
+                   : mv_strided(t_cp, cpw, 1, D, d->hn, D, n_rows, d->c1, 1, s) &&
+                         mv_strided(t_cp, cpw + cp_off, 1, R, d->mrow, R, most * lanes, d->c2, 1, s)) &&
        (!h->before_sync || h->before_sync(h->ctx)) && gpu_stream_wait(d->wait_ev, s, true);
   if (!ok)
   {
@@ -512,50 +515,10 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
 {
   if (!n)
     return 0;
-  if (!h || !df || !d || !r || !drafts || !conf)
-    return osmos_fail(err, "df_draft: invalid argument"), -1;
-  const Q4xDflashGeometry *g = &df->geo;
-  const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd, V = vocab_of(g);
-  const uint32_t max_n = g->confidence ? B : B - 1;
-  if (B > d->block_cap || n > max_n || y < 0 || y >= (int32_t)V || pos0 < 0 || ctx_from < 0 || ctx_from > pos0 ||
-      (uint64_t)pos0 + B > (uint64_t)INT32_MAX)
-    return osmos_fail(err, "df_draft: block, token, or position out of bounds"), -1;
-  hipStream_t s = (hipStream_t)h->stream;
-  d->pin_tok[0] = y; /* (the mapped row free: the draft before synchronized at its end) */
-  d->pin_yl[0] = y;
-  const bool plain = !g->conv_group;
-  const uint32_t x16_cap = h->x16_rows ? h->x16_rows : MM_MAX_TOKENS;
-  const bool use_x16 = h->x16 && h->overflow && h->mat_n && B <= MM_MAX_TOKENS && B <= x16_cap && D % MM_TILE == 0;
-  const bool fuse_out = !plain && !g->confidence && !h->seen && use_x16 && h->head_ready && D <= OPS_RMS_ADD_MAX_DIM &&
-                        g->n_layers > 0 && n == B - 1;
-  bool ok = h->embed(h->ctx, d->tok, B, d->h);
-  if (ok && g->n_layers > 0)
-    ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, B, plain ? NULL : d->x, D, h->x16,
-                               h->overflow, s)
-                 : ops_rms(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, B, d->x, D, s);
-  for (int l = 0; ok && l < g->n_layers; l++)
-  {
-    const bool last = l + 1 == g->n_layers;
-    const GgufTensor *next_w = last ? ((g->confidence || fuse_out) ? df->output_norm : NULL) : df->layer[l + 1].attn_norm;
-    float *next_dst = last ? (g->confidence ? d->hn : fuse_out ? d->x : NULL) : (plain && use_x16 ? NULL : d->x);
-    ok = plain ? plain_layer(h, df, d, r, l, 1, B, &pos0, &ctx_from, use_x16, next_w, next_dst)
-               : block_layer(h, df, d, r, l, 1, B, &pos0, &ctx_from, use_x16, next_w, next_dst, last && fuse_out);
-  }
-  if (!ok)
-  {
-    gpu_stream_drain(s);
-    return osmos_fail(err, "a GPU call failed (a draft)"), -1;
-  }
   int kept = 0;
-  if (g->confidence)
-  {
-    const bool hn_ready = g->n_layers > 0;
-    return spark_heads(h, df, d, 1, &n, n, hn_ready, hn_ready && use_x16 && n == B, conf_min, cum_min, drafts, conf, 0,
-                       &kept, err)
-               ? kept
-               : -1;
-  }
-  return dflash_heads(h, df, d, 1, &n, use_x16, fuse_out, conf_min, cum_min, drafts, conf, 0, &kept, err) ? kept : -1;
+  return df_draft_lanes(h, df, d, r, 1, &y, &pos0, &ctx_from, &n, conf_min, cum_min, drafts, conf, n, &kept, err)
+             ? kept
+             : -1;
 }
 
 bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes, const int32_t *y,
@@ -568,40 +531,42 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
   const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd, V = vocab_of(g);
   if (!lanes)
     return osmos_fail(err, "df_draft_lanes: one lane or more");
-  if (g->confidence && g->conv_group)
+  if (lanes > 1 && g->confidence && g->conv_group)
     return osmos_fail(err, "df_draft_lanes: DSpark with convolutions not supported");
   if ((uint64_t)lanes * B > d->block_cap)
     return osmos_fail(err, "df_draft_lanes: lanes * block past allocated buffer capacity");
   const uint32_t max_n = g->confidence ? B : B - 1;
+  const bool f16 = df_ring_f16(g, r[0].ring);
   uint32_t most = 0;
   for (uint32_t i = 0; i < lanes; i++)
   {
     if (!n[i] || n[i] > max_n || n[i] > stride || y[i] < 0 || y[i] >= (int32_t)V || pos0[i] < 0 || ctx_from[i] < 0 ||
-        ctx_from[i] > pos0[i] || (uint64_t)pos0[i] + B > (uint64_t)INT32_MAX)
-      return osmos_fail(err, "df_draft_lanes: a lane's drafts, token, or position out of bounds");
+        ctx_from[i] > pos0[i] || (uint64_t)pos0[i] + B > (uint64_t)INT32_MAX || !r[i].ring || !r[i].k || !r[i].v ||
+        df_ring_f16(g, r[i].ring) != f16)
+      return osmos_fail(err, "df_draft_lanes: a lane's drafts, token, ring, or position out of bounds");
     most = n[i] > most ? n[i] : most;
-  }
-  if (lanes == 1)
-  {
-    const int k = df_draft(h, df, d, r, y[0], pos0[0], ctx_from[0], n[0], conf_min, cum_min, drafts, conf, err);
-    if (k < 0)
-      return false;
-    counts[0] = k;
-    return true;
   }
   const uint32_t N = lanes * B;
   hipStream_t s = (hipStream_t)h->stream;
-  for (uint32_t i = 0; i < lanes; i++) /* (the mapped rows free: the draft before synchronized at its end) */
+  if (lanes == 1)
   {
-    d->pin_yl[i] = y[i];
-    for (uint32_t j = 0; j < B; j++)
-      d->pin_tok[i * B + j] = j ? g->mask_token : y[i], d->pin_lpos[i * B + j] = pos0[i] + (int32_t)j;
+    d->pin_tok[0] = y[0]; /* (the mapped row free: the draft before synchronized at its end) */
+    d->pin_yl[0] = y[0];
+  }
+  else
+  {
+    for (uint32_t i = 0; i < lanes; i++)
+    {
+      d->pin_yl[i] = y[i];
+      for (uint32_t j = 0; j < B; j++)
+        d->pin_tok[i * B + j] = j ? g->mask_token : y[i], d->pin_lpos[i * B + j] = pos0[i] + (int32_t)j;
+    }
   }
   const bool plain = !g->conv_group;
   const uint32_t x16_cap = h->x16_rows ? h->x16_rows : MM_MAX_TOKENS;
   const bool use_x16 = h->x16 && h->overflow && h->mat_n && N <= MM_MAX_TOKENS && N <= x16_cap && D % MM_TILE == 0;
   const bool fuse_out = !plain && !g->confidence && !h->seen && use_x16 && h->head_ready && D <= OPS_RMS_ADD_MAX_DIM &&
-                        g->n_layers > 0 && lanes * (B - 1) <= MM_MAX_TOKENS;
+                        g->n_layers > 0 && (lanes == 1 ? n[0] == B - 1 : lanes * (B - 1) <= MM_MAX_TOKENS);
   bool ok = h->embed(h->ctx, d->tok, N, d->h);
   if (ok && g->n_layers > 0)
     ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, plain ? NULL : d->x, D, h->x16,
@@ -623,8 +588,9 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
   if (g->confidence)
   {
     const bool hn_ready = g->n_layers > 0;
-    return spark_heads(h, df, d, lanes, n, most, hn_ready, hn_ready && use_x16, conf_min, cum_min, drafts, conf, stride,
-                       counts, err);
+    const bool spark_x16 = hn_ready && use_x16 && (lanes > 1 || n[0] == B);
+    return spark_heads(h, df, d, lanes, n, most, hn_ready, spark_x16, conf_min, cum_min, drafts, conf, stride, counts,
+                       err);
   }
   return dflash_heads(h, df, d, lanes, n, use_x16, fuse_out, conf_min, cum_min, drafts, conf, stride, counts, err);
 }

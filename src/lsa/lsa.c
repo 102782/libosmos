@@ -37,7 +37,7 @@ void lsa_index(const float *x, uint32_t in, const float *W, bool round_bf16, flo
   for (int d = 0; d < LSA_DIM; d++)
     n += y[d] * y[d];
   n = sqrt(n);
-  n = n > 1e-12 ? n : 1e-12; /* F.normalize's eps */
+  n = n < 1e-12 ? 1e-12 : n; /* F.normalize's eps (preserves NaN) */
   for (int d = 0; d < LSA_DIM; d++)
     out[d] = round_bf16 ? bf16((float)(y[d] / n)) : (float)(y[d] / n);
 }

@@ -76,6 +76,8 @@ static bool sidecar(const Json *o, const RecurModel *m, const char *file, RecurS
   if (!ver || strcmp(ver, L4HC_VERSION))
     return osmos_fail(err, "%s: version: %s", file, L4HC_VERSION);
   int64_t v = 0, cs = 0, ce = 0, qd = 0, mt = 0;
+  if (m->n_layers < 2 || !m->n_experts)
+    return osmos_fail(err, "%s: model shape not supported by Loop4-HC", file);
   if (!need_int(o, "num_hidden_layers", m->n_layers, m->n_layers, &v, file, err) ||
       !need_int(o, "hidden_size", m->d, m->d, &v, file, err) || !need_int(o, "hc_count", m->hc, m->hc, &v, file, err) ||
       !need_int(o, "num_experts", m->n_experts, m->n_experts, &v, file, err))
@@ -84,7 +86,7 @@ static bool sidecar(const Json *o, const RecurModel *m, const char *file, RecurS
       !need_int(o, "core_end", cs + 1, cs + RECUR_CORE_MAX < m->n_layers ? cs + RECUR_CORE_MAX : m->n_layers, &ce,
                 file, err) ||
       !need_int(o, "query_dim", RECUR_QUERY, RECUR_QUERY, &qd, file, err) ||
-      !need_int(o, "max_trained_passes", 2, RECUR_PASSES_MAX + 1, &mt, file, err) ||
+      !need_int(o, "max_trained_passes", 2, RECUR_PASSES_MAX, &mt, file, err) ||
       !need_int(o, "entry_rank", 1, RECUR_RANK_MAX, &c->rank_entry, file, err) ||
       !need_int(o, "mixer_rank", 1, RECUR_RANK_MAX, &c->rank_mixer, file, err))
     return false;
@@ -96,11 +98,16 @@ static bool sidecar(const Json *o, const RecurModel *m, const char *file, RecurS
       return false;
   bool have = false, pp = true;
   double eps = 0, omega = 0;
-  if (!recur_key_num(o, "rms_eps", &have, &eps, file, err) || !have || fabs(eps - (double)RECUR_EPS) > 1e-12)
-    return have ? osmos_fail(err, "%s: rms_eps %g: only 1e-6 is implemented", file, eps)
-                : osmos_fail(err, "%s: rms_eps: missing", file);
-  if (!recur_key_bool(o, "per_pass_conditioning", &have, &pp, file, err) || (have && !pp))
-    return have ? osmos_fail(err, "%s: per_pass_conditioning false: not implemented", file) : false;
+  if (!recur_key_num(o, "rms_eps", &have, &eps, file, err))
+    return false;
+  if (!have)
+    return osmos_fail(err, "%s: rms_eps: missing", file);
+  if (fabs(eps - (double)RECUR_EPS) > 1e-12)
+    return osmos_fail(err, "%s: rms_eps %g: only 1e-6 is implemented", file, eps);
+  if (!recur_key_bool(o, "per_pass_conditioning", &have, &pp, file, err))
+    return false;
+  if (have && !pp)
+    return osmos_fail(err, "%s: per_pass_conditioning false: not implemented", file);
   if (!recur_key_num(o, "loop_cd_omega", &have, &omega, file, err))
     return false;
   const Json *ml = json_get(o, "mixer_layers");
@@ -174,16 +181,13 @@ static bool bridge(RecurSpec *a, const L4Cfg *c, bool entry, int layer, int *cla
   return true;
 }
 
-bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err)
+bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, const Json *root, const char *name,
+                     const char *side, char *err)
 {
-  char name[RECUR_PATH_MAX], side[RECUR_PATH_MAX], file[RECUR_PATH_MAX];
-  Json *root = recur_sidecar(s, st_path, name, side, err);
-  if (!root)
-    return false;
+  char file[RECUR_PATH_MAX];
   L4Cfg c = {0};
   s->hc = m->hc, s->d = m->d;
   bool ok = recur_join(file, s->dir, side, err) && sidecar(root, m, file, s, &c, err);
-  json_free(root);
   if (!ok || !recur_open_st(s, s->dir, name, err))
     return false;
   if (strlen(name) >= RECUR_NAME_MAX || strlen(side) >= RECUR_NAME_MAX)

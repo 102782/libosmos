@@ -6,6 +6,7 @@
 
 #include "lane.h"
 #include "launch.h"
+#include "q8_round.h"
 #include "router.h"
 
 using namespace launches;
@@ -179,10 +180,7 @@ __device__ inline void route_q8_round_block(const float* x, uint32_t n, uint32_t
   const int lane = (int) (threadIdx.x & 31u);
   const uint32_t r = (uint32_t) (blk / nblk), s = (uint32_t) (blk % nblk);
   const float v = x[(uint64_t) r * x_cols + (uint64_t) s * LANE_Q8_VALUES + lane];
-  float am = fabsf(v);
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
-  xq[(uint64_t) r * x_cols + (uint64_t) s * LANE_Q8_VALUES + lane] = (int8_t) lane_q8_round(v, lane_q8_inv(am));
-  if (lane == 0) xqd[(uint64_t) r * nblk + s] = lane_q8_scale(am);
+  q8r::wave_round(v, lane, xq + (uint64_t) r * x_cols + (uint64_t) s * LANE_Q8_VALUES, xqd + (uint64_t) r * nblk + s);
 }
 
 template <int Score, int R>
@@ -202,7 +200,6 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
   for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
     router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
                                  use_lds ? wtok_s : nullptr);
-  if (!use_lds) __threadfence();
   __syncthreads();
   route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr,
              fault, picks);
@@ -250,7 +247,6 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_ink2_kernel(
   for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
     router::token_wave<OPS_SCORE_SIGMOID, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
                                              use_lds ? wtok_s : nullptr);
-  if (!use_lds) __threadfence();
   __syncthreads();
   route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, nullptr, cnt, xrow, wptr,
              fault, picks, scale_tab, sg, su, a);
