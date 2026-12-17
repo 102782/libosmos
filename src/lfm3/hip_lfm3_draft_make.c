@@ -67,18 +67,15 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
     return lfm3_fail_alloc(f, err, "GPU memory refused (the drafter's buffers)");
   *f->df_pin_overflow = 0;
   f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
+  /* the drafter's Q4_0 head: a speed-up alone - refused, the drafter reads the Q8_0 head (h_head_ready) */
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   if (f->head_type == QTYPE_Q8_0 && D % 32u == 0 && df_mm_fits(QTYPE_Q4_0, V & ~15u, D))
   {
     const uint64_t q4_bytes = (uint64_t)V * (D / 32u) * 18u;
     if (!gpu_q4_rows(f->ledger, f->head_type, f->head, q4x_kv_row_bytes(D), V, D, &f->df_head))
-      return lfm3_fail_alloc(f, err, "GPU memory refused (the drafter's Q4_0 head)");
-    if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->df_head, q4_bytes))
-    {
-      ledger_free(f->ledger, f->df_head);
-      f->df_head = NULL;
-      return osmos_fail(err, "out of memory (tracking drafter Q4_0 head)");
-    }
+      (void)hipGetLastError(); /* a refused hipMalloc's error not left for the next launch's check */
+    else if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->df_head, q4_bytes))
+      ledger_free(f->ledger, f->df_head), f->df_head = NULL;
   }
   return overflow_reset(&f->df_ovf, err);
 }

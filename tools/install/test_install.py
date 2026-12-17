@@ -78,17 +78,20 @@ class Manifest(unittest.TestCase):
             self.assertEqual(m["files"][nid]["release"], "v0.21.0", nid)
         o17_settings = {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": True, "temperature": 0.1,
                         "top_k": 50}  # 0.31.1: v-r20+EI2+RL1, 512K LSA, Q4_0-QAT DFlash2 drafter
-        for pid, shard, npu, alias in (("osmos1.7b-q8", "osmos1.7b-q8_0", "npu-lfm3", "osmos-1.7b-q8"),
-                                       ("osmos1.7b-q4", "osmos1.7b-q4_0", None, "osmos-1.7b-q4")):
+        # 0.31.1: the old pack (and 0.11.1's vibes1.7b) upgrade to its Q8_0 line, its rig row's names moved with it
+        q8_aliases = ["osmos-1.7b-q8", "osmos1.7b", "vibes1.7b", "vibes"]
+        for pid, shard, npu, aliases in (("osmos1.7b-q8", "osmos1.7b-q8_0", "npu-lfm3", q8_aliases),
+                                         ("osmos1.7b-q4", "osmos1.7b-q4_0", None, ["osmos-1.7b-q4"])):
             v = m["packs"][pid]
             self.assertEqual((v["shards"], v["drafter"], v["drafter_kind"], v["lsa"], v["npu"]),
                              ([shard], ["osmos1.7b-dflash2-q4"], "dflash2", "osmos1.7b-lsa", npu), pid)
             self.assertEqual(v["settings"], o17_settings, pid)
             self.assertEqual((v["rig"]["efforts"], v["rig"]["effort"], v["rig"]["aliases"]),
-                             (["none", "high"], "high", [alias]), pid)
+                             (["none", "high"], "high", aliases), pid)
             self.assertEqual({m["files"][f]["repo"] for f in v["shards"] + v["drafter"] + [v["lsa"]]},
                              {"mrsirg97-rgb/osmos1.7b"}, pid)
-        self.assertNotIn("osmos1.7b", m.get("aliases", {}))
+        self.assertEqual((manifest.pack_id(m, "osmos1.7b"), manifest.pack_id(m, "vibes1.7b")),
+                         ("osmos1.7b-q8", "osmos1.7b-q8"))
         mini_settings = {"max_context": 1048576, "max_tokens": 4096, "kv_q8": True, "temperature": 1.0,
                          "int8": False}  # 0.14.0: temp 1.0; 0.18.0: f16 at decode (DESIGN.md)
         self.assertEqual(m["packs"]["inkling-2-mini"]["settings"], mini_settings)
@@ -2446,6 +2449,22 @@ class Rig(unittest.TestCase):
             self.assertEqual((row["port"], "deepseek-1017-evo-a" in row["aliases"]), (8097, True))
             with open(os.path.join(home, "settings.json")) as f:
                 self.assertEqual(json.load(f), {"model": "deepseek-1017-evo"})
+
+    def test_osmos17b_row_moves_to_q8(self):  # 0.31.1: osmos1.7b split into -q8 / -q4; the old row (its port) the q8's
+        with tempfile.TemporaryDirectory() as home:
+            q8 = self.PACKS["osmos1.7b-q8"]["rig"]
+            old = {"id": "osmos1.7b", "window": 262144, "maxTokens": 131072, "reserve": 131072,
+                   "keepRecent": 65536, "command": "/old/osmos-api --config /m/o17.json --port ${PORT}",
+                   "port": 8098, "aliases": ["vibes1.7b", "vibes"]}
+            put(os.path.join(home, "models.json"), json.dumps([old]).encode())
+            put(os.path.join(home, "settings.json"), json.dumps({"model": "osmos1.7b"}).encode())
+            cfg = dict(self.CFG, pack="osmos1.7b-q8", max_context=524288)
+            row = rig.register(home, cfg, "/b/osmos-api", "/m/q8.json", default=False, row=q8)
+            self.assertEqual((row["id"], row["port"]), ("osmos1.7b-q8", 8098))
+            with open(os.path.join(home, "models.json")) as f:
+                self.assertEqual([r["id"] for r in json.load(f)], ["osmos1.7b-q8"])
+            with open(os.path.join(home, "settings.json")) as f:
+                self.assertEqual(json.load(f), {"model": "osmos1.7b-q8"})
 
     def test_qwen4_rename_migrates_and_frees_alias(self):  # 0.25.1: qwen4-35b-a3b -> -q4; fp8 owns "qwen4"
         with tempfile.TemporaryDirectory() as home:

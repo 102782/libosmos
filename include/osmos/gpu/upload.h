@@ -40,7 +40,7 @@ void *gpu_joint_concat(struct GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void
    and LFM3's head. false (*out NULL) where the GPU refused or a launch failed; *out l's (freed
    with ledger_free) */
 bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out);
-/* a drafter head's Q4_0 copy: V rows of D values (multiple of 32) quantized by ggml's Q4_0 4,096 rows at a time */
+/* a drafter head's Q4_0 copy: V rows of D values (multiple of 32) quantized as quant_pack_q4_0, 4,096 rows at a time */
 bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out);
 
 #endif

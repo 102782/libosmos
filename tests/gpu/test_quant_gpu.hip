@@ -292,7 +292,7 @@ static void check_mxfp8_f16_exhaustive() {
               (unsigned long long) n);
 }
 
-// Round-trip + refusal checks for quant_pack_q4_0 (ggml Q4_0 block quantizer: max-abs signed scale d = amax / -8,
+// Round-trip + refusal checks for quant_pack_q4_0 (ggml's Q4_0 layout, codes from the f16 d: max-abs signed scale d = amax / -8,
 // codes in 0..15 with low/high nibble split, exact zero-block handling).
 static void check_quant_pack_q4_0() {
   CHECK(!quant_pack_q4_0(nullptr, 32, nullptr, nullptr));
@@ -323,7 +323,7 @@ static void check_quant_pack_q4_0() {
   CHECK(hipMemcpy(got.data(), dout, kN * 4, hipMemcpyDeviceToHost) == hipSuccess);
   std::vector<uint8_t> raw_got(kBlocks * 18);
   CHECK(hipMemcpy(raw_got.data(), dq, raw_got.size(), hipMemcpyDeviceToHost) == hipSuccess);
-  // Exact byte-for-byte check against host ggml Q4_0 block quantizer + dequant error bound (<= 1/8 * max_abs)
+  // Exact byte-for-byte check against the host's same quantizer + dequant error bound (<= 1/8 * max_abs)
   for (uint32_t b = 0; b < kBlocks; b++) {
     const float* x = in.data() + b * 32;
     float amax = 0.0f, vmax = 0.0f;

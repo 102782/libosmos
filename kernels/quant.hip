@@ -98,7 +98,8 @@ __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __rest
   }
 }
 
-// quantize F32 values (multiple of 32) into ggml Q4_0 blocks (18 B / 32 values: f16 d = v_max / -8, 16 nibble bytes)
+// quantize F32 values (multiple of 32) into ggml's Q4_0 layout (18 B / 32 values: f16 d = v_max / -8, 16 nibble bytes);
+// its codes from the f16 d the decoder reads (ggml's quantize_row_q4_0 from the F32 d: a code may differ)
 __global__ void pack_q4_0_kernel(const float* __restrict__ src, uint64_t blocks, uint8_t* __restrict__ dst) {
   const uint64_t stride = (uint64_t) gridDim.x * blockDim.x;
   for (uint64_t b = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; b < blocks; b += stride) {

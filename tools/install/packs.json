@@ -516,7 +516,7 @@
       }
     }
   },
-  "aliases": {"osmos-evo-a": "osmos-evo-1017", "qwen4-35b-a3b": "qwen4-35b-a3b-q4"},
+  "aliases": {"osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b-q8", "osmos1.7b": "osmos1.7b-q8", "qwen4-35b-a3b": "qwen4-35b-a3b-q4"},
   "packs": {
     "osmos-evo-1214": {
       "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214 (zero 1-bit: IQ2_XXS/IQ2_XS/Q2_K experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1601, "agent_kld": 0.0244},
@@ -647,7 +647,7 @@
       "title": "osmos1.7b v-r20+EI2+RL1 (LFM3-1.7B, Q8_0, trained against a Q4_0 KV cache) with Q4_0-QAT DFlash2 drafter and 512K latent sparse attention",
       "shards": ["osmos1.7b-q8_0"], "gpu_gib": 9,
       "table": null, "picks": null, "drafter": ["osmos1.7b-dflash2-q4"], "drafter_kind": "dflash2", "overlay": null, "lsa": "osmos1.7b-lsa", "npu": "npu-lfm3",
-      "rig": {"id": "osmos1.7b-q8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["osmos-1.7b-q8"]},
+      "rig": {"id": "osmos1.7b-q8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["osmos-1.7b-q8", "osmos1.7b", "vibes1.7b", "vibes"]},
       "settings": {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": true, "temperature": 0.1, "top_k": 50}
     },
     "osmos1.7b-q4": {
