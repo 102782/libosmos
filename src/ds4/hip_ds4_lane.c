@@ -22,8 +22,11 @@ typedef struct LaneTabs
 {
   const void *w[3][LANE_PAIRS]; /* an entry's gate, up, down */
   int32_t cnt[LANE_PAIRS], xrow[LANE_PAIRS];
+  const void *gu_w[2][LANE_PAIRS]; /* monotonic sub-expert gate+up table (never overwritten mid-layer) */
+  int32_t gu_cnt[LANE_PAIRS], gu_xrow[LANE_PAIRS];
   int32_t tok[LANE_PAIRS], pair[LANE_PAIRS]; /* a row's token, and its pair (the router's order) */
   int32_t order[LANE_PAIRS];                 /* each token's rows in ascending expert id */
+  int32_t look_order[LANE_PAIRS];            /* deterministic pool-resident-only rows (cold -> picks zero row) */
   int32_t cpu_row[LANE_PAIRS];               /* the rows the CPU computes (the lane's CPU half) */
 } LaneTabs;
 
@@ -117,6 +120,51 @@ static void swap_entry(LaneTabs *t, uint32_t *unit_of, uint32_t a, uint32_t b)
   t->cnt[b] = cc, t->xrow[b] = xr, unit_of[b] = uu;
 }
 
+static void swap_gu(LaneTabs *t, uint32_t a, uint32_t b)
+{
+  for (int r = 0; r < 2; r++)
+  {
+    const void *w = t->gu_w[r][a];
+    t->gu_w[r][a] = t->gu_w[r][b], t->gu_w[r][b] = w;
+  }
+  const int32_t cc = t->gu_cnt[a], xr = t->gu_xrow[a];
+  t->gu_cnt[a] = t->gu_cnt[b], t->gu_xrow[a] = t->gu_xrow[b];
+  t->gu_cnt[b] = cc, t->gu_xrow[b] = xr;
+}
+
+static bool entries_gu(Forward *f, int l, uint32_t picks, uint32_t a0, uint32_t z0)
+{
+  if (a0 == z0)
+    return true;
+  const Geometry *g = f->g;
+  const LayerWeights *L = &f->w->layer[l];
+  Scratch *b = &f->b;
+  const LaneTabs *t = (const LaneTabs *)f->lane_up, *d = (const LaneTabs *)f->lane_dev;
+  const uint32_t D = g->n_embd, FF = g->expert_ff;
+  const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF, Q8_ACT_LANE);
+  const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
+                       .wg = d->gu_w[0] + a0, .wu = d->gu_w[1] + a0, .cnt = d->gu_cnt + a0, .xrow = d->gu_xrow + a0,
+                       .xin = d->tok, .n = z0 - a0, .max_cnt = (uint32_t)t->gu_cnt[z0 - 1], .h_cnt = t->gu_cnt + a0,
+                       .d = D, .ff = FF, .xq = f->lane_xq, .xqd = f->lane_xqd, .scale = b->rw, .win = d->pair,
+                       .lim = g->clamp_exp[l], .ga = b->ga, .up = b->upr, .h = fuse_h ? NULL : b->hh, .h_rows = picks,
+                       .hq = f->lane_q, .hqd = f->lane_qd, .y = b->ye};
+  return q8_experts_gu(&e, NULL);
+}
+
+static bool entries_dn(Forward *f, int l, uint32_t a0, uint32_t z0)
+{
+  if (a0 == z0)
+    return true;
+  const Geometry *g = f->g;
+  const LayerWeights *L = &f->w->layer[l];
+  Scratch *b = &f->b;
+  const LaneTabs *t = (const LaneTabs *)f->lane_up, *d = (const LaneTabs *)f->lane_dev;
+  const Q8Experts e = {.down_type = L->exp_down->type, .wd = d->w[2] + a0, .cnt = d->cnt + a0, .xrow = d->xrow + a0,
+                       .n = z0 - a0, .max_cnt = (uint32_t)t->cnt[z0 - 1], .h_cnt = t->cnt + a0, .d = g->n_embd,
+                       .ff = g->expert_ff, .hq = f->lane_q, .hqd = f->lane_qd, .y = b->ye};
+  return q8_experts_dn(&e, NULL);
+}
+
 /* entries a .. z (in ascending count: a launch a count) through gate and up and the activation, the activations
    (every row: a ready row's again the same bits), then down, their rows into ye - over int8 inputs the shared driver
    (q8_experts, by the host's counts); else F32 (each of gate and up, the activation over every row, down) */
@@ -164,7 +212,7 @@ static bool entries(Forward *f, int l, uint32_t picks, uint32_t a0, uint32_t z0,
   return ok;
 }
 
-bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, char *err)
+bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, bool lookahead, char *err)
 {
   const Geometry *g = f->g;
   const LayerWeights *L = &f->w->layer[l];
@@ -226,6 +274,9 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, cha
         r[c] = r[c - 1], r[c - 1] = s;
       }
     memcpy(&t->order[k0], r, K * sizeof *r);
+    if (lookahead)
+      for (uint32_t k = 0; k < K; k++)
+        t->look_order[k0 + k] = f->look_in_pool[rows[r[k]][0]] ? r[k] : (int32_t)picks;
   }
   const bool q8 = fwd_lane_q8(f, l);
   const bool fused = q8 && L->exp_gate->type == L->exp_up->type;
@@ -251,38 +302,93 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, cha
   ok = ok && entries(f, l, picks, 0, nr, q8); /* the ready ones, then the reading ones as their reads end */
   if (wave)
   {
+    /* stall-time GPU lookahead: runs while GPU would otherwise sit idle waiting 5-12 ms on >= 2 cold NVMe reads. its
+       layer l+1 guesses issued at one fixed point - after it, before the wave loop - never at a time the GPU's pace
+       picks; free: the waves' kernels would queue behind it on the one stream anyway */
+    if (ok && lookahead)
+    {
+      ok = fwd_lookahead_queue(f, l, picks, d->look_order) && fwd_wait(f, f->look_ev);
+      if (ok)
+        fwd_guess_want_from(f, l, f->r_guess_look, 4u);
+    }
+    /* sub-expert streaming + out-of-order wave launches: launch gate+up as soon as parts 0+1 land while part 2 (down)
+       is still reading, and launch down (or full gu+dn) as soon as any cold expert finishes reading */
+    bool gu_done[LANE_PAIRS] = {false};
+    uint32_t gu_pos = 0;
     for (uint32_t k = nr; ok && k < ne;)
     {
-      const void *ex[POOL_PARTS];
-      if (!membrane_wait(f->mem, unit_of[k], ex, err))
+      if (!membrane_pump(f->mem, err))
         return false;
-      t->w[0][k] = ex[0], t->w[1][k] = ex[1], t->w[2][k] = ex[2];
-      uint32_t z = k + 1;
-      for (uint32_t j = k + 1; j < ne; j++)
+      uint32_t z = k;
+      for (uint32_t j = k; j < ne; j++)
       {
         const void *jx[POOL_PARTS];
-        if (unit_of[j] == unit_of[k])
+        if (membrane_ready(f->mem, unit_of[j], jx))
         {
-          t->w[0][j] = ex[0], t->w[1][j] = ex[1], t->w[2][j] = ex[2];
-          if (j != z)
-            swap_entry(t, unit_of, z, j);
-          z++;
-        }
-        else if (membrane_ready(f->mem, unit_of[j], jx))
-        {
-          if (!membrane_wait(f->mem, unit_of[j], jx, err))
-            return false;
           t->w[0][j] = jx[0], t->w[1][j] = jx[1], t->w[2][j] = jx[2];
           if (j != z)
+          {
             swap_entry(t, unit_of, z, j);
+            const bool gtmp = gu_done[z];
+            gu_done[z] = gu_done[j], gu_done[j] = gtmp;
+          }
           z++;
         }
       }
-      for (uint32_t a = k + 1; a < z; a++)
-        for (uint32_t c = a; c > k && t->cnt[c] < t->cnt[c - 1]; c--)
-          swap_entry(t, unit_of, c, c - 1);
-      ok = entries(f, l, picks, k, z, q8);
-      k = z;
+      if (z > k)
+      {
+        uint32_t mid = k;
+        for (uint32_t j = k; j < z; j++)
+          if (gu_done[j])
+          {
+            if (j != mid)
+            {
+              swap_entry(t, unit_of, mid, j);
+              const bool gtmp = gu_done[mid];
+              gu_done[mid] = gu_done[j], gu_done[j] = gtmp;
+            }
+            mid++;
+          }
+        for (uint32_t a = k + 1; a < mid; a++)
+          for (uint32_t c = a; c > k && t->cnt[c] < t->cnt[c - 1]; c--)
+            swap_entry(t, unit_of, c, c - 1);
+        for (uint32_t a = mid + 1; a < z; a++)
+          for (uint32_t c = a; c > mid && t->cnt[c] < t->cnt[c - 1]; c--)
+            swap_entry(t, unit_of, c, c - 1);
+        ok = entries_dn(f, l, k, mid) && entries(f, l, picks, mid, z, q8);
+        k = z;
+        continue;
+      }
+      const uint32_t gu0 = gu_pos;
+      for (uint32_t j = k; j < ne; j++)
+      {
+        const void *jx[POOL_PARTS];
+        if (!gu_done[j] && membrane_parts_ready(f->mem, unit_of[j], 0x3u, jx))
+        {
+          t->gu_w[0][gu_pos] = jx[0], t->gu_w[1][gu_pos] = jx[1];
+          t->gu_cnt[gu_pos] = t->cnt[j], t->gu_xrow[gu_pos] = t->xrow[j];
+          gu_done[j] = true, gu_pos++;
+        }
+      }
+      if (gu_pos > gu0)
+      {
+        for (uint32_t a = gu0 + 1; a < gu_pos; a++)
+          for (uint32_t c = a; c > gu0 && t->gu_cnt[c] < t->gu_cnt[c - 1]; c--)
+            swap_gu(t, c, c - 1);
+        ok = entries_gu(f, l, picks, gu0, gu_pos);
+        continue;
+      }
+      /* a unit neither in memory nor reading (its read failed): refused with the cause before any blocking wait -
+         with no read left in flight nothing would wake it */
+      for (uint32_t j = k; j < ne; j++)
+      {
+        const void *jx[POOL_PARTS];
+        if (!membrane_ready(f->mem, unit_of[j], jx) && !membrane_reading(f->mem, unit_of[j]) &&
+            !membrane_wait(f->mem, unit_of[j], jx, err))
+          return false;
+      }
+      if (!membrane_pump_wait(f->mem, unit_of[k], err))
+        return false;
     }
   }
   else

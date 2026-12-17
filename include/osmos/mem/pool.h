@@ -82,6 +82,7 @@ bool pool_drop(Pool *p, uint32_t unit);
 void pool_want(Pool *p, uint32_t unit, uint64_t next);
 void pool_ready(Pool *p, uint32_t unit, bool ok);
 bool pool_dev(const Pool *p, uint32_t unit, const void *dev[POOL_PARTS]);
+bool pool_reading_dev(const Pool *p, uint32_t unit, const void *dev[POOL_PARTS]);
 void pool_release(Pool *p, uint32_t unit, uint64_t next);
 void pool_pass(Pool *p, uint32_t unit);
 void pool_now(Pool *p, uint64_t now);

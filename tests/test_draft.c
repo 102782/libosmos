@@ -181,6 +181,44 @@ int main(void)
     }
   }
 
+  /* draft_margin_prob + draft_round_start_at: monotonic in cval and margin, clamps +Inf margin, fails closed on NaN/neg */
+  {
+    const float p_lo = draft_margin_prob(0.0f, 0.1f, 0.6607f, 0.4208f, -0.8429f);
+    const float p_hi = draft_margin_prob(0.0f, 6.0f, 0.6607f, 0.4208f, -0.8429f);
+    const float p_inf = draft_margin_prob(0.0f, INFINITY, 0.6607f, 0.4208f, -0.8429f);
+    const float p_12 = draft_margin_prob(0.0f, 12.0f, 0.6607f, 0.4208f, -0.8429f);
+    check(p_lo > 0.0f && p_lo < 0.5f && p_hi > 0.8f && p_hi < 1.0f, "margin shifts calibrated prob monotonically");
+    check(fabsf(p_inf - p_12) < 1e-6f, "+Inf margin clamps to 12");
+    check(isnan(draft_margin_prob(NAN, 2.0f, 0.66f, 0.42f, -0.84f)), "NaN cval fails closed");
+    check(isnan(draft_margin_prob(1.0f, NAN, 0.66f, 0.42f, -0.84f)), "NaN margin fails closed");
+    check(isnan(draft_margin_prob(1.0f, -0.1f, 0.66f, 0.42f, -0.84f)), "negative margin fails closed");
+    /* base_cost = 1.10, row = 0.42 -> k=1 break-even is 0.42 / 1.10 = 0.3818 */
+    const DraftDepth dd = {0.42f, 0.0f, 1.0f};
+    DraftRound r = draft_round_start_at(1.10f);
+    check(!draft_depth_keep(&dd, 0.38f, &r), "under base_cost break-even refused");
+    r = draft_round_start_at(1.10f);
+    check(draft_depth_keep(&dd, 0.39f, &r), "over base_cost break-even kept");
+    check(draft_round_start_at(0.0f).c == 1.0f && draft_round_start_at(NAN).c == 1.0f, "invalid base_cost falls back to 1");
+  }
+
+  /* draft_ds4_depth: active only under heavy streaming (< 0.65), monotonic in streaming pressure */
+  {
+    float bc_hi = 0.0f, bc_mid = 0.0f, bc_lo = 0.0f;
+    DraftDepth d_hi = {0}, d_mid = {0}, d_lo = {0};
+    check(!draft_ds4_depth(true, 1.0f, &bc_hi, &d_hi), "whole DS4 skips depth pruning");
+    check(!draft_ds4_depth(false, 0.85f, &bc_hi, &d_hi), "near-resident (0.85) skips depth pruning");
+    check(!draft_ds4_depth(false, 0.65f, &bc_hi, &d_hi), "boundary (0.65) skips depth pruning");
+    check(!draft_ds4_depth(false, 0.0f, &bc_hi, &d_hi), "zero residency skips depth pruning");
+    check(!draft_ds4_depth(false, NAN, &bc_hi, &d_hi), "NaN residency skips depth pruning");
+    check(draft_ds4_depth(false, 0.60f, &bc_hi, &d_hi), "0.60 activates DS4 depth");
+    check(draft_ds4_depth(false, 0.50f, &bc_mid, &d_mid), "0.50 activates DS4 depth");
+    check(draft_ds4_depth(false, 0.34f, &bc_lo, &d_lo), "0.34 activates DS4 depth");
+    check(d_hi.row < d_mid.row && d_mid.row < d_lo.row, "row cost rises monotonically as residency drops");
+    check(fabsf(d_lo.row - 0.55f) < 1e-6f && fabsf(bc_lo - 1.06f) < 1e-6f, "heavy streaming <=0.35 clamps");
+    check(fabsf(d_mid.row - 0.40f) < 1e-5f && fabsf(bc_mid - 1.09f) < 1e-5f, "0.50 interpolates midpoint");
+    check(d_mid.gamma == 1.0f && d_lo.gamma == 1.0f && d_lo.step == 0.0f, "DS4 depth step=0 gamma=1");
+  }
+
   printf("[test_draft] ok\n");
   return 0;
 }

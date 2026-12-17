@@ -85,8 +85,50 @@ static void rows_of(uint32_t n) {
   CHECK(!ops_argmax(dx, n, kRows, n - 1, dout, part, nullptr) && !ops_argmax(dx, 0, kRows, stride, dout, part, nullptr) &&
         !ops_argmax(dx, n, 0, stride, dout, part, nullptr) && !ops_argmax(nullptr, n, 1, stride, dout, part, nullptr) &&
         !ops_argmax(dx, n, 1, stride, nullptr, part, nullptr) && !ops_argmax(dx, n, 1, stride, dout, nullptr, nullptr));
+  // ops_argmax_add_margin: exact top1 index and top1 - top2 margin across ties, -0/+0, -inf, NaN, and added vector
+  std::vector<float> a((size_t) kRows * stride, 0.0f);
+  for (uint32_t r = 0; r < kRows; r++)
+    if (r == 1 || r == 10 || r == 11)
+      for (uint32_t i = 0; i < n; i++) a[(size_t) r * stride + i] = uniform() * 5.0f;
+  float *da, *dm;
+  void* mpart;
+  CHECK(hipMalloc(&da, a.size() * 4) == hipSuccess && hipMalloc(&dm, kRows * 4) == hipSuccess &&
+        hipMalloc(&mpart, ops_argmax_margin_scratch(kRows)) == hipSuccess);
+  CHECK(hipMemcpy(da, a.data(), a.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(ops_argmax_add_margin(dx, stride, da, stride, n, kRows, dout, dm, mpart, nullptr) &&
+        hipDeviceSynchronize() == hipSuccess);
+  std::vector<int32_t> mgot(kRows);
+  std::vector<float> margin(kRows);
+  CHECK(hipMemcpy(mgot.data(), dout, kRows * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(margin.data(), dm, kRows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint32_t r = 0; r < kRows; r++) {
+    int32_t bi = 0;
+    float bv = -INFINITY, sv = -INFINITY;
+    bool has_nan = false;
+    for (uint32_t i = 0; i < n; i++) {
+      const float c = x[(size_t) r * stride + i] + a[(size_t) r * stride + i];
+      if (std::isnan(c)) has_nan = true;
+      else if (i == 0 || c > bv) sv = bv, bv = c, bi = (int32_t) i;
+      else if (c > sv) sv = c;
+    }
+    const int32_t want_i = has_nan ? -1 : bi;
+    CHECK(mgot[r] == want_i);
+    if (has_nan) {
+      CHECK(std::isnan(margin[r]));
+    } else if (bv == sv) {
+      CHECK(margin[r] == 0.0f);
+    } else if (sv == -INFINITY) {
+      CHECK(bv == -INFINITY ? margin[r] == 0.0f : std::isinf(margin[r]) && margin[r] > 0.0f);
+    } else {
+      CHECK(margin[r] == bv - sv);
+    }
+  }
+  CHECK(margin[0] == 0.0f && margin[2] == 0.0f && margin[3] == 0.0f && std::isnan(margin[4]) && margin[5] == 0.0f &&
+        std::isnan(margin[7]) && margin[8] == 0.0f && std::isnan(margin[9]));
+  if (per < n) CHECK(margin[6] == 0.0f);
+  CHECK(hipFree(da) == hipSuccess && hipFree(dm) == hipSuccess && hipFree(mpart) == hipSuccess);
   CHECK(hipFree(dx) == hipSuccess && hipFree(dout) == hipSuccess && hipFree(part) == hipSuccess);
-  std::printf("  %u rows of %u: the first maximum of each (ties, -0 and +0, all -inf, NaNs: -1); refusals\n", kRows, n);
+  std::printf("  %u rows of %u: argmax + add_margin exact (ties, -0/+0, -inf, NaNs: -1/NaN); refusals\n", kRows, n);
 }
 
 int main() {

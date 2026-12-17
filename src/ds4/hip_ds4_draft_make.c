@@ -184,7 +184,7 @@ static bool scratch(Drafter *d)
       {&d->ids, T * 4},
       {&d->pair, P * 4},
       {&d->tap_pos, W * 4},
-      {&d->best_part, ops_argmax_scratch((uint32_t)L)},
+      {&d->best_part, ops_argmax_margin_scratch((uint32_t)L)},
       {&d->tab, 3 * P * sizeof(void *)},
       {&d->x16, X16 * wide * 2},
       {&d->oa_cnt, FWD_MAX_GROUPS * 4},
@@ -200,6 +200,8 @@ static bool scratch(Drafter *d)
   };
   if (!gpu_bufs_alloc(&d->bufs, d->bufs.ledger, want, sizeof want / sizeof *want) ||
       !fwd_mapped(&d->bufs, &d->cval_h, L * F) || hipHostGetDevicePointer((void **)&d->cval, d->cval_h, 0) != hipSuccess ||
+      !fwd_mapped(&d->bufs, &d->margin_h, L * F) ||
+      hipHostGetDevicePointer((void **)&d->margin, d->margin_h, 0) != hipSuccess ||
       !fwd_mapped(&d->bufs, &d->best_h, L * 4) || hipHostGetDevicePointer((void **)&d->best, d->best_h, 0) != hipSuccess ||
       !fwd_mapped(&d->bufs, &d->overflow_h, 4) ||
       hipHostGetDevicePointer((void **)&d->overflow, d->overflow_h, 0) != hipSuccess)

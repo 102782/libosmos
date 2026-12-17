@@ -456,6 +456,14 @@ bool pool_dev(const Pool *p, uint32_t unit, const void *dev[POOL_PARTS])
   return true;
 }
 
+bool pool_reading_dev(const Pool *p, uint32_t unit, const void *dev[POOL_PARTS])
+{
+  if (!p || unit >= p->n || p->s[unit].state == POOL_COLD || !p->s[unit].dev)
+    return false;
+  fill(&p->s[unit], dev);
+  return true;
+}
+
 void pool_release(Pool *p, uint32_t unit, uint64_t next)
 {
   if (!p || unit >= p->n || p->s[unit].holds == 0)

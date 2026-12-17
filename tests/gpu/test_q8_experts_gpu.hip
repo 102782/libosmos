@@ -57,11 +57,13 @@ struct Shape {
 
 constexpr uint32_t kExperts = 64, kK = 8, kHot = 10, kMaxN = 32;
 
-// a step's tables (route_tok) and its experts (q8_experts, by_count or exact): each pick's output row (sidx's)
+// a step's tables (route_tok) and its experts (q8_experts, by_count or exact, or split q8_experts_gu + q8_experts_dn):
+// each pick's output row (sidx's)
 static std::vector<float> run(const Shape& S, const void* const* tab, const std::vector<int32_t>& idx,
                               const std::vector<float>& w, const float* x, uint32_t n, bool by_count,
                               uint32_t max_entries = 0, bool fuse_h = false, bool host_counts = false,
-                              int act = Q8_ACT_LANE, const float* d_sg = nullptr, const float* d_su = nullptr) {
+                              int act = Q8_ACT_LANE, const float* d_sg = nullptr, const float* d_su = nullptr,
+                              bool split_gu_dn = false) {
   const uint32_t nk = n * kK, chunk = q8_decode_chunk(n);
   int32_t *d_idx = dev<int32_t>(nk), *gidx = dev<int32_t>(nk), *sidx = dev<int32_t>(nk), *cnt = dev<int32_t>(nk),
           *xrow = dev<int32_t>(nk), *fault = dev<int32_t>(1);
@@ -85,7 +87,12 @@ static std::vector<float> run(const Shape& S, const void* const* tab, const std:
     h_cnt = down(cnt, nk);
     e.h_cnt = h_cnt.data(), e.by_count = false;
   }
-  CHECK(q8_experts(&e, nullptr));
+  if (split_gu_dn) {
+    CHECK(q8_experts_gu(&e, nullptr));
+    CHECK(q8_experts_dn(&e, nullptr));
+  } else {
+    CHECK(q8_experts(&e, nullptr));
+  }
   if (act == Q8_ACT_LANE && by_count && max_entries == 0 && n == Q8_MAX_TOKENS) {
     Q8Experts bad = e;
     bad.max_cnt = Q8_MAX_TOKENS + 1;
@@ -249,6 +256,12 @@ int main() {
           const std::vector<float> runs_h = run(S, tab, idx, w, x, n, false, 0, false, true);
           CHECK(std::memcmp(exact.data(), runs_fused.data(), exact.size() * 4) == 0);
           CHECK(std::memcmp(exact.data(), runs_h.data(), exact.size() * 4) == 0);
+          if (rep == 0) {
+            const std::vector<float> split_fused = run(S, tab, idx, w, x, n, false, 0, true, true, Q8_ACT_LANE, nullptr, nullptr, true);
+            const std::vector<float> split_h = run(S, tab, idx, w, x, n, false, 0, false, true, Q8_ACT_LANE, nullptr, nullptr, true);
+            CHECK(std::memcmp(exact.data(), split_fused.data(), exact.size() * 4) == 0);
+            CHECK(std::memcmp(exact.data(), split_h.data(), exact.size() * 4) == 0);
+          }
         }
         if (n <= Q8_MAX_TOKENS || rep == 1)
           for (uint32_t t = 0; t < n; t++) {  // each token alone: no expert shared, the same row

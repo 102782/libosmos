@@ -21,6 +21,7 @@ uint64_t reads_split(const Reads *r);
 void reads_ahead_limit(Reads *r, uint64_t bytes);
 uint64_t reads_drop_before(Reads *r, uint64_t cutoff_need, bool (*may_drop)(uint32_t unit, void *arg), void *arg);
 bool reads_cancelled(const Reads *r, uint32_t unit);
+uint32_t reads_parts_ready(const Reads *r, uint32_t unit);
 
 #endif
 

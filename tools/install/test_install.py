@@ -69,7 +69,7 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b-q8", "osmos1.7b-q4", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
@@ -109,7 +109,7 @@ class Manifest(unittest.TestCase):
         # generation_config.json) where greedy looped on the stuck session's replay - Mini and Small (entered it),
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
-        release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None), "ud-iq1_m-1214": (1.0, 1.0, None),
+        release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None), "ud-iq1_m-1214": (1.0, 1.0, None), "ud-q2_k_xl-1214": (1.0, 1.0, None),
                    "osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
                    "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
@@ -258,7 +258,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual((u12["rig"]["id"], u12["rig"]["efforts"], u12["rig"]["effort"], u12["rig"]["aliases"]),
                          ("deepseek-1214-ud-m", e12["rig"]["efforts"], e12["rig"]["effort"],
                           ["ds1214-m", "ds1214-ud-m"]))
-        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214"):  # 0.30.2: shared opt-in Q5_K dense overlay
+        q12 = m["packs"]["ud-q2_k_xl-1214"]  # 0.31.2: Unsloth 1214 UD-Q2_K_XL (6 weight shards + external --engram, guess ON)
+        self.assertEqual((q12["shards"], q12["gpu_gib"], q12["table"], q12["engram"], q12["picks"], q12["drafter"],
+                          q12["overlay"], q12["npu"]),
+                         ([f"ud-q2_k_xl-1214-{i}" for i in range(1, 7)], 31,
+                          None, "engram-1214-mxfp8", "picks-evo-1214",
+                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+        self.assertEqual(q12["settings"], dict(e12["settings"], no_guess=False))
+        self.assertEqual((q12["rig"]["id"], q12["rig"]["efforts"], q12["rig"]["effort"], q12["rig"]["aliases"]),
+                         ("deepseek-1214-ud-q2", e12["rig"]["efforts"], e12["rig"]["effort"],
+                          ["ds1214-q2", "ds1214-ud-q2"]))
+        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2: shared opt-in Q5_K dense overlay
             self.assertEqual(m["packs"][pid]["dense_q5k"], "evo-1214-dense-q5k", pid)
         evo = m["packs"]["osmos-evo-1017"]  # osmos's own: evo-A's shards with evo-A2's patch in, evo-A UD-IQ1_M's + its delta
         self.assertEqual({m["files"][f]["derive"]["with"] for f in evo["shards"]}, {"gguf_assemble"})
@@ -316,7 +326,7 @@ class Manifest(unittest.TestCase):
         # retaining published "stamp" so previously stamped .hf caches still match via canonical SHA-256
         self.assertEqual(m["files"]["engram-mxfp8"]["stamp"], [1, 1])
         self.assertEqual(m["files"]["engram-1214-mxfp8"]["stamp"], [6, 6])
-        self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214",
+        self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214",
                                                             "osmos-evo-1017", "ud-iq2_xxs", "gsq-rco-coder"],
                                                         "/nonexistent", {}, reflink=False), 0)
         q = m["packs"]["qwen38-ud-iq3_xxs"]
@@ -2401,7 +2411,7 @@ class Rig(unittest.TestCase):
     def test_each_packs_id(self):                        # rig's names: the model, its date, the quant's size
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
         self.assertEqual(ids, {"osmos-evo-1214": "deepseek-1214-evo", "osmos-evo-1214-s": "deepseek-1214-evo-s",
-                               "ud-iq1_m-1214": "deepseek-1214-ud-m",
+                               "ud-iq1_m-1214": "deepseek-1214-ud-m", "ud-q2_k_xl-1214": "deepseek-1214-ud-q2",
                                "osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
                                "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",

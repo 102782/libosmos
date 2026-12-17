@@ -50,6 +50,87 @@ __global__ __launch_bounds__(kArgSplit) void argmax_merge_kernel(const float* pv
   if (!threadIdx.x) out[blockIdx.x] = best;
 }
 
+__device__ inline void merge_top2(float& v1, int& i1, float& s1, float v2, int i2, float s2) {
+  if (i1 == -1 || i2 == -1) {
+    v1 = INFINITY, i1 = -1, s1 = -INFINITY;
+    return;
+  }
+  if (i2 == kArgNone) return;
+  if (i1 == kArgNone) {
+    v1 = v2, i1 = i2, s1 = s2;
+    return;
+  }
+  if (v2 > v1 || (v2 == v1 && i2 < i1)) {
+    s1 = fmaxf(s2, v1);
+    v1 = v2, i1 = i2;
+  } else {
+    s1 = fmaxf(s1, v2);
+  }
+}
+
+template <int NT>
+__device__ inline int block_argmax_top2(float* v, int i, float* s, float* ldv, int* ldi, float* lds) {
+  ldv[threadIdx.x] = *v, ldi[threadIdx.x] = i, lds[threadIdx.x] = *s;
+  __syncthreads();
+  for (int step = NT / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < (uint32_t) step) {
+      float av = ldv[threadIdx.x], as = lds[threadIdx.x];
+      int ai = ldi[threadIdx.x];
+      merge_top2(av, ai, as, ldv[threadIdx.x + step], ldi[threadIdx.x + step], lds[threadIdx.x + step]);
+      ldv[threadIdx.x] = av, ldi[threadIdx.x] = ai, lds[threadIdx.x] = as;
+    }
+    __syncthreads();
+  }
+  *v = ldv[0], *s = lds[0];
+  const int r = ldi[0];
+  __syncthreads();
+  return r;
+}
+
+__global__ __launch_bounds__(kArgThreads) void argmax_add_margin_part_kernel(const float* x, uint32_t stride,
+                                                                             const float* a, uint32_t a_stride,
+                                                                             uint32_t n, float* pv, int* pi,
+                                                                             float* ps) {
+  __shared__ float ldv[kArgThreads], lds[kArgThreads];
+  __shared__ int ldi[kArgThreads];
+  const float* row = x + (uint64_t) blockIdx.x * stride;
+  const float* add_row = a + (uint64_t) blockIdx.x * a_stride;
+  const uint32_t per = (n + kArgSplit - 1) / kArgSplit, lo = blockIdx.y * per, hi = lo + per < n ? lo + per : n;
+  float bv = -INFINITY, sv = -INFINITY;
+  int bi = kArgNone;
+  bool nan = false;
+  for (uint32_t i = lo + threadIdx.x; i < hi; i += kArgThreads) {
+    const float c = row[i] + add_row[i];
+    if (c != c) nan = true;
+    else if (bi == kArgNone || c > bv) sv = bv, bv = c, bi = (int) i;
+    else if (c > sv) sv = c;
+  }
+  if (nan) bv = INFINITY, bi = -1, sv = -INFINITY;
+  const int best = block_argmax_top2<kArgThreads>(&bv, bi, &sv, ldv, ldi, lds);
+  if (!threadIdx.x) {
+    const uint32_t idx = blockIdx.x * kArgSplit + blockIdx.y;
+    pv[idx] = bv, pi[idx] = best, ps[idx] = sv;
+  }
+}
+
+__global__ __launch_bounds__(kArgSplit) void argmax_margin_merge_kernel(const float* pv, const int* pi, const float* ps,
+                                                                        int32_t* out, float* margin) {
+  __shared__ float ldv[kArgSplit], lds[kArgSplit];
+  __shared__ int ldi[kArgSplit];
+  const uint32_t idx = blockIdx.x * kArgSplit + threadIdx.x;
+  float v = pv[idx], s = ps[idx];
+  const int best = block_argmax_top2<kArgSplit>(&v, pi[idx], &s, ldv, ldi, lds);
+  if (!threadIdx.x) {
+    out[blockIdx.x] = best;
+    if (margin) {
+      if (best < 0) margin[blockIdx.x] = NAN;
+      else if (v == s) margin[blockIdx.x] = 0.0f;
+      else if (s == -INFINITY) margin[blockIdx.x] = v == -INFINITY ? 0.0f : INFINITY;
+      else margin[blockIdx.x] = v - s;
+    }
+  }
+}
+
 // single-block sampling helper (shared by ops_sample and small-vocab ops_sample_batch): one block per row,
 // each thread a contiguous slice in id order, every sum in one fixed order - exact 1024-slice determinism
 constexpr int kSampThreads = 1024;
@@ -508,6 +589,10 @@ extern "C" uint64_t ops_argmax_scratch(uint32_t rows) {
   return (uint64_t) rows * kArgSplit * (sizeof(float) + sizeof(int));
 }
 
+extern "C" uint64_t ops_argmax_margin_scratch(uint32_t rows) {
+  return (uint64_t) rows * kArgSplit * (2 * sizeof(float) + sizeof(int));
+}
+
 extern "C" bool ops_argmax(const float* x, uint32_t n, uint32_t rows, uint32_t stride, int32_t* out, void* scratch,
                            void* stream) {
   if (!x || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || stride < n) return false;
@@ -528,6 +613,21 @@ extern "C" bool ops_argmax_add(const float* x, uint32_t x_stride, const float* a
   argmax_part_kernel<true><<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, x_stride, a, a_stride, n, pv, pi);
   if (!ok()) return false;
   argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
+  return ok();
+}
+
+extern "C" bool ops_argmax_add_margin(const float* x, uint32_t x_stride, const float* a, uint32_t a_stride, uint32_t n,
+                                      uint32_t rows, int32_t* out, float* margin, void* scratch, void* stream) {
+  if (!x || !a || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || x_stride < n || a_stride < n)
+    return false;
+  const uint64_t seg = (uint64_t) rows * kArgSplit;
+  float* pv = (float*) scratch;
+  float* ps = pv + seg;
+  int* pi = (int*) (ps + seg);
+  argmax_add_margin_part_kernel<<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, x_stride, a, a_stride, n, pv,
+                                                                                       pi, ps);
+  if (!ok()) return false;
+  argmax_margin_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, ps, out, margin);
   return ok();
 }
 

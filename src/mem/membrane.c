@@ -367,6 +367,13 @@ void membrane_guess(Membrane *m, uint32_t unit)
     return;
   const bool cold = pool_state(m->stream, unit) == POOL_COLD;
   pool_want(m->stream, unit, m->visits + 1);
+  if (pool_state(m->stream, unit) == POOL_COLD && m->n_guess)
+  {
+    /* tiny stream pool blocked by draining stale guesses: drain deterministically and retry */
+    char perr[OSMOS_ERR] = "";
+    if (drop_guesses(m, true, false, perr))
+      pool_want(m->stream, unit, m->visits + 1);
+  }
   const bool in_stream = pool_state(m->stream, unit) != POOL_COLD;
   if (in_stream && !m->in_guess[unit])
     m->in_guess[unit] = true, m->guess_u[m->n_guess++] = unit;
@@ -475,11 +482,70 @@ bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS
   return in && pool_dev(in, unit, dev);
 }
 
+bool membrane_reading(const Membrane *m, uint32_t unit)
+{
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
+    return false;
+  const Pool *in = pool_in(m, unit);
+  return in && pool_state(in, unit) == POOL_READING;
+}
+
+bool membrane_parts_ready(const Membrane *m, uint32_t unit, uint32_t mask, const void *dev[POOL_PARTS])
+{
+  if (!m || !dev || unit >= m->n_units || m->n_failed || dead(m, unit))
+    return false;
+  if (membrane_ready(m, unit, dev))
+    return true;
+  const Pool *in = pool_in(m, unit);
+  if (!in || pool_state(in, unit) != POOL_READING || reads_cancelled(m->reads, unit))
+    return false;
+  return (reads_parts_ready(m->reads, unit) & mask) == mask && pool_reading_dev(in, unit, dev);
+}
+
+bool membrane_pump(Membrane *m, char err[OSMOS_ERR])
+{
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
+  if (m->n_failed)
+    return osmos_fail(err, "%s", kBroken);
+  return pump(m, false, err);
+}
+
+bool membrane_pump_wait(Membrane *m, uint32_t unit_hint, char err[OSMOS_ERR])
+{
+  if (!m)
+    return osmos_fail(err, "the membrane: no handle");
+  if (m->n_failed)
+    return osmos_fail(err, "%s", kBroken);
+  if (!reads_out(m->reads)) /* no read in flight: no end will ever wake the wait (a failed read, its end pumped) */
+    return osmos_fail(err, "an expert's read from its file failed (nothing left reading to wait for)");
+  const int k = unit_hint < m->n_units && m->guessed[unit_hint] == m->visits;
+  const uint64_t t0 = now_ns();
+  if (!pump(m, true, err))
+    return false;
+  m->stats.waits[k]++, m->stats.wait_ns[k] += now_ns() - t0;
+  return true;
+}
+
 bool membrane_in_stream(const Membrane *m, uint32_t unit)
 {
   if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
     return false;
   return pool_state(m->pool, unit) == POOL_COLD && pool_state(m->stream, unit) == POOL_READING;
+}
+
+bool membrane_in_pool(const Membrane *m, uint32_t unit)
+{
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
+    return false;
+  return pool_state(m->pool, unit) == POOL_PINNED;
+}
+
+bool membrane_was_guessed(const Membrane *m, uint32_t unit)
+{
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit) || !m->visits)
+    return false;
+  return m->guessed[unit] == m->visits;
 }
 
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR])

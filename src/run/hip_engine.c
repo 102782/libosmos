@@ -110,7 +110,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->profile, OSMOS_TAKES_PROFILE, "profile (Inkling's)"},
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
       {o->keep != 0, OSMOS_TAKES_KEEP, "keep (DeepSeek's)"},
-      {o->no_draft_depth, OSMOS_TAKES_DRAFT_DEPTH, "no_draft_depth (Qwen's MTP head's)"},
+      {o->no_draft_depth, OSMOS_TAKES_DRAFT_DEPTH, "no_draft_depth (Qwen's MTP and DeepSeek's DSpark)"},
       {o->drafter_feature != NULL, OSMOS_TAKES_DRAFTER_FEATURE, "drafter_feature (Qwen's DFlash2 drafter's)"},
       {o->recur != NULL || o->recur_passes || o->recur_cd != 0.0f || o->recur_cd_first || o->recur_prompt_split,
        OSMOS_TAKES_RECUR,

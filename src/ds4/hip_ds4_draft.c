@@ -149,11 +149,17 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
   }
   int32_t prev[DRAFTER_LANES];
   float cum[DRAFTER_LANES];
+  DraftRound rd[DRAFTER_LANES];
   bool live[DRAFTER_LANES], head = false;
   uint32_t nlive = lanes;
+  DraftDepth depth = {0};
+  float base_cost = 1.0f;
+  const bool use_depth = f->draft_depth && (conf_min > 0.0f || cum_min > 0.0f) &&
+                         draft_ds4_depth(forward_whole(f), forward_resident_frac(f), &base_cost, &depth);
   for (uint32_t i = 0; i < lanes; i++)
-    prev[i] = y[i], cum[i] = 1.0f, live[i] = true;
+    prev[i] = y[i], cum[i] = 1.0f, rd[i] = draft_round_start_at(base_cost), live[i] = true;
   const uint32_t out_type = fwd_type(f, f->w->output);
+  const void *out_w = fwd_dev(f, f->w->output);
   const bool head_x16 = n <= MM_MAX_TOKENS && mm_known(out_type) && mm_fits(out_type, V, D);
   for (uint32_t t = 0; nlive && t < T; t++)
   {
@@ -173,12 +179,29 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
     {
       if (!live[i])
         continue;
-      const float c = 1.0f / (1.0f + expf(-d->cval_h[i]));
-      conf[(uint64_t)i * stride + t] = c;
-      if (!draft_accept(c, conf_min, cum_min, &cum[i]))
-        live[i] = false, nlive--;
+      if (use_depth)
+      {
+        /* exact upper bound at max clamped margin (12): skips head/markov only when impossible to accept */
+        const float p_max = draft_margin_prob(d->cval_h[i], 12.0f, DRAFT_DS4_WC, DRAFT_DS4_WM, DRAFT_DS4_BIAS);
+        float c_probe = cum[i];
+        DraftRound r_probe = rd[i];
+        if (!draft_accept(p_max, conf_min, cum_min, &c_probe) || !draft_depth_keep(&depth, p_max, &r_probe))
+        {
+          conf[(uint64_t)i * stride + t] = p_max;
+          live[i] = false, nlive--;
+        }
+        else
+          any = true;
+      }
       else
-        any = true;
+      {
+        const float c = 1.0f / (1.0f + expf(-d->cval_h[i]));
+        conf[(uint64_t)i * stride + t] = c;
+        if (!draft_accept(c, conf_min, cum_min, &cum[i]))
+          live[i] = false, nlive--;
+        else
+          any = true;
+      }
     }
     if (!any)
       break;
@@ -188,7 +211,7 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
       bool held_head = head_x16;
       head = (head_x16 ? ops_rms_x16(d->xc, D, D, d->norm, g->rms_eps, n, NULL, D, d->x16, d->overflow, NULL)
                        : ops_rms(d->xc, D, D, d->norm, g->rms_eps, n, d->xn, D, NULL)) &&
-             drafter_mat(d, out_type, fwd_dev(f, f->w->output), V, d->vocab, NULL, 0, NULL, D, d->xn, n, &held_head);
+             drafter_mat(d, out_type, out_w, V, d->vocab, NULL, 0, NULL, D, d->xn, n, &held_head);
       if (!head)
       {
         (void)gpu_stream_drain(NULL);
@@ -197,7 +220,8 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
       head_ran = true;
     }
     ok = mv_strided(QTYPE_BF16, d->mk_head, V, d->rank, d->cat + D, C, lanes, d->mk, V, NULL) &&
-         ops_argmax_add(d->vocab + (uint64_t)t * V, T * V, d->mk, V, V, lanes, d->best, d->best_part, NULL) &&
+         ops_argmax_add_margin(d->vocab + (uint64_t)t * V, T * V, d->mk, V, V, lanes, d->best, d->margin, d->best_part,
+                               NULL) &&
          fwd_settle_spin(d->f);
     if (!ok)
     {
@@ -214,6 +238,16 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
       {
         live[i] = false, nlive--;
         continue;
+      }
+      if (use_depth)
+      {
+        const float p = draft_margin_prob(d->cval_h[i], d->margin_h[i], DRAFT_DS4_WC, DRAFT_DS4_WM, DRAFT_DS4_BIAS);
+        conf[(uint64_t)i * stride + t] = p;
+        if (!draft_accept(p, conf_min, cum_min, &cum[i]) || !draft_depth_keep(&depth, p, &rd[i]))
+        {
+          live[i] = false, nlive--;
+          continue;
+        }
       }
       drafts[(uint64_t)i * stride + t] = prev[i] = d->best_h[i]; /* greedy: the most, ties to the lowest token */
       counts[i] = (int)t + 1;

@@ -195,7 +195,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false};
   return forward_create_with(w, &o, err);
 }
 
@@ -283,6 +283,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->eg_fd = -1;
   f->pf.on = getenv("DS4_PROFILE") != NULL;
   f->no_int8 = o && o->no_int8;
+  f->draft_depth = !(o && o->no_draft_depth);
   for (int i = 0; i < FWD_MAX_FILES; i++)
     f->fds[i] = f->dfds[i] = -1;
   DsparkIndex *dix = NULL;
@@ -381,6 +382,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   dspark_index_destroy(dix);
   ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err) && fwd_keep_routers(f, err) &&
        (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
+  if (ok)
+    fwd_lookahead_make(f);
   if (!ok)
   {
     forward_destroy(f);
@@ -455,6 +458,8 @@ void forward_destroy(Forward *f)
     hipEventDestroy(f->routed);
   if (f->passed)
     hipEventDestroy(f->passed);
+  if (f->look_ev)
+    hipEventDestroy(f->look_ev);
   if (f->e_sh_in)
     hipEventDestroy(f->e_sh_in);
   if (f->e_sh_out)
