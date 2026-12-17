@@ -137,17 +137,11 @@ __global__ __launch_bounds__(kTopThreads / 2) void top_sum_merge_kernel(const To
 // When Softcap is true (softcap > 0), applies cap * tanhf(x / cap) to both logits[i] and max_vals on the fly, avoiding
 // an extra full-vocab ops_softcap pass.
 template <bool Softcap>
-__global__ __launch_bounds__(kTopThreads) void top_sum_given_max_kernel(const float* __restrict__ logits, uint32_t n,
-                                                                        uint32_t stride,
-                                                                        const float* __restrict__ max_vals,
-                                                                        uint32_t max_stride, float softcap, float* p) {
-  __shared__ float lds[kTopThreads];
-  const uint32_t r = blockIdx.x;
-  const float* l = logits + (uint64_t) r * stride;
-  float bv = max_vals[(uint64_t) r * max_stride];
-  if constexpr (Softcap) bv = softcap * tanhf(bv / softcap);
+__device__ inline float top_sum_stripe(const float* __restrict__ l, uint32_t n, uint32_t start, float max_val,
+                                       float softcap) {
+  const float bv = Softcap ? (softcap * tanhf(max_val / softcap)) : max_val;
   float sum = 0.0f;
-  uint32_t i = threadIdx.x;
+  uint32_t i = start;
   for (; i + 3u * kTopThreads < n; i += 4u * kTopThreads) {
     float a0 = l[i], a1 = l[i + kTopThreads], a2 = l[i + 2u * kTopThreads], a3 = l[i + 3u * kTopThreads];
     if constexpr (Softcap) {
@@ -166,7 +160,19 @@ __global__ __launch_bounds__(kTopThreads) void top_sum_given_max_kernel(const fl
     if constexpr (Softcap) a = softcap * tanhf(a / softcap);
     sum += expf(a - bv);
   }
-  sum = block_sum<kTopThreads>(sum, lds);
+  return sum;
+}
+
+template <bool Softcap>
+__global__ __launch_bounds__(kTopThreads) void top_sum_given_max_kernel(const float* __restrict__ logits, uint32_t n,
+                                                                        uint32_t stride,
+                                                                        const float* __restrict__ max_vals,
+                                                                        uint32_t max_stride, float softcap, float* p) {
+  __shared__ float lds[kTopThreads];
+  const uint32_t r = blockIdx.x;
+  const float sum = block_sum<kTopThreads>(
+      top_sum_stripe<Softcap>(logits + (uint64_t) r * stride, n, threadIdx.x, max_vals[(uint64_t) r * max_stride], softcap),
+      lds);
   if (!threadIdx.x) p[r] = 1.0f / sum;
 }
 
@@ -177,30 +183,8 @@ __global__ __launch_bounds__(kTopWave) void top_sum_part_given_max_kernel(const 
                                                                           uint32_t max_stride, float softcap,
                                                                           TopRowScratch* sc) {
   const uint32_t r = blockIdx.x, g = blockIdx.y * kTopWave + threadIdx.x;
-  const float* l = logits + (uint64_t) r * stride;
-  float bv = max_vals[(uint64_t) r * max_stride];
-  if constexpr (Softcap) bv = softcap * tanhf(bv / softcap);
-  float sum = 0.0f;
-  uint32_t i = g;
-  for (; i + 3u * kTopThreads < n; i += 4u * kTopThreads) {
-    float a0 = l[i], a1 = l[i + kTopThreads], a2 = l[i + 2u * kTopThreads], a3 = l[i + 3u * kTopThreads];
-    if constexpr (Softcap) {
-      a0 = softcap * tanhf(a0 / softcap);
-      a1 = softcap * tanhf(a1 / softcap);
-      a2 = softcap * tanhf(a2 / softcap);
-      a3 = softcap * tanhf(a3 / softcap);
-    }
-    sum += expf(a0 - bv);
-    sum += expf(a1 - bv);
-    sum += expf(a2 - bv);
-    sum += expf(a3 - bv);
-  }
-  for (; i < n; i += kTopThreads) {
-    float a = l[i];
-    if constexpr (Softcap) a = softcap * tanhf(a / softcap);
-    sum += expf(a - bv);
-  }
-  sc[r].tsum[g] = sum;
+  sc[r].tsum[g] =
+      top_sum_stripe<Softcap>(logits + (uint64_t) r * stride, n, g, max_vals[(uint64_t) r * max_stride], softcap);
 }
 
 __global__ __launch_bounds__(kThreads) void join_kernel(const float* e, const float* h, uint32_t n_tok, uint32_t hc,

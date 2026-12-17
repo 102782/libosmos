@@ -14,7 +14,7 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define DF_BATCH_MAX 32
+#define DF_BATCH_MAX 64
 
 static uint32_t tensor_type(const Q4xDflash *df, const uint32_t *types, const GgufTensor *t)
 {
@@ -437,12 +437,18 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     return osmos_fail(err, "no forward with a drafter, no sequences, or past max lanes");
   if (max_drafts && (!drafts || !conf || stride < max_drafts))
     return osmos_fail(err, "no draft output buffers or stride under max_drafts");
+  const Q4xDflashGeometry *g = &b->df->geo;
+  const int32_t valid_v = g->valid_vocab ? g->valid_vocab : g->n_vocab;
   for (uint32_t i = 0; i < n_lanes; i++)
   {
     if (!lanes[i].id || !lanes[i].cursor)
       return osmos_fail(err, "no sequence");
     if (lanes[i].broken)
       return osmos_fail(err, "a sequence after a failed step: load it, or make another");
+    if (y[i] < 0 || y[i] >= valid_v)
+      return osmos_fail(err, "a token not of the vocabulary");
+    if (b->require_seeded && lanes[i].cursor->pos != lanes[i].pos)
+      return osmos_fail(err, "the drafter's context not seeded to the sequence's position");
     for (uint32_t j = 0; j < i; j++)
       if (lanes[j].id == lanes[i].id)
         return osmos_fail(err, "a sequence twice");
@@ -450,7 +456,6 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   if (!b->settle_ovf(b->host_ctx, err) || !sweep_async_overflow(b, err))
     return false;
   memset(counts, 0, (size_t)n_lanes * sizeof *counts);
-  const Q4xDflashGeometry *g = &b->df->geo;
   const uint32_t B = (uint32_t)g->block;
   const uint32_t eff_block = g->confidence ? B + 1u : B; /* df_draft_count subtracts 1 */
   uint32_t idx[DF_BATCH_MAX], ns[DF_BATCH_MAX], active = 0;
@@ -460,7 +465,10 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   {
     DfCursor *c = lanes[i].cursor;
     if (df_ovf_is_poisoned(b->ovf, c->seed_gen))
+    {
       invalidate_cursor(b, c, lanes[i].pos);
+      continue;
+    }
     const uint32_t n = df_draft_count(eff_block, b->max_ctx, lanes[i].pos, max_drafts, b->max_draft_cap);
     if (!n || c->pos != lanes[i].pos)
       continue;
@@ -514,34 +522,26 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     if (!b->reset_ovf(b->host_ctx, err))
       return false;
     df_ovf_record_overflow(b->ovf);
-    /* invalidate any lane in this chunk whose seed fell in the overflow window */
-    uint32_t retry_n = 0;
-    for (uint32_t j = 0; j < m; j++)
-    {
-      const uint32_t i = idx[a + j];
-      if (df_ovf_is_poisoned(b->ovf, lanes[i].cursor->seed_gen))
-        invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
-      else
-        retry_n++;
-    }
-    /* Retry clean lanes: on mm if overflow came purely from an earlier async seed, or on F32 matvec if draft_mm_retry */
-    const bool retry_mm = had_unverified && retry_n > 0;
-    const bool retry_f32 = !retry_mm && b->draft_mm_retry && retry_n > 0;
-    if (!retry_mm && !retry_f32)
-      continue;
+    /* invalidate any lane in this chunk whose seed fell in the overflow window; collect clean lanes for retry */
     DfRings rrs[DF_BATCH_MAX];
     int32_t rys[DF_BATCH_MAX], rpos[DF_BATCH_MAX], rcfrom[DF_BATCH_MAX];
     uint32_t ridx[DF_BATCH_MAX], rns[DF_BATCH_MAX], rm = 0;
     for (uint32_t j = 0; j < m; j++)
     {
       const uint32_t i = idx[a + j];
-      if (lanes[i].cursor->pos != lanes[i].pos)
+      if (df_ovf_is_poisoned(b->ovf, lanes[i].cursor->seed_gen))
+      {
+        invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
         continue;
+      }
       ridx[rm] = i, rrs[rm] = rs[a + j], rys[rm] = ys[a + j], rpos[rm] = pos0[a + j], rcfrom[rm] = cfrom[a + j],
       rns[rm] = ns[a + j];
       rm++;
     }
-    if (!rm)
+    /* Retry clean lanes: on mm if overflow came purely from an earlier async seed, or on F32 matvec if draft_mm_retry */
+    const bool retry_mm = had_unverified && rm > 0;
+    const bool retry_f32 = !retry_mm && b->draft_mm_retry && rm > 0;
+    if (!retry_mm && !retry_f32)
       continue;
     if (!b->make_host(b->host_ctx, retry_mm, &h))
       return osmos_fail(err, "a GPU call failed (a draft)");

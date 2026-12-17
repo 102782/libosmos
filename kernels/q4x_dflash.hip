@@ -735,6 +735,20 @@ __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
   }
 }
 
+template <bool X16, bool SKIP_ANCHOR>
+bool launch_conv_add_rms(uint32_t blocks, bool narrow, const float* x, uint32_t total, uint32_t out_rows,
+                         uint32_t block, uint32_t dim, uint32_t group, const float* base, const float* dyn,
+                         uint32_t dyn_stride, float* h, const float* w_next, float eps, float* xn, Q4xX16 sd,
+                         hipStream_t s) {
+  if (narrow)
+    conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsNarrow><<<blocks, kThreads, 0, s>>>(
+        x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  else
+    conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsWide><<<blocks, kThreads, 0, s>>>(
+        x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+  return ok();
+}
+
 }  // namespace
 
 extern "C" bool q4x_df_rope(float* x, uint32_t n_tok, uint32_t heads, uint32_t stride, const int32_t* pos, float base,
@@ -808,36 +822,17 @@ extern "C" bool q4x_df_conv_add_rms_x16(const float* x, uint32_t lanes, uint32_t
   const Q4xX16 sd = use_x16 ? *side : Q4xX16{nullptr, nullptr, 1, 0};
   const bool narrow = dim <= kConvRmsNarrow * kThreads;
   hipStream_t s = st(stream);
-  if (use_x16 && skip_anchor) {
-    if (narrow)
-      conv_add_rms_kernel<true, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-    else
-      conv_add_rms_kernel<true, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  } else if (use_x16) {
-    if (narrow)
-      conv_add_rms_kernel<true, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-    else
-      conv_add_rms_kernel<true, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  } else if (skip_anchor) {
-    if (narrow)
-      conv_add_rms_kernel<false, true, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-    else
-      conv_add_rms_kernel<false, true, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  } else {
-    if (narrow)
-      conv_add_rms_kernel<false, false, kConvRmsNarrow><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-    else
-      conv_add_rms_kernel<false, false, kConvRmsWide><<<(uint32_t) blocks, kThreads, 0, s>>>(
-          x, (uint32_t) total, (uint32_t) out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  }
-  return ok();
+  if (use_x16 && skip_anchor)
+    return launch_conv_add_rms<true, true>((uint32_t) blocks, narrow, x, (uint32_t) total, (uint32_t) out_rows, block,
+                                           dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd, s);
+  if (use_x16)
+    return launch_conv_add_rms<true, false>((uint32_t) blocks, narrow, x, (uint32_t) total, (uint32_t) out_rows, block,
+                                            dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd, s);
+  if (skip_anchor)
+    return launch_conv_add_rms<false, true>((uint32_t) blocks, narrow, x, (uint32_t) total, (uint32_t) out_rows, block,
+                                            dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd, s);
+  return launch_conv_add_rms<false, false>((uint32_t) blocks, narrow, x, (uint32_t) total, (uint32_t) out_rows, block,
+                                           dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd, s);
 }
 
 extern "C" bool q4x_df_ring(float* ring, uint32_t ring_rows, const float* x, uint32_t n, uint32_t row, int32_t pos0,

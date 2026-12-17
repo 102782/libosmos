@@ -125,7 +125,7 @@ bool q4x_seq_reset(Q4xSeq *s)
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
-  s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1; /* the head: nothing pending, no step */
+  s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0; /* the head: nothing pending, no step */
   df_cursor_reset(&s->df, 0, ++s->f->df_gen_next);                        /* the drafter: no context */
   s->broken = !ok;                                                        /* a reset that failed leaves it refused */
   return ok;
@@ -180,6 +180,7 @@ static const char *check_meta(const Q4xSeq *s, int32_t pos, int32_t n_last, cons
 
 bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!s || !sink)
     return osmos_fail(err, "no sequence or sink");
   if (s->broken)
@@ -199,6 +200,7 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
 
 bool q4x_seq_reset_to(Q4xSeq *s, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   return !s ? osmos_fail(err, "no sequence") : q4x_seq_reset(s) || osmos_fail(err, "the sequence's reset: a GPU call failed");
 }
 
@@ -210,6 +212,7 @@ static bool refuse(Q4xSeq *s, char *err, const char *why)
 
 bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (s && s->f)
     s->f->kv_full = false;
   if (!s || !src)
@@ -240,7 +243,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;
   s->pend_pos = h.pend_pos, s->step_n = 0; /* the head's cache the state's (parts()); its last step's taps not */
-  s->mtp_own = s->f->mtp ? h.pos : 0, s->mtp_seed_from = -1;
+  s->mtp_own = s->f->mtp ? h.pos : 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
   df_cursor_reset(&s->df, s->pos, ++s->f->df_gen_next); /* the drafter's rings are not the state's: its context starts here */
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
@@ -276,7 +279,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)
     s->mtp_own = s->pos;
-  s->mtp_seed_from = -1;
+  s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
   s->cur = (s->cur + Q4X_SLOTS - n) % Q4X_SLOTS;
   return true;
 }
@@ -324,6 +327,7 @@ uint64_t q4x_seq_mark_bytes(const Q4xSeq *s)
 
 bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!s || !out || bytes != q4x_seq_mark_bytes(s))
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
@@ -342,6 +346,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
 
 bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!s || !in || bytes != q4x_seq_mark_bytes(s))
     return osmos_fail(err, "no sequence, or a mark not its size");
   MarkHeader h;
@@ -367,7 +372,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */
-  s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos, s->mtp_seed_from = -1;
+  s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
   (void)df_cursor_mark_restore(&s->df, s->f->df ? s->f->df_ring : 0u, s->pos, h.df_gen, ++s->f->df_gen_next);
   return true;
 }

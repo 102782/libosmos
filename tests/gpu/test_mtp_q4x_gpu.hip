@@ -14,6 +14,7 @@
 
 extern "C" {
 #include "osmos/run/engine.h"
+#include "osmos/text/tokenizer.h"
 }
 
 constexpr uint32_t kCtx = 1024, kStep = 256, kPrompt = 200, kGen = 96;
@@ -21,12 +22,44 @@ constexpr const char* kMtp = "%s/Models/qwen38/MTP/mtp-Qwen3.8-Flash-Next-shared
 constexpr const char* kDflash = "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf";
 constexpr const char* kQwen4 = "%s/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
 constexpr const char* kQwen4Q4 = "%s/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+constexpr const char* kQwen4Mtp = "%s/Models/qwen4-35b-a3b/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf";
+constexpr const char* kQwen4Dflash = "%s/Models/qwen4-35b-a3b/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf";
 
 static std::vector<int32_t> dump_ids() {
   FILE* f = std::fopen((home_path(kQwenDump) + "/ids.txt").c_str(), "r");
   std::vector<int32_t> v;
   for (int32_t x; f && std::fscanf(f, "%d,", &x) == 1;) v.push_back(x);
   if (f) std::fclose(f);
+  return v;
+}
+
+static std::vector<int32_t> prompt_ids(const std::string& gguf_path) {
+  std::vector<int32_t> v = dump_ids();
+  if (v.size() >= kPrompt) return v;
+  char err[OSMOS_ERR] = "";
+  Gguf* g = gguf_header(gguf_path.c_str(), err);
+  Tokenizer* tk = g ? tokenizer_create(g, err) : nullptr;
+  CHECK(tk);
+  static const char kText[] =
+      "Write a concise C function that performs binary search on a sorted array of 32-bit signed integers and "
+      "returns the index of the target element or -1 if the target is not present. Include careful handling of "
+      "midpoint overflow using lo + (hi - lo) / 2, explain the loop invariant, and trace an example with an array "
+      "of eight elements. Then show how the same pattern generalizes to finding the lower bound of a range of "
+      "duplicate keys in a sorted table, and discuss cache locality versus branch prediction on modern CPUs. "
+      "Keep the code clean, idiomatic, and free of undefined behavior across empty arrays and boundary values. "
+      "Also provide a small set of unit test assertions covering empty input, single-element arrays, missing keys "
+      "below the minimum, missing keys above the maximum, and targets at every position in the array.\n\n```c\n"
+      "#include <stddef.h>\n#include <stdint.h>\n\nint binary_search(const int32_t *a, size_t n, int32_t key) {\n"
+      "  size_t lo = 0, hi = n;\n  while (lo < hi) {\n    size_t mid = lo + (hi - lo) / 2;\n"
+      "    if (a[mid] < key) lo = mid + 1;\n    else if (a[mid] > key) hi = mid;\n    else return (int)mid;\n"
+      "  }\n  return -1;\n}\n```\n";
+  v.resize(1024);
+  int n = tokenizer_encode(tk, kText, std::strlen(kText), false, v.data(), (int) v.size());
+  CHECK(n > 0);
+  v.resize((size_t) n);
+  while (v.size() < kPrompt + 64) v.insert(v.end(), v.begin(), v.begin() + n);
+  tokenizer_destroy(tk);
+  gguf_destroy(g);
   return v;
 }
 
@@ -171,11 +204,12 @@ static void firsts(Osmos* e, const std::vector<int32_t>& ids, Firsts* f) {
 }
 
 static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path, const char* name,
-                    bool no_depth, Firsts* f) {
+                    bool no_depth, Firsts* f, const char* feature = nullptr) {
   char err[OSMOS_ERR] = "";
   OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
   o.kv_tokens = 2048;  // drafted_together holds 3 live sequences (up to 4 pages with near_the_end)
   o.no_draft_depth = no_depth;
+  o.drafter_feature = feature;
   Osmos* e = osmos_create(m, &o, err);
   if (!e) std::fprintf(stderr, "  %s\n", err);
   CHECK(e);
@@ -250,34 +284,46 @@ static void by_cost_and_floors(OsmosModel* m, const std::vector<int32_t>& ids, c
 
 int main() {
   std::printf("[test_mtp_q4x_gpu] start\n");
-  const std::string first = home_path(kQwenFirst), mtp = home_path(kMtp), dflash = home_path(kDflash);
-  const std::vector<int32_t> ids = dump_ids();
   int ndev = 0;
-  const bool has_mtp = !access(mtp.c_str(), R_OK), has_dflash = !access(dflash.c_str(), R_OK);
-  if (access(first.c_str(), R_OK) || (!has_mtp && !has_dflash) || ids.size() < kPrompt ||
-      hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
-    std::printf("[test_mtp_q4x_gpu] skipped: no Qwen3.8 UD-IQ3_XXS, a drafter, the dump's ids or a GPU\n");
+  if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    std::printf("[test_mtp_q4x_gpu] skipped: no GPU\n");
+    return 77;
+  }
+  const std::string first = home_path(kQwenFirst), mtp = home_path(kMtp), dflash = home_path(kDflash);
+  const bool has_q38 = !access(first.c_str(), R_OK), has_mtp = !access(mtp.c_str(), R_OK),
+             has_dflash = !access(dflash.c_str(), R_OK);
+  std::string q4 = home_path(kQwen4);
+  if (access(q4.c_str(), R_OK)) q4 = home_path(kQwen4Q4);
+  const bool has_q4 = !access(q4.c_str(), R_OK);
+  if ((!has_q38 || (!has_mtp && !has_dflash)) && !has_q4) {
+    std::printf("[test_mtp_q4x_gpu] skipped: no Qwen3.8 + drafter or Qwen4 model\n");
     return 77;
   }
   char err[OSMOS_ERR] = "";
-  const OsmosFiles files = {first.c_str(), nullptr, nullptr};
-  OsmosModel* m = osmos_open(&files, err);
-  CHECK(m);
-  // the model as its own drafter: not an MTP head
-  const OsmosOptions bad = {kCtx, kStep, 0, nullptr, false, first.c_str(), false, 0, false};
-  CHECK(!osmos_create(m, &bad, err) && std::strstr(err, "nextn"));
-  if (has_mtp) by_cost_and_floors(m, ids, mtp);
-  if (has_dflash) drafted(m, ids, dflash, "DFlash2", false, nullptr);
-  osmos_close(m);
-  // Qwen4-35B-A3B's own head (the drafter "inline": the model's nextn layer), where a Qwen4 set is present
-  std::string q4 = home_path(kQwen4);
-  if (access(q4.c_str(), R_OK)) q4 = home_path(kQwen4Q4);
-  if (!access(q4.c_str(), R_OK)) {
+  if (has_q38 && (has_mtp || has_dflash)) {
+    const std::vector<int32_t> ids = prompt_ids(first);
+    const OsmosFiles files = {first.c_str(), nullptr, nullptr};
+    OsmosModel* m = osmos_open(&files, err);
+    CHECK(m);
+    // the model as its own drafter: not an MTP head
+    const OsmosOptions bad = {kCtx, kStep, 0, nullptr, false, first.c_str(), false, 0, false};
+    CHECK(!osmos_create(m, &bad, err) && std::strstr(err, "nextn"));
+    if (has_mtp) by_cost_and_floors(m, ids, mtp);
+    if (has_dflash) drafted(m, ids, dflash, "DFlash2", false, nullptr);
+    osmos_close(m);
+  }
+  // Qwen4-35B-A3B: inline MTP, standalone Q8_0 MTP, and llama.cpp DFlash2
+  if (has_q4) {
+    const std::vector<int32_t> ids = prompt_ids(q4);
     const OsmosFiles f4 = {q4.c_str(), nullptr, nullptr};
     OsmosModel* m4 = osmos_open(&f4, err);
     CHECK(m4);
     std::printf("  Qwen4-35B-A3B:\n");
     by_cost_and_floors(m4, ids, "inline");
+    const std::string q4_mtp = home_path(kQwen4Mtp);
+    if (!access(q4_mtp.c_str(), R_OK)) drafted(m4, ids, q4_mtp, "Qwen4 standalone MTP", false, nullptr);
+    const std::string q4_df = home_path(kQwen4Dflash);
+    if (!access(q4_df.c_str(), R_OK)) drafted(m4, ids, q4_df, "Qwen4 DFlash2", false, nullptr, "hc_mixed");
     osmos_close(m4);
   } else
     std::printf("  Qwen4-35B-A3B: not present, skipped\n");

@@ -1,0 +1,125 @@
+/* Shared internal GGUF schema & tensor-claiming helpers for DFlash2/DSpark loaders (dflash.c, dflash_llama.c). */
+#ifndef OSMOS_Q4X_DFLASH_IMPL_H
+#define OSMOS_Q4X_DFLASH_IMPL_H
+
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "osmos/err.h"
+#include "osmos/gpu/ops.h"
+#include "osmos/model/qtype.h"
+#include "osmos/q4x/dflash.h"
+#include "../model/gguf_meta.h"
+
+#define DF_MAT (QTYPE_MV | QTYPE_MM)
+#define DF_ROWS QTYPE_EMBED
+#define DF_F32 0
+#define DF_DECODED QTYPE_DECODE
+#define DF_T_F32 0
+#define DF_NAME_MAX 64
+
+#define DF_TOP(f) offsetof(Q4xDflash, f)
+#define DF_LAY(f) offsetof(Q4xDflashLayer, f)
+
+typedef enum DfDim
+{
+  DF_D_NONE,
+  DF_D_EMBD,
+  DF_D_TAPS,
+  DF_D_Q,
+  DF_D_KV,
+  DF_D_HEAD,
+  DF_D_FF,
+  DF_D_CONV,
+  DF_D_CONV_PROJ,
+  DF_D_RANK,
+  DF_D_VOCAB,
+  DF_D_TWO,
+  DF_D_ONE,
+  DF_D_CONF
+} DfDim;
+
+typedef struct DfRole
+{
+  const char *name;
+  size_t field;
+  uint32_t path;
+  DfDim dims[3];
+} DfRole;
+
+static inline uint64_t df_role_dim(const Q4xDflashGeometry *g, DfDim d)
+{
+  switch (d)
+  {
+  case DF_D_EMBD: return (uint64_t)g->n_embd;
+  case DF_D_TAPS: return (uint64_t)g->n_taps * (uint64_t)g->n_embd;
+  case DF_D_Q: return (uint64_t)g->n_heads * (uint64_t)g->head_dim;
+  case DF_D_KV: return (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim;
+  case DF_D_HEAD: return (uint64_t)g->head_dim;
+  case DF_D_FF: return (uint64_t)g->ff;
+  case DF_D_CONV: return Q4X_DFLASH_CONV;
+  case DF_D_CONV_PROJ: return 2ull * Q4X_DFLASH_CONV * (uint64_t)(g->n_embd / g->conv_group);
+  case DF_D_RANK: return (uint64_t)g->sel_rank;
+  case DF_D_VOCAB: return (uint64_t)g->n_vocab;
+  case DF_D_TWO: return 2;
+  case DF_D_ONE: return 1;
+  case DF_D_CONF: return (uint64_t)g->n_embd + (uint64_t)g->sel_rank;
+  default: return 0;
+  }
+}
+
+static inline const GgufTensor *df_claim_one(const Gguf *g, bool *taken, const Q4xDflashGeometry *geo, const DfRole *r,
+                                             const char *name, char err[OSMOS_ERR])
+{
+  uint64_t want[3];
+  int n = 0;
+  for (; n < 3 && r->dims[n] != DF_D_NONE; n++)
+    want[n] = df_role_dim(geo, r->dims[n]);
+  return gguf_claim_tensor(g, taken, name, want, n, r->path, 1ull << DF_T_F32, err);
+}
+
+static inline bool df_meta_in(GgufMeta *m, const char *key, int lo, int hi, const char *why, int *out)
+{
+  int v;
+  if (!meta_uint_in(m, key, 0, INT_MAX, &v))
+    return false;
+  if (v < lo || v > hi)
+    return meta_fail(m, key, why);
+  *out = v;
+  return true;
+}
+
+static inline bool df_claim_all(const Gguf *g, Q4xDflash *d, const DfRole *top, size_t n_top, const DfRole *lay,
+                                size_t n_lay, char err[OSMOS_ERR])
+{
+  bool *taken = calloc(g->n_tensors ? g->n_tensors : 1, sizeof *taken);
+  if (!taken)
+    return osmos_fail(err, "dflash: out of memory");
+  bool ok = true;
+  for (size_t i = 0; ok && i < n_top; i++)
+    ok = (*(const GgufTensor **)((char *)d + top[i].field) = df_claim_one(g, taken, &d->geo, &top[i], top[i].name, err)) != NULL;
+  char name[DF_NAME_MAX];
+  for (int l = 0; ok && l < d->geo.n_layers; l++)
+    for (size_t i = 0; ok && i < n_lay; i++)
+    {
+      snprintf(name, sizeof name, "blk.%d.%s", l, lay[i].name);
+      ok = (*(const GgufTensor **)((char *)&d->layer[l] + lay[i].field) =
+                df_claim_one(g, taken, &d->geo, &lay[i], name, err)) != NULL;
+    }
+  const bool sp = d->geo.confidence;
+  if (ok && !sp && (d->sel_pred->type != QTYPE_Q8_0 || d->sel_succ->type != QTYPE_Q8_0))
+    ok = osmos_fail(err, "%s: not Q8_0 (DFlash2 selector codebooks require Q8_0)",
+                    d->sel_pred->type != QTYPE_Q8_0 ? d->sel_pred->name : d->sel_succ->name);
+  if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32)
+    ok = osmos_fail(err, "conf_proj.weight: not BF16 or F32 (the confidence head's dots read it by value)");
+  if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM)
+    ok = osmos_fail(err, "embedding_length: past the 6,144 a drafter's fused norms take");
+  ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
+  free(taken);
+  return ok;
+}
+
+#endif

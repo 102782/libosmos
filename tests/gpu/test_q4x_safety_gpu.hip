@@ -245,12 +245,14 @@ static void check_kernel_bounds_and_edge_cases() {
 static void check_model_backed() {
   const char* home = std::getenv("HOME");
   if (!home) return;
-  const std::string model_path =
+  std::string model_path =
       std::string(home) + "/Models/qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
   const std::string engram_path =
       std::string(home) + "/Models/qwen4-35b-a3b/engram/Qwen4-35B-A3B-engram-BF16.gguf_file";
+  if (access(model_path.c_str(), R_OK))
+    model_path = std::string(home) + "/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
   if (access(model_path.c_str(), R_OK) || access(engram_path.c_str(), R_OK)) {
-    std::printf("  model-backed checks skipped (no Qwen4 IQ3_XXS)\n");
+    std::printf("  model-backed checks skipped (no Qwen4 + Engram)\n");
     return;
   }
   char err[OSMOS_ERR] = "";
@@ -474,6 +476,46 @@ static void check_dflash_mark_ring() {
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
   CHECK(q_mk->df.lo == 64 && q_mk->df.pos == 64);
 
+  // Commit 4: DFlash2 upfront validation (lanes==0, dup seq, bad y keep counts untouched) + async overflow isolation
+  {
+    Q4xForward* qf = q_mk->f;
+    Q4xSeq* qs0 = (Q4xSeq*)oseq_impl(s_ref);
+    Q4xSeq* qs1 = q4x_seq_create(qf, err);
+    CHECK(qs1);
+    std::vector<int32_t> p1(P);
+    for (uint32_t i = 0; i < P; i++) p1[i] = (int32_t)(5000 + (i * 131) % 40000);
+    CHECK(q4x_seq_prompt(qs1, P) && q4x_batch(qf, qs1, p1.data(), P, 0, err) && q4x_dflash_seed(qf, qs1, 0, P, err));
+    int32_t y1 = -1;
+    CHECK(q4x_greedy(qf, P - 1, 1, &y1, err));
+    const uint32_t block = (uint32_t)qf->df->geo.block - 1u;
+    int32_t d1_ref[OSMOS_MAX_BLOCK] = {}, d_both[2][OSMOS_MAX_BLOCK] = {};
+    float c1_ref[OSMOS_MAX_BLOCK] = {}, c_both[2][OSMOS_MAX_BLOCK] = {};
+    int n1_ref = 0, cnt[2] = {77, 88};
+    // Verify qs1 clean first (clears qs1->df_seed_gen)
+    CHECK(q4x_dflash_draft_all(qf, &qs1, &y1, 1, block, 0.0f, 0.0f, d1_ref, c1_ref, block, &n1_ref, err));
+    CHECK(n1_ref == (int)block && qs1->df.seed_gen == 0);
+    // Upfront validation: lanes==0, dup seq, out-of-vocab y leave counts[] untouched
+    Q4xSeq* dup[2] = {qs0, qs0};
+    Q4xSeq* pair[2] = {qs0, qs1};
+    int32_t ypair[2] = {y0, y1}, ybad[2] = {y0, -1};
+    CHECK(!q4x_dflash_draft_all(qf, pair, ypair, 0, block, 0.0f, 0.0f, &d_both[0][0], &c_both[0][0], OSMOS_MAX_BLOCK, cnt, err));
+    CHECK(cnt[0] == 77 && cnt[1] == 88);
+    CHECK(!q4x_dflash_draft_all(qf, dup, ypair, 2, block, 0.0f, 0.0f, &d_both[0][0], &c_both[0][0], OSMOS_MAX_BLOCK, cnt, err));
+    CHECK(cnt[0] == 77 && cnt[1] == 88);
+    CHECK(!q4x_dflash_draft_all(qf, pair, ybad, 2, block, 0.0f, 0.0f, &d_both[0][0], &c_both[0][0], OSMOS_MAX_BLOCK, cnt, err));
+    CHECK(cnt[0] == 77 && cnt[1] == 88);
+    // Async seed overflow isolation: re-seed qs0 (unverified gen), simulate async seed overflow flag, draft [qs0, qs1]
+    CHECK(q4x_seq_reset_to(qs0, err) && q4x_seq_prompt(qs0, P) && q4x_batch(qf, qs0, prompt.data(), P, 0, err) &&
+          q4x_dflash_seed(qf, qs0, 0, P, err) && qs0->df.seed_gen > 0);
+    *qf->df_pin_overflow = 1;
+    CHECK(q4x_dflash_draft_all(qf, pair, ypair, 2, block, 0.0f, 0.0f, &d_both[0][0], &c_both[0][0], OSMOS_MAX_BLOCK, cnt, err));
+    CHECK(cnt[0] == 0 && qs0->df.seed_gen == 0 && qs0->df.lo == (int32_t)P && qs0->df.pos == (int32_t)P);
+    CHECK(cnt[1] == n1_ref && std::memcmp(d_both[1], d1_ref, (size_t)n1_ref * 4) == 0 &&
+          std::memcmp(c_both[1], c1_ref, (size_t)n1_ref * 4) == 0);
+    q4x_seq_destroy(qs1);
+    std::printf("  Commit 4 DFlash2 upfront validation + async seed overflow isolation: ok (clean lane 0-ULP)\n");
+  }
+
   check_mat_n_mixed(q_mk->f);
   oseq_destroy(s_mk);
   oseq_destroy(s_ref);
@@ -490,6 +532,96 @@ static void check_dflash_mark_ring() {
   }
   osmos_close(m);
   std::printf("  DFlash2 mark_load ring preservation, seed_window (2048 vs MTP 1M), & stale-lineage: ok (%d drafts 0-ULP identical)\n", n_ref);
+}
+
+static void check_commit4_q4x_invariants() {
+  const char* home = std::getenv("HOME");
+  if (!home) return;
+  const std::string model_path =
+      std::string(home) + "/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
+  if (access(model_path.c_str(), R_OK)) {
+    std::printf("  Commit 4 Q4x compact logit_rows & MTP invariants skipped (no Qwen4 UD-Q4_K_M)\n");
+    return;
+  }
+  char err[OSMOS_ERR] = "";
+  Gguf* g = gguf_create(model_path.c_str(), err);
+  CHECK(g);
+  Q4xWeights* w = q4x_weights_create_with(g, nullptr, nullptr, err);
+  CHECK(w);
+  Q4xMtp* mtp = q4x_mtp_create(g, w, err);
+  CHECK(mtp);
+
+  // 1) Compact logit_rows (logit_rows = 8 < max_tokens = 600) + MTP multi-seq chunked seed_all (> MM_MAX_TOKENS) + overflow isolation
+  Q4xOptions oc{};
+  oc.max_ctx = 1024, oc.max_tokens = 600, oc.kv_tokens = 2048, oc.budget = 24ull << 30, oc.logit_rows = 8,
+  oc.no_draft_depth = true;
+  Q4xForward* fc = q4x_forward_create_with(w, mtp, &oc, err);
+  CHECK(fc && fc->logit_rows == 8);
+  Q4xSeq* s0 = q4x_seq_create(fc, err);
+  Q4xSeq* s1 = q4x_seq_create(fc, err);
+  CHECK(s0 && s1);
+  std::vector<int32_t> p0(300), p1(300);
+  for (uint32_t i = 0; i < 300; i++) p0[i] = (int32_t)(1000 + (i * 53) % 50000), p1[i] = (int32_t)(7000 + (i * 97) % 50000);
+
+  // Refusals: kept > logit_rows and row0 != 0 fail closed BEFORE breaking sequence
+  CHECK(!q4x_batch(fc, s0, p0.data(), 16, 0, err) && std::strstr(err, "logit_rows") && !s0->broken && q4x_seq_position(s0) == 0);
+  CHECK(!q4x_batch(fc, s0, p0.data(), 4, 1, err) && std::strstr(err, "logit_rows") && !s0->broken && q4x_seq_position(s0) == 0);
+
+  // Multi-seq step with total = 600 > MM_MAX_TOKENS (512), keeping 2 rows (<= 8): seed_all packs & chunks across 512
+  CHECK(q4x_seq_prompt(s0, 300) && q4x_seq_prompt(s1, 300));
+  std::vector<int32_t> both;
+  both.insert(both.end(), p0.begin(), p0.end()), both.insert(both.end(), p1.begin(), p1.end());
+  Q4xSeq* pair[2] = {s0, s1};
+  const uint32_t lens[2] = {300, 300};
+  CHECK(q4x_step(fc, pair, lens, 2, both.data(), 0, err));
+  CHECK(!q4x_kept(fc, 0) && q4x_kept(fc, 299) && !q4x_kept(fc, 300) && q4x_kept(fc, 599));
+  int32_t y0_c = -1, y1_c = -1;
+  CHECK(q4x_greedy(fc, 299, 1, &y0_c, err) && q4x_greedy(fc, 599, 1, &y1_c, err));
+  const int32_t froms[2] = {0, 0}, tos[2] = {300, 300};
+  CHECK(q4x_mtp_seed_all(fc, pair, froms, tos, 2, err));
+  int32_t d_bat[2][Q4X_MTP_BLOCK] = {};
+  float c_bat[2][Q4X_MTP_BLOCK] = {};
+  int n_bat[2] = {}, ypair[2] = {y0_c, y1_c};
+  CHECK(q4x_mtp_draft_all(fc, pair, ypair, 2, Q4X_MTP_BLOCK, 0.0f, 0.0f, &d_bat[0][0], &c_bat[0][0], Q4X_MTP_BLOCK,
+                          n_bat, err));
+  CHECK(n_bat[0] == Q4X_MTP_BLOCK && n_bat[1] == Q4X_MTP_BLOCK && s0->mtp_seed_gen == 0 && s1->mtp_seed_gen == 0);
+
+  // MTP async seed overflow isolation: re-seed s0 only, inject df_pin_overflow=1, draft [s0, s1] -> s0 gets 0, s1 0-ULP!
+  CHECK(q4x_seq_reset_to(s0, err) && q4x_seq_prompt(s0, 300) && q4x_batch(fc, s0, p0.data(), 300, 0, err) &&
+        q4x_mtp_seed(fc, s0, 0, 300, err) && s0->mtp_seed_gen > 0);
+  *fc->df_pin_overflow = 1;
+  int32_t d_iso[2][Q4X_MTP_BLOCK] = {};
+  float c_iso[2][Q4X_MTP_BLOCK] = {};
+  int n_iso[2] = {99, 99};
+  CHECK(q4x_mtp_draft_all(fc, pair, ypair, 2, Q4X_MTP_BLOCK, 0.0f, 0.0f, &d_iso[0][0], &c_iso[0][0], Q4X_MTP_BLOCK,
+                          n_iso, err));
+  CHECK(n_iso[0] == 0 && s0->mtp_seed_gen == 0 && s0->pend_pos == -1);
+  CHECK(n_iso[1] == Q4X_MTP_BLOCK && std::memcmp(d_iso[1], d_bat[1], Q4X_MTP_BLOCK * 4) == 0 &&
+        std::memcmp(c_iso[1], c_bat[1], Q4X_MTP_BLOCK * 4) == 0);
+
+  // Reference: individual non-compact forward (logit_rows = 0) and individual q4x_mtp_seed match 0-ULP
+  q4x_seq_destroy(s0), q4x_seq_destroy(s1);
+  q4x_forward_destroy(fc);
+  Q4xOptions orf{};
+  orf.max_ctx = 1024, orf.max_tokens = 300, orf.kv_tokens = 1024, orf.budget = 24ull << 30, orf.logit_rows = 0,
+  orf.no_draft_depth = true;
+  Q4xForward* fr = q4x_forward_create_with(w, mtp, &orf, err);
+  CHECK(fr && fr->logit_rows == 300);
+  Q4xSeq* r0 = q4x_seq_create(fr, err);
+  CHECK(r0 && q4x_batch(fr, r0, p0.data(), 300, 0, err));
+  int32_t y0_r = -1;
+  CHECK(q4x_greedy(fr, 299, 1, &y0_r, err) && y0_r == y0_c);
+  CHECK(q4x_mtp_seed(fr, r0, 0, 300, err));
+  int32_t d0_r[Q4X_MTP_BLOCK] = {};
+  float c0_r[Q4X_MTP_BLOCK] = {};
+  CHECK(q4x_mtp_draft(fr, r0, y0_r, Q4X_MTP_BLOCK, 0.0f, 0.0f, d0_r, c0_r, err) == Q4X_MTP_BLOCK);
+  CHECK(std::memcmp(d0_r, d_bat[0], Q4X_MTP_BLOCK * 4) == 0 && std::memcmp(c0_r, c_bat[0], Q4X_MTP_BLOCK * 4) == 0);
+  q4x_seq_destroy(r0);
+  q4x_forward_destroy(fr);
+  q4x_mtp_destroy(mtp);
+  q4x_weights_destroy(w);
+  gguf_destroy(g);
+  std::printf("  Commit 4 compact logit_rows (8 < 600), chunked MTP seed_all (600 > 512), & MTP overflow isolation: ok (0-ULP)\n");
 }
 
 static void check_prefill_v293_parity() {
@@ -737,7 +869,7 @@ static void check_bf16r_moe_parity() {
   for (size_t i = 0; i < hmix.size(); i++) hmix[i] = 0.05f * std::sin((float) (i * 13 + 7));
   CHECK(hipMemcpy(f->b.mixed, hmix.data(), hmix.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
   CHECK(mm_x16(f->b.mixed, D, N, D, f->b.x16, f->b.overflow, nullptr));
-  CHECK(q4x_moe_shared(f, L, N) && q4x_moe(f, L, N) && hipDeviceSynchronize() == hipSuccess);
+  CHECK(q4x_moe_shared(f, L, N) && q4x_moe(f, L, N, nullptr) && hipDeviceSynchronize() == hipSuccess);
   std::vector<float> sh_bat((size_t) N * D), sl_bat(N), out_bat((size_t) N * D);
   CHECK(hipMemcpy(sh_bat.data(), f->b.sh, sh_bat.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
         hipMemcpy(sl_bat.data(), f->b.sl, sl_bat.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
@@ -748,7 +880,7 @@ static void check_bf16r_moe_parity() {
   for (uint32_t t : {0u, 1u, 15u, 16u, 33u, 64u}) {
     CHECK(hipMemcpy(f->b.mixed, hmix.data() + (size_t) t * D, D * 4, hipMemcpyHostToDevice) == hipSuccess);
     CHECK(mm_x16(f->b.mixed, D, 1, D, f->b.x16, f->b.overflow, nullptr));
-    CHECK(q4x_moe_shared(f, L, 1) && q4x_moe(f, L, 1) && hipDeviceSynchronize() == hipSuccess);
+    CHECK(q4x_moe_shared(f, L, 1) && q4x_moe(f, L, 1, nullptr) && hipDeviceSynchronize() == hipSuccess);
     CHECK(hipMemcpy(sh1.data(), f->b.sh, D * 4, hipMemcpyDeviceToHost) == hipSuccess &&
           hipMemcpy(&sl1, f->b.sl, 4, hipMemcpyDeviceToHost) == hipSuccess &&
           hipMemcpy(out1.data(), f->b.out, D * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -779,6 +911,7 @@ int main() {
   check_bf16r_moe_parity();
   check_model_backed();
   check_dflash_mark_ring();
+  check_commit4_q4x_invariants();
   std::printf("[test_q4x_safety_gpu] ok\n");
   return 0;
 }

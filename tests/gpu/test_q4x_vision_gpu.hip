@@ -254,6 +254,7 @@ static void bits(Osmos* e, const Case& c, uint32_t vocab, const std::vector<std:
   const uint32_t cut = im.at + im.rows / 2 + 1;  // inside the first image
   {  // pieces of kPiece: continuation spans wherever an image is cut
     OsmosSeq* s = oseq_create(e, err);
+    CHECK(oseq_prompt(s, n));
     uint32_t last = 0;
     for (uint32_t a = 0; a < n; a += kPiece) {
       const uint32_t b = std::min(n, a + kPiece);
@@ -268,11 +269,13 @@ static void bits(Osmos* e, const Case& c, uint32_t vocab, const std::vector<std:
     std::vector<OsmosSpan> sp;
     for (uint32_t l = 0; l < lanes; l++) {
       seq[l] = oseq_create(e, err);
+      CHECK(oseq_prompt(seq[l], n));
       const std::vector<OsmosSpan> one = spans(c, 0, n, (uint32_t) toks.size(), nullptr);
       sp.insert(sp.end(), one.begin(), one.end());
       toks.insert(toks.end(), c.ids.begin(), c.ids.end()), ss.insert(ss.end(), n, seq[l]);
     }
     seq[lanes] = oseq_create(e, err);
+    CHECK(oseq_prompt(seq[lanes], (uint32_t) text.size()));
     toks.insert(toks.end(), text.begin(), text.end()), ss.insert(ss.end(), text.size(), seq[lanes]);
     if (toks.size() > kStep) {
       std::printf("  %u lanes: %zu tokens past a step, not run\n", lanes, toks.size());
@@ -292,6 +295,7 @@ static void bits(Osmos* e, const Case& c, uint32_t vocab, const std::vector<std:
     }
     for (uint32_t l = 0; l < lanes; l++) CHECK(!std::memcmp(lane_last[l].data(), sig[0].data(), vocab * 4));
     OsmosSeq* alone = oseq_create(e, err);
+    CHECK(oseq_prompt(alone, (uint32_t) text.size()));
     std::vector<OsmosSeq*> sa(text.size(), alone);
     CHECK(osmos_read(e, sa.data(), text.data(), (uint32_t) text.size(), err));
     CHECK(!std::memcmp(row(e, (uint32_t) text.size() - 1, vocab).data(), text_last.data(), vocab * 4));
@@ -301,27 +305,27 @@ static void bits(Osmos* e, const Case& c, uint32_t vocab, const std::vector<std:
   }
   {  // a state saved mid-image, loaded into another sequence, read on
     OsmosSeq *s = oseq_create(e, err), *t = oseq_create(e, err);
-    CHECK(read(e, s, c, 0, cut, err));
+    CHECK(oseq_prompt(s, n) && read(e, s, c, 0, cut, err));
     std::vector<uint8_t> st(oseq_state_bytes(s));
     CHECK(oseq_save(s, st.data(), st.size(), err) && oseq_load(t, st.data(), st.size(), err));
-    CHECK(read(e, t, c, cut, n, err));
+    CHECK(oseq_prompt(t, n) && read(e, t, c, cut, n, err));
     same_sig(sig, finish(e, t, c, n - cut - 1, vocab), "saved mid-image, loaded");
     oseq_destroy(s), oseq_destroy(t);
   }
   {  // a mark mid-image: read on, gone back to, read on again
     OsmosSeq* s = oseq_create(e, err);
-    CHECK(read(e, s, c, 0, cut, err));
+    CHECK(oseq_prompt(s, n) && read(e, s, c, 0, cut, err));
     std::vector<uint8_t> mk(oseq_mark_bytes(s));
     CHECK(oseq_mark_save(s, mk.data(), mk.size(), err));
     CHECK(read(e, s, c, cut, n, err) && oseq_mark_load(s, mk.data(), mk.size(), err) && oseq_position(s) == (int32_t) cut);
-    CHECK(read(e, s, c, cut, n, err));
+    CHECK(oseq_prompt(s, n) && read(e, s, c, cut, n, err));
     same_sig(sig, finish(e, s, c, n - cut - 1, vocab), "a mark mid-image");
     oseq_destroy(s);
   }
   {  // a rollback into the image: past its end by 3, 6 back
     OsmosSeq* s = oseq_create(e, err);
     const uint32_t end = im.at + im.rows + 3, back = 6;
-    CHECK(end <= n && read(e, s, c, 0, end, err) && oseq_reach(s) >= back && oseq_rollback(s, back));
+    CHECK(end <= n && oseq_prompt(s, n) && read(e, s, c, 0, end, err) && oseq_reach(s) >= back && oseq_rollback(s, back));
     CHECK(read(e, s, c, end - back, n, err));
     same_sig(sig, finish(e, s, c, n - (end - back) - 1, vocab), "a rollback into the image");
     oseq_destroy(s);
@@ -367,7 +371,7 @@ static void drafted(Osmos* e, const Case& c, uint32_t vocab, uint32_t n_gen) {
   char err[OSMOS_ERR] = "";
   const uint32_t n = (uint32_t) c.ids.size();
   OsmosSeq* a = oseq_create(e, err);
-  CHECK(read(e, a, c, 0, n, err));
+  CHECK(oseq_prompt(a, n) && read(e, a, c, 0, n, err));
   std::vector<int32_t> plain(1);
   CHECK(osmos_greedy(e, n - 1, 1, plain.data(), err));
   while (plain.size() < n_gen) {
@@ -377,7 +381,7 @@ static void drafted(Osmos* e, const Case& c, uint32_t vocab, uint32_t n_gen) {
   }
   oseq_destroy(a);
   OsmosSeq* s = oseq_create(e, err);
-  CHECK(read(e, s, c, 0, n, err) && oseq_seed(s, 0, (int32_t) n, err));
+  CHECK(oseq_prompt(s, n) && read(e, s, c, 0, n, err) && oseq_seed(s, 0, (int32_t) n, err));
   std::vector<int32_t> out(1);
   CHECK(osmos_greedy(e, n - 1, 1, out.data(), err));
   int rounds = 0, drafts = 0, accepted = 0;
@@ -500,7 +504,7 @@ int main() {
                                          // held exactly above, and these rows move little with them)
     {  // free greedy, ours beside llama.cpp's
       OsmosSeq* s = oseq_create(e, err);
-      CHECK(read(e, s, c, 0, (uint32_t) c.ids.size(), err));
+      CHECK(oseq_prompt(s, (uint32_t) c.ids.size()) && read(e, s, c, 0, (uint32_t) c.ids.size(), err));
       std::vector<int32_t> ours(1);
       CHECK(osmos_greedy(e, (uint32_t) c.ids.size() - 1, 1, ours.data(), err));
       while (ours.size() < c.gen.size()) {

@@ -146,7 +146,8 @@ static void sub_end(Q4xForward *f, const Q4xBuf *saved) { f->b = *saved; }
    this layer's: out). a step past MM_MAX_TOKENS: its part a sub-batch of MM_MAX_TOKENS at a time - a 2K step's
    activations stay in the cache, the bigger step's would not - then its experts over the step whole (each expert's
    weights read once for all its tokens: more of them a read). the same bits as steps of MM_MAX_TOKENS */
-static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending)
+static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending,
+                  char err[OSMOS_ERR])
 {
   const int l = v->layer, slot = v->slot;
   f->visit = f->recur ? v : NULL; /* (its LoRAs: q4x_lora's) */
@@ -172,7 +173,7 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisi
     }
     f->sub_step = false;
   }
-  ok = ok && q4x_moe(f, L, n);
+  ok = ok && q4x_moe(f, L, n, err);
   *pending = true;
   if (ok && f->probe) /* the layer's residual whole for the probe (l_last) */
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), *pending = false;
@@ -278,9 +279,25 @@ static bool head(Q4xForward *f, const uint32_t *sp_t, const uint32_t *sp_k, uint
   const uint32_t V = (uint32_t)g->n_vocab, D = (uint32_t)g->n_embd;
   if (!total)
     return true;
+  const bool compact = f->logit_rows < f->max_tokens;
   if (ns == 1)
-    return q4x_mat(f, f->w->output, V, D, b->mixed + (uint64_t)sp_t[0] * D, D, sp_k[0],
-                   b->logits + (uint64_t)(row0 + sp_t[0]) * V, V, x16_ready);
+  {
+    const uint64_t out_row = compact ? 0u : (uint64_t)(row0 + sp_t[0]);
+    return q4x_mat(f, f->w->output, V, D, b->mixed + (uint64_t)sp_t[0] * D, D, sp_k[0], b->logits + out_row * V, V,
+                   x16_ready);
+  }
+  if (compact)
+  {
+    uint32_t dst = 0;
+    for (uint32_t s = 0; s < ns; s++)
+    {
+      if (hipMemcpyAsync(b->x + (uint64_t)dst * D, b->mixed + (uint64_t)sp_t[s] * D,
+                         (uint64_t)sp_k[s] * D * sizeof(float), hipMemcpyDeviceToDevice, NULL) != hipSuccess)
+        return false;
+      dst += sp_k[s];
+    }
+    return q4x_mat(f, f->w->output, V, D, b->x, D, total, b->logits, V, false);
+  }
   const uint64_t ga_floats = (uint64_t)f->max_tokens * (uint64_t)g->n_used * (uint64_t)g->ff_exp;
   if ((uint64_t)total * V <= ga_floats)
   {
@@ -388,6 +405,10 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   if (!n || (uint64_t)row0 + n > f->max_tokens)
     return osmos_fail(err, "a run of no tokens, a sequence twice, of another forward or past its context, or the rows "
                          "past the forward's max_tokens");
+  uint32_t sp_t[Q4X_MAX_RUNS], sp_k[Q4X_MAX_RUNS], ns = 0;
+  const uint32_t kept = kept_spans(r, runs, sp_t, sp_k, &ns);
+  if (f->logit_rows < f->max_tokens && (row0 != 0 || kept > f->logit_rows))
+    return osmos_fail(err, "a step's kept rows past the logits' (Q4xOptions' logit_rows)");
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
@@ -438,7 +459,10 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   for (uint32_t i = 0; i < runs; i++) /* from here a failure leaves the rings part written: advance clears it */
     r[i].s->broken = true;
-  memset(b->slot + row0, 0xff, n * sizeof *b->slot); /* the step's rows: none kept until it is whole (-1) */
+  if (f->logit_rows < f->max_tokens)
+    memset(b->slot, 0xff, (size_t)f->max_tokens * sizeof *b->slot); /* compact logits overwritten: clear prior slots */
+  else
+    memset(b->slot + row0, 0xff, n * sizeof *b->slot); /* the step's rows: none kept until it is whole (-1) */
   const char *stage = "the image rows";
   bool ok = true;
   for (uint32_t k = 0; k < n_spans && ok; k++) /* (the caller's host rows: synced before this call returns) */
@@ -456,14 +480,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     const RecurVisit stock = {.layer = (int16_t)i, .slot = (int16_t)i, .core_step = -1};
     const RecurVisit *v = sch ? &sch->v[i] : &stock;
     stage = "a layer";
-    ok = q4x_recur_in(f, v, n, &pending, err) && layer(f, r, runs, v, n, &pending) &&
+    ok = q4x_recur_in(f, v, n, &pending, err) && layer(f, r, runs, v, n, &pending, err) &&
          q4x_recur_out(f, v, n, &pending, err);
     if (ok)
       q4x_seen(f, "l_last", v->layer, b->h, n * hd);
   }
   f->visit = NULL; /* (the MTP head's layer, after: no visit's) */
-  uint32_t sp_t[Q4X_MAX_RUNS], sp_k[Q4X_MAX_RUNS], ns = 0;
-  const uint32_t kept = kept_spans(r, runs, sp_t, sp_k, &ns);
   const bool narrow_mix = !f->probe && kept < n;
   if (ok)
   {
@@ -532,9 +554,20 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
     return false;
   }
-  for (uint32_t i = 0; i < runs; i++)
-    for (uint32_t t = 0; t < r[i].n; t++)
-      b->slot[row0 + r[i].t0 + t] = t >= unwanted(&r[i]) ? (int32_t)(row0 + r[i].t0 + t) : -1;
+  if (f->logit_rows < f->max_tokens)
+  {
+    int32_t slot = 0;
+    for (uint32_t i = 0; i < runs; i++)
+    {
+      const uint32_t u = unwanted(&r[i]);
+      for (uint32_t t = u; t < r[i].n; t++)
+        b->slot[r[i].t0 + t] = slot++;
+    }
+  }
+  else
+    for (uint32_t i = 0; i < runs; i++)
+      for (uint32_t t = 0; t < r[i].n; t++)
+        b->slot[row0 + r[i].t0 + t] = t >= unwanted(&r[i]) ? (int32_t)(row0 + r[i].t0 + t) : -1;
   advance(f, r, runs, fed, row0, f->vision ? tab : NULL);
   return true;
 }
@@ -571,6 +604,7 @@ const float *q4x_taps(const Q4xForward *f) { return f && f->n_taps ? f->b.taps :
 
 bool q4x_greedy(Q4xForward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   KeptView k;
   q4x_kept_view(f, &k);
   const char *why = kept_greedy(&k, row0, rows, ids);

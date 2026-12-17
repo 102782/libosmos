@@ -496,17 +496,16 @@ __device__ __attribute__((always_inline)) inline void ring_store_32(float* __res
 }
 
 // SPLIT blocks a head (blockIdx.y its share of the columns): a column's sums its own, whatever the block - the same
-// bits at any SPLIT; a thread SPLIT of the token's q and k loads into LDS (the block's columns read all its rows)
-template <int SPLIT>
-__device__ __attribute__((always_inline)) inline void delta_body(const float* __restrict__ qkv,
-                                                                 const float* __restrict__ qk,
-                                                                 const float* __restrict__ g,
-                                                                 const float* __restrict__ b, uint32_t n_tok,
-                                                                 uint32_t k_heads, uint32_t v_heads,
-                                                                 float* __restrict__ ring, uint32_t slots, uint32_t cur,
-                                                                 uint32_t keep, float* __restrict__ out) {
+// bits at any SPLIT; when NORM is true (SPLIT == 1), fuses gated RMS norm + optional x16 side output in the epilogue
+// matching delta_body<1> + block_sum<128> gated_norm_kernel bit-for-bit.
+template <int SPLIT, bool NORM = false>
+__device__ __attribute__((always_inline)) inline void delta_body(
+    const float* __restrict__ qkv, const float* __restrict__ qk, const float* __restrict__ g,
+    const float* __restrict__ b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads, float* __restrict__ ring,
+    uint32_t slots, uint32_t cur, uint32_t keep, float* __restrict__ out, const float* __restrict__ z = nullptr,
+    float eps = 0.0f, const float* __restrict__ norm_w = nullptr, Q4xX16 side = {}, uint32_t run_row0 = 0) {
   constexpr uint32_t kCols = kHead / SPLIT, kThreadsHere = 2 * kCols, kWaves = kThreadsHere / 32;
-  __shared__ float qs[2][kQkLds], ks[2][kQkLds], lds_s[kWaves][8][kRingPad];
+  __shared__ float qs[2][kQkLds], ks[2][kQkLds], nlds[NORM ? kHead : 1], lds_s[kWaves][8][kRingPad];
   const uint32_t h = blockIdx.x, j = blockIdx.y * kCols + (threadIdx.x >> 1), half = threadIdx.x & 1, kg = h % k_heads;
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t r0 = half * kHalfRows, l0 = qk_at(r0);
@@ -517,6 +516,7 @@ __device__ __attribute__((always_inline)) inline void delta_body(const float* __
   ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s[wave], lane, 0, s);
   ring_load_32(ring + (uint64_t) cur * slot + wave_col0, lds_s[wave], lane, 32, s + 32);
   const float scale = 1.0f / sqrtf((float) kHead);
+  const float nw = (NORM && !half) ? norm_w[j] : 0.0f;
   // a thread's share of the token's loads: SPLIT of q's and k's rows (load i: row (threadIdx.x + i 2 kCols) / 2 of q, or
   // of k at an odd index), its column's v
   auto load = [&](uint32_t t, float* x, float* v, float* gg, float* bb) {
@@ -559,8 +559,32 @@ __device__ __attribute__((always_inline)) inline void delta_body(const float* __
       osmos_wave_barrier();
     }
     const float oo = __shfl_xor(po, 1, 32);
-    if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
-    osmos_wave_barrier();
+    const float out_v = (po + oo) * scale;
+    if constexpr (NORM) {
+      if (!half) nlds[j] = out_v * out_v;
+      __syncthreads();
+      if (threadIdx.x < 32) {
+        float u = (nlds[threadIdx.x] + nlds[threadIdx.x + 64]) + (nlds[threadIdx.x + 32] + nlds[threadIdx.x + 96]);
+        u += __shfl_down(u, 16, 32);
+        u += __shfl_down(u, 8, 32);
+        u += __shfl_down(u, 4, 32);
+        u += __shfl_down(u, 2, 32);
+        u += __shfl_down(u, 1, 32);
+        if (threadIdx.x == 0) nlds[0] = u;
+      }
+      __syncthreads();
+      if (!half) {
+        const float r = 1.0f / sqrtf(nlds[0] / (float) kHead + eps);
+        const uint64_t at = ((uint64_t) t * v_heads + h) * kHead + j;
+        const float yv = out_v * r * nw * sigmoid(z[at]);
+        out[at] = yv;
+        if (side.x16)
+          mm::x16_put((_Float16*) side.x16, side.row0 + run_row0 + t, h * kHead + j, side.cols, yv, side.overflow);
+      }
+    } else {
+      if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = out_v;
+      osmos_wave_barrier();
+    }
     if (t >= n_tok - keep) {
       float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
       ring_store_32(to_wave, lds_s[wave], lane, 0, s);
@@ -676,93 +700,15 @@ __global__ __launch_bounds__(2 * kHead / SPLIT) void delta_runs_kernel(DeltaBatc
                       run.out);
 }
 
-// fused SPLIT=1 delta rule + gated RMS norm + optional x16 side output: eliminates intermediate ro buffer and
-// gated_norm_kernel launch while matching delta_body<1> + block_sum<128> gated_norm_kernel bit-for-bit
+// fused SPLIT=1 delta rule + gated RMS norm + optional x16 side output: delegates directly to delta_body<1, true>
 template <uint32_t N>
 __global__ __launch_bounds__(2 * kHead) void delta_norm_runs_kernel(DeltaNormBatch<N> db, uint32_t k_heads,
                                                                     uint32_t v_heads, float eps, uint32_t slots,
                                                                     const float* __restrict__ norm_w, Q4xX16 side) {
-  constexpr uint32_t kWaves = (2 * kHead) / 32;
-  __shared__ float qs[2][kQkLds], ks[2][kQkLds], nlds[kHead], lds_s[kWaves][8][kRingPad];
   const Q4xDeltaNormRun& run = db.r[blockIdx.z];
-  const uint32_t n_tok = run.n_tok, cur = run.cur, keep = n_tok < slots ? n_tok : slots;
-  const uint32_t h = blockIdx.x, j = threadIdx.x >> 1, half = threadIdx.x & 1, kg = h % k_heads;
-  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
-  const uint32_t r0 = half * kHalfRows, l0 = qk_at(r0);
-  const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead, qkr = 2ull * k_heads * kHead;
-  const uint64_t slot = (uint64_t) v_heads * kHead * kHead;
-  const uint64_t wave_col0 = ((uint64_t) h * kHead + wave * 16u) * kHead;
-  const float* __restrict__ qkv_p = run.qkv;
-  const float* __restrict__ qk_p = run.qk;
-  const float* __restrict__ g_p = run.g;
-  const float* __restrict__ b_p = run.b;
-  const float* __restrict__ z_p = run.z;
-  float* __restrict__ ring_p = run.ring;
-  float* __restrict__ out_p = run.out;
-  float s[kHalfRows];
-  ring_load_32(ring_p + (uint64_t) cur * slot + wave_col0, lds_s[wave], lane, 0, s);
-  ring_load_32(ring_p + (uint64_t) cur * slot + wave_col0, lds_s[wave], lane, 32, s + 32);
-  const float scale = 1.0f / sqrtf((float) kHead);
-  const float nw = !half ? norm_w[j] : 0.0f;
-  auto load = [&](uint32_t t, float* x, float* v, float* gg, float* bb) {
-    *x = qk_p[t * qkr + (uint64_t) (half ? k_heads + kg : kg) * kHead + j];
-    *v = qkv_p[t * ch + 2ull * k_heads * kHead + (uint64_t) h * kHead + j];
-    *gg = g_p[(uint64_t) t * v_heads + h], *bb = b_p[(uint64_t) t * v_heads + h];
-  };
-  float nx, nv, ng, nb;
-  load(0, &nx, &nv, &ng, &nb);
-  for (uint32_t t = 0; t < n_tok; t++) {
-    const int buf = t & 1;
-    (half ? ks : qs)[buf][qk_at(j)] = nx;
-    const float v = nv, decay = expf(ng), beta = nb;
-    if (t + 1 < n_tok) load(t + 1, &nx, &nv, &ng, &nb);
-    __syncthreads();
-    const float *qb = qs[buf] + l0, *kb = ks[buf] + l0;
-    float part = 0;
-#pragma unroll
-    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
-#pragma unroll
-      for (int k = 0; k < 8; k++) s[g8 + k] *= decay, part += s[g8 + k] * kb[g8 + k];
-      osmos_wave_barrier();
-    }
-    const float other = __shfl_xor(part, 1, 32);
-    const float dot = half ? other + part : part + other;
-    const float delta = (v - dot) * beta;
-    float po = 0;
-#pragma unroll
-    for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
-#pragma unroll
-      for (int k = 0; k < 8; k++) s[g8 + k] += kb[g8 + k] * delta, po += s[g8 + k] * qb[g8 + k];
-      osmos_wave_barrier();
-    }
-    const float oo = __shfl_xor(po, 1, 32);
-    const float out_v = (po + oo) * scale;
-    if (!half) nlds[j] = out_v * out_v;
-    __syncthreads();
-    if (threadIdx.x < 32) {
-      float u = (nlds[threadIdx.x] + nlds[threadIdx.x + 64]) + (nlds[threadIdx.x + 32] + nlds[threadIdx.x + 96]);
-      u += __shfl_down(u, 16, 32);
-      u += __shfl_down(u, 8, 32);
-      u += __shfl_down(u, 4, 32);
-      u += __shfl_down(u, 2, 32);
-      u += __shfl_down(u, 1, 32);
-      if (threadIdx.x == 0) nlds[0] = u;
-    }
-    __syncthreads();
-    if (!half) {
-      const float r = 1.0f / sqrtf(nlds[0] / (float) kHead + eps);
-      const uint64_t at = ((uint64_t) t * v_heads + h) * kHead + j;
-      const float yv = out_v * r * nw * sigmoid(z_p[at]);
-      out_p[at] = yv;
-      if (side.x16)
-        mm::x16_put((_Float16*) side.x16, side.row0 + run.row0 + t, h * kHead + j, side.cols, yv, side.overflow);
-    }
-    if (t >= n_tok - keep) {
-      float* to_wave = ring_p + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
-      ring_store_32(to_wave, lds_s[wave], lane, 0, s);
-      ring_store_32(to_wave, lds_s[wave], lane, 32, s + 32);
-    }
-  }
+  const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
+  delta_body<1, true>(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep,
+                      run.out, run.z, eps, norm_w, side, run.row0);
 }
 
 template <uint32_t N>
@@ -988,6 +934,18 @@ __global__ __launch_bounds__(kHead) void gated_norm_kernel(const float* __restri
   }
 }
 
+template <typename Fn>
+bool dispatch_runs(uint32_t n_runs, Fn fn) {
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
+    const bool ok_l = m == 1   ? fn(std::integral_constant<uint32_t, 1>{}, r0, m)
+                      : m <= 8 ? fn(std::integral_constant<uint32_t, 8>{}, r0, m)
+                               : fn(std::integral_constant<uint32_t, Q4X_SSM_RUNS_MAX>{}, r0, m);
+    if (!ok_l) return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 extern "C" bool q4x_conv_runs(const Q4xConvRun* runs, uint32_t n_runs, uint32_t ch, uint32_t taps, uint32_t dilation,
@@ -997,14 +955,9 @@ extern "C" bool q4x_conv_runs(const Q4xConvRun* runs, uint32_t n_runs, uint32_t 
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].x || !runs[i].ring || !runs[i].y || !runs[i].n_tok || runs[i].cur >= slots) return false;
   const hipStream_t s = st(stream);
-  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
-    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
-    const bool ok_l = m == 1   ? launch_conv_n<1>(runs + r0, m, ch, taps, dilation, w, slots, s)
-                      : m <= 8 ? launch_conv_n<8>(runs + r0, m, ch, taps, dilation, w, slots, s)
-                               : launch_conv_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, ch, taps, dilation, w, slots, s);
-    if (!ok_l) return false;
-  }
-  return true;
+  return dispatch_runs(n_runs, [&](auto tag, uint32_t r0, uint32_t m) {
+    return launch_conv_n<decltype(tag)::value>(runs + r0, m, ch, taps, dilation, w, slots, s);
+  });
 }
 
 extern "C" bool q4x_conv(const float* x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t dilation,
@@ -1033,15 +986,9 @@ extern "C" bool q4x_ssm_prep_runs(const Q4xSsmPrepRun* runs, uint32_t n_runs, ui
     if (dt && (!r.alpha || !r.beta || !r.g || !r.b)) return false;
   }
   const hipStream_t s = st(stream);
-  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
-    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
-    const bool ok_l = m == 1   ? launch_ssm_prep_n<1>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps, slots, s)
-                      : m <= 8 ? launch_ssm_prep_n<8>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps, slots, s)
-                               : launch_ssm_prep_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps,
-                                                                     slots, s);
-    if (!ok_l) return false;
-  }
-  return true;
+  return dispatch_runs(n_runs, [&](auto tag, uint32_t r0, uint32_t m) {
+    return launch_ssm_prep_n<decltype(tag)::value>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps, slots, s);
+  });
 }
 
 extern "C" bool q4x_delta_fused_runs(const Q4xDeltaNormRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
@@ -1057,16 +1004,9 @@ extern "C" bool q4x_delta_fused_runs(const Q4xDeltaNormRun* runs, uint32_t n_run
   }
   const hipStream_t s = st(stream);
   const Q4xX16 sd = side_of(side);
-  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
-    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
-    const bool ok_l = m == 1 ? launch_delta_norm_n<1>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk, norm_w, sd, s)
-                      : m <= 8
-                          ? launch_delta_norm_n<8>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk, norm_w, sd, s)
-                          : launch_delta_norm_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk,
-                                                                  norm_w, sd, s);
-    if (!ok_l) return false;
-  }
-  return true;
+  return dispatch_runs(n_runs, [&](auto tag, uint32_t r0, uint32_t m) {
+    return launch_delta_norm_n<decltype(tag)::value>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk, norm_w, sd, s);
+  });
 }
 
 extern "C" bool q4x_delta_runs(const Q4xDeltaRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
@@ -1077,14 +1017,9 @@ extern "C" bool q4x_delta_runs(const Q4xDeltaRun* runs, uint32_t n_runs, uint32_
         runs[i].cur >= slots)
       return false;
   const hipStream_t s = st(stream);
-  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
-    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
-    const bool ok_l = m == 1   ? launch_delta_n<1>(runs + r0, m, k_heads, v_heads, eps, slots, s)
-                      : m <= 8 ? launch_delta_n<8>(runs + r0, m, k_heads, v_heads, eps, slots, s)
-                               : launch_delta_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, k_heads, v_heads, eps, slots, s);
-    if (!ok_l) return false;
-  }
-  return true;
+  return dispatch_runs(n_runs, [&](auto tag, uint32_t r0, uint32_t m) {
+    return launch_delta_n<decltype(tag)::value>(runs + r0, m, k_heads, v_heads, eps, slots, s);
+  });
 }
 
 extern "C" bool q4x_delta(const float* qkv, const float* g, const float* b, uint32_t n_tok, uint32_t k_heads,

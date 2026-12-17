@@ -209,6 +209,7 @@ typedef struct DfBatchCtx
   uint32_t seed_mm_min;   /* 0: always use mm if supported (Q4x/Ink2); MV_MAX_TOKENS: mm iff n > MV_MAX_TOKENS (LFM3/MC5) */
   bool seed_mm_retry;     /* true (LFM3/MC5): sync+check+F32-retry when seed uses mm; false (Q4x/Ink2): async seed */
   bool draft_mm_retry;    /* true (LFM3/MC5): retry draft on F32 matvec on F16 overflow; false (Q4x/Ink2): 0 drafts */
+  bool require_seeded;    /* true (Q4x): fail closed if cursor->pos != pos; false (Ink2/LFM3/MC5): return 0 drafts */
   uint64_t f_steps;
   const float *taps_base;
   float *stage_buf;       /* optional device scratch for non-contiguous multi-lane tap gather */

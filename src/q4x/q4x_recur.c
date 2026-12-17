@@ -6,6 +6,8 @@
 static bool repeatable(const void *fam, int start, int end, char err[OSMOS_ERR])
 {
   const Q4xRecurModel *qm = fam;
+  if (end - start < 2)
+    return osmos_fail(err, "a 1-layer core visits the same layer twice in a row (the membrane holds a layer's experts across one visit)");
   if (qm->g->ple_layer >= start && qm->g->ple_layer < end)
     return osmos_fail(err, "holds layer %d, the Engram's: its history is one a sequence", qm->g->ple_layer);
   return true;

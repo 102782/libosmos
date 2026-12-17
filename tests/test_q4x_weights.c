@@ -557,6 +557,7 @@ int main(void)
   q4x_weights_destroy(NULL);
   /* H10: NULL safety on host geometry / recur helpers */
   assert(!q4x_vision(NULL, NULL));
+  test_qwen4();
   snprintf(path, sizeof path, QWEN, getenv("HOME") ? getenv("HOME") : "");
   if (!(model = gguf_create(path, gerr)))
   {
@@ -577,7 +578,6 @@ int main(void)
            getenv("HOME") ? getenv("HOME") : "");
   test_overlay(path);
   gguf_destroy(model);
-  test_qwen4();
   printf("[test_q4x_weights] ok\n");
   return 0;
 }
