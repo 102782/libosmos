@@ -58,7 +58,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
   f->passes++;
   ink2_pf(f, PF_HEAD);
   for (uint32_t r = 0; (f->mtp || f->df) && r < runs; r++)
-    seqs[r]->tap_row0 = at[r], seqs[r]->tap_pos0 = seqs[r]->pos, seqs[r]->tap_step = f->steps;
+    seqs[r]->tap_row0 = at[r], seqs[r]->tap_n = lens[r], seqs[r]->tap_pos0 = seqs[r]->pos, seqs[r]->tap_step = f->steps;
 
   const int core = g->loop.passes ? g->loop.end - g->loop.start : 0, cs = core ? g->loop.start : g->n_layers;
   const uint64_t nC = (uint64_t)n * C;
@@ -190,6 +190,7 @@ void ink2_forward_tap(Ink2Forward *f, ink2_tap_fn fn, void *arg)
 bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (!f || !seqs || !lens || !tokens || !runs || runs > INK2_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or a step's runs not 1 .. INK2_MAX_RUNS");
   f->kv_full = false;
@@ -233,9 +234,11 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->steps++;
   bool ok = run(f, seqs, lens, runs, tokens, (uint32_t)total, err);
   ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= MV_MAX_TOKENS) || osmos_fail(err, "a GPU call failed"));
+  bool drained = ok;
   if (!ok)
-    (void)gpu_stream_drain((void *)f->st);
-  membrane_end(f->mem);
+    drained = gpu_stream_drain((void *)f->st);
+  if (drained)
+    membrane_end(f->mem);
   const int32_t overflow = ok ? *f->pin_overflow : 0;
   if (ok && overflow)
     ok = osmos_fail(err, "an activation past f16's range: the step's results are not to be trusted");
@@ -245,7 +248,8 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
     overflow_reset(&f->ovf, rerr_);
     for (uint32_t i = 0; i < runs; i++)
     {
-      kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint32_t)seqs[i]->pos);
+      if (drained)
+        kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint32_t)seqs[i]->pos);
       ink2_seq_fail(seqs[i]);
     }
     return false;

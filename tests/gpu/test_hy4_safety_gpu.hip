@@ -17,6 +17,7 @@ extern "C" {
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 #include "osmos/hy4/forward.h"
+#include "osmos/run/draft.h"
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -923,7 +924,7 @@ static void test_wave_cd_parity() {
     for (size_t i = 0; i < hlog.size(); i++) hlog[i] = detf((uint32_t) i + 1237) * 8.0f;
     hlog[1 * V + 54321] = 18.0f;
     hlog[2 * V + 1000] = 15.0f; hlog[2 * V + 90000] = 15.0f;  // tie -> must pick lowest index 1000
-    for (uint32_t i = 0; i < V; i++) hlog[3 * V + i] = -INFINITY;  // all -inf -> must pick 0, no NaN
+    for (uint32_t i = 0; i < V; i++) hlog[3 * V + i] = -INFINITY;  // all -inf -> must emit id=-1, p=0.0f
     float *dlog, *dp1, *dp2; int32_t *di1, *di2; void *dscr;
     HIP_OK(hipMalloc(&dlog, hlog.size() * 4));
     HIP_OK(hipMalloc(&di1, ROWS * 4)); HIP_OK(hipMalloc(&di2, ROWS * 4));
@@ -938,12 +939,131 @@ static void test_wave_cd_parity() {
     HIP_OK(hipMemcpy(i2.data(), di2, ROWS * 4, hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(p1.data(), dp1, ROWS * 4, hipMemcpyDeviceToHost));
     HIP_OK(hipMemcpy(p2.data(), dp2, ROWS * 4, hipMemcpyDeviceToHost));
-    CHECK(i1 == i2 && i2[2] == 1000 && i2[3] == 0);
+    CHECK(i1 == i2 && i2[2] == 1000 && i2[3] == -1 && p1[3] == 0.0f && p2[3] == 0.0f);
     for (uint32_t r = 0; r < 3; r++) CHECK(fabsf(p1[r] - p2[r]) <= 1e-6f);
     HIP_OK(hipFree(dlog)); HIP_OK(hipFree(di1)); HIP_OK(hipFree(di2));
     HIP_OK(hipFree(dp1)); HIP_OK(hipFree(dp2)); HIP_OK(hipFree(dscr));
   }
   printf("  wave C+D fused parity (hc_pre_x16, gate_mul_x16, gather_sum_x16, mla_out_x16, dfly_cat_rms, pick_fast) ok\n");
+}
+
+// 12. Commit 5 hardening: draft_accept upper bound, dfly_pick NaN/Inf fail-closed, hc LDS dim=9984 cap, mla_kv NaN/Inf
+static void test_commit5_hardening() {
+  // 12a. draft_accept rejects +Inf, NaN, >1.0f, and negative probabilities
+  {
+    float cum = 1.0f;
+    CHECK(!draft_accept((float) INFINITY, 0.5f, 0.1f, &cum) && cum == 1.0f);
+    CHECK(!draft_accept((float) NAN, 0.5f, 0.1f, &cum) && cum == 1.0f);
+    CHECK(!draft_accept(1.0001f, 0.5f, 0.1f, &cum) && cum == 1.0f);
+    CHECK(!draft_accept(-0.1f, 0.0f, 0.0f, &cum) && cum == 1.0f);
+    CHECK(draft_accept(0.5f, 0.5f, 0.1f, &cum) && fabsf(cum - 0.5f) < 1e-6f);
+  }
+
+  // 12b. hy4_dfly_pick_many & hy4_dfly_pick_fast fail-closed on all-NaN, isolated partial-NaN, all -Inf, +Inf
+  {
+    constexpr uint32_t V = 131072, ROWS = 4;
+    std::vector<float> hlog((size_t) ROWS * V, 0.0f);
+    for (uint32_t i = 0; i < V; i++) hlog[0 * V + i] = NAN;         // row 0: all NaN
+    for (uint32_t i = 0; i < V; i++) hlog[1 * V + i] = detf(i + 3); // row 1: isolated NaN in last split block
+    hlog[1 * V + (V - 17)] = NAN;
+    for (uint32_t i = 0; i < V; i++) hlog[2 * V + i] = -INFINITY;   // row 2: all -Inf
+    for (uint32_t i = 0; i < V; i++) hlog[3 * V + i] = detf(i + 9); // row 3: single +Inf
+    hlog[3 * V + 12345] = INFINITY;
+    float *dlog, *dp1, *dp2;
+    int32_t *di1, *di2;
+    void *dscr;
+    HIP_OK(hipMalloc(&dlog, hlog.size() * 4));
+    HIP_OK(hipMalloc(&di1, ROWS * 4)); HIP_OK(hipMalloc(&di2, ROWS * 4));
+    HIP_OK(hipMalloc(&dp1, ROWS * 4)); HIP_OK(hipMalloc(&dp2, ROWS * 4));
+    HIP_OK(hipMalloc(&dscr, hy4_dfly_pick_scratch(ROWS)));
+    HIP_OK(hipMemcpy(dlog, hlog.data(), hlog.size() * 4, hipMemcpyHostToDevice));
+    CHECK(hy4_dfly_pick_many(dlog, V, ROWS, di1, dp1, nullptr));
+    CHECK(hy4_dfly_pick_fast(dlog, V, ROWS, di2, dp2, dscr, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    int32_t i1[ROWS], i2[ROWS];
+    float p1[ROWS], p2[ROWS];
+    HIP_OK(hipMemcpy(i1, di1, sizeof i1, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(i2, di2, sizeof i2, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(p1, dp1, sizeof p1, hipMemcpyDeviceToHost));
+    HIP_OK(hipMemcpy(p2, dp2, sizeof p2, hipMemcpyDeviceToHost));
+    for (uint32_t r = 0; r < ROWS; r++) {
+      CHECK(i1[r] == -1 && p1[r] == 0.0f);
+      CHECK(i2[r] == -1 && p2[r] == 0.0f);
+    }
+    HIP_OK(hipFree(dlog)); HIP_OK(hipFree(di1)); HIP_OK(hipFree(di2));
+    HIP_OK(hipFree(dp1)); HIP_OK(hipFree(dp2)); HIP_OK(hipFree(dscr));
+  }
+
+  // 12c. hc_pre & rms_hc_post_dot 48 KiB LDS cap including static rlds[rows+1][256]: dim=9984 ok, dim=10016 refused
+  {
+    constexpr uint32_t HC = 4, D_OK = 9984, D_BAD = 10016;
+    float *dh, *dfn, *dsc, *db, *dnw, *dx, *dpost, *dscr;
+    HIP_OK(hipMalloc(&dh, HC * D_BAD * 4));
+    HIP_OK(hipMalloc(&dfn, 2 * HC * HC * D_BAD * 4));
+    HIP_OK(hipMalloc(&dsc, 2 * 4));
+    HIP_OK(hipMalloc(&db, 2 * HC * 4));
+    HIP_OK(hipMalloc(&dnw, D_BAD * 4));
+    HIP_OK(hipMalloc(&dx, D_BAD * 4));
+    HIP_OK(hipMalloc(&dpost, HC * 4));
+    HIP_OK(hipMalloc(&dscr, hy4_hc_scratch(1) * 4));
+    HIP_OK(hipMemset(dh, 0, HC * D_BAD * 4));
+    HIP_OK(hipMemset(dfn, 0, 2 * HC * HC * D_BAD * 4));
+    HIP_OK(hipMemset(dsc, 0, 2 * 4));
+    HIP_OK(hipMemset(db, 0, 2 * HC * 4));
+    HIP_OK(hipMemset(dnw, 0, D_BAD * 4));
+    HIP_OK(hipMemset(dx, 0, D_BAD * 4));
+    HIP_OK(hipMemset(dpost, 0, HC * 4));
+    CHECK(!hy4_hc_pre(dh, dfn, dsc, db, 2 * HC, HC, D_BAD, 1e-5f, 1e-6f, 2.0f, dnw, 1, dx, dpost, dscr, nullptr));
+    CHECK(!hy4_rms_hc_post_dot(dh, dx, nullptr, dnw, 1e-5f, dpost, HC, D_BAD, 1, dfn, 2 * HC, dscr, nullptr));
+    CHECK(hy4_hc_pre(dh, dfn, dsc, db, 2 * HC, HC, D_OK, 1e-5f, 1e-6f, 2.0f, dnw, 1, dx, dpost, dscr, nullptr));
+    CHECK(hy4_rms_hc_post_dot(dh, dx, nullptr, dnw, 1e-5f, dpost, HC, D_OK, 1, dfn, 2 * HC, dscr, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    HIP_OK(hipFree(dh)); HIP_OK(hipFree(dfn)); HIP_OK(hipFree(dsc)); HIP_OK(hipFree(db));
+    HIP_OK(hipFree(dnw)); HIP_OK(hipFree(dx)); HIP_OK(hipFree(dpost)); HIP_OK(hipFree(dscr));
+  }
+
+  // 12d. hy4_mla_kv(q8=true) NaN and +Inf block safety (q8_0_wave_store)
+  {
+    constexpr uint32_t LAT = 64, RD = 32, ROW = LAT + RD;
+    const uint64_t rb = hy4_mla_row_bytes(LAT, RD, true);
+    std::vector<float> hkva(2 * ROW, 0.5f), hnw(LAT, 1.0f), hfr(RD / 2, 0.01f);
+    std::vector<int32_t> hpos = {0, 1};
+    // Row 0: block 0 has single NaN -> NaN scale & 0 codes; Row 1: block 0 has +Inf -> +Inf scale & +127 code
+    hkva[0 * ROW + 5] = NAN;
+    hkva[1 * ROW + 3] = INFINITY;
+    float *dkva, *dnw, *dfr;
+    int32_t *dp;
+    uint8_t *dcache;
+    HIP_OK(hipMalloc(&dkva, hkva.size() * 4));
+    HIP_OK(hipMalloc(&dnw, LAT * 4));
+    HIP_OK(hipMalloc(&dfr, (RD / 2) * 4));
+    HIP_OK(hipMalloc(&dp, 2 * 4));
+    HIP_OK(hipMalloc(&dcache, 2 * rb));
+    HIP_OK(hipMemcpy(dkva, hkva.data(), hkva.size() * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dnw, hnw.data(), LAT * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dfr, hfr.data(), (RD / 2) * 4, hipMemcpyHostToDevice));
+    HIP_OK(hipMemcpy(dp, hpos.data(), 2 * 4, hipMemcpyHostToDevice));
+    CHECK(hy4_mla_kv(dkva, dnw, LAT, RD, 1e-5f, dfr, dp, 2, dcache, 0, true, nullptr));
+    HIP_OK(hipDeviceSynchronize());
+    std::vector<uint8_t> hcache(2 * rb);
+    HIP_OK(hipMemcpy(hcache.data(), dcache, hcache.size(), hipMemcpyDeviceToHost));
+    uint16_t d0bits = 0;
+    memcpy(&d0bits, hcache.data(), 2);
+    __half d0h;
+    memcpy(&d0h, &d0bits, 2);
+    CHECK(std::isnan(__half2float(d0h)));
+    for (int j = 0; j < 32; j++) CHECK(hcache[2 + j] == 0);
+    // Row 1 has +Inf in rms sum -> rsqrt(+Inf)=0 -> 0*+Inf=NaN -> NaN scale & 0 codes (no garbage UB)
+    uint16_t d1bits = 0;
+    memcpy(&d1bits, hcache.data() + rb, 2);
+    __half d1h;
+    memcpy(&d1h, &d1bits, 2);
+    CHECK(std::isnan(__half2float(d1h)));
+    for (int j = 0; j < 32; j++) CHECK(hcache[rb + 2 + j] == 0);
+    HIP_OK(hipFree(dkva)); HIP_OK(hipFree(dnw)); HIP_OK(hipFree(dfr));
+    HIP_OK(hipFree(dp)); HIP_OK(hipFree(dcache));
+  }
+  printf("  commit 5 hardening (draft_accept, dfly_pick NaN/Inf, hc LDS=9984, mla_kv NaN/Inf) ok\n");
 }
 
 int main() {
@@ -959,6 +1079,7 @@ int main() {
   test_attn_core_mla_safety();
   test_wave_b_parity();
   test_wave_cd_parity();
+  test_commit5_hardening();
   printf("test_hy4_safety_gpu: ALL PASS\n");
   return 0;
 }

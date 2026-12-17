@@ -8,12 +8,12 @@
 
 #define DRAFT_RANK_MAX_LANES 64
 
-/* confidence gate for the next draft token: updates *cum and returns true iff p >= conf_min and (*cum * p) >= cum_min.
-   negated >= fails closed on NaN (either p, *cum, conf_min or cum_min) rather than silently accepting NaN drafts */
+/* confidence gate for the next draft token: updates *cum and returns true iff p in [conf_min, 1] and
+   (*cum * p) >= cum_min. negated bounds fail closed on NaN, +Inf, or invalid probabilities (> 1) */
 static inline bool draft_accept(float p, float conf_min, float cum_min, float *cum)
 {
   const float next = *cum * p;
-  if (!(p >= conf_min && next >= cum_min))
+  if (!(p >= conf_min && p <= 1.0f && next >= cum_min))
     return false;
   *cum = next;
   return true;

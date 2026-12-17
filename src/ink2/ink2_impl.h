@@ -94,10 +94,10 @@ struct Ink2Seq
   float *mlast;
   bool mlast_ok;
   int32_t mfrom, mend, tap_pos0;
-  uint32_t tap_row0;
+  uint32_t tap_row0, tap_n;
   uint64_t tap_step;
   float *dk[Q4X_DFLASH_MAX_LAYERS], *dv[Q4X_DFLASH_MAX_LAYERS];
-  int32_t df_lo, df_pos;
+  DfCursor df;
 };
 
 #define INK2_PF_N 9
@@ -113,6 +113,7 @@ struct Ink2Forward
   } pf;
   GpuBufs bufs;
   void **dense_dev; /* raw dense matrices uploaded via gpu_upload_table (+ Q5_K repack) */
+  uint64_t dense_bytes;
   uint64_t identity;
   uint64_t steps;
   uint64_t passes;
@@ -121,9 +122,12 @@ struct Ink2Forward
   const Q4xDflash *df;
   void **df_dev;
   DfBuf df_buf;
+  uint64_t df_scratch_end;
   float *df_taps;
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
+  DfOvfTracker df_ovf_tr;
+  uint64_t df_gen_next;
   uint32_t df_ring;
   bool df_all_mm;
   ink2_tap_fn tap;
@@ -229,7 +233,6 @@ static inline uint64_t ink2_table_bytes(uint64_t P, uint64_t E)
   return ink2_table_entries(P, E) * (3 * sizeof(void *) + 5 * 4) + ink2_table_slots(P, E) * 2 * 4 + P * 4 * 4 +
          16 * MOE_STAGE_ALIGN;
 }
-static inline uint64_t ink2_align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 
 /* hip_ink2_make.c */
 double ink2_pf_now(void);
@@ -237,7 +240,6 @@ void ink2_pf(Ink2Forward *f, int b);
 
 /* hip_ink2_bufs.c */
 bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);
-bool ink2_mapped(Ink2Forward *f, void *host_p, void *dev_p, uint64_t bytes);
 bool ink2_room_left_past(Ink2Forward *f, uint64_t more, const char *after, char *err);
 bool ink2_room_left(Ink2Forward *f, const char *after, char *err);
 bool ink2_buffers(Ink2Forward *f, char *err);
@@ -306,11 +308,8 @@ void ink2_df_free(Ink2Forward *f);
 bool ink2_df_tap(Ink2Forward *f, int slot, const float *x, uint32_t n);
 bool ink2_df_seq_make(Ink2Seq *s);
 void ink2_df_seq_free(Ink2Seq *s);
-bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
 bool ink2_df_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
                       char err[OSMOS_ERR]);
-int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
-                  float *conf, char err[OSMOS_ERR]);
 bool ink2_df_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint32_t lanes, uint32_t max,
                        float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                        char err[OSMOS_ERR]);

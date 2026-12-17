@@ -92,7 +92,7 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
     f->m_a = f->t_a, f->m_row = f->q_sidx;
     return ok || osmos_fail(err, "a GPU call failed (the experts on int8, their tables on the GPU)");
   }
-  if (ok && P <= INK2_MOE_PREP_PICKS && E <= 256 && K <= OPS_MAX_TOPK)
+  if (ok && P <= INK2_MOE_PREP_PICKS && E <= INK2_MOE_PREP_EXPERTS && K <= OPS_MAX_TOPK)
     ok = ink2_moe_prep(f->logit, d->router_bias, E, K, g->route_scale, n, f->pick, pw, C, F, &et, scales, f->t_sg,
                        f->t_su, f->t_a, picks, f->st);
   else
@@ -119,16 +119,22 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
   {
     if (!reuse_x16)
       ok = ok && mm_x16_rows(f->xn, C, f->t_gidx, bd.slots, C, f->xe16, f->overflow, f->st);
-    for (int k = 0; ok && k < 3; k++)
-    {
-      if (k == 2)
-        ok = ink2_swiglu_x16(f->eg, f->eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, f->t_hidx, bd.slots,
-                             f->xe16, f->overflow, f->st);
-      const void *xin = reuse_x16 && k < 2 ? f->x16 : f->xe16;
-      const uint32_t *xoff = reuse_x16 && k < 2 ? NULL : xo[k];
-      ok = ok && mm_group_tile_runs(t[k]->type, et.ptr[k], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, rows[k],
-                                    cols[k], xin, xoff, y[k], yo[k], f->st);
-    }
+    const void *xin = reuse_x16 ? f->x16 : f->xe16;
+    const uint32_t *xoff = reuse_x16 ? NULL : f->t_xg;
+    if (t[0]->type == t[1]->type)
+      ok = ok && mm_group_tile_runs_pair(t[0]->type, et.ptr[0], et.ptr[1], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS,
+                                         n, F, C, xin, xoff, f->eg, f->eu, f->t_yg, f->st);
+    else
+      ok = ok &&
+           mm_group_tile_runs(t[0]->type, et.ptr[0], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, F, C, xin, xoff,
+                              f->eg, f->t_yg, f->st) &&
+           mm_group_tile_runs(t[1]->type, et.ptr[1], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, F, C, xin, xoff,
+                              f->eu, f->t_yg, f->st);
+    ok = ok &&
+         ink2_swiglu_x16(f->eg, f->eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, f->t_hidx, bd.slots,
+                         f->xe16, f->overflow, f->st) &&
+         mm_group_tile_runs(t[2]->type, et.ptr[2], f->t_cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, rows[2], cols[2],
+                            f->xe16, xo[2], y[2], yo[2], f->st);
   }
   f->m_a = f->t_a, f->m_row = f->t_where;
   return ok || osmos_fail(err, "a GPU call failed (the experts, their tables on the GPU)");

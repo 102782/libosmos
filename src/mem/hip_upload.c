@@ -1,16 +1,20 @@
 /* osmos/gpu/upload.h: a tensor read into GPU memory through a pinned piece */
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <hip/hip_runtime_api.h>
 #include <unistd.h>
 
+#include "osmos/cpu/par.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/model/qtype.h"
 
 static const char *read_tensor_fd(OsmosLedger *l, int fd, const GgufTensor *t, void *pin, uint64_t piece, void **dev)
 {
@@ -175,4 +179,172 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
 bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)
 {
   return gpu_quant_rows(l, type, src, row_bytes, V, D, true, out);
+}
+
+#define GPU_HEAD_CHUNK_ROWS 4096u
+
+/* ggml's quantize_row_q8_0_ref: d = amax / 127 (f16), codes round(x / d), guarded against subnormals & NaN */
+static void q8_block(const float v[QTYPE_Q8_0_VALUES], uint8_t *o)
+{
+  float amax = 0.0f;
+  for (int i = 0; i < QTYPE_Q8_0_VALUES; i++)
+    amax = fmaxf(amax, fabsf(v[i]));
+  const float d = amax / 127.0f;
+  const float id = (d != 0.0f && isfinite(1.0f / d)) ? 1.0f / d : 0.0f;
+  const _Float16 h = (_Float16)(id != 0.0f ? d : 0.0f);
+  memcpy(o, &h, 2);
+  for (int i = 0; i < QTYPE_Q8_0_VALUES; i++)
+  {
+    const float s = v[i] * id;
+    const int c = isfinite(s) ? (int)roundf(s) : 0;
+    o[2 + i] = (uint8_t)(int8_t)(c < -127 ? -127 : c > 127 ? 127 : c);
+  }
+}
+
+/* ggml's quantize_row_q4_0_ref: d = signed_max / -8 (f16), codes clamp([0, 15], x / d + 8.5), NaN/subnormal-safe */
+static void q4_block(const float v[QTYPE_Q4_0_VALUES], uint8_t *o)
+{
+  float amax = 0.0f, mx = 0.0f;
+  for (int i = 0; i < QTYPE_Q4_0_VALUES; i++)
+  {
+    const float a = fabsf(v[i]);
+    if (a > amax)
+      amax = a, mx = v[i];
+  }
+  const float dd = mx / -8.0f;
+  const float id = (dd != 0.0f && isfinite(1.0f / dd)) ? 1.0f / dd : 0.0f;
+  const _Float16 h = (_Float16)(id != 0.0f ? dd : 0.0f);
+  memcpy(o, &h, 2);
+  for (int i = 0; i < QTYPE_Q4_0_VALUES / 2; i++)
+  {
+    const float fa = v[i] * id + 8.5f, fc = v[i + QTYPE_Q4_0_VALUES / 2] * id + 8.5f;
+    const int a = isfinite(fa) ? (int)fa : 8;
+    const int c = isfinite(fc) ? (int)fc : 8;
+    const int ca = a < 0 ? 0 : a > 15 ? 15 : a;
+    const int cc = c < 0 ? 0 : c > 15 ? 15 : c;
+    o[2 + i] = (uint8_t)(ca | (cc << 4));
+  }
+}
+
+typedef struct Q8UpCtx
+{
+  const float *x;
+  uint32_t cols;
+  uint8_t *q;
+} Q8UpCtx;
+
+static void q8_up_rows(void *ctx, uint64_t r0, uint64_t r1)
+{
+  const Q8UpCtx *u = ctx;
+  const uint32_t nb = u->cols / QTYPE_Q8_0_VALUES;
+  const uint64_t rb = (uint64_t)nb * QTYPE_Q8_0_BYTES;
+  for (uint64_t r = r0; r < r1; r++)
+    for (uint32_t bl = 0; bl < nb; bl++)
+      q8_block(u->x + r * u->cols + (uint64_t)bl * QTYPE_Q8_0_VALUES, u->q + r * rb + (uint64_t)bl * QTYPE_Q8_0_BYTES);
+}
+
+bool gpu_q8_up(GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev)
+{
+  if (!b || !x || !dev || !cols || cols % QTYPE_Q8_0_VALUES != 0 || !rows)
+    return false;
+  const uint64_t rb = (uint64_t)(cols / QTYPE_Q8_0_VALUES) * QTYPE_Q8_0_BYTES;
+  uint8_t *q = malloc(rows * rb);
+  if (q)
+    cpu_par_rows(rows, 256, q8_up_rows, &(Q8UpCtx){x, cols, q});
+  const bool ok = q && gpu_bufs_one(b, b->ledger, dev, rows * rb) &&
+                  hipMemcpy(*dev, q, rows * rb, hipMemcpyHostToDevice) == hipSuccess;
+  free(q);
+  return ok;
+}
+
+typedef struct HeadQuantCtx
+{
+  const uint8_t *raw;
+  uint8_t *q;
+  uint32_t cols, src_type;
+  bool q4;
+} HeadQuantCtx;
+
+static void head_quant_rows(void *ctx, uint64_t r0, uint64_t r1)
+{
+  const HeadQuantCtx *c = ctx;
+  const uint32_t nb = c->cols / QTYPE_Q8_0_VALUES;
+  const uint64_t es = c->src_type == QTYPE_F32 ? 4u : 2u;
+  const uint64_t src_rb = (uint64_t)c->cols * es;
+  const uint64_t dst_bb = c->q4 ? QTYPE_Q4_0_BYTES : QTYPE_Q8_0_BYTES;
+  const uint64_t dst_rb = (uint64_t)nb * dst_bb;
+  for (uint64_t r = r0; r < r1; r++)
+  {
+    const uint8_t *sr = c->raw + r * src_rb;
+    uint8_t *dr = c->q + r * dst_rb;
+    for (uint32_t bl = 0; bl < nb; bl++)
+    {
+      float v[QTYPE_Q8_0_VALUES];
+      if (c->src_type == QTYPE_BF16)
+      {
+        const uint8_t *p = sr + (uint64_t)bl * QTYPE_Q8_0_VALUES * 2u;
+        for (int i = 0; i < QTYPE_Q8_0_VALUES; i++)
+        {
+          const uint16_t h = (uint16_t)(p[2 * i] | ((uint16_t)p[2 * i + 1] << 8));
+          const uint32_t u = (uint32_t)h << 16;
+          memcpy(&v[i], &u, 4);
+        }
+      }
+      else
+        memcpy(v, sr + (uint64_t)bl * QTYPE_Q8_0_VALUES * 4u, sizeof v);
+      if (c->q4)
+        q4_block(v, dr + (uint64_t)bl * QTYPE_Q4_0_BYTES);
+      else
+        q8_block(v, dr + (uint64_t)bl * QTYPE_Q8_0_BYTES);
+    }
+  }
+}
+
+static bool pread_all(int fd, void *buf, uint64_t bytes, uint64_t off)
+{
+  for (uint64_t at = 0; at < bytes;)
+  {
+    const ssize_t n = pread(fd, (uint8_t *)buf + at, bytes - at, (off_t)(off + at));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return false;
+    at += (uint64_t)n;
+  }
+  return true;
+}
+
+bool gpu_head_quant_up(GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, void **dev)
+{
+  if (!b || !g || !t || !dev || t->n_dims != 2)
+    return false;
+  const uint64_t es = t->type == QTYPE_F32 ? 4u : t->type == QTYPE_BF16 ? 2u : 0u;
+  if (!es || !t->dims[0] || t->dims[0] > UINT32_MAX || t->dims[0] % QTYPE_Q8_0_VALUES != 0 || !t->dims[1])
+    return false;
+  const uint32_t cols = (uint32_t)t->dims[0];
+  const uint64_t rows = t->dims[1];
+  const uint64_t src_rb = (uint64_t)cols * es;
+  if (t->bytes != rows * src_rb || t->file < 0 || t->file >= g->n_files)
+    return false;
+  const uint64_t dst_rb = (uint64_t)(cols / QTYPE_Q8_0_VALUES) * (q4 ? QTYPE_Q4_0_BYTES : QTYPE_Q8_0_BYTES);
+  const uint64_t chunk = rows < GPU_HEAD_CHUNK_ROWS ? rows : GPU_HEAD_CHUNK_ROWS;
+  uint8_t *raw = malloc(chunk * src_rb);
+  uint8_t *qbuf = malloc(chunk * dst_rb);
+  int fd = raw && qbuf ? open(g->paths[t->file], O_RDONLY) : -1;
+  bool ok = raw && qbuf && fd >= 0 && gpu_bufs_one(b, b->ledger, dev, rows * dst_rb);
+  for (uint64_t r0 = 0; ok && r0 < rows; r0 += chunk)
+  {
+    const uint64_t n = rows - r0 < chunk ? rows - r0 : chunk;
+    ok = pread_all(fd, raw, n * src_rb, t->offset + r0 * src_rb);
+    if (ok)
+    {
+      cpu_par_rows(n, 128, head_quant_rows, &(HeadQuantCtx){raw, qbuf, cols, t->type, q4});
+      ok = hipMemcpy((uint8_t *)*dev + r0 * dst_rb, qbuf, n * dst_rb, hipMemcpyHostToDevice) == hipSuccess;
+    }
+  }
+  if (fd >= 0)
+    close(fd);
+  free(raw);
+  free(qbuf);
+  return ok;
 }

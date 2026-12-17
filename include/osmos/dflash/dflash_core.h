@@ -107,6 +107,7 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
 /* shared drafter setup, ring allocation, and cursor/bounds helpers */
 bool df_validate_taps(const Q4xDflashGeometry *dg, int n_layers, bool final_tap, int *tap_of, int tap_of_cap,
                       char *err);
+uint64_t df_rings_bytes(const Q4xDflashGeometry *dg, uint32_t ring_rows);
 bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, uint32_t ring_rows, float **dk,
                     float **dv);
 void df_rings_free(OsmosLedger *l, float **dk, float **dv);

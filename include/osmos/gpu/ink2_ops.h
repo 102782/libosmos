@@ -26,7 +26,8 @@
 bool ink2_moe_prep(const float *logits, const float *bias, uint32_t n_exp, uint32_t k, float route_scale, uint32_t n_tok,
                    int32_t *idx, float *w, uint32_t dim, uint32_t ff, const Q4xExpertTiles *t, const float *scale,
                    float *sg, float *su, float *a, uint32_t *picks, void *stream);
-#define INK2_MOE_PREP_PICKS 256 /* ink2_moe_prep's most picks (n_tok x k): q4x_expert_tiles' inline placing */
+#define INK2_MOE_PREP_PICKS 256   /* ink2_moe_prep's most picks (n_tok x k): q4x_expert_tiles' inline placing */
+#define INK2_MOE_PREP_EXPERTS 256u /* ink2_moe_prep's most experts: single-wave router LDS layout */
 bool ink2_moe_scales(const int32_t *ids, const float *w, const int32_t *where, const float *scale, uint32_t n_exp,
                      uint32_t n, float *sg, float *su, float *a, uint32_t *picks, void *stream);
 /* a loop's control of a core layer's input x by its message m: out = x - tanh(forget) x + tanh(gain) m, n values
@@ -172,9 +173,11 @@ typedef struct Ink2MtpPagedRun
   uint32_t t0, n;
   int32_t pos0;
 } Ink2MtpPagedRun;
+#define INK2_MTP_STEP_MAX_RANK 1024u /* markov_step_many LDS cap (2 * rank floats) */
+#define INK2_MTP_FOLD_MAX_RANK 512u  /* fold_pick_many LDS cap (lanes * rank floats) */
 bool ink2_mtp_k_rms_rope_paged_runs(const Ink2MtpPagedRun *runs, uint32_t n_runs, uint32_t page_size, const float *k,
                                     const float *v, uint32_t kv_heads, uint32_t kv_stride, const float *wk, float eps,
-                                    float rope_base, void *stream);
+                                    float rope_base, int32_t *overflow, void *stream);
 bool ink2_mtp_markov_in(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t rank, float *vec,
                         void *stream);
 bool ink2_mtp_markov_in_many(const float *state, const uint16_t *w1, const int32_t *prev, uint32_t prev_stride,

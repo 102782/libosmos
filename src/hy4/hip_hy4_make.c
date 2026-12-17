@@ -10,6 +10,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/fnv.h"
@@ -116,8 +117,10 @@ static bool head_tables(Hy4Forward *f, char *err)
       return free(kb), free(vb), osmos_fail(err, "hy4: k_b, v_b, and indexer compressor weights must be Q8_0");
     for (uint32_t h = 0; h < (uint32_t)g->n_heads[l]; h++)
     {
-      kb[(size_t)l * M + h] = (const uint8_t *)hy4_dev(f, Ly->k_b) + (uint64_t)h * lat * nope / 32 * 34;
-      vb[(size_t)l * M + h] = (const uint8_t *)hy4_dev(f, Ly->v_b) + (uint64_t)h * vd * lat / 32 * 34;
+      kb[(size_t)l * M + h] =
+          (const uint8_t *)hy4_dev(f, Ly->k_b) + (uint64_t)h * lat * nope / QTYPE_Q8_0_VALUES * QTYPE_Q8_0_BYTES;
+      vb[(size_t)l * M + h] =
+          (const uint8_t *)hy4_dev(f, Ly->v_b) + (uint64_t)h * vd * lat / QTYPE_Q8_0_VALUES * QTYPE_Q8_0_BYTES;
     }
   }
   const uint64_t tb = (uint64_t)L * M * sizeof *vb;
@@ -130,10 +133,7 @@ static bool head_tables(Hy4Forward *f, char *err)
                   hipMemcpy(f->vb_yo, vyo, M * 4, hipMemcpyHostToDevice) == hipSuccess;
   free(kb), free(vb);
   if (!ok)
-  {
-    const char *why = ledger_why(f->ledger);
-    return osmos_fail(err, "%s", why ? why : "GPU memory refused (the heads' tables)");
-  }
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the heads' tables)");
   return true;
 }
 
@@ -153,7 +153,7 @@ static bool validate_options(const Hy4Weights *w, const Hy4Options *o, char *err
   const uint64_t n = o->max_tokens;
   if (g->n_used && n > (uint64_t)INT32_MAX / (uint64_t)g->n_used)
     return osmos_fail(err, "hy4: max_tokens * n_used overflows int32");
-  const uint64_t scap = hy4_read_slots(n, g);
+  const uint64_t scap = moe_read_slots(n, (uint32_t)g->n_used, (uint32_t)g->n_experts);
   const uint64_t xe = (uint64_t)(g->latent > g->ff_exp ? g->latent : g->ff_exp);
   if (scap > UINT32_MAX / xe)
     return osmos_fail(err, "hy4: MoE read slots overflow 32-bit element index");
@@ -202,11 +202,11 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   ok = ok && head_tables(f, err);
   if (ok && f->skip_output)
   { /* chunked BF16->Q8_0 head upload (avoids 1.88 GB host RAM peak) */
-    ok = hy4_head_quant_up(&f->bufs, f->w->model, f->w->output, false, &f->head8) ||
-         osmos_fail(err, "%s", ledger_why(f->ledger) ? ledger_why(f->ledger) : "the head's Q8_0 copy not made");
+    ok = gpu_head_quant_up(&f->bufs, f->w->model, f->w->output, false, &f->head8) ||
+         gpu_fail_alloc(f->ledger, err, "the head's Q8_0 copy not made");
   }
   ok = ok && (((f->in_joint = calloc(w->model->n_tensors, sizeof *f->in_joint)) && hy4_joints_make(f, &f->joint_most)) ||
-              osmos_fail(err, "%s", ledger_why(f->ledger) ? ledger_why(f->ledger) : "the joint matrices not made"));
+              gpu_fail_alloc(f->ledger, err, "the joint matrices not made"));
   ok = ok && ledger_check(f->ledger, hy4_alloc(&f->bufs, &f->ix_spread, hy4_ix_spread_bytes()) ? hipSuccess
                                                                                               : hipErrorOutOfMemory,
                           err, HY4_IX_SPREAD);

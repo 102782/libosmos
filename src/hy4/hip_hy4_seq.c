@@ -4,11 +4,9 @@
 
 #include "hy4_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/bufs.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/run/gpu.h"
-
-#define SLAB_ALIGN 256ull
-static uint64_t align256(uint64_t n) { return (n + SLAB_ALIGN - 1u) & ~(SLAB_ALIGN - 1u); }
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR])
 {
@@ -21,8 +19,8 @@ Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR])
   s->f = f, s->bufs.ledger = f->ledger;
   const Hy4Geometry *g = &f->w->geo;
   const uint64_t row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
-  const uint64_t sw_each = align256((uint64_t)f->ring * row);
-  const uint64_t sp_each = align256((uint64_t)f->kring * (uint64_t)g->ix_dim * F);
+  const uint64_t sw_each = gpu_arena_align((uint64_t)f->ring * row);
+  const uint64_t sp_each = gpu_arena_align((uint64_t)f->kring * (uint64_t)g->ix_dim * F);
   uint64_t n_sw = 0, n_sp = 0;
   for (int l = 0; l < g->n_layers; l++)
     if (g->sliding[l])
@@ -48,19 +46,16 @@ Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR])
   if (ok && f->dfly)
   {
     const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
-    const uint64_t b_sel = align256((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * top * 4);
-    const uint64_t b_dn = align256((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * 4);
-    const uint64_t b_hid = align256((uint64_t)HY4_DFLY_KEEP * (uint64_t)g->n_embd * F);
+    const uint64_t b_sel = gpu_arena_align((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * top * 4);
+    const uint64_t b_dn = gpu_arena_align((uint64_t)HY4_DFLY_LAYERS * HY4_DFLY_KEEP * 4);
+    const uint64_t b_hid = gpu_arena_align((uint64_t)HY4_DFLY_KEEP * (uint64_t)g->n_embd * F);
     ok = hy4_alloc(&s->bufs, &s->df_slab, b_sel + b_dn + b_hid);
     if (ok)
       s->dsel = (int32_t *)s->df_slab, s->dn = (int32_t *)(s->df_slab + b_sel),
       s->dhid = (float *)(s->df_slab + b_sel + b_dn);
   }
   if (!ok)
-  {
-    const char *why = ledger_why(f->ledger);
-    return hy4_seq_destroy(s), osmos_fail(err, "%s", why ? why : "GPU memory refused (a sequence's state)"), NULL;
-  }
+    return hy4_seq_destroy(s), gpu_fail_alloc(f->ledger, err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
 }
 

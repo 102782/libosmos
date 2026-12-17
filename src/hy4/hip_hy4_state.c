@@ -5,7 +5,6 @@
 #include "osmos/err.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/state_parts.h"
-#include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
 #define STATE_MAGIC 0x53345948u /* "HY4S" */
@@ -119,8 +118,10 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   osmos_clear(err);
   if (s && s->f)
     s->f->kv_full = false;
-  if (!s || !src)
-    return osmos_fail(err, "no sequence or source");
+  if (!s)
+    return osmos_fail(err, "no sequence");
+  if (!src)
+    return refuse(s, err, "no source");
   s->dkeep = 0;
   Header h;
   if (bytes < sizeof h + sizeof(uint64_t) || !src(ctx, &h, sizeof h))
@@ -160,22 +161,15 @@ bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
-  if (!gpu_stream_drain((void *)s->f->st))
-    return osmos_fail(err, "a GPU call failed (before the mark's save)");
   Header h;
   memset(&h, 0, sizeof h);
   h.magic = MARK_MAGIC, h.version = MARK_VERSION, h.identity = hy4_identity(s->f), h.pos = s->pos;
   for (int j = 0; j < HISTORY; j++)
     h.last[j] = s->pos > j ? s->tokens[(uint32_t)(s->pos - 1 - j) & HY4_TOK_MASK] : -1;
-  memcpy(out, &h, sizeof h);
   StatePart p[MAX_PARTS];
   const int n = mark_parts_of(s, s->pos, p);
-  const char *why = state_parts_to_host(p, n, (uint8_t *)out + sizeof h);
-  if (why)
-    return osmos_fail(err, "%s", why);
-  const uint64_t sum = fnv(out, bytes - sizeof(uint64_t), FNV_SEED);
-  memcpy((uint8_t *)out + bytes - sizeof(uint64_t), &sum, sizeof sum);
-  return true;
+  const char *why = state_parts_mark_save(&h, sizeof h, p, n, out, bytes, (void *)s->f->st);
+  return !why || osmos_fail(err, "%s", why);
 }
 
 bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
@@ -192,20 +186,14 @@ bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS
   bad = bad ? bad : state_tokens_check(h.last, h.pos < HISTORY ? h.pos : HISTORY, (uint32_t)s->f->w->geo.n_vocab);
   if (bad)
     return osmos_fail(err, "%s", bad);
-  if (bytes != mark_bytes_at(s, h.pos))
-    return osmos_fail(err, "a mark not its position's size");
-  uint64_t sum = 0;
-  memcpy(&sum, (const uint8_t *)in + bytes - sizeof(uint64_t), sizeof sum);
-  if (sum != fnv(in, bytes - sizeof(uint64_t), FNV_SEED))
-    return osmos_fail(err, "a damaged mark (checksum mismatch)");
-  if (!gpu_stream_drain((void *)s->f->st))
-    return s->broken = true, osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
   const int n = mark_parts_of(s, h.pos, p);
-  if (state_parts_from_host(p, n, (const uint8_t *)in + sizeof h))
+  const char *why = state_parts_mark_load(&h, sizeof h, p, n, in, bytes, (void *)s->f->st);
+  if (why)
   {
-    (void)hy4_seq_reset(s, NULL);
-    return osmos_fail(err, "a GPU copy failed (the mark's load): the sequence emptied");
+    if (strstr(why, "copy") || strstr(why, "GPU"))
+      (void)hy4_seq_reset(s, NULL);
+    return osmos_fail(err, "%s", why);
   }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   for (int j = 0; j < HISTORY && h.pos > j; j++)

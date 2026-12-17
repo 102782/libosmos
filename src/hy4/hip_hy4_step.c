@@ -6,6 +6,8 @@
 #include "osmos/err.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
@@ -56,14 +58,29 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
       if (f->slot[row] >= 0)
         ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D,
                             (uint64_t)hc * D * F, hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  ok = ok && (!kept || (dot_ready && dense_kept
-                            ? hy4_hc_pre_from_dot(f->h, hy4_fv(f, f->w->out_hc_scale), hy4_fv(f, f->w->out_hc_base),
-                                                  hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
-                                                  hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs, f->st)
-                            : hy4_hc_pre(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
-                                         hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps,
-                                         g->hc_magnitude, hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs,
-                                         f->st)));
+  const uint32_t out_type = f->head8 ? QTYPE_Q8_0 : f->w->output->type;
+  const void *out_w = f->head8 ? f->head8 : hy4_dev(f, f->w->output);
+  const bool head_mm = read && kept > 0 && kept <= MM_MAX_TOKENS && kept <= f->x16_tokens && !(D % MM_TILE) &&
+                       mm_known(out_type) && mm_fits(out_type, V, D);
+  float *head_xn = (!head_mm || f->dfly || f->probe) ? f->xn : NULL;
+  ok = ok && (!kept ||
+              (head_mm ? (dot_ready && dense_kept
+                              ? hy4_hc_pre_from_dot_x16(f->h, hy4_fv(f, f->w->out_hc_scale), hy4_fv(f, f->w->out_hc_base),
+                                                        hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
+                                                        hy4_fv(f, f->w->output_norm), kept, head_xn, NULL, f->hcs,
+                                                        f->x16_head, f->overflow, f->st)
+                              : hy4_hc_pre_x16(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
+                                               hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps,
+                                               g->hc_magnitude, hy4_fv(f, f->w->output_norm), kept, head_xn, NULL,
+                                               f->hcs, f->x16_head, f->overflow, f->st))
+                       : (dot_ready && dense_kept
+                              ? hy4_hc_pre_from_dot(f->h, hy4_fv(f, f->w->out_hc_scale), hy4_fv(f, f->w->out_hc_base),
+                                                    hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,
+                                                    hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs, f->st)
+                              : hy4_hc_pre(dense_kept ? f->h : f->hx, f->fn_out, hy4_fv(f, f->w->out_hc_scale),
+                                           hy4_fv(f, f->w->out_hc_base), hc, hc, D, g->rms_eps, g->hc_eps,
+                                           g->hc_magnitude, hy4_fv(f, f->w->output_norm), kept, f->xn, NULL, f->hcs,
+                                           f->st))));
   if (ok && f->dfly)
   {
     Hy4DflySnapHidRun hsnaps[HY4_MAX_RUNS];
@@ -89,8 +106,9 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
   }
   ok = ok && (!kept || hy4_seen(f, "head_x", -1, f->xn, (uint64_t)kept * D, false));
   t0 = f->pf.on > 1 ? hy4_now() : 0;
-  ok = ok && (!kept || (f->head8 ? hy4_mat_raw(f, QTYPE_Q8_0, f->head8, V, D, f->xn, kept, f->logits, read)
-                                 : hy4_mat(f, f->w->output, V, D, f->xn, kept, f->logits, read)));
+  ok = ok && (!kept || (head_mm ? mm_tokens_x16(out_type, out_w, V, f->logits, V, NULL, 0, NULL, 0, D, f->x16_head,
+                                                kept, f->st)
+                                : hy4_mat_raw(f, out_type, out_w, V, D, f->xn, kept, f->logits, read)));
   if (ok && f->pf.on > 1 && read == (f->pf.on > 2))
     ok = gpu_stream_drain((void *)f->st), f->pf.part_s[7] += hy4_now() - t0;
   return ok;
@@ -127,6 +145,8 @@ static bool step(Hy4Forward *f, Hy4Seq *const *seqs, const uint32_t *lens, uint3
   }
   if (kept > f->logit_rows)
     return osmos_fail(err, "a step's kept rows past the logits' (Hy4Options' logit_rows)");
+  if (!read && f->w->geo.n_dense < f->w->geo.n_layers && (uint64_t)n * (uint64_t)f->w->geo.n_used > MV_MAX_GROUP)
+    return osmos_fail(err, "a decode step's routed picks past MV_MAX_GROUP");
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");

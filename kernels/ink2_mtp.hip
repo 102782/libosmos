@@ -146,7 +146,7 @@ __global__ __launch_bounds__(kMtpHalf) void k_rms_rope_paged_runs_kernel(PagedRu
                                                                          const float* __restrict__ v, uint32_t hk,
                                                                          uint32_t kv_stride,
                                                                          const float* __restrict__ wk, float eps,
-                                                                         float base) {
+                                                                         float base, int32_t* __restrict__ overflow) {
   __shared__ float lds[32];
   const Ink2MtpPagedRun& rn = pr.r[blockIdx.y];
   const uint32_t d = threadIdx.x;
@@ -157,6 +157,7 @@ __global__ __launch_bounds__(kMtpHalf) void k_rms_rope_paged_runs_kernel(PagedRu
   _Float16* kp = (_Float16*) rn.kpool;
   _Float16* vp = (_Float16*) rn.vpool;
   const uint32_t t_end = t_base + kPagedTokPerBlock < rn.n ? t_base + kPagedTokPerBlock : rn.n;
+  bool over = false;
   for (uint32_t t = t_base; t < t_end; t++) {
     const float a = (float) (rn.pos0 + (int32_t) t) * inv;
     const float c = cosf(a), s = sinf(a);
@@ -171,13 +172,18 @@ __global__ __launch_bounds__(kMtpHalf) void k_rms_rope_paged_runs_kernel(PagedRu
       float rk0 = nx1 * c - nx2 * s, rk1 = nx2 * c + nx1 * s;
       osmos_keep(rk0);
       osmos_keep(rk1);
+      const float* vs = v + src_row + h_off;
+      const float v0 = vs[d], v1 = vs[d + kMtpHalf];
+      if (!(fabsf(rk0) <= mm::kF16Max) || !(fabsf(rk1) <= mm::kF16Max) || !(fabsf(v0) <= mm::kF16Max) ||
+          !(fabsf(v1) <= mm::kF16Max))
+        over = true;
       kp[dst_row + h_off + d] = (_Float16) rk0;
       kp[dst_row + h_off + d + kMtpHalf] = (_Float16) rk1;
-      const float* vs = v + src_row + h_off;
-      vp[dst_row + h_off + d] = (_Float16) vs[d];
-      vp[dst_row + h_off + d + kMtpHalf] = (_Float16) vs[d + kMtpHalf];
+      vp[dst_row + h_off + d] = (_Float16) v0;
+      vp[dst_row + h_off + d + kMtpHalf] = (_Float16) v1;
     }
   }
+  if (over) atomicOr(overflow, 1);
 }
 
 // the blocks' parts merged: the greatest (the lowest id among equals) and its probability, 1 / sum exp(x - max)
@@ -240,7 +246,7 @@ __global__ __launch_bounds__(kThreads) void markov_gru_many_kernel(const float* 
 
 // Fused Markov recurrent step: [state_in | w1[prev]] -> LDS, exact mv::rows_of<kF32> dot with w_sp[i, R+i, 2R+i],
 // GRU update into state_out & latent. Double-buffered state_in != state_out avoids cross-block races. 0-ULP exact.
-constexpr uint32_t kStepMaxRank = 1024;
+constexpr uint32_t kStepMaxRank = INK2_MTP_STEP_MAX_RANK;
 constexpr uint32_t kStepWaves = kThreads / 32u;
 
 __global__ __launch_bounds__(kThreads) void markov_step_many_kernel(const float* __restrict__ state_in,
@@ -330,7 +336,7 @@ __global__ __launch_bounds__(kThreads) void pick_part_many_kernel(const float* b
   }
   float bm = m;
   const int bid = block_argmax<kThreads>(&bm, id, lds, ldi);
-  sum = block_sum<kThreads>(m == -INFINITY ? 0.0f : sum * expf(m - bm), lds);
+  sum = block_sum<kThreads>(m == -INFINITY ? (isnan(sum) ? NAN : 0.0f) : sum * expf(m - bm), lds);
   if (!threadIdx.x) {
     pl[3 * blockIdx.x] = bm, pl[3 * blockIdx.x + 2] = sum;
     __builtin_memcpy(&pl[3 * blockIdx.x + 1], &bid, 4);
@@ -342,7 +348,7 @@ __global__ __launch_bounds__(kThreads) void pick_part_many_kernel(const float* b
 // Each wave owns its 32 consecutive rows of each 256-row tile (tid = wave*32 + ll), eliminating corr_lds and ALL
 // per-tile __syncthreads() barriers; rank == 256 keeps latent[0..L-1] in registers (L <= 4) and pipelines R=4 rows in
 // flight per wave with loop-invariant Q8_0 byte offsets.
-constexpr uint32_t kFoldMaxRank = 512;
+constexpr uint32_t kFoldMaxRank = INK2_MTP_FOLD_MAX_RANK;
 constexpr uint32_t kFoldMaxLanes = 8;
 
 template <uint32_t MaxL, bool ExactL, bool Fast256>
@@ -568,7 +574,7 @@ __global__ __launch_bounds__(kThreads) void fold_pick_part_kernel(const uint8_t*
     if (!ExactL && l >= lanes) break;
     float bm = m[l];
     const int bid = block_argmax<kThreads>(&bm, id[l], lds, ldi);
-    const float bs = block_sum<kThreads>(m[l] == -INFINITY ? 0.0f : sum[l] * expf(m[l] - bm), lds);
+    const float bs = block_sum<kThreads>(m[l] == -INFINITY ? (isnan(sum[l]) ? NAN : 0.0f) : sum[l] * expf(m[l] - bm), lds);
     if (!tid) {
       float* pl = part + (uint64_t) l * 3 * gridDim.x;
       pl[3 * blockIdx.x] = bm, pl[3 * blockIdx.x + 2] = bs;
@@ -589,10 +595,10 @@ __global__ __launch_bounds__(kMergeThreads) void pick_merge_many_kernel(const fl
   if (b < blocks) __builtin_memcpy(&i, &pl[3 * b + 1], 4);
   float bm = m;
   const int best = block_argmax<kMergeThreads>(&bm, i, lds, ldi);
-  const float sum = block_sum<kMergeThreads>(m == -INFINITY ? 0.0f : s * expf(m - bm), lds);
+  const float sum = block_sum<kMergeThreads>(m == -INFINITY ? (isnan(s) ? NAN : 0.0f) : s * expf(m - bm), lds);
   if (!threadIdx.x) {
-    const bool valid = best != INT_MAX && sum > 0.0f;
-    id[(uint64_t) lane * id_stride] = valid ? best : 0;
+    const bool valid = best != INT_MAX && isfinite(bm) && sum > 0.0f && isfinite(sum);
+    id[(uint64_t) lane * id_stride] = valid ? best : -1;
     p[(uint64_t) lane * p_stride] = valid ? 1.0f / sum : 0.0f;
   }
 }
@@ -678,9 +684,10 @@ extern "C" bool ink2_mtp_kv_put_paged(uint16_t* pool, const int32_t* block_table
 
 extern "C" bool ink2_mtp_k_rms_rope_paged_runs(const Ink2MtpPagedRun* runs, uint32_t n_runs, uint32_t page_size,
                                                const float* k, const float* v, uint32_t kv_heads, uint32_t kv_stride,
-                                               const float* wk, float eps, float rope_base, void* stream) {
+                                               const float* wk, float eps, float rope_base, int32_t* overflow,
+                                               void* stream) {
   if (!runs || !n_runs || !paged::is_pow2(page_size) || !k || !v || !kv_heads || kv_stride < kv_heads * INK2_MTP_HEAD ||
-      !wk || !std::isfinite(eps) || !(eps >= 0.0f) || !std::isfinite(rope_base) || !(rope_base > 0.0f))
+      !wk || !overflow || !std::isfinite(eps) || !(eps >= 0.0f) || !std::isfinite(rope_base) || !(rope_base > 0.0f))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].kpool || !runs[i].vpool || !runs[i].block_table || !runs[i].n || runs[i].pos0 < 0 ||
@@ -698,7 +705,7 @@ extern "C" bool ink2_mtp_k_rms_rope_paged_runs(const Ink2MtpPagedRun* runs, uint
     }
     const uint32_t gx = (max_n + kPagedTokPerBlock - 1u) / kPagedTokPerBlock;
     k_rms_rope_paged_runs_kernel<<<dim3(gx, m), kMtpHalf, 0, ss>>>(pr, psh, k, v, kv_heads, kv_stride, wk, eps,
-                                                                   rope_base);
+                                                                   rope_base, overflow);
     if (!ok()) return false;
   }
   return true;

@@ -97,7 +97,7 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     return ink2_forward_destroy(f), NULL;
 
   const uint64_t bufs_pre_exp = f->bufs.bytes;
-  f->fixed_bytes = f->bufs.bytes + gpu_table_bytes(w->model, f->dense_dev, NULL) +
+  f->fixed_bytes = f->bufs.bytes + f->dense_bytes +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->df_buf.bufs.bytes : 0);
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!ink2_experts(f, o->room, budget, o->picks, err) || !ink2_whole_tables(f, err) ||
@@ -192,10 +192,10 @@ const uint64_t *ink2_forward_picks(const Ink2Forward *f)
     return NULL;
   const size_t n = (size_t)f->w->geo.n_layers * (size_t)f->w->geo.n_experts;
   uint32_t *d = malloc(n * sizeof *d);
-  if (!d || hipMemcpy(d, f->picks_d, n * sizeof *d, hipMemcpyDeviceToHost) != hipSuccess)
+  if (!d || !gpu_stream_drain((void *)f->st) ||
+      hipMemcpy(d, f->picks_d, n * sizeof *d, hipMemcpyDeviceToHost) != hipSuccess)
     return free(d), NULL;
-  /* accumulate delta into 64-bit picks_all and reset picks_d? No: preserve existing monotonic counter behavior without
-     mutating device state (picks_d is reset only at create); add host picks when present */
+  /* picks_d is monotonic from forward create; fold into 64-bit picks_all without mutating device counters */
   for (size_t u = 0; u < n; u++)
     f->picks_all[u] = (f->picks ? f->picks[u] : 0) + (uint64_t)d[u];
   free(d);

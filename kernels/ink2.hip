@@ -428,6 +428,32 @@ __global__ __launch_bounds__(kThreads) void attn_res_dots_kernel(const float* qu
   if (!threadIdx.x) scratch[((uint64_t) t * (1 + queries) + y) * ns + s] = d;
 }
 
+// Fused attn_res dots for n_tok >= 4: reads v[c] once per (s, t) instead of (1 + queries) times; 0-ULP identical sums
+__global__ __launch_bounds__(kThreads) void attn_res_dots_fused_kernel(const float* query, uint32_t queries,
+                                                                       const float* blocks, uint32_t nb, uint32_t bs,
+                                                                       const float* partial, uint32_t dim,
+                                                                       float* scratch) {
+  __shared__ float lds[kThreads];
+  const uint32_t s = blockIdx.x, t = blockIdx.z, ns = nb + 1;
+  const float* v = s < nb ? blocks + ((uint64_t) t * bs + s) * dim : partial + (uint64_t) t * dim;
+  float d0 = 0.0f;
+  float dq[INK2_MAX_QUERIES] = {};
+#pragma unroll kResRun
+  for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
+    const float vc = v[c];
+    d0 += vc * vc;
+#pragma unroll
+    for (uint32_t q = 0; q < INK2_MAX_QUERIES; q++)
+      if (q < queries) dq[q] += query[(uint64_t) q * dim + c] * vc;
+  }
+  d0 = block_sum<kThreads>(d0, lds);
+  if (!threadIdx.x) scratch[(uint64_t) t * (1 + queries) * ns + s] = d0;
+  for (uint32_t q = 0; q < queries; q++) {
+    const float r = block_sum<kThreads>(dq[q], lds);
+    if (!threadIdx.x) scratch[((uint64_t) t * (1 + queries) + 1 + q) * ns + s] = r;
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void attn_res_mix_kernel(uint32_t queries, const float* blocks, uint32_t nb,
                                                                 uint32_t bs, const float* partial, uint32_t dim,
                                                                 float eps, float scale, uint32_t n_tok,
@@ -532,17 +558,23 @@ __global__ void attn_kernel(Ink2Attn a, const float* q, const float* rel, const 
 
 }  // namespace
 
-// Wave-parallel KV5 quantization: one 32-lane wave per 32-element block, zero LDS, zero stack arrays, 0-ULP identical
-// to serial kv5_block (fmaxf(0.0f, fabsf(v)) handles all-NaN identically; __shfl_xor + __ballot pack nibbles & hi bits)
+// Wave-parallel KV5 quantization: one 32-lane wave per 32-element block, zero LDS, zero stack arrays, NaN/Inf-safe
+// and 0-ULP identical on finite inputs (__shfl_xor + __ballot pack nibbles & hi bits)
 __device__ inline void kv5_wave(float v, uint32_t lane, uint32_t b, uint8_t* rec) {
   constexpr uint32_t H = INK2_MAX_HEAD;
+  const bool any_nan = __ballot(isnan(v)) != 0u;
   float amax = fmaxf(0.0f, fabsf(v));
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
-  const float d = amax / 15.0f;
-  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
-  const float id = isfinite(inv) ? inv : 0.0f;
-  const int q = (int) roundf(v * id) + 16;
+  int q = 16;
+  float d = NAN;
+  if (!any_nan) {
+    d = amax / 15.0f;
+    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+    const float id = isfinite(inv) ? inv : 0.0f;
+    const float qv = isfinite(v) ? v * id : (v > 0.0f ? 15.0f : -15.0f);
+    q = (int) roundf(qv) + 16;
+  }
   const int q_other = __shfl_xor(q, 1, 32);
   if ((lane & 1u) == 0u)
     rec[b * (INK2_KV8_BLOCK / 2) + (lane >> 1)] = (uint8_t) ((q & 15) | ((q_other & 15) << 4));
@@ -575,15 +607,25 @@ extern "C" bool ink2_to_kv5(const float* x, uint64_t rows, uint8_t* y, void* str
   return ok();
 }
 
-// Wave-parallel KV8 quantization: one 32-lane wave per 32-element block, coalesced 32-byte write, 0-ULP identical
+// Wave-parallel KV8 quantization: one 32-lane wave per 32-element block, NaN/Inf-safe, 0-ULP identical on finite inputs
 __device__ inline void kv8_wave(float v, uint32_t lane, uint32_t b, uint8_t* rec) {
+  const bool any_nan = __ballot(isnan(v)) != 0u;
   float amax = fmaxf(0.0f, fabsf(v));
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+  if (any_nan) {
+    rec[b * INK2_KV8_BLOCK + lane] = 0u;
+    if (lane == 0) {
+      const _Float16 dh = (_Float16) NAN;
+      __builtin_memcpy(rec + INK2_MAX_HEAD + 2 * b, &dh, 2);
+    }
+    return;
+  }
   const float d = amax / 127.0f;
   const float inv = d > 0.0f ? 1.0f / d : 0.0f;
   const float id = isfinite(inv) ? inv : 0.0f;
-  rec[b * INK2_KV8_BLOCK + lane] = (uint8_t) (int8_t) roundf(v * id);
+  const float qv = isfinite(v) ? v * id : (v > 0.0f ? 127.0f : -127.0f);
+  rec[b * INK2_KV8_BLOCK + lane] = (uint8_t) (int8_t) roundf(qv);
   if (lane == 0) {
     const _Float16 dh = (_Float16) d;
     __builtin_memcpy(rec + INK2_MAX_HEAD + 2 * b, &dh, 2);
@@ -1036,8 +1078,12 @@ extern "C" bool ink2_attn_res(const float* query, uint32_t queries, const float*
       n_blocks >= INK2_MAX_RES || n_blocks > b_stride || !n_tok || !dim)
     return false;
   if (scratch && n_tok <= INK2_RES_SPLIT_TOKENS) {
-    attn_res_dots_kernel<<<dim3(n_blocks + 1, 1 + queries, n_tok), kThreads, 0, st(stream)>>>(
-        query, queries, blocks, n_blocks, b_stride, partial, dim, scratch);
+    if (n_tok >= 4)
+      attn_res_dots_fused_kernel<<<dim3(n_blocks + 1, 1, n_tok), kThreads, 0, st(stream)>>>(
+          query, queries, blocks, n_blocks, b_stride, partial, dim, scratch);
+    else
+      attn_res_dots_kernel<<<dim3(n_blocks + 1, 1 + queries, n_tok), kThreads, 0, st(stream)>>>(
+          query, queries, blocks, n_blocks, b_stride, partial, dim, scratch);
     if (!ok()) return false;
     attn_res_mix_kernel<<<dim3(grid(dim), n_tok), kThreads, 0, st(stream)>>>(
         queries, blocks, n_blocks, b_stride, partial, dim, eps, scale, n_tok, scratch, out);

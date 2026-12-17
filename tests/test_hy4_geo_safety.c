@@ -466,7 +466,15 @@ int main(void)
     c = valid_cfg(); c.clamp0 = -1.0f; expect_geo_refused(&c, "clamp neg");
     c = valid_cfg(); c.extra_head_count = 1; expect_geo_refused(&c, "head_count > blocks");
     c = valid_cfg(); c.hc = 2; expect_geo_refused(&c, "hc != 4");
-    c = valid_cfg(); c.embd = 12320; expect_geo_refused(&c, "n_embd > 12288");
+    c = valid_cfg(); c.embd = 9984;
+    {
+      Gguf *m9 = build_hy4(&c, "embd9984.gguf", false);
+      Hy4Geometry g9;
+      char e9[OSMOS_ERR] = "stale";
+      assert(hy4_geometry(m9, &g9, e9) && e9[0] == '\0' && g9.n_embd == 9984);
+      gguf_destroy(m9);
+    }
+    c = valid_cfg(); c.embd = 10016; expect_geo_refused(&c, "n_embd > 9984 (48 KiB LDS w/ rlds)");
     c = valid_cfg(); c.embd = 34; expect_geo_refused(&c, "(hc*n_embd)%32 != 0");
     c = valid_cfg(); c.heads0 = 129; expect_geo_refused(&c, "n_heads > 128");
     c = valid_cfg(); c.kv_lora = 544; expect_geo_refused(&c, "kv_lora > 512");

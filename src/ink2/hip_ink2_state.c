@@ -79,7 +79,7 @@ static int parts(const Ink2Seq *s, int32_t pos, bool mark, bool load, StatePart 
 static uint64_t bytes_at(const Ink2Seq *s, int32_t pos, bool mark)
 {
   StatePart p[MAX_PARTS];
-  return state_parts_bytes(sizeof(Head), p, parts(s, pos, mark, false, p));
+  return state_parts_bytes(sizeof(Head), p, parts(s, pos, mark, true, p));
 }
 
 uint64_t ink2_seq_state_bytes(const Ink2Seq *s) { return s ? bytes_at(s, s->pos, false) : 0; }
@@ -133,21 +133,11 @@ bool ink2_seq_mark_save(const Ink2Seq *s, void *out, uint64_t bytes, char err[OS
   osmos_clear(err);
   if (!s || s->failed || !out || bytes != ink2_seq_mark_bytes(s))
     return osmos_fail(err, "no sequence, no output, a failed one, or not its mark's size");
-  if (!gpu_stream_drain((void *)s->f->st))
-    return osmos_fail(err, "a GPU call failed (the mark)");
   const Head h = {MARK_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
-  uint8_t *o = out;
-  memcpy(o, &h, sizeof h), o += sizeof h;
   StatePart p[MAX_PARTS];
-  const int n = parts(s, s->pos, true, false, p);
-  const char *why = state_parts_to_host(p, n, o);
-  if (why)
-    return osmos_fail(err, "%s (the mark)", why);
-  for (int i = 0; i < n; i++)
-    o += p[i].bytes;
-  const uint64_t sum = fnv(out, (uint64_t)(o - (uint8_t *)out), FNV_SEED);
-  memcpy(o, &sum, sizeof sum);
-  return true;
+  const char *why =
+      state_parts_mark_save(&h, sizeof h, p, parts(s, s->pos, true, false, p), out, bytes, (void *)s->f->st);
+  return why ? osmos_fail(err, "%s (the mark)", why) : true;
 }
 
 bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
@@ -156,24 +146,21 @@ bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSM
   if (!s || s->failed || !in)
     return osmos_fail(err, "no sequence, no input, or a failed sequence");
   Head h;
-  if (bytes < sizeof h + 8)
+  if (bytes < sizeof h + sizeof(uint64_t))
     return osmos_fail(err, "a mark too short");
   memcpy(&h, in, sizeof h);
   const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, ink2_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
     return osmos_fail(err, "%s", bad);
-  if (bytes != bytes_at(s, h.pos, true))
-    return osmos_fail(err, "a mark not its position's size");
-  uint64_t sum;
-  memcpy(&sum, (const uint8_t *)in + bytes - 8, 8);
-  if (sum != fnv(in, bytes - 8, FNV_SEED))
-    return osmos_fail(err, "a damaged mark");
-  if (!gpu_stream_drain((void *)s->f->st))
-    return osmos_fail(err, "a GPU call failed (the mark)");
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_from_host(p, parts(s, h.pos, true, true, p), (const uint8_t *)in + sizeof h);
+  const int n = parts(s, h.pos, true, true, p);
+  const char *why = state_parts_mark_load(&h, sizeof h, p, n, in, bytes, (void *)s->f->st);
   if (why)
-    return s->failed = true, osmos_fail(err, "%s (the mark's load)", why);
+  {
+    if (strstr(why, "copy") || strstr(why, "GPU"))
+      s->failed = true;
+    return osmos_fail(err, "%s (the mark's load)", why);
+  }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
   ink2_seq_settle(s, h.pos);
   return true;

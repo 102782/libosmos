@@ -12,44 +12,6 @@
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 
-uint64_t hy4_read_entries(uint64_t n, const Hy4Geometry *g)
-{
-  return n * (uint64_t)g->n_used + (uint64_t)g->n_experts;
-}
-
-/* Rounded up to MM_TILE so mm_x16_rows / ops_swiglu_x16_rows never write past f->xe16 on non-16-aligned K/E */
-uint64_t hy4_read_slots(uint64_t n, const Hy4Geometry *g)
-{
-  const uint64_t raw = n * (uint64_t)g->n_used + (uint64_t)g->n_experts * (MM_TILE - 1);
-  return (raw + MM_TILE - 1) / MM_TILE * MM_TILE;
-}
-
-static bool carve_dev(uint8_t *base, uint64_t cap, uint64_t *used, uint64_t bytes, void **out)
-{
-  const uint64_t at = moe_stage_align(*used);
-  if (bytes > cap || at > cap - bytes)
-    return *out = NULL, false;
-  *out = base + at;
-  *used = at + bytes;
-  return true;
-}
-
-static bool carve_dev_tiles(uint8_t *dev, uint64_t cap, const Q4xExpertBounds *bd, uint32_t E, Q4xExpertTiles *et)
-{
-  uint64_t used = 0;
-  return carve_dev(dev, cap, &used, (uint64_t)bd->entries * 4, (void **)&et->cnt) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * 4, (void **)&et->xg) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * 4, (void **)&et->yg) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * 4, (void **)&et->xd) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * 4, (void **)&et->yd) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[0]) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[1]) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[2]) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->slots * 4, (void **)&et->gidx) &&
-         carve_dev(dev, cap, &used, (uint64_t)bd->slots * 4, (void **)&et->hidx) &&
-         carve_dev(dev, cap, &used, (uint64_t)3 * E * 4, (void **)&et->off);
-}
-
 static MoeHostScratch host_scratch(Hy4Forward *f)
 {
   return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
@@ -153,7 +115,8 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     const uint64_t ml = (uint64_t)(l - g->n_dense);
     for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
       et.tab[j] = f->exp_tab + (ml * 3 + (uint64_t)j) * E;
-    if (!carve_dev_tiles(f->moe_dev, f->moe_dev_cap, &bd, E, &et))
+    MoeStage st = {NULL, f->moe_dev, f->moe_dev_cap, 0};
+    if (!moe_stage_carve_tiles(&st, &bd, E, &et))
       return false;
     *sidx_out = f->sidx;
     const bool fused_gu = !f->probe && n <= f->x16_tokens && L->exp_gate->type == L->exp_up->type &&
@@ -169,14 +132,19 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
              mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, lat, ffe,
                                 f->xe16, et.xd, f->eg_y, et.yd, f->st) &&
              hy4_part_done(f, 20, &t);
+    const bool pair_gu = L->exp_gate->type == L->exp_up->type;
     return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
            hy4_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) && hy4_part_done(f, 17, &t) &&
            mm_x16_rows(rin, lat, et.gidx, bd.slots, lat, f->xe16, f->overflow, f->st) &&
-           mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat,
-                              f->xe16, et.xg, f->eg_g, et.yg, f->st) &&
-           hy4_part_done(f, 18, &t) &&
-           mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat,
-                              f->xe16, et.xg, f->eg_u, et.yg, f->st) &&
+           (pair_gu ? mm_group_tile_runs_pair(L->exp_gate->type, et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count,
+                                              Q4X_TILE_RUNS, nk, ffe, lat, f->xe16, et.xg, f->eg_g, f->eg_u, et.yg,
+                                              f->st) &&
+                          hy4_part_done(f, 18, &t)
+                    : mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk,
+                                         ffe, lat, f->xe16, et.xg, f->eg_g, et.yg, f->st) &&
+                          hy4_part_done(f, 18, &t) &&
+                          mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk,
+                                             ffe, lat, f->xe16, et.xg, f->eg_u, et.yg, f->st)) &&
            hy4_part_done(f, 19, &t) && seen_experts(f, l, nk, f->wsel, f->sidx) &&
            ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], f->wsel, et.hidx, bd.slots, f->xe16, f->overflow,
                                f->st) &&

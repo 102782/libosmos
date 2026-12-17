@@ -69,16 +69,15 @@ static bool mtp_seed_check_one(const Ink2Forward *f, const Ink2Seq *s, int32_t f
     return osmos_fail(err, "seed range inverted (from > to)");
   if (from == to)
     return true;
-  if (from < s->tap_pos0 || to > s->pos || (uint32_t)(to - s->tap_pos0) > f->max_tokens)
-    return osmos_fail(err, "positions not of the sequence's last step, or past its position");
   if (!s->tap_step || s->tap_step != f->steps)
     return osmos_fail(err, "a seed after another step, or a load: the taps are not this sequence's (step it first)");
-  return true;
+  return df_seed_bounds_ok(s->tap_step, f->steps, s->tap_n, s->tap_pos0, s->pos, from, to, err);
 }
 
 bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, const int32_t *to, uint32_t lanes,
                        char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (f)
     f->kv_full = false;
   if (f && f->df)
@@ -128,7 +127,7 @@ bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, c
     off += an[i];
   }
   const uint64_t seed_end =
-      ink2_align256((uint64_t)((uint8_t *)d->vctx - (uint8_t *)f->scratch) + (uint64_t)f->max_tokens * KV * 4);
+      gpu_arena_align((uint64_t)((uint8_t *)d->vctx - (uint8_t *)f->scratch) + (uint64_t)f->max_tokens * KV * 4);
   const uint64_t gather_bytes = (uint64_t)total * K * C * 4;
   if (!contig && seed_end + gather_bytes > f->scratch_bytes)
   {
@@ -204,7 +203,7 @@ bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, c
       for (uint32_t i = 0, t0 = 0; i < active; t0 += an[i], i++)
         pr[i] = (Ink2MtpPagedRun){f->mk_pool[l], f->mv_pool[l], as[i]->kv.d_pages, t0, an[i], af[i]};
       ok = ink2_mtp_k_rms_rope_paged_runs(pr, active, KV_PAGE_TOKENS, d->kctx, d->vctx, KH, KV, d->k_norm_ctx[l],
-                                          m->eps, m->rope_base, f->st);
+                                          m->eps, m->rope_base, d->overflow, f->st);
     }
   }
   for (uint32_t i = 0, off = 0; ok && i < active; off += an[i], i++)
@@ -336,6 +335,7 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
                         float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
                         char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   if (f)
     f->kv_full = false;
   if (f && f->df)
@@ -356,8 +356,8 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
     for (uint32_t j = 0; j < i; j++)
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
-    counts[i] = 0;
   }
+  memset(counts, 0, (size_t)lanes * sizeof *counts);
   if (!overflow_settle(&f->md.ovf, err))
     return false;
   const Ink2Mtp *m = f->mtp;
@@ -413,8 +413,8 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
   ok = ok && mv_strided(QTYPE_F32, d->w_hf, 3 * R, 2 * C, d->hf, 2 * C, ns, d->inv, 3 * R, f->st) &&
        hipMemsetAsync(d->state, 0, (uint64_t)lanes * R * 4, f->st) == hipSuccess;
 
-  const bool fused_step = R <= 1024 && (2u * R) % 8u == 0u;
-  const bool fused_fold = R <= 512 && R % 32u == 0u && lanes <= INK2_DRAFT_LANES;
+  const bool fused_step = R <= INK2_MTP_STEP_MAX_RANK && (2u * R) % 8u == 0u;
+  const bool fused_fold = R <= INK2_MTP_FOLD_MAX_RANK && R % 32u == 0u && lanes <= INK2_DRAFT_LANES;
   for (uint32_t st = 0; ok && st < steps; st++)
   {
     const int32_t *prev = st ? d->ids + st - 1 : d->prev;
@@ -476,8 +476,6 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
 int ink2_seq_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min, int32_t *drafts,
                    float *conf, char err[OSMOS_ERR])
 {
-  if (f && f->df)
-    return ink2_df_draft(f, s, y, max, conf_min, cum_min, drafts, conf, err);
   int n = 0;
   return ink2_seq_draft_all(f, &s, &y, 1, max, conf_min, cum_min, drafts, conf, max, &n, err) ? n : -1;
 }

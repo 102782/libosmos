@@ -223,9 +223,6 @@ bool hy4_engram_reader(Hy4Forward *f, const int *fds, char *err)
       (f->eg_off = malloc(rows * 8)) && hy4_pinned(&f->bufs, &f->eg_stage, rows * f->eg_row_bytes);
   f->eg_rs = (RowStream){f->eg_read, fd, f->eg_off, f->eg_stage, f->eg_row_bytes, 0, 0, false};
   if (!ok)
-  {
-    const char *why = ledger_why(f->ledger);
-    return osmos_fail(err, "%s", why ? why : "out of memory (the Engram rows' buffers)");
-  }
+    return gpu_fail_alloc(f->ledger, err, "out of memory (the Engram rows' buffers)");
   return true;
 }

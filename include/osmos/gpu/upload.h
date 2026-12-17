@@ -43,4 +43,9 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
 /* a drafter head's Q4_0 copy: V rows of D values (multiple of 32) quantized as quant_pack_q4_0, 4,096 rows at a time */
 bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out);
 
+/* host-quantize an F32 matrix [rows][cols] to ggml Q8_0 (32-val blocks) on CPU threads and upload into GpuBufs */
+bool gpu_q8_up(struct GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev);
+/* chunked disk-to-GPU quantize of a 2-D BF16 or F32 GGUF tensor to Q8_0 or Q4_0 into GpuBufs (~50 MiB peak host RAM) */
+bool gpu_head_quant_up(struct GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, void **dev);
+
 #endif
