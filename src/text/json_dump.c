@@ -66,7 +66,7 @@ void json_dump_string(JsonBuf *b, const char *s, size_t len)
   }
   json_put(b, "\"", 1);
   size_t run = 0; /* the bytes since the last escape, written at once */
-  static const char hex[16] = "0123456789abcdef";
+  static const char hex[] = "0123456789abcdef";
   for (size_t i = 0; i < len && !b->oom; i++)
   {
     const unsigned char c = (unsigned char)s[i];
