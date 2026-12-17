@@ -68,7 +68,7 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `inkling-2-mini` | 20 GB + 0.4 GB drafter | 1M | All-resident 26B (`-liberated`, `-liberated-s` variants available) |
 | `minicpm5` | 16 GB + 0.86 GB DSpark | 512K | All-resident `Q8_0` 15B MoE |
 | `osmos1.7b-q8` | 1.85 GB + 0.19 GB DFlash2 | 512K | Fast `Q8_0` 1.7B helper (`Q4_0-QAT` DFlash2 + 512K D-LSA, ~8.1 GiB GPU); supports `--npu` |
-| `osmos1.7b-q4` | 1.11 GB + 0.19 GB DFlash2 | 512K | Fastest `Q4_0-QAT` 1.7B helper (`Q4_0-QAT` DFlash2 + 512K D-LSA, ~7.5 GiB GPU; **301 tok/s** single-stream) |
+| `osmos1.7b-q4` | 1.11 GB + 0.19 GB DFlash2 | 512K | Fastest `Q4_0-QAT` 1.7B helper (`Q4_0-QAT` DFlash2 + 512K D-LSA, ~7.5 GiB GPU; **302 tok/s** single-stream) |
 | `hy4-flash` | 92 GB + 63 GB Engram + 1.7 GB DFly2 | 1M | 220B MoE (`osmos-evo-hy4`: higher-precision delta) |
 | `osmos-evo-1214-s` | 124.7 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Strix Halo 128 GB flagship 768B DeepSeek-V4.1-1214 (all 384 experts: `IQ1_S`/`IQ2_XXS` routed + `Q8_0`/`Q6_K` dense; supports `--q5k-dense` 4.25 GB overlay) |
 | `ud-iq1_m-1214` | 139.8 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Unsloth 768B DeepSeek-V4.1-1214 `UD-IQ1_M` (`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`, zero `IQ1_M`; **97.0% HumanEval**; shares Engram & DSpark; supports `--q5k-dense`) |
@@ -158,8 +158,8 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 | Pack | Context | Plain: 1 / 2 / 4 / 8 streams | Drafted: 1 / 2 / 4 / 8 streams |
 | --- | ---: | ---: | ---: |
-| `osmos1.7b-q4` | 32K | 162.9 / 304.4 / 551.0 / **722.8 tok/s** | 168.2 / 303.4 / 455.2 / **525.5 tok/s** |
-| `osmos1.7b-q8` | 32K | 108.0 / 207.7 / 378.3 / **609.5 tok/s** | 129.9 / 243.3 / 363.0 / **539.0 tok/s** |
+| `osmos1.7b-q4` | 32K | 161.8 / 302.9 / 560.0 / **750.7 tok/s** | 169.4 / 307.6 / 480.4 / **553.4 tok/s** |
+| `osmos1.7b-q8` | 32K | 106.9 / 205.9 / 374.5 / **617.0 tok/s** | 129.0 / 242.3 / 374.8 / **540.3 tok/s** |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 32K | 55.6 / 97.9 / 162.7 / **237.4 tok/s** | 145.5 / 174.9 / 272.8 / **355.3 tok/s** |
 | `osmos35b` | 32K | 51.4 / 92.4 / 149.6 / **227.7 tok/s** | 100.2 / 166.5 / 246.0 / **328.9 tok/s** |
 | `qwen4-35b-a3b-q4` | 32K | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
@@ -176,23 +176,23 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `osmos-evo-1214` | 32K | 15.3 / 24.9 / 39.1 / **50.7 tok/s** | 20.8 / 32.9 / 41.6 / **55.4 tok/s** |
 | `hy4-flash` | 1M | 17.6 / 19.4 / 37.9 / **48.7 tok/s** | 15.2 / 28.2 / 44.7 / **54.3 tok/s** |
 | `osmos-evo-inkling` | 512K | 10.8 / 20.8 / **28.2** / 27.4 tok/s | 13.6 / 20.1 / **28.9** / 24.7 tok/s |
-| `ud-q2_k_xl-1214` | 32K | 11.9 / 18.3 / 27.6 / **33.5 tok/s** | 16.2 / 23.8 / **31.1** / 27.4 tok/s |
-| `ds1214-lossless` *(502 GB, converter)* | 32K | 6.8 / 9.6 / **12.5** / 9.5 tok/s | 8.3 / 10.9 / **12.4** *(12.9 clean)* / 7.5 tok/s |
+| `ud-q2_k_xl-1214` | 32K | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** *(32.1 clean)* |
+| `ds1214-lossless` *(502 GB, converter)* | 32K | 6.9 / 9.7 / **12.8** / 9.9 tok/s | 8.3 / 10.9 / **12.4** *(13.0 clean)* / 8.2 *(9.2 clean)* tok/s |
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 32/32 turns)
 
 | Metric | `osmos1.7b-q4` | `osmos1.7b-q8` | `osmos35b` | `qwen4-gsq` | `qwen4-q4` | `qwen4-fp8` | `minicpm5` | `qwen38` | `inkling-2-mini` | `gsq-rco-coder` | `hy4-flash` | `1214-s` (`--q5k-dense`) | `ud-iq1_m-1214` | `osmos-evo-1017` | `1214` (`--q5k-dense`) | `ud-q2_k_xl-1214` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (32 turns) | **49.0 s** (`48.5 s` plain) | **55.1 s** (`56.5 s` plain) | **83.4 s** | **86.6 s** | **93.5 s** | **98.0 s** | **101.5 s** | **142.2 s** | **143.5 s** | **295.7 s** | **321.9 s** | **333.6 s** (**334.7 s**) | **380.8 s** | **445.7 s** | **498.0 s** (**505.5 s**) | **932.2 s** |
-| First token, p50 / p95 | **0.21 / 3.06 s** | 0.22 / 2.98 s | **0.71 / 8.08 s** | 0.73 / 9.37 s | 0.98 / 9.55 s | 0.73 / 9.00 s | 0.67 / 8.31 s | 1.46 / 16.81 s | 1.31 / 15.86 s | 3.95 / 28.88 s | 2.99 / 47.56 s | 4.51 / 36.90 s (**4.77 / 36.69 s**) | 6.57 / 47.33 s | 7.36 / 44.58 s | 8.29 / 50.63 s (9.53 / 64.06 s) | 14.19 / 84.54 s |
-| Turn done, p50 / p95 | **2.65 / 6.66 s** | 3.75 / 7.33 s | **5.81 / 15.35 s** | 6.28 / 16.73 s | 7.67 / 17.15 s | 7.53 / 18.10 s | 8.45 / 18.61 s | 10.00 / 35.11 s | 12.12 / 29.68 s | 30.54 / 64.73 s | 31.70 / 74.16 s | 37.41 / 74.99 s (**31.38 / 74.67 s**) | 35.25 / 91.03 s | 44.05 / 89.00 s | 52.66 / 106.56 s (52.35 / 119.18 s) | 104.43 / 202.17 s |
+| Wall time (32 turns) | **48.5 s** (`48.4 s` plain) | **55.2 s** (`56.7 s` plain) | **83.4 s** | **86.6 s** | **93.5 s** | **98.0 s** | **101.5 s** | **142.2 s** | **143.5 s** | **295.7 s** | **321.9 s** | **333.6 s** (**334.7 s**) | **380.8 s** | **445.7 s** | **498.0 s** (**505.5 s**) | **932.2 s** |
+| First token, p50 / p95 | **0.21 / 3.02 s** | 0.25 / 3.00 s | **0.71 / 8.08 s** | 0.73 / 9.37 s | 0.98 / 9.55 s | 0.73 / 9.00 s | 0.67 / 8.31 s | 1.46 / 16.81 s | 1.31 / 15.86 s | 3.95 / 28.88 s | 2.99 / 47.56 s | 4.51 / 36.90 s (**4.77 / 36.69 s**) | 6.57 / 47.33 s | 7.36 / 44.58 s | 8.29 / 50.63 s (9.53 / 64.06 s) | 14.19 / 84.54 s |
+| Turn done, p50 / p95 | **2.63 / 6.58 s** | 3.86 / 7.45 s | **5.81 / 15.35 s** | 6.28 / 16.73 s | 7.67 / 17.15 s | 7.53 / 18.10 s | 8.45 / 18.61 s | 10.00 / 35.11 s | 12.12 / 29.68 s | 30.54 / 64.73 s | 31.70 / 74.16 s | 37.41 / 74.99 s (**31.38 / 74.67 s**) | 35.25 / 91.03 s | 44.05 / 89.00 s | 52.66 / 106.56 s (52.35 / 119.18 s) | 104.43 / 202.17 s |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
 | Pack | Drafted: 1 / 2 / 4 / 8 streams | Plain: 1 / 2 / 4 / 8 streams | S=8 wall |
 | --- | ---: | ---: | ---: |
-| `osmos1.7b-q4` (512K) | 154.2 / 261.6 / 395.6 / **480.9 tok/s** | 156.2 / 288.3 / 512.7 / **673.3 tok/s** | **33.4 s** (`41.2 s` drafted) |
-| `osmos1.7b-q8` (512K) | 115.5 / 196.3 / 303.9 / **474.0 tok/s** | 105.2 / 200.7 / 361.4 / **563.4 tok/s** | **37.0 s** (`41.5 s` drafted) |
+| `osmos1.7b-q4` (512K) | 155.3 / 264.3 / 402.8 / **481.7 tok/s** | 154.8 / 288.6 / 520.0 / **668.8 tok/s** | **33.2 s** (`40.5 s` drafted) |
+| `osmos1.7b-q8` (512K) | 114.4 / 196.1 / 309.9 / **468.2 tok/s** | 104.3 / 199.2 / 356.7 / **565.8 tok/s** | **37.0 s** (`41.8 s` drafted) |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 154.8 / 214.0 / 274.5 / **363.6 tok/s** | 55.9 / 97.1 / 140.4 / **188.9 tok/s** | **88.1 s** |
 | `osmos35b` | 162.6 / 219.1 / 290.8 / **337.3 tok/s** | 51.9 / 91.5 / 131.7 / **180.5 tok/s** | **84.3 s** |
 | `qwen4-35b-a3b-q4` | 153.6 / 196.6 / 239.3 / **283.3 tok/s** | 48.5 / 80.0 / 112.6 / **153.3 tok/s** | **95.6 s** |
@@ -319,24 +319,24 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 
 | Pack | Median decode (drafted / plain) | Wall (`--fast`) | GPU Memory |
 | --- | ---: | ---: | ---: |
-| `osmos1.7b-q4` | **298.2** / 153.4 (**301.2** greedy, DFlash2) | **5.7 s** (**5.4 s** greedy) | **7.5 GiB** |
-| `osmos1.7b-q8` | **234.9** / 104.7 (**243.6** greedy, DFlash2) | **6.2 s** (**6.1 s** greedy) | **8.1 GiB** |
-| `qwen4-35b-a3b-gsq-iq3xxs` | **135.7** / 55.6 (`150.8` greedy · **96.0** `--dflash2`) | **12.8 s** (`12.2 s` DF2) | **23.5 GiB** (**22.4** DF2) |
-| `qwen4-35b-a3b-q4` | **124.2** / 48.3 (`124.2` greedy · **77.4** `--dflash2`) | **11.8 s** (`13.3 s` DF2) | **23.6 GiB** (**22.4** DF2) |
-| `osmos35b` | **112.2** / 51.6 (`132.4` greedy · **86.8** `--dflash2`) | **12.2 s** (`14.6 s` DF2) | **24.1 GiB** (**22.6** DF2) |
+| `osmos1.7b-q4` | **301.8** / 152.7 (**302.4** greedy, DFlash2) | **5.6 s** (**5.4 s** greedy) | **7.5 GiB** |
+| `osmos1.7b-q8` | **236.5** / 103.8 (**244.0** greedy, DFlash2) | **6.2 s** (**6.1 s** greedy) | **8.1 GiB** |
+| `qwen4-35b-a3b-gsq-iq3xxs` | **137.1** / 56.7 (`154.2` greedy · **96.0** `--dflash2`) | **12.7 s** (`10.2 s` greedy · `12.2 s` DF2) | **20.3 GiB** |
+| `qwen4-35b-a3b-q4` | **124.6** / 48.9 (`129.1` greedy · **77.4** `--dflash2`) | **11.7 s** (`11.3 s` greedy · `13.3 s` DF2) | **20.4 GiB** |
+| `osmos35b` | **113.2** / 52.4 (`133.6` greedy · **86.8** `--dflash2`) | **12.2 s** (`11.8 s` greedy · `14.6 s` DF2) | **20.8 GiB** |
 | `inkling-2-mini` | **90.9** / 29.6 (**91.0** greedy) | **23.3 s** | **28.0 GiB** |
-| `qwen4-35b-a3b-fp8` | **81.0** / 30.2 (`86.3` greedy · **53.5** `--dflash2`) | **15.2 s** (`17.2 s` DF2) | **26.0 GiB** (**24.5** DF2) |
+| `qwen4-35b-a3b-fp8` | **82.3** / 30.5 (`85.9` greedy · **53.5** `--dflash2`) | **15.1 s** (`13.9 s` greedy · `17.2 s` DF2) | **22.7 GiB** |
 | `minicpm5` | **76.3** / 65.6 | **14.0 s** | **12.0 GiB** |
 | `qwen38-ud-iq3_xxs` | **72.9** / 31.3 | **23.3 s** | **49.6 GiB** |
 | `gsq-rco-coder` | **48.3** / 21.7 (`50.5` greedy) | **52.9 s** | **16.6 GiB** *(77.1 total)* |
-| `osmos-evo-1214-s --q5k-dense` | 36.3 / 19.7 (**48.1** greedy) | **65.0 s** (**62.0 s** greedy) | **17.3 GiB** |
+| `osmos-evo-1214-s --q5k-dense` | **39.2** / 19.7 (**48.1** greedy) | **64.8 s** (**63.2 s** greedy) | **17.3 GiB** |
 | `osmos-evo-1214-s` | **38.2** / 18.0 (**46.0** greedy) | **69.8 s** (**65.9 s** greedy) | **18.1 GiB** |
 | `ud-iq1_m-1214` | **39.1** / 17.5 (**42.8** greedy; `--q5k-dense`: **44.4** greedy) | **74.4 s** (**66.3 s** greedy; `63.4 s` Q5) | **17.9 GiB** (`17.3` Q5) |
 | `osmos-evo-1017` | **40.4** / 18.5 (**41.5** greedy) | **75.7 s** (`70.2 s` greedy) | **17.3 GiB** |
 | `osmos-evo-1214` | **30.0** / 16.4 (**39.5** greedy; `--q5k-dense`: **35.9** / 17.9) | **86.2 s** (`76.8 s` greedy; `84.5 s` Q5) | **18.1 GiB** (`17.3` Q5) |
 | `hy4-flash` | **36.0** / 19.1 | **37.2 s** | **22.7 GiB** |
 | `osmos-evo-inkling` | **36.0** / 16.7 | **86.8 s** | **21.4 GiB** |
-| `ud-q2_k_xl-1214` | **26.1** / 13.6 (**29.1** greedy; `--q5k-dense`: **32.1** / **34.3** greedy) | **119.2 s** (**109.7 s** greedy; `104.2 s` Q5) | **18.9 GiB** |
+| `ud-q2_k_xl-1214` | **26.9** / 13.6 (**29.2** greedy; `--q5k-dense`: **32.1** / **34.3** greedy) | **122.1 s** (**109.8 s** greedy; `104.2 s` Q5) | **18.9 GiB** |
 | `ds1214-lossless` *(502 GB, converter)* | **12.0** / 9.5 (**13.6** greedy; **12.3** `T=0.6`; `--q5k-dense`: **15.2** / 10.2) | **213.3 s** (**188.1 s** greedy; `199.7 s` Q5) | **22.7 GiB** (`20.2` Q5) |
 
 </details>
