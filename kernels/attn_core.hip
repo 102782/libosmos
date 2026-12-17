@@ -266,15 +266,16 @@ bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 }
 
 // Split-K transposed-WMMA ring draft attention (attn_df16: HD == 128, G <= 16, unpaged ring >= 16 rows):
-// DSpark (G == 16, F32 or F16 ring) and DFlash2 F16 rings (G == 8 or causal G <= 16 with window >= max_tokens);
-// does not overlap Inkling-2 MTP (F16 non-causal G == 3/4/6) or legacy F32-ring DFlash2 (G != 16).
+// DSpark (G == 16, F32 or F16 ring) and DFlash2 F16 rings (G == 8, or causal / explicit df16 with G <= 16 and
+// window >= max_tokens); does not overlap Inkling-2 MTP (F16 non-causal G == 3/4/6 with df16 == false) or legacy
+// F32-ring DFlash2 (G != 16).
 bool is_df16(const AttnCoreDesc& d) {
   const uint32_t g = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0u;
   return !osmos_cuda && d.block == ATTN_BLOCK_DRAFT && d.dk == Q4X_DF_HEAD && d.dv == Q4X_DF_HEAD &&
          d.v_rows == d.k_rows && d.slots >= attn_df16::kStep && !d.page_size &&
          ((g == (uint32_t) ATTN_DRAFT_G16 && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16)) ||
           (d.k_rows == ATTN_ROWS_F16 && d.window >= d.max_tokens &&
-           (g == 8u || (d.causal && g >= 1u && g <= (uint32_t) ATTN_DRAFT_G16))));
+           (g == 8u || ((d.causal || d.df16) && g >= 1u && g <= (uint32_t) ATTN_DRAFT_G16))));
 }
 static_assert(ATTN_DRAFT_G16 == attn_df16::kTile, "DSpark's group the GQA-16 kernel's tile");
 
@@ -303,6 +304,7 @@ const char* draft_bad(const AttnCoreDesc& d) {
          : d.unit ? "unit: a drafter's 0 (its family's split: its bits)"
          : d.ratio ? "ratio: a drafter's no picks"
          : d.causal && mtp ? "causal: a drafter's DFlash ring alone (not Inkling's MTP)"
+         : d.df16 && !df16 ? "df16: a drafter's F16 ring on HIP (HD=128, G<=16, slots>=16, window>=max_tokens, unpaged)"
                            : nullptr;
 }
 
@@ -415,7 +417,7 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
   if (!d) return 0;
   if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's / df16's split-K partials; legacy F32 DFlash2's in its LDS
-    return is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->kv_heads, d->max_keys)
+    return is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys)
                        : d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads) : 0;
   if (d->block == ATTN_BLOCK_HEADS && is_mla(*d))
     return attn_hy4::scratch_floats(d->heads, d->dv, d->max_keys, d->window) * sizeof(float);

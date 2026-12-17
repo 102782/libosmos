@@ -155,3 +155,29 @@ bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
   *out = q;
   return ok;
 }
+
+bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)
+{
+  if (!src || !out || !V || !D || D % 32u)
+    return false;
+  const uint32_t chunk = 4096;
+  const uint64_t rb = (uint64_t)(D / 32u) * 18u;
+  void *q = NULL;
+  float *tmp = NULL;
+  bool ok = ledger_malloc(l, &q, (uint64_t)V * rb) == hipSuccess &&
+            ledger_malloc(l, (void **)&tmp, (uint64_t)chunk * D * sizeof(float)) == hipSuccess;
+  for (uint32_t r = 0; ok && r < V; r += chunk)
+  {
+    const uint32_t m = V - r < chunk ? V - r : chunk;
+    ok = quant_dequant(type, (const uint8_t *)src + (uint64_t)r * row_bytes, (uint64_t)m * D, tmp, NULL) &&
+         quant_pack_q4_0(tmp, (uint64_t)m * D, (uint8_t *)q + (uint64_t)r * rb, NULL);
+  }
+  if (hipDeviceSynchronize() != hipSuccess)
+    ok = false;
+  if (tmp)
+    ledger_free(l, tmp);
+  if (!ok && q)
+    ledger_free(l, q), q = NULL;
+  *out = q;
+  return ok;
+}

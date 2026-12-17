@@ -355,8 +355,11 @@ static void df16_general_and_causal() {
   struct Cfg {
     uint32_t H, KH, nq;
     bool causal;
+    bool df16;
   };
-  const Cfg cfgs[] = {{16, 2, 8, true}, {16, 2, 8, false}, {16, 4, 8, true}, {32, 2, 8, true}, {16, 2, 12, true}};
+  const Cfg cfgs[] = {{16, 2, 8, true, false}, {16, 2, 8, false, false}, {16, 4, 8, true, false},
+                      {16, 4, 8, false, true}, {24, 4, 8, false, true},  {32, 2, 8, true, false},
+                      {16, 2, 12, true, false}};
   const uint32_t ring = 2056, win = 2048;
   const uint32_t pos_cases[] = {0, 120, 255, 600, 5000};
   for (const Cfg& cfg : cfgs) {
@@ -383,6 +386,7 @@ static void df16_general_and_causal() {
     d16.window = win, d16.slots = ring, d16.scaling = 1.0f / std::sqrt((float) kD);
     d16.term = ATTN_TERM_NONE, d16.sink = ATTN_SINK_NONE, d16.gate = ATTN_GATE_NONE;
     d16.block = ATTN_BLOCK_DRAFT, d16.max_tokens = cfg.nq, d16.max_keys = ring + cfg.nq, d16.causal = cfg.causal;
+    d16.df16 = cfg.df16;
     const uint64_t sb = attn_core_scratch(&d16);
     void* scratch = dev<uint8_t>(sb);
     char err[OSMOS_ERR] = "";
@@ -392,6 +396,7 @@ static void df16_general_and_causal() {
 
     AttnCoreDesc d32 = d16;
     d32.k_rows = d32.v_rows = ATTN_ROWS_F32;
+    d32.df16 = false;
     const uint64_t sb32 = attn_core_scratch(&d32);
     void* scratch32 = sb32 ? dev<uint8_t>(sb32) : nullptr;
     err[0] = 0;
@@ -491,6 +496,17 @@ static void df16_general_and_causal() {
   attn_core_destroy(core);
   for (void* p : owned) (void) hipFree(p);
   for (void* p : {scratch, (void*) x16_both, (void*) x16_null, (void*) ovf}) (void) hipFree(p);
+
+  // Explicit df16=true refusal on non-df16 desc (F32 ring with G=4)
+  AttnCoreDesc bad_df16{};
+  bad_df16.heads = 16, bad_df16.kv_heads = 4, bad_df16.dk = bad_df16.dv = kD;
+  bad_df16.k_rows = bad_df16.v_rows = ATTN_ROWS_F32;
+  bad_df16.window = win, bad_df16.slots = ring, bad_df16.scaling = 1.0f / std::sqrt((float) kD);
+  bad_df16.term = ATTN_TERM_NONE, bad_df16.sink = ATTN_SINK_NONE, bad_df16.gate = ATTN_GATE_NONE;
+  bad_df16.block = ATTN_BLOCK_DRAFT, bad_df16.max_tokens = 8, bad_df16.max_keys = ring + 8, bad_df16.df16 = true;
+  err[0] = 0;
+  check(attn_core_create(&bad_df16, nullptr, 0, err) == nullptr && err[0] != 0,
+        "df16=true on F32 G=4 ring refused");
 }
 
 int main() {

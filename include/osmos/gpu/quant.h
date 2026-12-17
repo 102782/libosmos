@@ -9,6 +9,7 @@ bool quant_dequant(uint32_t type, const void *src, uint64_t values, float *dst, 
 bool quant_dequant_f16(uint32_t type, const void *src, uint64_t values, void *dst, void *stream);
 bool quant_repack_q5k(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
 bool quant_repack_bf16r(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
+bool quant_pack_q4_0(const float *src, uint64_t values, void *dst, void *stream);
 
 #include "osmos/model/qtype.h"
 

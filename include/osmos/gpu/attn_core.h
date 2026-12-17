@@ -113,6 +113,8 @@ typedef struct AttnCoreDesc
                                remains the FP8 window ring */
   bool causal;              /* ATTN_BLOCK_DRAFT's DFlash/DSpark ring (not Inkling's MTP): a block place's own keys
                                the block's places up to itself (Qwen4's DFlash2; the context as before); false: all */
+  bool df16;                /* ATTN_BLOCK_DRAFT's DFlash2 F16 ring (not Inkling's MTP): selects attn_df16 over
+                               attn_mtp for non-causal G <= 16 rings (e.g. LFM3's G=4) */
 } AttnCoreDesc;
 
 typedef struct AttnCore AttnCore;

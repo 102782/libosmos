@@ -252,6 +252,22 @@ template <> __device__ inline h8 decode_h<kQ8_0>(const uint8_t* b, int k) {
   return __builtin_bit_cast(h8, out);
 }
 
+// Q4_0 as f16, decode<kQ4_0>'s bits with packed f16 dequant (0-ULP exact across all 2^20 (f16, nibble) pairs)
+__device__ inline h8 q4_0_pair_h(uint32_t w0, uint32_t w1, uint32_t d2) {
+  u4 out;
+  uint32_t lo0, hi0, lo1, hi1;
+  osmos_q4_dequant4_u32(w0, d2, lo0, hi0);
+  osmos_q4_dequant4_u32(w1, d2, lo1, hi1);
+  out[0] = lo0, out[1] = hi0, out[2] = lo1, out[3] = hi1;
+  return __builtin_bit_cast(h8, out);
+}
+template <> __device__ inline h8 decode_h<kQ4_0>(const uint8_t* b, int k) {
+  const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+  const uint64_t q = ld64_u(b + 2 + (k % 2) * kChunk);
+  const uint32_t sh = 4 * (k / 2);
+  return q4_0_pair_h(((uint32_t) q >> sh) & 0x0F0F0F0Fu, ((uint32_t) (q >> 32) >> sh) & 0x0F0F0F0Fu, d2);
+}
+
 // BF16 as f16, decode<kBF16>'s bits with one 128-bit coalesced vector load instead of 8 scalar 16-bit loads
 template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
   const uint4 w = *(const uint4*) (b + 16 * k);
@@ -823,6 +839,21 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       osmos_q8_dequant4_u32(qw[2 * i + 1], d2, lo1, hi1);
       o[0] = lo0, o[1] = hi0, o[2] = lo1, o[3] = hi1;
       out[i] = __builtin_bit_cast(h8, o);
+    }
+  } else if constexpr (T == kQ4_0 && N > 1) {  // a 32-value block's f16 scale and 16 nibble bytes loaded once (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one block");
+    const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+    uint32_t qw[4];
+    __builtin_memcpy(qw, b + 2, sizeof qw);
+    if constexpr (N == 4) {
+      out[0] = q4_0_pair_h(qw[0] & 0x0F0F0F0Fu, qw[1] & 0x0F0F0F0Fu, d2);
+      out[1] = q4_0_pair_h(qw[2] & 0x0F0F0F0Fu, qw[3] & 0x0F0F0F0Fu, d2);
+      out[2] = q4_0_pair_h((qw[0] >> 4) & 0x0F0F0F0Fu, (qw[1] >> 4) & 0x0F0F0F0Fu, d2);
+      out[3] = q4_0_pair_h((qw[2] >> 4) & 0x0F0F0F0Fu, (qw[3] >> 4) & 0x0F0F0F0Fu, d2);
+    } else {
+      const uint32_t sh = 4 * (k / 2);
+      out[0] = q4_0_pair_h((qw[0] >> sh) & 0x0F0F0F0Fu, (qw[1] >> sh) & 0x0F0F0F0Fu, d2);
+      out[1] = q4_0_pair_h((qw[2] >> sh) & 0x0F0F0F0Fu, (qw[3] >> sh) & 0x0F0F0F0Fu, d2);
     }
   } else if constexpr (T == kQ6_K && N > 1) {  // a group's d0, scales, ql and qh loaded once via wide memcpy (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one group");

@@ -121,9 +121,11 @@ int main() {
   const std::string maya_path = maya_env ? maya_env : home + "/osmos-oracle/logits_a.bin";
   Arr ids, logits, hs, maya;
   int ndev = 0;
-  if (!load(ref + "/ids.bin", &ids) || !load(ref + "/logits.bin", &logits) || !load(ref + "/hs.bin", &hs) ||
-      hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
-    std::printf("[test_model_gpu] skipped: no oracle dump (oracle/ref_gguf.py --dump, npz2bin.py) or no GPU\n");
+  char path[512];
+  const TestModel which = test_model(path, sizeof path);  // the oracle's dump must be of this model (its pack)
+  if (which == TestModel::kNone || !load(ref + "/ids.bin", &ids) || !load(ref + "/logits.bin", &logits) ||
+      !load(ref + "/hs.bin", &hs) || hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    std::printf("[test_model_gpu] skipped: no model, oracle dump (oracle/ref_gguf.py --dump, npz2bin.py) or no GPU\n");
     return 77;
   }
   const int T = (int) ids.dims[0];
@@ -136,9 +138,6 @@ int main() {
     std::fclose(f);
   }
   char err[OSMOS_ERR] = "", werr[OSMOS_ERR] = "", ferr[OSMOS_ERR] = "";
-  char path[512];
-  const TestModel which = test_model(path, sizeof path);  // the oracle's dump must be of this model (its pack)
-  CHECK(which != TestModel::kNone);
   Gguf* g = gguf_create(path, err);
   Gguf* eg = which == TestModel::kGsq ? gguf_create((mdir + "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf").c_str(), err)
                                       : nullptr;  // UD's Engram its own

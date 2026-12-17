@@ -22,7 +22,10 @@ static double now_us(void)
 static bool kept_settle(void *ctx)
 {
   Lfm3Forward *f = ctx;
-  return gpu_stream_wait(f->wait_ev, f->st, true);
+  const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
+  if (ok)
+    f->st_busy = false;
+  return ok;
 }
 
 /* Gather kept rows from f->h into f->hk by coalescing contiguous kept spans (cuts D2D launches on multi-row keeps) */
@@ -167,10 +170,13 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     f->prof.t_head += t1 - part_t0;
     part_t0 = t1;
   }
-  /* Coherent mapped overflow flag: visible immediately upon gpu_stream_wait without extra D2H SDMA */
-  ok = ok && gpu_stream_wait(f->wait_ev, f->st, !read);
+  /* Defer host sync on decode/verify steps (!read && honor_prompt && kept) so osmos_greedy / osmos_sample_batch
+     run back-to-back on f->st with a single wait; coherent mapped overflow still checked synchronously on read */
+  const bool need_sync = read || !honor_prompt || !kept || f->prof.level != 0;
+  if (ok && need_sync)
+    ok = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (ok)
-    f->st_busy = false;
+    f->st_busy = !need_sync;
   if (f->prof.level >= 2)
     f->prof.t_wait += now_us() - part_t0;
   const int32_t over = ok && read ? *f->pin_overflow : 0;
@@ -267,6 +273,8 @@ void lfm3_kept(const Lfm3Forward *f, KeptView *k)
 
 const float *lfm3_row_logits(const Lfm3Forward *f, uint32_t row)
 {
+  if (f && f->st_busy)
+    (void)lfm3_drain_st((Lfm3Forward *)f);
   KeptView k;
   lfm3_kept(f, &k);
   return kept_row(&k, row);

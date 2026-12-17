@@ -98,7 +98,46 @@ __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __rest
   }
 }
 
+// quantize F32 values (multiple of 32) into ggml's Q4_0 layout (18 B / 32 values: f16 d = v_max / -8, 16 nibble bytes);
+// its codes from the f16 d the decoder reads (ggml's quantize_row_q4_0 from the F32 d: a code may differ)
+__global__ void pack_q4_0_kernel(const float* __restrict__ src, uint64_t blocks, uint8_t* __restrict__ dst) {
+  const uint64_t stride = (uint64_t) gridDim.x * blockDim.x;
+  for (uint64_t b = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x; b < blocks; b += stride) {
+    const float* x = src + b * 32;
+    float amax = 0.0f, vmax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+      const float v = x[i], av = fabsf(v);
+      if (av > amax) amax = av, vmax = v;
+    }
+    const _Float16 dh = (_Float16) (vmax / -8.0f);
+    const float df = (float) dh;
+    const float id = df != 0.0f ? 1.0f / df : 0.0f;
+    uint8_t* out = dst + b * quant::Block<quant::kQ4_0>::bytes;
+    uint16_t bits;
+    __builtin_memcpy(&bits, &dh, 2);
+    out[0] = (uint8_t) (bits & 0xFFu);
+    out[1] = (uint8_t) (bits >> 8);
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      int q0 = (int) floorf(x[j] * id + 8.5f);
+      int q1 = (int) floorf(x[j + 16] * id + 8.5f);
+      q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+      q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+      out[2 + j] = (uint8_t) (q0 | (q1 << 4));
+    }
+  }
+}
+
 }  // namespace
+
+extern "C" bool quant_pack_q4_0(const float* src, uint64_t values, void* dst, void* stream) {
+  if (!src || !dst || !values || values % quant::Block<quant::kQ4_0>::values) return false;
+  const uint64_t nblk = values / quant::Block<quant::kQ4_0>::values;
+  const uint64_t grid = nblk / kThreads + 1 < kMaxBlocks ? nblk / kThreads + 1 : kMaxBlocks;
+  pack_q4_0_kernel<<<(unsigned) grid, kThreads, 0, (hipStream_t) stream>>>(src, nblk, (uint8_t*) dst);
+  return hipGetLastError() == hipSuccess;
+}
 
 extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
   if (!src || !dst || (uintptr_t) src % 16 || (uintptr_t) dst % 16 || !rows || rows % 16 || cols < 2048 ||

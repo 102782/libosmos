@@ -145,6 +145,25 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       else if constexpr (NT == 5) return call_nt<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 6) return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     }
+  // Q4_0 dense & verify shapes tuned on gfx1151 (cold-DRAM sweep, 0-ULP exact):
+  // NT=1 wide -> {1, 8}, else {1, 2}; NT=2 wide -> {2, 1}, square -> {2, 2}, tall -> {1, 2};
+  // NT=3..6 -> {2, 1} (uses VOPD j-outer q-inner in mv::step at NT=5..6);
+  // NT=7..8 tall -> LDS wide {4, NT} (avoids {2, 2} register cliff: -42% at NT=7, -10% at NT=8), else {2, 1}.
+  if constexpr (T == quant::kQ4_0) {
+    if constexpr (NT == 1) {
+      if (cols >= 4096 && rows < cols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 2) {
+      if (rows < cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+      if (rows == cols) return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT <= 6) {
+      return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+    } else {
+      if (rows > cols) return call_wide<T, 4, NT>(w, rows, cols, x, xs, NT, out, s);
+      return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+    }
+  }
   return call_nt<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
 }
 
@@ -169,6 +188,11 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
         case 16: return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
         default: return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       }
+    }
+    if constexpr (T == quant::kQ4_0) {
+      if (n_tok > 16 && n_tok <= 24 && rows < cols)
+        return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
     }
     if (use_wide16(n_tok)) return call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
     return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);

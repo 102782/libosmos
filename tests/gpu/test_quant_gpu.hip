@@ -99,6 +99,47 @@ static void check(const char* name, const Ref& r) {
   std::printf("  %-8s %9llu values, bit for bit the reference's, twice; as f16 its rounding\n", name, (unsigned long long) n);
 }
 
+// Exhaustive 0-ULP check of Q4_0 f16 decoder across all 65,536 IEEE-754 f16 scale bit patterns
+// (0, -0, subnormals, normals, +/-Inf, NaN) and all 16 4-bit nibbles in both low & high positions.
+static void check_q4_0_f16_exhaustive() {
+  constexpr uint32_t kScales = 65536, kBlkVals = 32, kBlkBytes = 18;
+  const uint64_t n = (uint64_t) kScales * kBlkVals;
+  std::vector<uint8_t> raw((size_t) kScales * kBlkBytes);
+  for (uint32_t s = 0; s < kScales; s++) {
+    uint8_t* p = raw.data() + (size_t) s * kBlkBytes;
+    p[0] = (uint8_t) (s & 0xFFu);
+    p[1] = (uint8_t) ((s >> 8) & 0xFFu);
+    for (uint32_t j = 0; j < 16; j++) p[2 + j] = (uint8_t) (j | (((15u - j) & 0x0Fu) << 4));
+  }
+  uint8_t* src = nullptr;
+  float* df = nullptr;
+  _Float16* dh = nullptr;
+  CHECK(hipMalloc(&src, raw.size()) == hipSuccess && hipMalloc(&df, n * 4) == hipSuccess &&
+        hipMalloc(&dh, n * 2) == hipSuccess);
+  CHECK(hipMemcpy(src, raw.data(), raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(dh, 0xA5, n * 2) == hipSuccess);
+  CHECK(quant_dequant(QTYPE_Q4_0, src, n, df, nullptr));
+  CHECK(quant_dequant_f16(QTYPE_Q4_0, src, n, dh, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> vf(n);
+  std::vector<_Float16> vh(n);
+  CHECK(hipMemcpy(vf.data(), df, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(vh.data(), dh, n * 2, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint64_t i = 0; i < n; i++) {
+    const _Float16 want = (_Float16) vf[i];
+    uint16_t gb = 0, wb = 0;
+    std::memcpy(&gb, &vh[i], 2);
+    std::memcpy(&wb, &want, 2);
+    if ((wb & 0x7FFFu) > 0x7C00u)
+      CHECK((gb & 0x7FFFu) > 0x7C00u);  // both NaN
+    else
+      CHECK(gb == wb);
+  }
+  CHECK(hipFree(src) == hipSuccess && hipFree(df) == hipSuccess && hipFree(dh) == hipSuccess);
+  std::printf("  Q4_0 f16 exhaustive (all 65536 f16 scales x 16 nibbles, %llu values): 0-ULP ok\n",
+              (unsigned long long) n);
+}
+
 // Exhaustive 0-ULP check of Q2_0 f16 LUT decoder across all 65,536 IEEE-754 f16 scale bit patterns
 // (0, -0, subnormals, normals, 2*d overflows, +/-Inf, NaN) and all four 2-bit codes.
 static void check_q2_0_f16_exhaustive() {
@@ -251,6 +292,73 @@ static void check_mxfp8_f16_exhaustive() {
               (unsigned long long) n);
 }
 
+// Round-trip + refusal checks for quant_pack_q4_0 (ggml's Q4_0 layout, codes from the f16 d: max-abs signed scale d = amax / -8,
+// codes in 0..15 with low/high nibble split, exact zero-block handling).
+static void check_quant_pack_q4_0() {
+  CHECK(!quant_pack_q4_0(nullptr, 32, nullptr, nullptr));
+  float* df = nullptr;
+  uint8_t* dq = nullptr;
+  float* dout = nullptr;
+  constexpr uint32_t kBlocks = 128, kN = kBlocks * 32;
+  CHECK(hipMalloc(&df, kN * 4) == hipSuccess && hipMalloc(&dq, kBlocks * 18) == hipSuccess &&
+        hipMalloc(&dout, kN * 4) == hipSuccess);
+  CHECK(!quant_pack_q4_0(df, 0, dq, nullptr));
+  CHECK(!quant_pack_q4_0(df, 31, dq, nullptr));
+  CHECK(!quant_pack_q4_0(df, 33, dq, nullptr));
+  CHECK(!quant_pack_q4_0(nullptr, 32, dq, nullptr));
+  CHECK(!quant_pack_q4_0(df, 32, nullptr, nullptr));
+  std::vector<float> in(kN, 0.0f);
+  // Block 0: all zeros; Block 1: exact Q4_0 representable grid (d = 0.25 -> values -2.0 .. +1.75)
+  for (int j = 0; j < 32; j++) in[32 + j] = (float) ((j % 16) - 8) * 0.25f;
+  // Block 2..127: varied signed magnitudes & signs
+  for (uint32_t b = 2; b < kBlocks; b++) {
+    const float sc = std::ldexp(1.0f, (int) (b % 11) - 5);
+    for (int j = 0; j < 32; j++) in[b * 32 + j] = sc * std::sin((float) (b * 37 + j * 13) * 0.31f);
+  }
+  CHECK(hipMemcpy(df, in.data(), kN * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(quant_pack_q4_0(df, kN, dq, nullptr));
+  CHECK(quant_dequant(QTYPE_Q4_0, dq, kN, dout, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> got(kN);
+  CHECK(hipMemcpy(got.data(), dout, kN * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  std::vector<uint8_t> raw_got(kBlocks * 18);
+  CHECK(hipMemcpy(raw_got.data(), dq, raw_got.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  // Exact byte-for-byte check against the host's same quantizer + dequant error bound (<= 1/8 * max_abs)
+  for (uint32_t b = 0; b < kBlocks; b++) {
+    const float* x = in.data() + b * 32;
+    float amax = 0.0f, vmax = 0.0f;
+    for (int i = 0; i < 32; i++) {
+      const float av = std::fabs(x[i]);
+      if (av > amax) amax = av, vmax = x[i];
+    }
+    const _Float16 dh = (_Float16) (vmax / -8.0f);
+    const float df = (float) dh;
+    const float id = df != 0.0f ? 1.0f / df : 0.0f;
+    uint16_t want_bits = 0, got_bits = 0;
+    std::memcpy(&want_bits, &dh, 2);
+    std::memcpy(&got_bits, raw_got.data() + b * 18, 2);
+    if (vmax == 0.0f) CHECK((got_bits & 0x7FFFu) == 0u);
+    else CHECK(got_bits == want_bits);
+    for (int j = 0; j < 16; j++) {
+      int q0 = (int) std::floor(x[j] * id + 8.5f);
+      int q1 = (int) std::floor(x[j + 16] * id + 8.5f);
+      q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+      q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+      CHECK(raw_got[b * 18 + 2 + j] == (uint8_t) (q0 | (q1 << 4)));
+    }
+  }
+  // Block 0: exact zero round-trip; Block 1: exact representable grid; Blocks 2..127: <= 1/8 max_abs + f16 scale err
+  for (int j = 0; j < 32; j++) CHECK(got[j] == 0.0f);
+  for (int j = 0; j < 32; j++) CHECK(std::fabs(got[32 + j] - in[32 + j]) <= 1e-6f);
+  for (uint32_t b = 2; b < kBlocks; b++) {
+    float mx = 0.0f;
+    for (int j = 0; j < 32; j++) mx = std::fmax(mx, std::fabs(in[b * 32 + j]));
+    for (int j = 0; j < 32; j++) CHECK(std::fabs(got[b * 32 + j] - in[b * 32 + j]) <= mx * 0.13f + 1e-6f);
+  }
+  CHECK(hipFree(df) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dout) == hipSuccess);
+  std::printf("  quant_pack_q4_0 refusals + round-trip (%u blocks): ok\n", kBlocks);
+}
+
 int main() {
   std::printf("[test_quant_gpu] start\n");
   const char* home = std::getenv("HOME");
@@ -264,6 +372,8 @@ int main() {
   CHECK(!quant_dequant(13, nullptr, 100, nullptr, nullptr) && !quant_dequant(30, nullptr, 9, nullptr, nullptr));
   CHECK(!quant_dequant_f16(0, nullptr, 8, nullptr, nullptr) && !quant_dequant_f16(16, nullptr, 100, nullptr, nullptr));
   std::printf("  refusals: F32 and unknown types, values not whole blocks\n");
+  check_q4_0_f16_exhaustive();
+  check_quant_pack_q4_0();
   check_q2_0_f16_exhaustive();
   check_mxfp4_f16_exhaustive();
   check_mxfp8_f16_exhaustive();

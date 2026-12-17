@@ -33,6 +33,7 @@ template <> struct Short<quant::kBF16> { using S = mm::Shape<MM_BF16_SHORT>; };
 // such a width takes, so no matrix that tiled before changes
 template <quant::Type T> struct Odd { using S = typename Short<T>::S; };
 template <> struct Odd<quant::kQ8_0> { using S = mm::Shape<64, 2, 4>; };
+template <> struct Odd<quant::kQ4_0> { using S = mm::Shape<64, 4, 4>; };
 template <quant::Type T>
 constexpr bool odd(uint32_t cols) {
   return cols % (cols < kShortCols ? Short<T>::S::kSlab : Tuned<T>::S::kSlab) != 0;
@@ -52,7 +53,8 @@ template <> struct Tuned<quant::kIQ3_XXS> { using S = mm::Shape<128, 8, 8>; stat
 template <> struct Tuned<quant::kIQ3_S> { using S = mm::Shape<128, 4, 8>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kIQ4_NL> { using S = mm::Shape<64, 4, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kIQ4_XS> { using S = mm::Shape<64, 4, 4>; static constexpr int kMaxCt = 8; };
-template <> struct Tuned<quant::kQ4_0> : Tuned<quant::kIQ4_NL> {};  // not measured: IQ4_NL's (its layout, its block)
+// Q4_0 tuned on gfx1151 (osmos1.7b-q4 + DFlash2-Q4_0-QAT): 128-val slabs (4 blocks, NR=4 decode_hn) + GEMM
+template <> struct Tuned<quant::kQ4_0> { using S = mm::Shape<128, 4, 8>; static constexpr int kMaxCt = 4; };
 template <> struct Tuned<quant::kQ2_0> { using S = mm::Shape<64, 8, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kQ2_K> : Tuned<quant::kQ2_0> {};
 template <> struct Tuned<quant::kQ3_K> : Tuned<quant::kQ2_0> {};  // not measured: Q2_K's (a 256-value K block)
@@ -406,9 +408,9 @@ struct Mats {
 // below kShortCols; every partition a slab) and more than 64 tokens (CT 8's: below, tile's own); the same bits as tile
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
-constexpr bool kGemm = T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kNVFP4 || T == quant::kBF16 ||
-                       T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ5_K ||
-                       T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS;
+constexpr bool kGemm = T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kNVFP4 ||
+                       T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                       T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS;
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
 template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };
@@ -633,7 +635,7 @@ extern "C" bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n)
   switch (type) {
 #define GEMM(t) \
   case quant::t: return gemm_runs<quant::t>(rows, cols, n);
-    GEMM(kQ8_0) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kMXFP8) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
+    GEMM(kQ8_0) GEMM(kQ4_0) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kMXFP8) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
 #undef GEMM
     default: return false;
   }
