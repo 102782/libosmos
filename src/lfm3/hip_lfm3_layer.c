@@ -9,6 +9,7 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
 static double now_us(void)
@@ -209,7 +210,8 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   const bool fused_ffn = !f->npu && read && ffn16 && dn16 && L->ffn_gate->type == L->ffn_up->type &&
                          mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
   const bool fused_mv = !f->npu && !read && L->ffn_gate->type == L->ffn_up->type &&
-                        mv_gate_up_swiglu_ok(L->ffn_gate->type);
+                        mv_gate_up_swiglu_ok(L->ffn_gate->type) &&
+                        (L->ffn_gate->type != QTYPE_Q8_0 || n >= 5u);
   double t0 = f->prof.level >= 2 ? now_us() : 0.0;
   bool ok = g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read, *xn16)
                                     : attention(f, run, runs, l, n, read, *xn16);

@@ -24,17 +24,22 @@ using launches::st;
 
 constexpr uint32_t kThreads = 256, kConvSmallThreads = 64, kRun = 8, kConvVecChunk = 32;
 
+// Branchless 32-bit ring wrap for t < 0 (1 <= -t <= slots, cur < slots) — avoids software 64-bit div on RDNA3
+__device__ inline uint32_t ring_back(uint32_t cur, uint32_t d, uint32_t slots) {
+  return cur >= d ? cur - d : cur + (slots - d);
+}
+
 // u = B * x of token t (its in_proj row: B, C, x), or from the flat circular row ring (t < 0: row (cur + slots + t) % slots)
 __device__ inline float u_at_ring(const float* bcx, const float* ring, uint32_t dim, int64_t t, uint32_t cur,
                                   uint32_t slots, uint32_t c) {
-  if (t < 0) return ring[((uint64_t) ((int64_t) cur + (int64_t) slots + t) % slots) * dim + c];
+  if (t < 0) return ring[(uint64_t) ring_back(cur, (uint32_t) (-t), slots) * dim + c];
   const float* r = bcx + (uint64_t) t * 3 * dim;
   return r[c] * r[2 * dim + c];
 }
 
 __device__ inline float4 u_at4_ring(const float4* bcx4, const float4* ring4, uint32_t d4, int64_t t, uint32_t cur,
                                     uint32_t slots, uint32_t c4) {
-  if (t < 0) return ring4[((uint64_t) ((int64_t) cur + (int64_t) slots + t) % slots) * d4 + c4];
+  if (t < 0) return ring4[(uint64_t) ring_back(cur, (uint32_t) (-t), slots) * d4 + c4];
   const float4* r = bcx4 + (uint64_t) t * 3 * d4;
   const float4 b = r[c4], x = r[2u * d4 + c4];
   return make_float4(b.x * x.x, b.y * x.y, b.z * x.z, b.w * x.w);
@@ -56,9 +61,12 @@ __global__ __launch_bounds__(kConvSmallThreads) void conv1_runs_kernel(ConvBatch
   const Lfm3ConvRun& run = b.r[blockIdx.y];
   constexpr uint32_t h = TAPS - 1;
   float win[TAPS];
+  uint32_t idx = ring_back(run.cur, h, slots);
 #pragma unroll
-  for (uint32_t k = 0; k < h; k++)
-    win[k] = run.ring[(((uint64_t) run.cur + slots - h + k) % slots) * dim + c];
+  for (uint32_t k = 0; k < h; k++) {
+    win[k] = run.ring[(uint64_t) idx * dim + c];
+    if (++idx == slots) idx = 0u;
+  }
   win[h] = run.bcx[c] * run.bcx[2 * dim + c];
   float s = 0.0f;
 #pragma unroll
@@ -100,8 +108,13 @@ __global__ __launch_bounds__(kConvSmallThreads) void conv_small_runs_kernel(Conv
       mm::x16_put((_Float16*) side.x16, side.row0 + run.x16_row0 + r, c, side.cols, ov, side.overflow);
   }
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
-  for (uint32_t t = run.n_tok - keep; t < run.n_tok; t++)
-    run.ring[(((uint64_t) run.cur + t) % slots) * dim + c] = win[h + t];
+  const uint32_t t0 = run.n_tok - keep;
+  uint32_t widx = run.cur + (t0 >= slots ? t0 % slots : t0);
+  if (widx >= slots) widx -= slots;
+  for (uint32_t t = t0; t < run.n_tok; t++) {
+    run.ring[(uint64_t) widx * dim + c] = win[h + t];
+    if (++widx == slots) widx = 0u;
+  }
 }
 
 // Vectorized float4 prefill shortconv with sliding register window and coalesced float4 transposed weights w[k][c4]

@@ -397,7 +397,7 @@ bool swiglu_nt(const void* wg, const void* wu, uint32_t rows, uint32_t cols, con
   } else if constexpr (T == quant::kQ4_0) {
     if constexpr (NT <= 2) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
     else if constexpr (NT <= 6) return mv::gate_up_swiglu_launch<T, NT, 1>(wg, wu, rows, cols, x, xs, y, ys, s);
-    else return mv::wide_gate_up_swiglu_launch<T, NT>(wg, wu, rows, cols, x, xs, NT, y, ys, s);
+    else return mv::wide_gate_up_swiglu_launch<T, 2, NT>(wg, wu, rows, cols, x, xs, NT, y, ys, s);
   } else if constexpr (T == quant::kBF16) {
     if constexpr (NT == 1) return mv::gate_up_swiglu_launch<T, NT, 4>(wg, wu, rows, cols, x, xs, y, ys, s);
     else if constexpr (NT <= 4) return mv::gate_up_swiglu_launch<T, NT, 2>(wg, wu, rows, cols, x, xs, y, ys, s);
@@ -417,11 +417,11 @@ bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t co
   if ((n_tok > 1 && xs < cols) || xs % quant::kChunk) return false;
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
-      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-      return mv::wide_gate_up_swiglu_launch<T, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+      if (n_tok <= 12) return mv::wide_gate_up_swiglu_launch<T, 2, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+      return mv::wide_gate_up_swiglu_launch<T, 2, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
     }
-    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
-    return mv::wide_gate_up_swiglu_launch<T, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+    if (use_wide16(n_tok)) return mv::wide_gate_up_swiglu_launch<T, 1, 16>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
+    return mv::wide_gate_up_swiglu_launch<T, 1, 12>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);
   }
   switch (n_tok) {
     case 1: return swiglu_nt<T, 1>(wg, wu, rows, cols, x, xs, y, ys, s);

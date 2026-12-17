@@ -570,21 +570,28 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void gate_up_swiglu_kernel(
   }
 }
 
-template <quant::Type T, int NW>
+template <quant::Type T, int P, int NW>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_kernel(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t rows, uint32_t cols,
     const float* __restrict__ x, uint32_t xs, uint32_t n_tok, float* __restrict__ y, uint32_t ys) {
   __shared__ float4 xl[NW][2][kWave];
+  constexpr int R = 2 * P;
   constexpr int threads = kWave * kWavesPerBlock;
-  const uint32_t t0 = blockIdx.y * NW, r = blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
+  const uint32_t t0 = blockIdx.y * NW, r0 = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * P;
   const int lane = threadIdx.x % kWave;
-  const uint32_t rr = r < rows ? r : 0u;
-  const uint8_t* base[2] = {quant::row_base<T>(wg, rr, cols), quant::row_base<T>(wu, rr, cols)};
-  const uint32_t rid[2] = {rr, rr};
-  const uint32_t chunks = cols / quant::kChunk;
-  float acc[2][NW];
+  const uint8_t* base[R];
+  uint32_t rid[R];
 #pragma unroll
-  for (int q = 0; q < 2; q++)
+  for (int p = 0; p < P; p++) {
+    const uint32_t rr = r0 + p < rows ? r0 + p : 0u;
+    rid[2 * p] = rr, rid[2 * p + 1] = rr;
+    base[2 * p] = quant::row_base<T>(wg, rr, cols);
+    base[2 * p + 1] = quant::row_base<T>(wu, rr, cols);
+  }
+  const uint32_t chunks = cols / quant::kChunk;
+  float acc[R][NW];
+#pragma unroll
+  for (int q = 0; q < R; q++)
 #pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
   for (uint32_t s = 0; s < chunks; s += kWave) {
@@ -595,14 +602,14 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
     const uint32_t c = s + lane;
-    uint16_t qd[2];
-    uint64_t qq[2];
+    uint16_t qd[R];
+    uint64_t qq[R];
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
       if (c < chunks) {
         const uint32_t q_off = T == quant::kQ8_0 ? 2u + (uint32_t) (lane & 3) * quant::kChunk
                                                  : 2u + (uint32_t) (lane & 1) * quant::kChunk;
 #pragma unroll
-        for (int q = 0; q < 2; q++) {
+        for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           __builtin_memcpy(&qd[q], b, sizeof qd[q]);
@@ -612,10 +619,10 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
     }
     __syncthreads();
     if (c < chunks) {
-      float v[2][quant::kChunk];
+      float v[R][quant::kChunk];
       if constexpr (T == quant::kQ8_0) {
 #pragma unroll
-        for (int q = 0; q < 2; q++) {
+        for (int q = 0; q < R; q++) {
           const float d = quant::f16(qd[q]);
           const int8_t* qs = (const int8_t*) &qq[q];
 #pragma unroll
@@ -624,7 +631,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
       } else if constexpr (T == quant::kQ4_0) {
         const uint32_t sh = 4u * ((uint32_t) (lane & 3) >> 1);
 #pragma unroll
-        for (int q = 0; q < 2; q++) {
+        for (int q = 0; q < R; q++) {
           const float d = quant::f16(qd[q]);
           const uint32_t w0 = ((uint32_t) qq[q] >> sh) & 0x0F0F0F0Fu;
           const uint32_t w1 = ((uint32_t) (qq[q] >> 32) >> sh) & 0x0F0F0F0Fu;
@@ -635,7 +642,7 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
         }
       } else {
 #pragma unroll
-        for (int q = 0; q < 2; q++) {
+        for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           quant::decode<T>(b, k, v[q]);
@@ -646,24 +653,24 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
         if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][1], a.y, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][1], a.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][2], a.z, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][2], a.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][3], a.w, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][3], a.w, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][4], b.x, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][4], b.x, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][5], b.y, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][5], b.y, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][6], b.z, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][6], b.z, acc[q][t]);
 #pragma unroll
-          for (int q = 0; q < 2; q++) acc[q][t] = fmaf(v[q][7], b.w, acc[q][t]);
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][7], b.w, acc[q][t]);
         } else {
 #pragma unroll
-          for (int q = 0; q < 2; q++) {
+          for (int q = 0; q < R; q++) {
             const float* vv = v[q];
             float m = acc[q][t];
             m = fmaf(vv[0], a.x, m), m = fmaf(vv[1], a.y, m), m = fmaf(vv[2], a.z, m), m = fmaf(vv[3], a.w, m);
@@ -676,13 +683,17 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
     __syncthreads();
   }
 #pragma unroll
-  for (int t = 0; t < NW; t++) {
-    float g = acc[0][t], u = acc[1][t];
-    for (int o = kWave / 2; o > 0; o >>= 1) {
-      g += __shfl_xor(g, o, kWave);
-      u += __shfl_xor(u, o, kWave);
+  for (int p = 0; p < P; p++) {
+    const uint32_t r = r0 + p;
+#pragma unroll
+    for (int t = 0; t < NW; t++) {
+      float g = acc[2 * p][t], u = acc[2 * p + 1][t];
+      for (int o = kWave / 2; o > 0; o >>= 1) {
+        g += __shfl_xor(g, o, kWave);
+        u += __shfl_xor(u, o, kWave);
+      }
+      if (lane == 0 && r < rows && t0 + t < n_tok) y[(uint64_t) (t0 + t) * ys + r] = (g / (1.0f + expf(-g))) * u;
     }
-    if (lane == 0 && r < rows && t0 + t < n_tok) y[(uint64_t) (t0 + t) * ys + r] = (g / (1.0f + expf(-g))) * u;
   }
 }
 
@@ -696,13 +707,14 @@ bool gate_up_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int NW>
+template <quant::Type T, int P, int NW>
 bool wide_gate_up_swiglu_launch(const void* wg, const void* wu, uint32_t rows, uint32_t cols, const float* x,
                                 uint32_t xs, uint32_t n_tok, float* y, uint32_t ys, hipStream_t s) {
-  const uint64_t gx = ((uint64_t) rows + kWavesPerBlock - 1u) / kWavesPerBlock;
+  const uint64_t per_block = (uint64_t) kWavesPerBlock * P;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
   const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
   if (!gx || gx > 0xffffffffull || !gy || gy > 65535u) return false;
-  wide_gate_up_swiglu_kernel<T, NW><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
+  wide_gate_up_swiglu_kernel<T, P, NW><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
       (const uint8_t*) wg, (const uint8_t*) wu, rows, cols, x, xs, n_tok, y, ys);
   return hipGetLastError() == hipSuccess;
 }
