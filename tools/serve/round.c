@@ -269,7 +269,8 @@ void round_all(Multi *m)
       seed_j[ns] = j, seed_s[ns] = ln->c->s, seed_from[ns] = in[j].pos, seed_to[ns] = in[j].pos + st[j].keep, ns++;
   }
   if (mid_emit && !multi_flush(m))
-    return;
+    ns = 0; /* stdout gone: no seeding, but every lane's settle still finished below - its held tokens its KV's, as
+               the slots' set-aside at the end reads them */
   char serr[OSMOS_ERR] = "";
   if (ns && !oseq_seed_all(seed_s, seed_from, seed_to, (uint32_t)ns, serr))
     for (int q = 0; q < ns; q++)

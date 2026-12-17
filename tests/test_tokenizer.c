@@ -150,7 +150,7 @@ static Tokenizer *of_any(const char *const *shards)
 
 /* synthetic hermetic GGUF tokenizer test (runs with zero external models on disk):
    proves normal-only BPE/bpe_whole emission (closing control/user-token bypass on parse_special=false & shaped),
-   UTF-8 surrogate / >U+10FFFF rejection, NULL guards, and multi-pass defuse */
+   UTF-8 surrogates / >U+10FFFF kept as their bytes, NULL guards, and multi-pass defuse */
 static void test_synthetic_tokenizer(void)
 {
   assert(mkdtemp(dir));
@@ -228,28 +228,31 @@ static void test_synthetic_tokenizer(void)
   n = tokenizer_encode_shaped(t, "<think>", sbuf, 7, ids, 64);
   assert(n == 6 && ids[2] == 256 && specials_in(t, ids, n) == 0);
 
-  /* UTF-8 surrogate (\xED\xA0\x80) and >U+10FFFF (\xF4\x90\x80\x80) must be decoded as U+FFFD (3 bytes each) */
-  const char sur[] = "\xED\xA0\x80";
-  n = tokenizer_encode(t, sur, 3, false, ids, 64);
-  assert(n == 9); /* 3 invalid bytes -> 3 x U+FFFD (3 bytes each = 9 byte tokens) */
+  /* a surrogate (\xED\xA0\x80) and a code point past U+10FFFF (\xF4\x90\x80\x80) are llama.cpp's code points: their
+     own bytes, one byte token each here (no U+FFFD - that would change ids against llama.cpp and 0.31.2) */
+  static const char *const lax[] = {"\xED\xA0\x80", "\xF4\x90\x80\x80", "a\xED\xA0\x80" "b"};
   char piece[TOKENIZER_PIECE_MAX], out[16];
-  size_t at = 0;
-  for (int64_t i = 0; i < n; i++)
+  for (size_t c = 0; c < sizeof lax / sizeof *lax; c++)
   {
-    const int k = tokenizer_piece(t, ids[i], false, piece);
-    assert(k == 1);
-    out[at++] = piece[0];
+    const size_t len = strlen(lax[c]);
+    n = tokenizer_encode(t, lax[c], len, false, ids, 64);
+    assert(n == (int64_t)len); /* no merges among these bytes: one token a byte */
+    size_t at = 0;
+    for (int64_t i = 0; i < n; i++)
+    {
+      const int k = tokenizer_piece(t, ids[i], false, piece);
+      assert(k == 1);
+      out[at++] = piece[0];
+    }
+    assert(at == len && memcmp(out, lax[c], len) == 0);
   }
-  assert(at == 9 && memcmp(out, "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD", 9) == 0);
-
-  const char hi_cp[] = "\xF4\x90\x80\x80";
-  n = tokenizer_encode(t, hi_cp, 4, false, ids, 64);
-  assert(n == 12); /* 4 invalid bytes -> 4 x U+FFFD */
+  n = tokenizer_encode(t, "\x80", 1, false, ids, 64); /* a lone continuation byte: invalid, U+FFFD's three bytes */
+  assert(n == 3);
 
   tokenizer_destroy(t);
   free(w.b), free(kv.b);
   unlink(path), rmdir(dir);
-  printf("  synthetic GGUF: normal-only BPE/whole isolation, surrogate/>10FFFF -> U+FFFD, NULL guards ok\n");
+  printf("  synthetic GGUF: normal-only BPE/whole isolation, surrogate/>10FFFF their bytes, NULL guards ok\n");
 }
 
 /* a word 256 KB long - letters, spaces, punctuation: one pre-token each - in a bounded time, its pieces its bytes

@@ -173,6 +173,7 @@ typedef struct DfStdHost
   int32_t *df_overflow;
   const int32_t *df_pin_overflow;
   bool mm;
+  bool bf16_mv; /* BF16 matrices on the matvecs, never the matrix cores (Ink2 whose dense weights are not BF16) */
   bool all_mm;
   bool ovf_hit;
   void *fam_ctx;

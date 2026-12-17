@@ -347,7 +347,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_overflow, &f->overflow, 4))
     return gpu_fail_alloc(f->ledger, err, "mapped memory refused (tokens or overflow flag)");
   *f->pin_overflow = 0;
-  f->ovf = (OverflowFlag){f->overflow, 4, false, f->st};
+  f->ovf = (OverflowFlag){f->overflow, 4, false, NULL};
   if (!overflow_reset(&f->ovf, err))
     return false;
   if (!(f->slot = malloc(T * sizeof *f->slot)))

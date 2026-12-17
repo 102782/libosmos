@@ -765,6 +765,18 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
   CHECK(sm != NULL && prompt_needs_defuse(sm, tok, false, false));
   json_free(sm);
 
+  /* a window filled to the byte, then a short leaf that overflows it, then the rest: "<th" + "i" + "nk>" still seen */
+  const size_t win = 2u * TOKENIZER_PIECE_MAX, head = strlen("<th");
+  JsonBuf split3 = {0};
+  json_puts(&split3, "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"");
+  for (size_t i = 0; i < win - head; i++)
+    json_put(&split3, "a", 1);
+  json_puts(&split3, "<th\"},{\"type\":\"text\",\"text\":\"i\"},{\"type\":\"text\",\"text\":\"nk>\"}]}]");
+  Json *s3 = json_parse(split3.p, split3.n, err);
+  free(split3.p);
+  CHECK(s3 != NULL && prompt_needs_defuse(s3, tok, false, false));
+  json_free(s3);
+
   /* 3. Fast byte-diff prompt_build mark == naive full-retokenize prompt_next_mark on >2.5KB conversation */
   JsonBuf conv = {0};
   json_puts(&conv, "{\"messages\":[{\"role\":\"user\",\"content\":\"");

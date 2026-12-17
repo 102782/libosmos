@@ -1,4 +1,4 @@
-/* shared RFC 3629 UTF-8 codec for src/text (json.c, pretok.c, tokenizer_encode.c) */
+/* shared RFC 3629 UTF-8 codec for src/text (json.c, tokenizer_encode.c); pretok keeps llama.cpp's laxer decode (pretok.c) */
 #pragma once
 
 #include <stddef.h>

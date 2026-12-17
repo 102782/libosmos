@@ -928,6 +928,29 @@ static void test_begin_guess_no_strand(void)
   printf("  membrane_begin on a decode guess promotes to m->pool on commit (never stranded in m->stream)\n");
 }
 
+/* the same, begun while the guess's read is still in flight (ds4's CPU lane: begin, drop_stale, settle, commit): the
+   promotion decided at begin, not by when the SSD lands it - promoted either way, as when the read had landed */
+static void test_begin_guess_in_flight(void)
+{
+  char err[OSMOS_ERR] = "";
+  Membrane *m = make(12, 4, NULL, 0);
+  visit(m, 0, false);
+  const uint32_t g = 1 * E + 2;
+  membrane_guess(m, g);
+  assert(membrane_commit(m, err));
+  visit(m, 1, false);
+  const bool in_flight = membrane_reading(m, g); /* nothing pumped since the guess: its end not yet seen */
+  assert(membrane_begin(m, g));
+  assert(membrane_drop_stale(m, err));
+  membrane_settle(m);
+  assert(membrane_commit(m, err));
+  assert(membrane_in_pool(m, g));
+  membrane_end(m);
+  membrane_destroy(m);
+  printf("  membrane_begin on a guess still reading (%s) promotes on commit, as one already read\n",
+         in_flight ? "in flight" : "landed");
+}
+
 static void test_resident_frac(void)
 {
   assert(membrane_resident_frac(NULL) == 0.0f);
@@ -986,6 +1009,7 @@ int main(void)
     test_parts_ready();
     test_pump_wait_failed();
     test_begin_guess_no_strand();
+    test_begin_guess_in_flight();
     test_ahead_not_guess();
     test_resident_frac();
     test_warm_failed();

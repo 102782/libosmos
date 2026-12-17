@@ -86,16 +86,21 @@ static void seam_feed(SeamWin *w, const Tokenizer *t, const char *s, size_t n)
     memmove(w->buf, w->buf + (w->len - DEFUSE_OVERLAP), DEFUSE_OVERLAP);
     w->len = DEFUSE_OVERLAP;
   }
-  const size_t take = n < DEFUSE_OVERLAP ? n : DEFUSE_OVERLAP;
-  memcpy(w->buf + w->len, s, take);
-  if (tokenizer_has_special(t, w->buf, w->len + take) || tokenizer_has_special(t, s, n))
+  if (w->len + n <= sizeof w->buf) /* a short leaf joins the kept tail: the window still holds both sides of a seam */
+  {
+    memcpy(w->buf + w->len, s, n);
+    w->len += n;
+    return;
+  }
+  /* a leaf longer than the room past the tail (so longer than DEFUSE_OVERLAP): the seam, then the leaf alone */
+  memcpy(w->buf + w->len, s, DEFUSE_OVERLAP);
+  if (tokenizer_has_special(t, w->buf, w->len + DEFUSE_OVERLAP) || tokenizer_has_special(t, s, n))
   {
     w->hit = true;
     return;
   }
-  const size_t keep = n < DEFUSE_OVERLAP ? n : DEFUSE_OVERLAP;
-  memcpy(w->buf, s + (n - keep), keep);
-  w->len = keep;
+  memcpy(w->buf, s + (n - DEFUSE_OVERLAP), DEFUSE_OVERLAP);
+  w->len = DEFUSE_OVERLAP;
 }
 
 static void scan_leaves_seam(const Json *item, bool output, bool join_str, const Tokenizer *t, SeamWin *w)

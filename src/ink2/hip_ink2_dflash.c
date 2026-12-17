@@ -74,8 +74,7 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
 
 static bool df_mm_takes_cb(void *ctx, uint32_t type, uint32_t rows, uint32_t cols)
 {
-  (void)ctx;
-  return (mm_known(type) || type == QTYPE_BF16) && mm_fits(type, rows, cols);
+  return ink2_mm_takes(ctx, type, rows, cols); /* BF16 only where the dense weights are BF16 (f->bf16_mm) */
 }
 
 static bool df_make_host(void *ctx, bool use_mm, DfHost *out)
@@ -90,6 +89,7 @@ static bool df_make_host(void *ctx, bool use_mm, DfHost *out)
                         .df_overflow = f->df_overflow,
                         .df_pin_overflow = f->df_pin_overflow,
                         .mm = use_mm,
+                        .bf16_mv = !f->bf16_mm,
                         .all_mm = f->df_all_mm,
                         .fam_ctx = f,
                         .embed = h_embed,
@@ -178,7 +178,7 @@ bool ink2_df_make(Ink2Forward *f, char *err)
     return false;
   if (!gpu_upload_table(f->ledger, df->model, DF_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
-  f->df_all_mm = df_all_mm_ok(df, NULL, df_mm_takes_cb, NULL);
+  f->df_all_mm = df_all_mm_ok(df, NULL, df_mm_takes_cb, f);
 
   Q4xDflashGeometry gw = *dg;
   gw.block = dg->block * INK2_DRAFT_LANES;
@@ -188,7 +188,7 @@ bool ink2_df_make(Ink2Forward *f, char *err)
       !df_buffers_on(&f->df_buf, f->ledger, &gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
     return gpu_fail_alloc(f->ledger, err, "dflash2: GPU memory refused (buffers)");
   *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, f->st};
+  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
   return overflow_reset(&f->df_ovf, err);
 }
 

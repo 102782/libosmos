@@ -38,6 +38,7 @@ struct Osmos
   bool fail_batch_kv_full_if_drafted;
   bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
+  bool cut_stdout_on_drafted_batch; /* the first drafted batch points stdout at /dev/full: the round's flush fails */
   int32_t next_tok;
   int32_t draft_toks[2];
   int draft_cnt;
@@ -214,6 +215,13 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {
   e->kv_full = false;
+  for (uint32_t i = 1; e->cut_stdout_on_drafted_batch && i < n; i++)
+    if (seqs[i] == seqs[i - 1])
+    {
+      const int full = open("/dev/full", O_WRONLY);
+      assert(full >= 0 && dup2(full, STDOUT_FILENO) >= 0);
+      close(full), e->cut_stdout_on_drafted_batch = false;
+    }
   if (e->fail_batch_dead_gpu)
   {
     g_mock_gpu_alive = false;
@@ -1075,9 +1083,51 @@ static void test_signals_and_setup(void)
   printf("  signals: SA_RESTART, a mid-line SIGTERM drops the cut line; a failed setup leaves fd 0 ok\n");
 }
 
+/* stdout cut mid-round (osmos-api gone) after a lane's drafts were accepted: the round's settle still finishes, so the
+   lane's held tokens are its sequence's (what main's slot set-aside reads), and the end is SERVE_CUT, not fatal */
+static void test_cut_mid_round(void)
+{
+  Osmos eng = {.apart = true,
+               .block = 2,
+               .kv_pages = 8,
+               .kv_page_tokens = 512,
+               .cut_stdout_on_drafted_batch = true,
+               .next_tok = 7,
+               .draft_toks = {7, 7},
+               .draft_cnt = 2};
+  Server sv = {0};
+  sv.e = &eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
+  sv.whole = true, sv.kv_pages = eng.kv_pages, sv.kv_page_tokens = eng.kv_page_tokens;
+  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4;
+  Conv conv = {0};
+  assert(conv_create(&conv, &sv));
+  int in_pipe[2], out_pipe[2];
+  assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+  fflush(stdout);
+  const int saved_out = dup(STDOUT_FILENO);
+  assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
+  close(out_pipe[1]);
+  const char in_s[] = "GEN 64 rid=1 spec=1 5,6,7\n";
+  PipeDriver drv = {in_pipe[1], out_pipe[0], in_s, sizeof in_s - 1, 1, 0, NULL, 0};
+  pthread_t dth;
+  assert(pthread_create(&dth, NULL, pipe_driver_thread, &drv) == 0);
+  const int rc = serve_multi_fd(&sv, &conv, 1, true, in_pipe[0], false);
+  clearerr(stdout);
+  assert(dup2(saved_out, STDOUT_FILENO) >= 0);
+  close(saved_out), close(in_pipe[0]);
+  pthread_join(dth, NULL);
+  if (rc != SERVE_CUT || conv.held.n != (uint32_t)oseq_position(conv.s))
+    fprintf(stderr, "  rc %d, held %u, position %d\n", rc, conv.held.n, oseq_position(conv.s));
+  assert(rc == SERVE_CUT && !eng.cut_stdout_on_drafted_batch && eng.draft_calls >= 1);
+  assert(conv.held.n == (uint32_t)oseq_position(conv.s) && conv.held.n > 3);
+  printf("  stdout cut mid-round: the settle finished (held %u = position), SERVE_CUT\n", conv.held.n);
+  free(drv.out_buf), conv_destroy(&conv), images_destroy(&sv.img);
+}
+
 int main(void)
 {
   printf("[test_serve_safety] start\n");
+  test_cut_mid_round();
   test_cli();
   test_fit_hint();
   test_images_rows();

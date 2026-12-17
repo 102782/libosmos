@@ -116,7 +116,7 @@ static uint32_t std_type(void *c, const GgufTensor *t)
 
 static bool std_mm_takes(const DfStdHost *s, uint32_t type, uint32_t rows, uint32_t cols)
 {
-  return s->mm && (mm_known(type) || type == QTYPE_BF16) && mm_fits(type, rows, cols);
+  return s->mm && (mm_known(type) || (type == QTYPE_BF16 && !s->bf16_mv)) && mm_fits(type, rows, cols);
 }
 
 static uint32_t std_x16_cap(const DfStdHost *s) { return s->x16_rows ? s->x16_rows : MM_MAX_TOKENS; }

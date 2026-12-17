@@ -151,5 +151,14 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
 /* build.c / multi.c */
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);
 void serve_unbuild(Server *sv, Conv *conv, int lanes);
+/* serve_multi's ends: SERVE_FATAL alone (a GPU failure) leaves the lanes not to be set aside into the slots; a cut
+   stdout or stdin (SERVE_CUT) leaves every lane whole */
+enum
+{
+  SERVE_OK = 0,
+  SERVE_FATAL = 1,
+  SERVE_SETUP = 2,
+  SERVE_CUT = 3
+};
 int serve_multi(Server *sv, Conv *lanes, int n, bool framed);
 int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool install_signals);

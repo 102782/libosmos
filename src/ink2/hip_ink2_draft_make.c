@@ -185,7 +185,7 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &d->pin_overflow, &d->overflow, 4) || !(d->ev = gpu_event_create()))
     return gpu_fail_alloc(f->ledger, err, "the drafter: mapped staging or wait event refused");
   *d->pin_overflow = 0;
-  d->ovf = (OverflowFlag){d->overflow, 4, false, f->st};
+  d->ovf = (OverflowFlag){d->overflow, 4, false, NULL};
   return overflow_reset(&d->ovf, err);
 }
 

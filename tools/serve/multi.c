@@ -484,7 +484,7 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
   if (n <= 0 || n > OSMOS_MAX_LANES || (uint32_t)n > sv->round_tokens)
     return fprintf(stderr, "osmos-serve: invalid lane count %d (1..%u)\n", n,
                    sv->round_tokens < OSMOS_MAX_LANES ? sv->round_tokens : (uint32_t)OSMOS_MAX_LANES),
-           2;
+           SERVE_SETUP;
   Multi m;
   memset(&m, 0, sizeof m);
   m.reader.wake_rfd = m.reader.wake_wfd = -1; /* (zeroed fds are stdin's: a failure before the reader's init is not
@@ -504,7 +504,7 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
     if (m.reader.wake_rfd >= 0)
       stdin_reader_join_and_destroy(&m.reader);
     engine_destroy(m.evt), free(m.lane);
-    return fprintf(stderr, "osmos-serve: the lanes could not be made\n"), 2;
+    return fprintf(stderr, "osmos-serve: the lanes could not be made\n"), SERVE_SETUP;
   }
   for (int i = 0; i < n; i++)
     m.lane[i].c = &lanes[i];
@@ -514,7 +514,7 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
   {
     stdin_reader_join_and_destroy(&m.reader);
     engine_destroy(m.evt), free(m.lane);
-    return fprintf(stderr, "osmos-serve: the reader could not start\n"), 2;
+    return fprintf(stderr, "osmos-serve: the reader could not start\n"), SERVE_SETUP;
   }
   if (framed)
     out("READY %u stop multi=%d\n", sv->max_ctx, n);
@@ -532,15 +532,17 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
     gen_free(multi_wait_at(&m, k));
   engine_destroy(m.evt);
   free(m.lane), free(m.wait);
-  if (m.fatal || m.stdout_closed || m.reader.oom_error || m.reader.io_error)
+  if (m.fatal)
+    return SERVE_FATAL;
+  if (m.stdout_closed || m.reader.oom_error || m.reader.io_error)
   {
     if (m.reader.oom_error)
       fprintf(stderr, "osmos-serve: stdin reader out of memory\n");
     else if (m.reader.io_error)
       fprintf(stderr, "osmos-serve: stdin read error\n");
-    return 1;
+    return SERVE_CUT;
   }
-  return 0;
+  return SERVE_OK;
 }
 
 int serve_multi(Server *sv, Conv *lanes, int n, bool framed)

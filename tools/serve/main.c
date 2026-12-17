@@ -250,7 +250,7 @@ int main(int argc, char **argv)
   if (sv.slots)
   {
     char serr[OSMOS_ERR] = "";
-    if (rc == 0 && gpu_alive())
+    if (rc != SERVE_FATAL && gpu_alive()) /* a cut stdout or stdin (osmos-api gone) still keeps every conversation */
       for (int i = 0; i < a.lanes; i++)
         conv_set_aside(&conv[i], &sv);
     if (!slots_flush(sv.slots, serr))
