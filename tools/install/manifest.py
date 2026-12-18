@@ -6,7 +6,7 @@ NPU kernels): release (its tag, vX.Y.Z), path (the asset's name), bytes, sha256 
 (null, or {file, slot: [no, count]}), picks, drafter (file ids), drafter_kind (dspark: a directory of its files - the
 default; mtp: one GGUF, the model's MTP head; dfly: one safetensors, Hy4-flash's DFly2 as its release ships it; dflash:
 one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark); dflash2: one GGUF, the q4x family's
-DFlash2 block drafter (llama.cpp's architecture dflash with its candidate selector, or dflash2_gguf.py's dflash2)), overlay (a file id or null), dense_q5k (optional: a file id - opt-in Q5_K dense overlay for --q5k-dense), lsa (optional: a file id - latent sparse
+DFlash2 block drafter (llama.cpp's architecture dflash with its candidate selector, or dflash2_gguf.py's dflash2)), overlay (a file id or null), dense_q5k (optional: a file id - opt-in Q5_K dense overlay for --q5k-dense), dense_q8 (optional: a file id - opt-in Q8_0 dense overlay for --q8-dense), lsa (optional: a file id - latent sparse
 attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
 a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
 projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), dflash2 (optional: a file id - a
@@ -307,7 +307,7 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "dense_q5k", "lsa", "engram", "mmproj", "dflash2"):
+        for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
         if "dflash2_feature" in p:
