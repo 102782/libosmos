@@ -139,10 +139,10 @@ typedef struct Engine
 
 bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char err[OSMOS_ERR]);
 
-/* a run's sampling (GEN temp= top_p= top_k= seed=): temperature 0 greedy; top_k 0 every token */
+/* a run's sampling (GEN temp= top_p= top_k= min_p= seed=): temperature 0 greedy; top_k 0 every token; min_p 0 off */
 typedef struct Sampling
 {
-  double temperature, top_p;
+  double temperature, top_p, min_p;
   unsigned long long seed;
   unsigned top_k;
 } Sampling;
@@ -247,7 +247,7 @@ typedef struct Api
   bool fill_orphans;
   bool preserve_thinking;
   bool preserve_set; /* true when osmos.json explicitly set preserve_thinking */
-  double temperature, top_p;
+  double temperature, top_p, min_p;
   unsigned top_k;
   const char *allow[API_ORIGINS_MAX];
   int n_allow;

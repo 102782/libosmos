@@ -28,6 +28,10 @@ int64_t pretok_split_minicpm5(const uint32_t *cp, size_t n, size_t *cuts);
 /* the same, by o200k's expression (Inkling-2's tokenizer.json: GPT-4o's) - pretok_o200k.c names its branches */
 int64_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts);
 
+/* the same, by Tekken v15's expression (Mistral 5, pre tekken-num3): o200k without English contractions, with
+   right-aligned 3-digit \p{N} grouping (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}) */
+int64_t pretok_split_tekken(const uint32_t *cp, size_t n, size_t *cuts);
+
 /* a code point's flags (unicode_data.h's UC_*: llama.cpp's unicode_cpt_flags, whitespace aside), and whether it is
    whitespace (its \s) */
 uint16_t pretok_flags(uint32_t c);

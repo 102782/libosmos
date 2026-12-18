@@ -22,15 +22,19 @@ int main(void)
   printf("[test_gen] start\n");
   Gen g = {0};
   char why[256] = "";
-  assert(parses("GEN 16 rid=7 spec=1 mark=3 temp=0.7 top_p=0.9 top_k=40 seed=42 1,2,3", &g, why));
+  assert(parses("GEN 16 rid=7 spec=1 mark=3 temp=0.7 top_p=0.9 top_k=40 min_p=0.005 seed=42 1,2,3", &g, why));
   assert(g.max_new == 16 && g.rid == 7 && g.has_rid && g.spec == 1 && g.mark == 3 && g.n == 3 && g.ids[2] == 3);
-  assert(g.samp.top_k == 40 && g.samp.seed == 42 && g.samp.temperature > 0.69f && g.samp.top_p < 0.91f);
-  assert(parses("GEN 4 0", &g, why) && g.n == 1 && g.ids[0] == 0 && g.spec == -1);
+  assert(g.samp.top_k == 40 && g.samp.seed == 42 && g.samp.temperature > 0.69f && g.samp.top_p < 0.91f &&
+         g.samp.min_p > 0.0049f && g.samp.min_p < 0.0051f);
+  assert(parses("GEN 4 min_p=0 0", &g, why) && g.samp.min_p == 0.0f);
+  assert(parses("GEN 4 min_p=1 0", &g, why) && g.samp.min_p == 1.0f);
+  assert(parses("GEN 4 0", &g, why) && g.n == 1 && g.ids[0] == 0 && g.spec == -1 && g.samp.min_p == 0.0f);
   const char *bad[] = {
       "GEN 12x 1",          "GEN -1 1",          "GEN 4 1,2x,3",     "GEN 4 1,-5",        "GEN 4 1,,2",
       "GEN 4 1,2,",         "GEN 4 99999999999", "GEN 4 2147483648", "GEN 4 spec=2 1",    "GEN 4 spec=1x 1",
       "GEN 4 rid=7z 1",     "GEN 4 mark=-1 1",   "GEN 4 temp=nan 1", "GEN 4 temp=1e40 1", "GEN 4 temp=0.5x 1",
       "GEN 4 top_p=0 1",    "GEN 4 top_k=4294967296 1",                "GEN 4 seed=18446744073709551616 1",
+      "GEN 4 min_p=1.1 1",  "GEN 4 min_p=-0.1 1",  "GEN 4 min_p=nan 1", "GEN 4 min_p=0.1 min_p=0.2 1",
       "GEN 4 seed=-3 1",    "GEN 4",             "GEN",              "GEN 4 foo=1 1",     "GEN 4 1 2",
   };
   for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)

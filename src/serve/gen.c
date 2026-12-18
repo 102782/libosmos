@@ -21,6 +21,7 @@ enum
   KEY_SEED = 1u << 5,
   KEY_TOPK = 1u << 6,
   KEY_IMG = 1u << 7,
+  KEY_MINP = 1u << 8,
 };
 
 /* s a whole unsigned number at most max: digits alone to its end (no sign, no space, no trailing byte) */
@@ -253,11 +254,13 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       bit = KEY_SEED, ok = !(seen & bit) && whole(x, UINT64_MAX, &v), g->samp.seed = ok ? (uint64_t)v : g->samp.seed;
     else if (!strcmp(tok, "top_k")) /* 0: every token */
       bit = KEY_TOPK, ok = !(seen & bit) && whole(x, UINT32_MAX, &v), g->samp.top_k = ok ? (uint32_t)v : g->samp.top_k;
+    else if (!strcmp(tok, "min_p")) /* 0: off; [0, 1] */
+      bit = KEY_MINP, ok = !(seen & bit) && real(x, &g->samp.min_p);
     else if (!strcmp(tok, "img"))
       bit = KEY_IMG, ok = !(seen & bit) && images(eq + 1, g);
     else
       return scan_rid_rest(save, g), gen_free(g),
-             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed, img)", tok),
+             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, min_p, seed, img)", tok),
              false;
     if (!ok)
     {
@@ -271,8 +274,10 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     }
     seen |= bit;
   }
-  if (!(g->samp.temperature >= 0 && g->samp.temperature < GEN_TEMP_MAX) || !(g->samp.top_p > 0 && g->samp.top_p <= 1))
-    return scan_rid_rest(save, g), gen_free(g), snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;
+  if (!(g->samp.temperature >= 0 && g->samp.temperature < GEN_TEMP_MAX) || !(g->samp.top_p > 0 && g->samp.top_p <= 1) ||
+      !(g->samp.min_p >= 0 && g->samp.min_p <= 1))
+    return scan_rid_rest(save, g), gen_free(g),
+           snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1], min_p= in [0, 1]"), false;
   if (!tok)
     return gen_free(g), snprintf(why, wn, "a GEN with no ids"), false;
   char *extra = strtok_r(NULL, " ", &save);

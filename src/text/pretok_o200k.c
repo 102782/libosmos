@@ -33,7 +33,7 @@ static bool other(PretokText t, size_t i) { return pt_in(t, i) && !pt_space(t, i
 
 /* the first branch's letters from j: the uppers greedy, given back one at a time until a lower follows (the lowers
    then greedy) - its end, or 0 for none */
-static size_t lower_word(PretokText t, size_t j)
+static size_t lower_word(PretokText t, size_t j, bool contractions)
 {
   size_t u = j;
   while (upper(t, u))
@@ -45,7 +45,7 @@ static size_t lower_word(PretokText t, size_t j)
       size_t e = k + 1;
       while (lower(t, e))
         e++;
-      return pt_contraction(t, e);
+      return contractions ? pt_contraction(t, e) : e;
     }
     if (k == j)
       return 0;
@@ -53,7 +53,7 @@ static size_t lower_word(PretokText t, size_t j)
 }
 
 /* the second's: one upper at least, then the lowers - its end, or 0 */
-static size_t upper_word(PretokText t, size_t j)
+static size_t upper_word(PretokText t, size_t j, bool contractions)
 {
   if (!upper(t, j))
     return 0;
@@ -62,25 +62,18 @@ static size_t upper_word(PretokText t, size_t j)
     e++;
   while (lower(t, e))
     e++;
-  return pt_contraction(t, e);
+  return contractions ? pt_contraction(t, e) : e;
 }
 
-/* the piece from i: its end, past i */
-static size_t match_o200k(PretokText t, size_t i)
+/* match the letter, punctuation/other, or whitespace branches shared by o200k and Tekken v15 (numbers handled by caller) */
+static size_t match_non_num(PretokText t, size_t i, bool contractions)
 {
-  size_t (*const words[2])(PretokText, size_t) = {lower_word, upper_word};
+  size_t (*const words[2])(PretokText, size_t, bool) = {lower_word, upper_word};
   for (int w = 0; w < 2; w++) /* each branch with its leading code point, then without */
   {
-    size_t e = lead(t, i) ? words[w](t, i + 1) : 0;
-    if (e || (e = words[w](t, i)))
+    size_t e = lead(t, i) ? words[w](t, i + 1, contractions) : 0;
+    if (e || (e = words[w](t, i, contractions)))
       return e;
-  }
-  if (pt_number(t, i))
-  {
-    size_t e = i + 1;
-    while (e < i + 3 && pt_number(t, e))
-      e++;
-    return e;
   }
   size_t j = t.cp[i] == ' ' ? i + 1 : i; /*  ?[^\s\p{L}\p{N}]+[\r\n/]* */
   if (other(t, j))
@@ -94,4 +87,46 @@ static size_t match_o200k(PretokText t, size_t i)
   return pt_whitespace(t, i);
 }
 
+/* the piece from i: its end, past i */
+static size_t match_o200k(PretokText t, size_t i)
+{
+  if (pt_number(t, i))
+  {
+    size_t e = i + 1;
+    while (e < i + 3 && pt_number(t, e))
+      e++;
+    return e;
+  }
+  return match_non_num(t, i, true);
+}
+
 int64_t pretok_split_o200k(const uint32_t *cp, size_t n, size_t *cuts) { return pt_split(cp, n, cuts, match_o200k); }
+
+/* Tekken v15 (pre tekken-num3): o200k without contractions, and right-aligned 3-digit number runs emitted in O(n) */
+int64_t pretok_split_tekken(const uint32_t *cp, size_t n, size_t *cuts)
+{
+  const PretokText t = {cp, n};
+  size_t k = 0;
+  cuts[0] = 0;
+  for (size_t i = 0; i < n;)
+  {
+    if (pt_number(t, i))
+    {
+      size_t r = i + 1;
+      while (pt_number(t, r))
+        r++;
+      const size_t first = (r - i) % 3;
+      i += first ? first : 3;
+      cuts[++k] = i;
+      while (i < r)
+      {
+        i += 3;
+        cuts[++k] = i;
+      }
+      continue;
+    }
+    i = match_non_num(t, i, false);
+    cuts[++k] = i;
+  }
+  return (int64_t)k;
+}

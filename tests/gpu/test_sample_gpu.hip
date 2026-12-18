@@ -51,39 +51,55 @@ static int32_t at_cut(const std::vector<double>& p, double tau, double u, double
 // the definition: the token, or -2 when the F32 sums' rounding could decide it (within 1e-6 of the mass: probed, no
 // mismatch down to it) - u at a CDF edge, or the top-p cut (the fewest greatest reaching top_p of the mass, ties
 // kept) within rounding of the target and one place either way giving another token
-static int32_t reference(const std::vector<float>& x, double T, double top_p, uint32_t top_k, double u, double eps) {
-  const size_t n = x.size();
-  double m = -INFINITY;
-  for (float v : x) m = std::max(m, (double) v);
-  std::vector<double> p(n);
-  for (size_t i = 0; i < n; i++) p[i] = std::exp(((double) x[i] - m) / T);
-  std::vector<double> s(p);
-  std::sort(s.begin(), s.end(), std::greater<double>());
-  // top-k: the k greatest kept, every token tied with the k-th; its edge within rounding of the next: not judged
-  double tk = 0;
+struct RefRow {
+  std::vector<double> p, s;
+  RefRow(const std::vector<float>& x, double T) : p(x.size()) {
+    double m = -INFINITY;
+    for (float v : x) m = std::max(m, (double) v);
+    for (size_t i = 0; i < x.size(); i++) p[i] = std::exp(((double) x[i] - m) / T);
+    s = p;
+    std::sort(s.begin(), s.end(), std::greater<double>());
+  }
+};
+
+static int32_t reference_row(const RefRow& rr, double top_p, uint32_t top_k, double min_p, double u, double eps) {
+  const auto& p = rr.p;
+  const size_t n = p.size();
+  // top-k + min-p: max(tk, min_p) kept; edges within rounding: not judged
+  double tk = min_p;
   if (top_k && top_k < n) {
-    tk = s[top_k - 1];
-    if (s[top_k] >= tk * (1 - eps)) return -2;
+    if (rr.s[top_k] >= rr.s[top_k - 1] * (1 - eps)) return -2;
+    if (rr.s[top_k - 1] > tk) tk = rr.s[top_k - 1];
+  }
+  if (min_p > 0.0) {
+    for (double v : p)
+      if (v > 0.0 && std::fabs(v - min_p) <= eps * min_p) return -2;
   }
   double z = 0;
   for (double v : p) z += v >= tk ? v : 0;
   if (top_p >= 1) return at_cut(p, tk, u, eps);
-  while (!s.empty() && s.back() < tk) s.pop_back();  // top-p over the top-k's kept alone, its mass their sum
+  size_t ns = rr.s.size();
+  while (ns > 0 && rr.s[ns - 1] < tk) ns--;  // top-p over kept alone, its mass their sum
   const double target = top_p * z;
   double before = 0;  // the mass of s[0 .. k), short of the target
   size_t k = 0;
-  const size_t ns = s.size();
-  while (k + 1 < ns && before + s[k] < target) before += s[k++];
-  const int32_t want = at_cut(p, s[k], u, eps);
+  while (k + 1 < ns && before + rr.s[k] < target) before += rr.s[k++];
+  const int32_t want = at_cut(p, rr.s[k], u, eps);
   if (want == -2) return -2;
   // the cut moved by the sums' rounding: one place in (its mass short of the target within it), or one out
-  if (k && before >= target - eps * z && at_cut(p, s[k - 1], u, eps) != want) return -2;
-  if (k + 1 < ns && before + s[k] < target + eps * z && at_cut(p, s[k + 1], u, eps) != want) return -2;
+  if (k && before >= target - eps * z && at_cut(p, rr.s[k - 1], u, eps) != want) return -2;
+  if (k + 1 < ns && before + rr.s[k] < target + eps * z && at_cut(p, rr.s[k + 1], u, eps) != want) return -2;
   return want;
 }
 
-static int32_t draw(const float* dx, uint32_t n, float T, float top_p, uint32_t top_k, float u, int32_t* dout) {
-  CHECK(ops_sample(dx, n, T, top_p, top_k, u, dout, nullptr));
+static int32_t reference(const std::vector<float>& x, double T, double top_p, uint32_t top_k, double min_p, double u,
+                         double eps) {
+  return reference_row(RefRow(x, T), top_p, top_k, min_p, u, eps);
+}
+
+static int32_t draw(const float* dx, uint32_t n, float T, float top_p, uint32_t top_k, float min_p, float u,
+                    int32_t* dout) {
+  CHECK(ops_sample(dx, n, T, top_p, top_k, min_p, u, dout, nullptr));
   int32_t t = 0;
   CHECK(hipMemcpy(&t, dout, 4, hipMemcpyDeviceToHost) == hipSuccess);
   return t;
@@ -100,7 +116,7 @@ int main() {
   CHECK(hipMalloc(&dout, 4) == hipSuccess);
   // the definition's token, and the same token every launch
   int judged = 0, edges = 0;
-  for (uint32_t n : {5u, 300u, 151936u, 200064u, 248320u}) {
+  for (uint32_t n : {5u, 300u, 151936u, 200064u, 248320u, 262144u}) {
     std::vector<float> x(n);
     float* dx;
     CHECK(hipMalloc(&dx, (size_t) n * 4) == hipSuccess);
@@ -108,23 +124,27 @@ int main() {
       const double spread = 1.0 + 3.0 * row;  // flat to peaked rows
       for (float& v : x) v = (float) (spread * gauss());
       CHECK(hipMemcpy(dx, x.data(), (size_t) n * 4, hipMemcpyHostToDevice) == hipSuccess);
-      for (float T : {0.5f, 0.7f, 1.0f, 1.5f})
+      for (float T : {0.5f, 0.7f, 1.0f, 1.5f}) {
+        const RefRow rr(x, T);
         for (float top_p : {0.05f, 0.5f, 0.9f, 0.95f, 1.0f})
           for (uint32_t top_k : {0u, 1u, 20u, 50u})  // (0.15.2: Qwen's 20, osmos1.7b's 50; 1 the greedy pick)
-            for (int k = 0; k < 3; k++) {
-              const float u = (float) unit();
-              const int32_t want = reference(x, T, top_p, top_k, u, 1e-6), got = draw(dx, n, T, top_p, top_k, u, dout);
-              CHECK(got >= 0 && (uint32_t) got < n && got == draw(dx, n, T, top_p, top_k, u, dout));
-              if (want == -2) {
-                edges++;
-                continue;
+            for (float min_p : {0.0f, 0.005f, 0.25f})
+              for (int k = 0; k < 2; k++) {
+                const float u = (float) unit();
+                const int32_t want = reference_row(rr, top_p, top_k, min_p, u, 1e-6);
+                const int32_t got = draw(dx, n, T, top_p, top_k, min_p, u, dout);
+                CHECK(got >= 0 && (uint32_t) got < n && got == draw(dx, n, T, top_p, top_k, min_p, u, dout));
+                if (want == -2) {
+                  edges++;
+                  continue;
+                }
+                if (got != want)
+                  std::fprintf(stderr, "  n %u T %g top_p %g top_k %u min_p %g u %.7f: %d, the definition's %d\n", n,
+                               T, top_p, top_k, min_p, u, got, want);
+                CHECK(got == want);
+                judged++;
               }
-              if (got != want)
-                std::fprintf(stderr, "  n %u T %g top_p %g top_k %u u %.7f: %d, the definition's %d\n", n, T, top_p,
-                             top_k, u, got, want);
-              CHECK(got == want);
-              judged++;
-            }
+      }
     }
     CHECK(hipFree(dx) == hipSuccess);
   }
@@ -140,7 +160,7 @@ int main() {
       for (float top_p : {1.0f, 0.8f})
         for (uint32_t top_k : {0u, 3u}) {
         std::vector<int> count(n, 0);
-        for (uint32_t k = 0; k < N; k++) count[(size_t) draw(dx, n, T, top_p, top_k, (k + 0.5f) / N, dout)]++;
+        for (uint32_t k = 0; k < N; k++) count[(size_t) draw(dx, n, T, top_p, top_k, 0.0f, (k + 0.5f) / N, dout)]++;
         double m = -INFINITY, z = 0;
         for (float v : x) m = std::max(m, (double) v);
         std::vector<double> p(n);
@@ -172,14 +192,20 @@ int main() {
     x[37] = NAN;
     float* dx;
     CHECK(hipMalloc(&dx, 400) == hipSuccess && hipMemcpy(dx, x.data(), 400, hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(draw(dx, 100, 1.0f, 1.0f, 0, 0.5f, dout) == -1);
+    CHECK(draw(dx, 100, 1.0f, 1.0f, 0, 0.0f, 0.5f, dout) == -1);
     x[37] = INFINITY;
-    CHECK(hipMemcpy(dx, x.data(), 400, hipMemcpyHostToDevice) == hipSuccess && draw(dx, 100, 1.0f, 1.0f, 0, 0.5f, dout) == -1);
-    CHECK(!ops_sample(nullptr, 100, 1, 1, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 0, 1, 1, 0, 0.5f, dout, nullptr) &&
-          !ops_sample(dx, 100, 0, 1, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, INFINITY, 1, 0, 0.5f, dout, nullptr) &&
-          !ops_sample(dx, 100, 1, 0, 0, 0.5f, dout, nullptr) &&
-          !ops_sample(dx, 100, 1, 1.5f, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, 1, 1, 0, 1.0f, dout, nullptr) &&
-          !ops_sample(dx, 100, 1, 1, 0, -0.1f, dout, nullptr));
+    CHECK(hipMemcpy(dx, x.data(), 400, hipMemcpyHostToDevice) == hipSuccess &&
+          draw(dx, 100, 1.0f, 1.0f, 0, 0.0f, 0.5f, dout) == -1);
+    CHECK(!ops_sample(nullptr, 100, 1, 1, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 0, 1, 1, 0, 0, 0.5f, dout, nullptr) && !ops_sample(dx, 100, 0, 1, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, INFINITY, 1, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 0, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1.5f, 0, 0, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1, 0, -0.01f, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1, 0, 1.01f, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1, 0, NAN, 0.5f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1, 0, 0, 1.0f, dout, nullptr) &&
+          !ops_sample(dx, 100, 1, 1, 0, 0, -0.1f, dout, nullptr));
     CHECK(hipFree(dx) == hipSuccess);
     std::printf("  a NaN or an inf: -1; no row, temperature 0, top_p 0 or past 1, u past [0, 1): refused\n");
   }
@@ -204,7 +230,7 @@ int main() {
     const uint64_t sbytes = ops_sample_scratch(kMaxRows);
     CHECK(sbytes > 0 && hipMalloc(&scr, sbytes) == hipSuccess && hipMalloc(&dbatch, kMaxRows * 4) == hipSuccess);
     int exact = 0, topp_judged = 0;
-    for (uint32_t n : {5u, 300u, 4096u, 128000u, 200064u, 248320u}) {
+    for (uint32_t n : {5u, 300u, 4096u, 128000u, 200064u, 248320u, 262144u}) {
       const uint32_t stride = n + 32;  // non-trivial row stride
       const uint32_t rows = n <= 4096 ? 9u : 6u;
       std::vector<float> x((size_t) rows * stride, 0.0f);
@@ -222,45 +248,47 @@ int main() {
             hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
       std::vector<float> u(rows);
       std::vector<int32_t> got(rows), got2(rows);
-      // top_p = 1.0: bit-exact match with single-row ops_sample for every T and top_k
+      // top_p = 1.0: bit-exact match with single-row ops_sample for every T, top_k, and min_p
       for (float T : {0.1f, 0.7f, 1.0f, 1.5f})
-        for (uint32_t top_k : {0u, 1u, 20u, 50u}) {
-          for (uint32_t r = 0; r < rows; r++) u[r] = (float) unit();
-          CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, u.data(), dbatch, scr, nullptr));
-          CHECK(hipMemcpy(got.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
-          CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, u.data(), dbatch, scr, nullptr));
-          CHECK(hipMemcpy(got2.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
-          for (uint32_t r = 0; r < rows; r++) {
-            const int32_t one = draw(dx + (size_t) r * stride, n, T, 1.0f, top_k, u[r], dout);
-            if (got[r] != one || got2[r] != got[r])
-              std::fprintf(stderr, "  batch mismatch n=%u r=%u T=%g k=%u u=%.7f: batch=%d repeat=%d one=%d\n", n, r,
-                           T, top_k, u[r], got[r], got2[r], one);
-            CHECK(got[r] == one && got2[r] == got[r]);
-            exact++;
-          }
-        }
-      // top_p < 1.0: deterministic and matches double reference
-      for (float T : {0.6f, 1.0f})
-        for (float top_p : {0.05f, 0.5f, 0.9f, 0.95f})
-          for (uint32_t top_k : {0u, 50u}) {
+        for (uint32_t top_k : {0u, 1u, 20u, 50u})
+          for (float min_p : {0.0f, 0.005f, 0.2f, 1.0f}) {
             for (uint32_t r = 0; r < rows; r++) u[r] = (float) unit();
-            CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, u.data(), dbatch, scr, nullptr));
+            CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, min_p, u.data(), dbatch, scr, nullptr));
             CHECK(hipMemcpy(got.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
-            CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, u.data(), dbatch, scr, nullptr));
+            CHECK(ops_sample_batch(dx, n, rows, stride, T, 1.0f, top_k, min_p, u.data(), dbatch, scr, nullptr));
             CHECK(hipMemcpy(got2.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
             for (uint32_t r = 0; r < rows; r++) {
-              CHECK(got[r] >= 0 && (uint32_t) got[r] < n && got[r] == got2[r]);
-              std::vector<float> rowv(x.begin() + (size_t) r * stride, x.begin() + (size_t) r * stride + n);
-              const int32_t want = reference(rowv, T, top_p, top_k, u[r], 1e-6);
-              if (want != -2) {
-                if (got[r] != want)
-                  std::fprintf(stderr, "  batch top_p mismatch n=%u r=%u T=%g p=%g k=%u u=%.7f: got=%d want=%d\n", n,
-                               r, T, top_p, top_k, u[r], got[r], want);
-                CHECK(got[r] == want);
-                topp_judged++;
-              }
+              const int32_t one = draw(dx + (size_t) r * stride, n, T, 1.0f, top_k, min_p, u[r], dout);
+              if (got[r] != one || got2[r] != got[r])
+                std::fprintf(stderr, "  batch mismatch n=%u r=%u T=%g k=%u mp=%g u=%.7f: batch=%d repeat=%d one=%d\n",
+                             n, r, T, top_k, min_p, u[r], got[r], got2[r], one);
+              CHECK(got[r] == one && got2[r] == got[r]);
+              exact++;
             }
           }
+      // top_p < 1.0: deterministic and matches double reference (with and without min_p)
+      for (float T : {0.6f, 1.0f})
+        for (float top_p : {0.05f, 0.5f, 0.9f, 0.95f})
+          for (uint32_t top_k : {0u, 50u})
+            for (float min_p : {0.0f, 0.005f}) {
+              for (uint32_t r = 0; r < rows; r++) u[r] = (float) unit();
+              CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, min_p, u.data(), dbatch, scr, nullptr));
+              CHECK(hipMemcpy(got.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+              CHECK(ops_sample_batch(dx, n, rows, stride, T, top_p, top_k, min_p, u.data(), dbatch, scr, nullptr));
+              CHECK(hipMemcpy(got2.data(), dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
+              for (uint32_t r = 0; r < rows; r++) {
+                CHECK(got[r] >= 0 && (uint32_t) got[r] < n && got[r] == got2[r]);
+                std::vector<float> rowv(x.begin() + (size_t) r * stride, x.begin() + (size_t) r * stride + n);
+                const int32_t want = reference(rowv, T, top_p, top_k, min_p, u[r], 1e-6);
+                if (want != -2) {
+                  if (got[r] != want)
+                    std::fprintf(stderr, "  batch top_p mismatch n=%u r=%u T=%g p=%g k=%u mp=%g u=%.7f: got=%d want=%d\n",
+                                 n, r, T, top_p, top_k, min_p, u[r], got[r], want);
+                  CHECK(got[r] == want);
+                  topp_judged++;
+                }
+              }
+            }
       CHECK(hipFree(dx) == hipSuccess);
     }
     // per-row NaN/+inf in a multi-row batch: bad row gets -1, good rows still draw their exact tokens
@@ -275,18 +303,20 @@ int main() {
             hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
       const float u[rows] = {0.3f, 0.5f, 0.7f};
       int32_t got[rows] = {};
-      CHECK(ops_sample_batch(dx, n, rows, n, 0.1f, 1.0f, 50, u, dbatch, scr, nullptr));
+      CHECK(ops_sample_batch(dx, n, rows, n, 0.1f, 1.0f, 50, 0.0f, u, dbatch, scr, nullptr));
       CHECK(hipMemcpy(got, dbatch, rows * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(got[0] == draw(dx, n, 0.1f, 1.0f, 50, u[0], dout));
+      CHECK(got[0] == draw(dx, n, 0.1f, 1.0f, 50, 0.0f, u[0], dout));
       CHECK(got[1] == -1);
-      CHECK(got[2] == draw(dx + 2 * n, n, 0.1f, 1.0f, 50, u[2], dout));
+      CHECK(got[2] == draw(dx + 2 * n, n, 0.1f, 1.0f, 50, 0.0f, u[2], dout));
       // refusals
       const float ubad[rows] = {0.3f, 1.0f, 0.7f};
-      CHECK(!ops_sample_batch(dx, n, 0, n, 1.0f, 1.0f, 0, u, dbatch, scr, nullptr));
-      CHECK(!ops_sample_batch(dx, n, rows, n - 1, 1.0f, 1.0f, 0, u, dbatch, scr, nullptr));
-      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, ubad, dbatch, scr, nullptr));
-      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, u, dbatch, nullptr, nullptr));
-      CHECK(!ops_sample_batch(dx, n, rows, n, INFINITY, 1.0f, 0, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, 0, n, 1.0f, 1.0f, 0, 0.0f, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n - 1, 1.0f, 1.0f, 0, 0.0f, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, 0.0f, ubad, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, 0.0f, u, dbatch, nullptr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, INFINITY, 1.0f, 0, 0.0f, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, -0.1f, u, dbatch, scr, nullptr));
+      CHECK(!ops_sample_batch(dx, n, rows, n, 1.0f, 1.0f, 0, 1.1f, u, dbatch, scr, nullptr));
       CHECK(hipFree(dx) == hipSuccess);
     }
     CHECK(hipFree(scr) == hipSuccess && hipFree(dbatch) == hipSuccess);

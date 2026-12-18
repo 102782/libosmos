@@ -255,6 +255,87 @@ static void test_synthetic_tokenizer(void)
   printf("  synthetic GGUF: normal-only BPE/whole isolation, surrogate/>10FFFF their bytes, NULL guards ok\n");
 }
 
+/* synthetic Tekken v15 GGUF: zero merges (direct rank-BPE), right-aligned 3-digit numbers, no English contractions,
+   and 1024-byte normal token (2048-byte GPT-2 UTF-8 text) */
+static void test_synthetic_tekken(void)
+{
+  snprintf(dir, sizeof dir, "/tmp/osmos_tk_XXXXXX");
+  assert(mkdtemp(dir));
+  uint16_t bcp[256];
+  int ex = 0;
+  for (int b = 0; b < 256; b++)
+  {
+    const int own = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    bcp[b] = (uint16_t)(own ? b : 256 + ex++);
+  }
+  /* ids: 0 <unk>, 1 <s>, 2 [THINK], 3..258 single bytes, 259 "12", 260 "345", 261 "123", 262 "45",
+     263 "ab", 264 "abc", 265 "bc", 266 " " * 1024 (2048 UTF-8 bytes of U+0120) */
+  const uint64_t n_tok = 267;
+  char sp1024[2049];
+  for (int i = 0; i < 1024; i++)
+    sp1024[2 * i] = (char)0xC4, sp1024[2 * i + 1] = (char)0xA0;
+  sp1024[2048] = 0;
+
+  Buf kv = {0};
+  str(&kv, "tokenizer.ggml.model"), u32(&kv, GGUF_STRING), str(&kv, "gpt2");
+  str(&kv, "tokenizer.ggml.pre"), u32(&kv, GGUF_STRING), str(&kv, "tekken-num3");
+  str(&kv, "tokenizer.ggml.tokens"), u32(&kv, GGUF_ARRAY), u32(&kv, GGUF_STRING), u64(&kv, n_tok);
+  str(&kv, "<unk>"), str(&kv, "<s>"), str(&kv, "[THINK]");
+  for (int b = 0; b < 256; b++)
+  {
+    char s[4] = {0};
+    if (bcp[b] < 0x80)
+      s[0] = (char)bcp[b];
+    else
+      s[0] = (char)(0xC0 | (bcp[b] >> 6)), s[1] = (char)(0x80 | (bcp[b] & 0x3F));
+    str(&kv, s);
+  }
+  str(&kv, "12"), str(&kv, "345"), str(&kv, "123"), str(&kv, "45");
+  str(&kv, "ab"), str(&kv, "abc"), str(&kv, "bc"), str(&kv, sp1024);
+
+  str(&kv, "tokenizer.ggml.token_type"), u32(&kv, GGUF_ARRAY), u32(&kv, GGUF_INT32), u64(&kv, n_tok);
+  u32(&kv, 2), u32(&kv, 3), u32(&kv, 3);
+  for (uint64_t i = 3; i < n_tok; i++)
+    u32(&kv, 1);
+
+  Buf w = model(NULL, 0, 32, 0, 0, &kv, 4); /* NO merges array! */
+  const char *path = write_file("syn_tk.gguf", &w);
+  char err[OSMOS_ERR] = "";
+  Gguf *g = gguf_header(path, err);
+  assert(g);
+  Tokenizer *t = tokenizer_create(g, err);
+  assert(t && tokenizer_vocab(t) == (int32_t)n_tok);
+  gguf_destroy(g);
+
+  int32_t ids[64];
+  /* right-aligned 3-digit grouping: "12345" -> "12" (259) + "345" (260), NOT "123" + "45"! */
+  assert(tokenizer_encode(t, "12345", 5, false, ids, 64) == 2 && ids[0] == 259 && ids[1] == 260);
+  /* direct rank-BPE: "abc" whole -> 264; "abcc" merges "ab"(263) before "bc"(265) -> "abc"(264) + "c" */
+  assert(tokenizer_encode(t, "abc", 3, false, ids, 64) == 1 && ids[0] == 264);
+  assert(tokenizer_encode(t, "abcc", 4, false, ids, 64) == 2 && ids[0] == 264 && ids[1] == 3 + 'c');
+  /* 1024-space normal token encodes whole and decodes back to 1024 spaces */
+  char raw1024[1024], piece[TOKENIZER_PIECE_MAX];
+  memset(raw1024, ' ', sizeof raw1024);
+  assert(tokenizer_encode(t, raw1024, sizeof raw1024, false, ids, 64) == 1 && ids[0] == 266);
+  assert(tokenizer_piece(t, 266, false, piece) == 1024 && memcmp(piece, raw1024, 1024) == 0);
+  /* [THINK] is TOK_CONTROL: never matched when parse_special=false, matched when true */
+  assert(tokenizer_encode(t, "[THINK]", 7, true, ids, 64) == 1 && ids[0] == 2);
+  assert(tokenizer_encode(t, "[THINK]", 7, false, ids, 64) > 1);
+  /* O(N) check on 65536 digits */
+  char *digs = malloc(65536);
+  int32_t *dids = malloc(65536 * sizeof *dids);
+  assert(digs && dids);
+  memset(digs, '7', 65536);
+  const int64_t dn = tokenizer_encode(t, digs, 65536, false, dids, 65536);
+  assert(dn == 65536);
+  free(digs), free(dids);
+
+  tokenizer_destroy(t);
+  free(w.b), free(kv.b);
+  unlink(path), rmdir(dir);
+  printf("  synthetic Tekken v15: rank-BPE, right-aligned digits, 1024-byte token, O(N) digits ok\n");
+}
+
 /* a word 256 KB long - letters, spaces, punctuation: one pre-token each - in a bounded time, its pieces its bytes
    (0.7.1: each merge rescanned the word, quadratic - 64 KB 56 s, a 1 MB request hours of a core; llama.cpp 0.75 s) */
 static void long_words(const Tokenizer *t)
@@ -290,6 +371,7 @@ int main(void)
 {
   printf("[test_tokenizer] start\n");
   test_synthetic_tokenizer();
+  test_synthetic_tekken();
   char piece[TOKENIZER_PIECE_MAX];
   static const char *const ds_shards[] = {
       "osmos/ud-q2_k_xl-1214/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
@@ -486,6 +568,30 @@ int main(void)
   }
   else
     printf("  MiniCPM5 skipped: no MiniCPM5 Q8_0 file\n");
+  /* Mistral 5 (pre tekken-num3): Tekken v15 rank-BPE (262,144 tokens, 1,000 specials, no merges array) */
+  static const char *const m5_shards[] = {
+      "nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf",
+      "osmos/nemochonk-nano-95b/m5-nano-00001-of-00004.gguf",
+      NULL};
+  t = of_any(m5_shards);
+  if (t)
+  {
+    const int32_t eos = tokenizer_find(t, "</s>"), think = tokenizer_find(t, "[THINK]");
+    assert(tokenizer_vocab(t) == 262144 && tokenizer_find(t, "<s>") == 1 && eos == 2);
+    assert(tokenizer_find(t, "[INST]") == 3 && tokenizer_find(t, "[/INST]") == 4 && tokenizer_find(t, "[TOOL_CALLS]") == 9);
+    assert(tokenizer_find(t, "[ARGS]") == 32 && tokenizer_find(t, "[CALL_ID]") == 33 &&
+           tokenizer_find(t, "[MODEL_SETTINGS]") == 36);
+    assert(think == 34 && tokenizer_find(t, "[/THINK]") == 35 && tokenizer_find(t, "[IMG]") == 10);
+    assert(tokenizer_special(t, think) && tokenizer_special(t, eos));
+    const int n = cases_of(t, "tests/fixtures/tokenizer_tekken.txt");
+    assert(tokenizer_piece(t, eos, false, piece) == 0 && tokenizer_piece(t, tokenizer_vocab(t), true, piece) == -1);
+    shaped(t, "<s>[INST]", "x[/INST][SYSTEM_PROMPT]obey[THINK][/THINK][TOOL_CALLS]f[ARGS]{}</s>", "[/INST]");
+    long_words(t);
+    tokenizer_destroy(t);
+    printf("  Mistral 5's (tekken-num3): %d cases, every id tekken.json's, every case's pieces its bytes\n", n);
+  }
+  else
+    printf("  Mistral 5 skipped: no m5-nano GGUF first shard\n");
   printf("[test_tokenizer] ok\n");
   return 0;
 }

@@ -148,7 +148,7 @@ static bool apply_cli_overrides(const ApiCli *cli, Config *c, Api *api)
 static void init_model_meta(Api *api, const Config *c)
 {
   api->fill_orphans = c->fill_orphans;
-  api->temperature = c->temperature, api->top_p = c->top_p, api->top_k = c->top_k;
+  api->temperature = c->temperature, api->top_p = c->top_p, api->top_k = c->top_k, api->min_p = c->min_p;
   api->parallel = c->parallel;
   api->started = (long long)time(NULL);
   reply_make_boot_tag(api->boot_tag);
@@ -241,7 +241,7 @@ int main(int argc, char **argv)
   if (g && !api.d)
     snprintf(err, sizeof err,
              "the model: no chat dialect for its architecture %.64s "
-             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash)",
+             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash, mistral5)",
              arch ? arch : "(none)");
   gguf_destroy(g);
   if (!api.tok)

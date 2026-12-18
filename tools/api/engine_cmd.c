@@ -98,6 +98,8 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
     fmt_ok = appendf(msg, cap, &w, "temp=%.9g top_p=%.9g seed=%llu ", s->temperature, s->top_p, s->seed);
     if (fmt_ok && s->top_k)
       fmt_ok = appendf(msg, cap, &w, "top_k=%u ", s->top_k);
+    if (fmt_ok && s->min_p > 0.0)
+      fmt_ok = appendf(msg, cap, &w, "min_p=%.9g ", s->min_p);
   }
   for (size_t i = 0; fmt_ok && i < k; i++)
     fmt_ok = appendf(msg, cap, &w, "%s%u:%016llx%s", i ? "" : "img=", img[i].at, (unsigned long long)img[i].hash,
