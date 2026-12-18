@@ -413,6 +413,6 @@ size_t weights_experts(const Weights *w, const int *model_fds, PoolUnit *units, 
     return 0;
   ExpertTensors t[WEIGHTS_MAX_LAYERS];
   for (int l = 0; l < w->geo.n_layers; l++)
-    t[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false};
+    t[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
   return expert_units(t, (uint32_t)w->geo.n_layers, (uint32_t)w->geo.n_experts, model_fds, units, cap);
 }

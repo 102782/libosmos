@@ -336,7 +336,7 @@ size_t ink2_weights_experts(const Ink2Weights *w, const int *model_fds, PoolUnit
   for (int l = 0; l < w->geo.n_layers; l++)
   {
     const Ink2Layer *L = &w->layer[l];
-    t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, L->exp_fused};
+    t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, L->exp_fused, false};
   }
   return expert_units(t, (uint32_t)w->geo.n_layers, (uint32_t)w->geo.n_experts, model_fds, units, cap);
 }

@@ -164,6 +164,13 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
+  // MXFP8 matrices on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=2 (+22% on 4096x3072 / 3072x4096, +4-5% on
+  // 12288); tall NT=8 U=2 (+18% on 4096x3072 / 12288x3072). Same lane fmaf order.
+  if constexpr (T == quant::kMXFP8) {
+    if constexpr (NT == 1) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    if constexpr (NT == 8)
+      if (rows >= cols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+  }
   return call_nt<T, NT, k.r, k.u>(w, rows, cols, x, xs, out, s);
 }
 

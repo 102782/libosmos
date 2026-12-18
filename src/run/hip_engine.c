@@ -16,7 +16,8 @@
 
 /* the dispatch: a model's family by its file's general.architecture, then every call that family's */
 
-static const OsmosFamily *const families[] = {&osmos_ds4, &osmos_q4x, &osmos_ink2, &osmos_lfm3, &osmos_hy4, &osmos_mc5};
+static const OsmosFamily *const families[] = {&osmos_ds4, &osmos_q4x, &osmos_ink2, &osmos_lfm3,
+                                              &osmos_hy4, &osmos_mc5, &osmos_m5};
 static const struct
 {
   const char *arch;
@@ -382,8 +383,8 @@ bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature
 static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
                        const OsmosSampling *s, uint64_t pos0, int32_t *ids, char err[OSMOS_ERR])
 {
-  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1))
-    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1]");
+  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
+    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
   const hipStream_t st = (hipStream_t)(k ? k->stream : NULL);
   for (uint32_t off = 0; off < rows; off += OSMOS_SAMPLE_MAX)
   {
@@ -391,8 +392,8 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
     float u[OSMOS_SAMPLE_MAX];
     for (uint32_t i = 0; i < nr; i++)
       u[i] = ops_draw_uniform(s->seed, pos0 + off + i);
-    if (!ops_sample_batch(dev + (uint64_t)off * stride, e->vocab, nr, stride, s->temperature, s->top_p, s->top_k, u,
-                          e->dpick, e->samp_scr, k ? k->stream : NULL) ||
+    if (!ops_sample_batch(dev + (uint64_t)off * stride, e->vocab, nr, stride, s->temperature, s->top_p, s->top_k,
+                          s->min_p, u, e->dpick, e->samp_scr, k ? k->stream : NULL) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
         !sample_wait(k, st))
       return osmos_fail(err, "a GPU call failed (a sampled token)");
@@ -433,8 +434,8 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
     return osmos_greedy_except(e, row, except, n, id, err);
   if (!e || !id || (n && !except))
     return osmos_fail(err, "no engine, or no exceptions list");
-  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1))
-    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1]");
+  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
+    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
   const KeptView k = kept_of(e);
   const float *dev = kept_row(&k, row);
   if (!dev)
