@@ -10,31 +10,36 @@
 #include "osmos/model/gguf.h"
 
 #define MMPROJ_QWEN3VL "qwen3vl_merger"
+#define MMPROJ_PIXTRAL "pixtral"
 #define MMPROJ_MAX_LAYERS 64
 #define MMPROJ_ROPE_THETA 10000.0f /* the encoder's rotary base: transformers' and llama.cpp's (not in the file) */
 
 typedef struct MmprojShape
 {
+  bool is_pixtral;
   uint32_t n_embd, n_ff, n_head, head_dim, n_layer;
   uint32_t patch, merge;    /* a patch's pixels a side; patches a merged token a side */
-  uint32_t pos_side;        /* the learned position table's side (its rows pos_side^2) */
+  uint32_t pos_side;        /* the learned position table's side (its rows pos_side^2; 0 for Pixtral) */
+  uint32_t image_size;      /* max native image side (0 for Qwen3VL; 1540 for Pixtral) */
   uint32_t proj_dim;        /* a merged token's width: the language model's n_embd */
-  float eps;                /* the layer norms' */
+  float eps;                /* the layer/RMS norms' epsilon */
+  float rope_theta;         /* 2-D rotary frequency base */
   float mean[3], std[3];    /* the pixels' normalization */
 } MmprojShape;
 
 typedef struct MmprojLayer
 {
   const GgufTensor *ln1_w, *ln1_b, *qkv_w, *qkv_b, *out_w, *out_b;
-  const GgufTensor *ln2_w, *ln2_b, *up_w, *up_b, *down_w, *down_b;
+  const GgufTensor *ln2_w, *ln2_b, *gate_w, *up_w, *up_b, *down_w, *down_b;
 } MmprojLayer;
 
 typedef struct Mmproj
 {
   Gguf *g;
   MmprojShape s;
-  const GgufTensor *patch_w0, *patch_w1, *patch_b, *pos;
-  const GgufTensor *post_w, *post_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+  const GgufTensor *patch_w0, *patch_w1, *patch_b, *pos, *pre_w;
+  const GgufTensor *post_w, *post_b, *merger_w, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+  const GgufTensor *img_break, *img_end;
   MmprojLayer layer[MMPROJ_MAX_LAYERS];
 } Mmproj;
 

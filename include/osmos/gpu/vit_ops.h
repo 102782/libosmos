@@ -68,6 +68,17 @@ bool vit_up_bias_act(const void *w, uint32_t rows, uint32_t cols, const void *x1
    calls + vit_residual) */
 bool vit_down_residual(const void *w, uint32_t rows, uint32_t cols, const void *x16, const void *x16_lo, uint32_t n,
                        const float *b, float *h, void *stream);
+/* RMSNorm of x's rows (n of dim): x * rsqrt(mean(x^2) + eps) * w, into y (NULL: not) and tiled f16 x16 (NULL: not);
+   group merges group consecutive rows into one wide x16 row (Pixtral pre_ln, ln1, ln2, post_ln) */
+bool vit_rmsnorm(const float *x, uint32_t n, uint32_t dim, const float *w, float eps, float *y, void *x16,
+                 uint32_t group, int32_t *overflow, void *stream);
+/* silu(g) * u -> dual-part tiled f16 (x16, x16_lo) of width xts (Pixtral SwiGLU FFN) */
+bool vit_swiglu(const float *g, const float *u, uint32_t n, uint32_t cols, void *x16, void *x16_lo, uint32_t xts,
+                int32_t *overflow, void *stream);
+/* vit_qkv_rope with optional bias (b may be NULL) and separate height/width rotary tables (Pixtral 2-D RoPE) */
+bool vit_qkv_rope_2d(const float *qkv, const float *b, uint32_t n, uint32_t n_pad, uint32_t heads, uint32_t head_dim,
+                     uint32_t gw, uint32_t merge, const float *cos_h, const float *sin_h, const float *cos_w,
+                     const float *sin_w, void *q16, void *k16, void *vt16, int32_t *overflow, void *stream);
 /* y[t][c] += b[c] */
 bool vit_bias(float *y, const float *b, uint32_t n, uint32_t dim, void *stream);
 

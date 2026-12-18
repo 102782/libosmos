@@ -220,10 +220,10 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
   uint32_t patch = 0, merge = 0, ev = 0;
   float mean[3], std[3];
   osmos_vision_shape(c->v, &patch, &merge, &ev, mean, std);
-  if (patch * merge != 32)
+  if (patch * merge != 32 && patch * merge != 28)
   {
-    osmos_fail(err, "--vision: a projector of %u-pixel patches merged %u x %u (--vision-tokens counts 32 x 32 "
-                    "pixels a row)", patch, merge, merge);
+    osmos_fail(err, "--vision: a projector of %u-pixel patches merged %u x %u (supported: 32 or 28 pixels per token)",
+               patch, merge, merge);
     encoder_destroy(c);
     return false;
   }
