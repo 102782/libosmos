@@ -323,8 +323,10 @@ void answer_flush(Answer *s)
   if (s->d->header && s->boundary)
   {
     DialectField field;
-    const long h = s->d->header(shp + s->sent, n, &field);
-    if (h < 0 || field == DIALECT_DONE)
+    long h = s->d->header(shp + s->sent, n, &field);
+    if (h < 0) /* the cut's last bytes only begin a header ("[", "[THI"): text, as the non-stream parse reads them */
+      h = 0, field = DIALECT_CONTENT;
+    if (field == DIALECT_DONE)
       return;
     s->phase = field == DIALECT_REASONING ? PHASE_REASONING : PHASE_CONTENT;
     s->sent += (size_t)h, n -= (size_t)h, s->boundary = false;

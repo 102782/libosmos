@@ -17,6 +17,16 @@
 #define M5_KV_FP8_BYTES 528 /* 256 B K_e4m3 + 256 B V_e4m3 + 16 B (4 x F32 power-of-2 scales) */
 #define M5_IX_FP8_BYTES 132 /* 128 B K_e4m3 + 4 B F32 power-of-2 scale */
 
+/* the shapes the m5 GPU kernels are built for (kernels/m5_{dsa,gdp}.hip): a model past them is refused at
+   m5_forward_create, not at its first step */
+#define M5_KERNEL_HEADS 16      /* sparse MQA query heads (dsa_attn kHQ) */
+#define M5_KERNEL_HEAD_DIM 256  /* sparse MQA head dim (kHD; the FP8 KV row's 528 B) */
+#define M5_KERNEL_IX_DIM 128    /* Lightning Indexer head dim (the 132 B FP8 row, the WMMA tile's 128 columns) */
+#define M5_KERNEL_IX_HEADS 8    /* Lightning Indexer heads at most */
+#define M5_KERNEL_TOPK 2048     /* indexer top-k at most (16 attention chunks of 128) */
+#define M5_KERNEL_GDP_K 128     /* GDP q/k head dim (register-resident recurrence) */
+#define M5_KERNEL_GDP_V 64      /* GDP v head dim */
+
 typedef enum M5FfnKind
 {
   M5_FFN_NONE = 0,  /* '.' mixer-only block */
@@ -122,6 +132,8 @@ typedef struct M5Weights
 M5Weights *m5_weights_create(const Gguf *model, char err[OSMOS_ERR]);
 M5Weights *m5_weights_create_with(const Gguf *model, const Gguf *overlay, char err[OSMOS_ERR]);
 void m5_weights_destroy(M5Weights *w);
+/* geometry the m5 GPU kernels run (the M5_KERNEL_* shapes; false, why said: the first one it is past) */
+bool m5_geo_kernels_ok(const M5Geometry *g, char err[OSMOS_ERR]);
 /* routed experts as pool units: moe_slot * n_experts + expert, covering trunk MoE blocks (0..n_moe-1)
    and inline MTP MoE (slot n_moe, if mtp_layers > 0); 2 parts per unit (exp_up, exp_down) */
 size_t m5_weights_experts(const M5Weights *w, const int *model_fds, PoolUnit *units, size_t cap);

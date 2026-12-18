@@ -174,6 +174,28 @@ static void check_synthetic_and_overlay(void)
   if (!w)
     fprintf(stderr, "synthetic m5_weights_create failed: %s\n", err);
   assert(w && !w->overlay && w->output->type == QTYPE_BF16 && w->layer[0].gdp_out->type == QTYPE_BF16);
+  /* a valid file of shapes the GPU kernels don't run: refused by m5_forward_create's check, before any step */
+  osmos_clear(err);
+  assert(!m5_geo_kernels_ok(&w->geo, err) && strstr(err, "attention"));
+  {
+    M5Geometry k = w->geo;
+    k.n_heads = M5_KERNEL_HEADS, k.head_dim = M5_KERNEL_HEAD_DIM, k.ix_dim = M5_KERNEL_IX_DIM;
+    k.ix_heads = M5_KERNEL_IX_HEADS, k.ix_topk = M5_KERNEL_TOPK;
+    k.gdp_qk_dim = M5_KERNEL_GDP_K, k.gdp_v_dim = M5_KERNEL_GDP_V;
+    assert(m5_geo_kernels_ok(&k, err));
+    M5Geometry b = k;
+    b.ix_heads = M5_KERNEL_IX_HEADS + 1;
+    osmos_clear(err);
+    assert(!m5_geo_kernels_ok(&b, err) && strstr(err, ".dsa"));
+    b = k, b.ix_topk = M5_KERNEL_TOPK + 1;
+    osmos_clear(err);
+    assert(!m5_geo_kernels_ok(&b, err) && strstr(err, "topk"));
+    b = k, b.gdp_v_dim = M5_KERNEL_GDP_V * 2;
+    osmos_clear(err);
+    assert(!m5_geo_kernels_ok(&b, err) && strstr(err, ".gdp"));
+    b.n_gdp = 0; /* no GDP layer: its dims don't matter */
+    assert(m5_geo_kernels_ok(&b, err));
+  }
   m5_weights_destroy(w);
 
   /* Valid Q8_0 overlay */
@@ -235,6 +257,7 @@ static void check_live_gguf(void)
   assert(w != NULL);
 
   const M5Geometry *geo = &w->geo;
+  assert(m5_geo_kernels_ok(geo, err)); /* the shipped model's shapes are the kernels' */
   assert(geo->n_layers == 40 && geo->n_embd == 3072 && geo->n_vocab == 262144);
   assert(geo->native_ctx == 1048576 && geo->n_streams == 3);
   assert(geo->n_gdp == 32 && geo->n_dsa == 8 && geo->n_moe == 28 && geo->n_dense == 4);

@@ -527,6 +527,27 @@ static void test_a10_answer_hardening(void)
   CHECK(s.mc.nm <= 2 + DIALECT_REFUSED_MAX);
   answer_free(&s);
 
+  /* 0.32.0: a cut whose last bytes only begin an m5 block header ("[", "[THI") flushes them as text, as m5chat_loose
+     reads them; a whole [TOOL_CALLS] / </s> header still ends the stream */
+  const Dialect *dm5 = dialect_of("mistral5", "tekken-num3", NULL);
+  CHECK(dm5 != NULL);
+  static const struct
+  {
+    const char *text;
+    size_t sent;
+  } cut[] = {{"[", 1}, {"[THI", 4}, {"[TOOL_CA", 8}, {"[THINK]r[/THINK][", 17}, {"[TOOL_CALLS]f", 0}};
+  for (size_t i = 0; i < sizeof cut / sizeof *cut; i++)
+  {
+    s = (Answer){.fd = -1, .stream = false, .d = dm5, .phase = PHASE_CONTENT, .boundary = true};
+    json_puts(&s.text, cut[i].text);
+    answer_advance(&s);
+    answer_flush(&s);
+    if (s.sent != cut[i].sent)
+      fprintf(stderr, "m5 cut %zu (%s): sent %zu, want %zu\n", i, cut[i].text, s.sent, cut[i].sent);
+    CHECK(s.sent == cut[i].sent);
+    answer_free(&s);
+  }
+
   printf("  A10+0.31.3 answer_advance linear (%lld ms), held prefix, COW shape & marks[] cap guard ok\n", (long long)dt);
 }
 

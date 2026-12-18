@@ -39,14 +39,8 @@ static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint
     for (uint32_t i = 0; i < n_spans; i++)
       total_rows += spans[i].n;
     if (total_rows > f->vis_cap_rows)
-    {
-      float *nv = NULL;
-      if (ledger_malloc(f->ledger, (void **)&nv, total_rows * D * M5_F) != hipSuccess)
-        return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (vision span buffer)");
-      if (f->vis_dev)
-        ledger_free(f->ledger, f->vis_dev);
-      f->vis_dev = nv, f->vis_cap_rows = total_rows;
-    }
+      return osmos_fail(err, "m5: vision spans of %llu rows past the step's %llu (a vision build, M5Options.vision)",
+                        (unsigned long long)total_rows, (unsigned long long)f->vis_cap_rows);
     uint64_t off = 0;
     for (uint32_t i = 0; i < n_spans; i++)
     {

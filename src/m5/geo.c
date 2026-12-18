@@ -128,3 +128,21 @@ bool m5_geo_read(const Gguf *model, M5Geometry *g, char err[OSMOS_ERR])
     return osmos_fail(err, ARCH ".mtp.depth: must be >= 1 when mtp.layer_count > 0");
   return true;
 }
+
+bool m5_geo_kernels_ok(const M5Geometry *g, char err[OSMOS_ERR])
+{
+  if (!g)
+    return osmos_fail(err, "m5: no geometry");
+  if (g->n_heads != M5_KERNEL_HEADS || g->head_dim != M5_KERNEL_HEAD_DIM)
+    return osmos_fail(err, ARCH ".attention: %d heads of %d (the kernels run %d of %d)", g->n_heads, g->head_dim,
+                      M5_KERNEL_HEADS, M5_KERNEL_HEAD_DIM);
+  if (g->ix_dim != M5_KERNEL_IX_DIM || g->ix_heads > M5_KERNEL_IX_HEADS)
+    return osmos_fail(err, ARCH ".dsa: %d heads of %d (the kernels run at most %d of %d)", g->ix_heads, g->ix_dim,
+                      M5_KERNEL_IX_HEADS, M5_KERNEL_IX_DIM);
+  if (g->ix_topk > M5_KERNEL_TOPK)
+    return osmos_fail(err, ARCH ".dsa.topk %d: past the kernels' %d", g->ix_topk, M5_KERNEL_TOPK);
+  if (g->n_gdp && (g->gdp_qk_dim != M5_KERNEL_GDP_K || g->gdp_v_dim != M5_KERNEL_GDP_V))
+    return osmos_fail(err, ARCH ".gdp: head dims %d / %d (the kernels run %d / %d)", g->gdp_qk_dim, g->gdp_v_dim,
+                      M5_KERNEL_GDP_K, M5_KERNEL_GDP_V);
+  return true;
+}

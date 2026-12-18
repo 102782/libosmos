@@ -190,6 +190,11 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   f->scratch_bytes = gpu_arena_align(peak);
   if (!m5_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
     return fail_alloc(f, err, "m5: GPU memory refused (phase-aliased scratch arena)");
+  /* a vision build's image rows, a step's worth (spans lie within the step's tokens), made here so the fit counts
+     them: not grown mid-serve past what auto-fit sized */
+  if (f->vision && !m5_alloc(&f->bufs, &f->vis_dev, n * D * M5_F))
+    return fail_alloc(f, err, "m5: GPU memory refused (vision span buffer)");
+  f->vis_cap_rows = f->vision ? n : 0;
 
   gpu_arena_carve(f->scratch, 0, ph_head, 2);
   gpu_arena_carve(f->scratch, 0, ph_gdp, sizeof ph_gdp / sizeof *ph_gdp);

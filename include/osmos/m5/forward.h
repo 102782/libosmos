@@ -15,10 +15,13 @@
 #define M5_MAX_RUNS 64     /* maximum concurrent sequences per step */
 #define M5_MTP_BLOCK 6     /* max inline MTP drafts per round (adaptive via DraftDepth, <= M5_MAX_BACK) */
 #define M5_MTP_VOCAB 65536 /* Tekken v15 BPE-frequency shortlist for MTP lm_head (92.6% coverage, 4x faster) */
-#define M5_MTP_ROW 0.08f   /* measured marginal verify row cost / 1-token step (lossless S=1) */
-#define M5_MTP_STEP 0.034f /* measured MTP draft step cost / 1-token step with Q4_0 shortlist head (1.45 / 43.4 ms) */
-#define M5_MTP_GAMMA 1.3f  /* draft confidence calibration exponent */
-#define M5_MTP_DEPTH {M5_MTP_ROW, M5_MTP_STEP, M5_MTP_GAMMA}
+/* measured marginal verify row cost / 1-token step on gfx1151, by lanes in the step: 1, 2, <= 4, <= 8, more */
+#define M5_MTP_LANES {1u, 2u, 4u, 8u}
+#define M5_MTP_ROW_BF16 {0.08f, 0.15f, 0.36f, 0.66f, 0.76f} /* lossless (BF16 dense/head) */
+#define M5_MTP_ROW_Q8 {0.12f, 0.22f, 0.45f, 0.68f, 0.78f}   /* --q8-dense (Q8_0 dense overlay) */
+#define M5_MTP_STEP 0.034f    /* MTP draft step cost / 1-token step, Q4_0 shortlist head, lossless (1.45 / 43.4 ms) */
+#define M5_MTP_STEP_Q8 0.043f /* the same under the Q8_0 dense overlay (a faster 1-token step) */
+#define M5_MTP_GAMMA 1.3f     /* draft confidence calibration exponent */
 
 typedef struct M5Forward M5Forward;
 typedef struct M5Seq M5Seq;
@@ -33,7 +36,7 @@ typedef struct M5Options
   uint32_t kv_tokens;         /* shared KV pool capacity in tokens (0: max_ctx) */
   uint64_t kv_bytes;          /* or byte cap for shared KV pool (0: kv_tokens) */
   bool no_mtp;                /* disable inline MTP drafter even if checkpoint carries one */
-  bool no_draft_depth;        /* draft up to M5_MTP_BLOCK under floors alone (skip M5_MTP_DEPTH cost table) */
+  bool no_draft_depth;        /* draft up to M5_MTP_BLOCK under floors alone (skip the M5_MTP_ROW_* / M5_MTP_STEP* cost table) */
   bool vision;                /* enable vision embedding spans in steps */
   uint32_t logit_rows;        /* kept logits rows on device (0: max_tokens) */
 } M5Options;

@@ -350,6 +350,8 @@ static void unmaterialize(OsmosVision *v)
     v->stream = NULL;
   }
   gpu_bufs_free(&v->bufs);
+  free(v->img_break_h), free(v->img_end_h); /* read again with the weights: a failed load's retry doesn't leak them */
+  v->img_break_h = v->img_end_h = NULL;
   v->ready = false;
 }
 
@@ -426,8 +428,6 @@ void osmos_vision_destroy(OsmosVision *v)
   unmaterialize(v);
   close_fds(v);
   mmproj_destroy(v->m);
-  free(v->img_break_h);
-  free(v->img_end_h);
   free(v->layer);
   free(v);
 }

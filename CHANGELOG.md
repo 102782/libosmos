@@ -29,7 +29,7 @@ Full first-class `libosmos` support for **Mistral 5 (`general.architecture = "mi
 ### Tekken v15, Mistral v15 Chat Dialect, End-to-End `min_p` & Installer `--q8-dense` (`src/text/{pretok_o200k.c,bpe.c,tokenizer.c,chat_m5.c,chat_m5_parse.c}`, `include/osmos/text/chat_m5.h`, `kernels/ops_sample.hip`, `src/serve/gen.c`, `tools/api/`, `tools/install/`, `tests/test_{tokenizer,chat_m5,gen,api_safety}.c`, `tests/gpu/test_sample_gpu.hip`, `tests/api/test_api.py`)
 
 - **Tekken v15 (`tekken-num3`):** right-aligned 3-digit grouping pre-tokenizer (`pretok_o200k.c`), rank-ordered BPE (`bpe.c`), 1,000-token control/special isolation, verified exact on 26 `tekken.json` cases (`test_tokenizer`).
-- **Mistral v15 chat/reasoning/tool dialect (`chat_m5`):** `[SYSTEM_PROMPT]`/`[INST]`/`[THINK]`/`[AVAILABLE_TOOLS]`/`[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]`/`[IMG]`, `reasoning_effort` ∈ `{none, low, high, max}` (`high` default), streaming parser (`chat_m5_parse.c`), and full `osmos-api` integration (`Mistral5Api` in `test_api.py`).
+- **Mistral v15 chat/reasoning/tool dialect (`chat_m5`):** `[SYSTEM_PROMPT]`/`[INST]`/`[THINK]`/`[AVAILABLE_TOOLS]`/`[TOOL_CALLS]`/`[ARGS]`/`[TOOL_RESULTS]`/`[IMG]`, `reasoning_effort` ∈ `{none, low, high, max}` (`high` default), streaming parser (`chat_m5_parse.c`), and full `osmos-api` integration (`request_m5` / dialect checks in `test_api_safety`, `Sampling.test_6_min_p` in `test_api.py`).
 - **End-to-end deterministic `min_p` sampling:** added `min_p` (`0.0..1.0`, strict fail-closed validation) across `ops_sample_gpu` (`kernels/ops_sample.hip`), `gen_step`, `osmos-serve`, and `osmos-api` (`osmos.json` + per-request override; Mistral 5 default `temperature=1.0, top_p=1.0, min_p=0.005`), verified 0-ULP deterministic in `test_sample_gpu`, `test_gen`, and live `tools/serve/sample_test.py` (`24/24` pass).
 - **Installer `--q8-dense` & `nemochonk-nano` pack (`tools/install/{packs.json,manifest.py,layout.py,osmos_install.py,test_install.py}`):** added opt-in `dense_q8` / `--q8-dense` overlay support (symmetric with `--q5k-dense`, mutually exclusive with `--abliterated` and `--q5k-dense`) and shipped the SHA-256-pinned **`nemochonk-nano`** pack (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF` commit `6871c8b9`, `gpu_gib: 22` streamed floor / `60.3–64.0 GiB` all-resident at 1M native context, inline MoE MTP, `--q8-dense` `Q8_0` overlay, `--vision` Pixtral 30L `mmproj`, rig aliases `nemochonk` / `m5-nano` / `mistral5-nano`, default `T=1.0, top_p=1.0, min_p=0.005`).
 
@@ -38,6 +38,15 @@ Full first-class `libosmos` support for **Mistral 5 (`general.architecture = "mi
 - **Hy4 whole-resident prompt reads (regression in `v0.31.3`):** `routed()` built its `MoeStage` as `{NULL, dev, cap, 0}` (capacity in `used`, `cap` 0), so `moe_stage_carve_tiles` refused every prompt read with all experts resident; now `{NULL, dev, 0, cap}`.
 - **Weight uploads drain stream 0:** `hipMemcpy` host-to-device from pinned memory (and copies `<= 64 KB`) can return before the GPU has read the source; `read_tensor_fd` now syncs before reusing its pinned piece, and `gpu_upload_table` syncs before non-blocking streams read the weights.
 - **Experts setup:** the host expert table (`h_ex`) is zeroed (`calloc`), and 2-part (`no_gate`) units fill the address table's third slot with their down pointer so 3-slot routers never read a stale entry.
+
+### Review Fixes
+
+- **Empty content renders as v15.jinja does:** `content: ""` (and `null` / `[]` on user/system turns, which the template joins to `""`) renders empty instead of a 400, so a quiet tool's result no longer breaks every later turn; tool messages still refuse `null` / `[]` as the template does (9 cases byte-exact against jinja2, `test_chat_m5`).
+- **`reasoning_effort`:** OpenAI's `medium` (a client's default) maps to `high` and `minimal` to `low`, as Qwen4's do.
+- **Streaming cut:** a `max_tokens` cut whose last bytes only begin a block header (`[`, `[THI`) streams them as text, as the non-stream parse reads them.
+- **MTP drafter:** waits for its stream even when a launch failed, so `membrane_end` releases the draft's expert holds; the per-lane cost tables are named (`M5_MTP_ROW_BF16` / `M5_MTP_ROW_Q8` / `M5_MTP_STEP_Q8`).
+- **Kernel shapes checked at open:** `m5_forward_create` refuses a model whose attention / indexer / GDP shapes the kernels don't run (`M5_KERNEL_*`), not its first step.
+- **Vision:** the span buffer is a step's worth made with the build (counted by the fit, never grown mid-serve); `--vision-tokens` caps Pixtral by its own 28-pixel token (it allowed ~1.3x); a failed lazy load's retry no longer leaks the separator rows.
 
 ### Benchmarks & Verification (AMD Strix Halo 128 GB, `performance` mode, 100% 0-ULP bit-exact)
 

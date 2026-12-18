@@ -205,13 +205,16 @@ static void encoder_destroy(void *ctx)
   free(c);
 }
 
+#define VISION_QWEN_TOKEN_PX (32u * 32u) /* a Qwen3-VL token: 16-pixel patches merged 2 x 2 */
+
 bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint64_t ram_kept, uint32_t embd,
                     uint64_t *reserved, char err[OSMOS_ERR])
 {
   Encoder *c = calloc(1, sizeof *c);
   if (!c)
     return osmos_fail(err, "out of memory");
-  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * 1024u, IMAGE_PIXELS_MAX, true};
+  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * VISION_QWEN_TOKEN_PX,
+                              IMAGE_PIXELS_MAX, true};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);
@@ -226,6 +229,20 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
                patch, merge, merge);
     encoder_destroy(c);
     return false;
+  }
+  /* --vision-tokens counts merged patches: a 28-pixel token (Pixtral) covers 784 pixels, not Qwen's 1024 - remake the
+     (lazy, unloaded) encoder with the cap its own token size gives */
+  const uint64_t token_px = (uint64_t)(patch * merge) * (patch * merge);
+  if (token_px != VISION_QWEN_TOKEN_PX)
+  {
+    OsmosVisionOpts own = o;
+    own.max_pixels = (uint64_t)tokens * token_px;
+    osmos_vision_destroy(c->v);
+    if (!(c->v = osmos_vision_create(&own, c->ledger, err)))
+    {
+      encoder_destroy(c);
+      return osmos_context(err, "--vision"), false;
+    }
   }
   if (osmos_vision_n_embd(c->v) != embd)
   {
