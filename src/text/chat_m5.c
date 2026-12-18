@@ -225,8 +225,6 @@ static bool append_msg(AggMsg *agg, const Json *msg, const Json *bmsg, JsonBuf *
 
 static bool emit_content(JsonBuf *out, const AggMsg *m, bool allow_think, bool allow_img, char err[OSMOS_ERR])
 {
-  if (!m->nc)
-    return osmos_fail(err, "message must have non-empty content");
   for (size_t i = 0; i < m->nc; i++)
   {
     if (m->chunks[i].kind == CK_THINK && !allow_think)
@@ -493,6 +491,14 @@ bool m5chat_render_with(const Json *messages, const Json *branch, const Json *to
       {
         for (size_t k = 0; ok && k < j - i; k++)
         {
+          /* v15.jinja renders a tool message's own content (tool results aren't aggregated): "" is fine, null or [] is
+             refused; user/system/assistant groups are joined to a string first, so their empty content renders "" */
+          const Json *tc = json_get(messages->item[i + ord[k]], "content");
+          if (!tc || !((tc->type == JSON_STRING) || (tc->type == JSON_ARRAY && tc->n)))
+          {
+            ok = osmos_fail(err, "tool message contents must have non-empty content");
+            break;
+          }
           JsonBuf tb = {0};
           agg[na].role = R_TOOL;
           ok = append_msg(&agg[na], messages->item[i + ord[k]], branch->item[i + ord[k]], &tb, err) &&

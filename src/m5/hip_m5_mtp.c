@@ -133,8 +133,9 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
          (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, f->mtp_out_h, D, na, f->logits, dv, f->st)
                       : m5_mat(f, f->w->output, dv, D, f->mtp_out_h, na, f->logits, false)) &&
          q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
-    bool drained = ok && gpu_stream_wait(f->wait_ev, f->st, true);
-    if (ok && !drained)
+    /* wait even when a launch failed (as step_impl does): the membrane's holds end only once the stream drained */
+    bool drained = gpu_stream_wait(f->wait_ev, f->st, true);
+    if (!drained)
       drained = gpu_stream_drain(f->st);
     ok = ok && drained;
     if (f->ex.mem && drained)

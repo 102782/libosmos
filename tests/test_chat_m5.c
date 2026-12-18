@@ -100,7 +100,9 @@ static void check_efforts_and_refusals(void)
       "[{\"role\":\"assistant\",\"content\":\"hi\"}]",
       "[{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"x\"}]",
       "[{\"role\":\"bogus\",\"content\":\"hi\"}]",
-      "[{\"role\":\"user\",\"content\":\"\"}]",
+      "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":null}]",
+      "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\",\"content\":[]}]",
+      "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":{}}}]},{\"role\":\"tool\",\"tool_call_id\":\"a\"}]",
       "[{\"role\":\"system\",\"content\":[{\"type\":\"image\",\"image\":\"x\"}]}]",
       "[{\"role\":\"user\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"}]}]",
       "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"tool\",\"tool_call_id\":\"1\",\"content\":\"x\"}]",
@@ -119,6 +121,46 @@ static void check_efforts_and_refusals(void)
     free(bo.p), json_free(b);
   }
   printf("  efforts (none/low/high/max) and %zu refusal cases ok\n", sizeof bad / sizeof *bad);
+
+  /* empty content renders "" as v15.jinja does (a quiet tool's result, an empty turn); expected strings from jinja2 */
+#define M5_SET "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"
+#define M5_CALL "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":" \
+                "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"sh\",\"arguments\":\"{}\"}}]},"
+  static const char *const empty[][2] = {
+      {"[{\"role\":\"user\",\"content\":\"\"}]", "<s>" M5_SET "[INST][/INST]"},
+      {"[{\"role\":\"user\",\"content\":null}]", "<s>" M5_SET "[INST][/INST]"},
+      {"[{\"role\":\"user\",\"content\":[]}]", "<s>" M5_SET "[INST][/INST]"},
+      {"[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}]",
+       "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT]" M5_SET "[INST]hi[/INST]"},
+      {"[{\"role\":\"system\",\"content\":null},{\"role\":\"user\",\"content\":\"hi\"}]",
+       "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT]" M5_SET "[INST]hi[/INST]"},
+      {"[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"b\"}]",
+       "<s>" M5_SET "[INST]a\n\nb[/INST]"},
+      {"[{\"role\":\"user\",\"content\":\"\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":"
+       "\"image\"}]}]",
+       "<s>" M5_SET "[INST][IMG][/INST]"},
+      {M5_CALL "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"\"}]",
+       "<s>" M5_SET "[INST]hi[/INST][TOOL_CALLS]sh[ARGS]{}</s>[TOOL_RESULTS][/TOOL_RESULTS]"},
+      {M5_CALL "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"\"}]}]",
+       "<s>" M5_SET "[INST]hi[/INST][TOOL_CALLS]sh[ARGS]{}</s>[TOOL_RESULTS][/TOOL_RESULTS]"},
+  };
+#undef M5_CALL
+#undef M5_SET
+  for (size_t i = 0; i < sizeof empty / sizeof *empty; i++)
+  {
+    Json *b = json_parse(empty[i][0], strlen(empty[i][0]), err);
+    assert(b);
+    JsonBuf eo = {0};
+    const bool ok = m5chat_render(b, NULL, "high", &eo, err);
+    if (!ok || eo.n != strlen(empty[i][1]) || memcmp(eo.p, empty[i][1], eo.n))
+    {
+      fprintf(stderr, "empty case %zu: %s\n  got  %.*s\n  want %s\n", i, ok ? "mismatch" : err, (int)eo.n,
+              eo.p ? eo.p : "", empty[i][1]);
+      assert(0);
+    }
+    free(eo.p), json_free(b);
+  }
+  printf("  %zu empty-content cases match v15.jinja\n", sizeof empty / sizeof *empty);
 }
 
 static void check_parse_and_header(void)

@@ -33,6 +33,12 @@ Full first-class `libosmos` support for **Mistral 5 (`general.architecture = "mi
 - **End-to-end deterministic `min_p` sampling:** added `min_p` (`0.0..1.0`, strict fail-closed validation) across `ops_sample_gpu` (`kernels/ops_sample.hip`), `gen_step`, `osmos-serve`, and `osmos-api` (`osmos.json` + per-request override; Mistral 5 default `temperature=1.0, top_p=1.0, min_p=0.005`), verified 0-ULP deterministic in `test_sample_gpu`, `test_gen`, and live `tools/serve/sample_test.py` (`24/24` pass).
 - **Installer `--q8-dense` & `nemochonk-nano` pack (`tools/install/{packs.json,manifest.py,layout.py,osmos_install.py,test_install.py}`):** added opt-in `dense_q8` / `--q8-dense` overlay support (symmetric with `--q5k-dense`, mutually exclusive with `--abliterated` and `--q5k-dense`) and shipped the SHA-256-pinned **`nemochonk-nano`** pack (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF` commit `6871c8b9`, `gpu_gib: 22` streamed floor / `60.3–64.0 GiB` all-resident at 1M native context, inline MoE MTP, `--q8-dense` `Q8_0` overlay, `--vision` Pixtral 30L `mmproj`, rig aliases `nemochonk` / `m5-nano` / `mistral5-nano`, default `T=1.0, top_p=1.0, min_p=0.005`).
 
+### Shared-Code Fixes (`src/hy4/hip_hy4_moe.c`, `src/mem/{hip_upload.c,hip_experts.c}`)
+
+- **Hy4 whole-resident prompt reads (regression in `v0.31.3`):** `routed()` built its `MoeStage` as `{NULL, dev, cap, 0}` (capacity in `used`, `cap` 0), so `moe_stage_carve_tiles` refused every prompt read with all experts resident; now `{NULL, dev, 0, cap}`.
+- **Weight uploads drain stream 0:** `hipMemcpy` host-to-device from pinned memory (and copies `<= 64 KB`) can return before the GPU has read the source; `read_tensor_fd` now syncs before reusing its pinned piece, and `gpu_upload_table` syncs before non-blocking streams read the weights.
+- **Experts setup:** the host expert table (`h_ex`) is zeroed (`calloc`), and 2-part (`no_gate`) units fill the address table's third slot with their down pointer so 3-slot routers never read a stale entry.
+
 ### Benchmarks & Verification (AMD Strix Halo 128 GB, `performance` mode, 100% 0-ULP bit-exact)
 
 - **Quality (`osmos-api`, `P=8, ctx=16384, max_tokens=4096, reasoning_effort=high`, `T=1.0, top_p=1.0, min_p=0.005`, 0 errors):**

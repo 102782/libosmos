@@ -836,7 +836,19 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
     CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
     json_free(jm);
 
-    const char *m5_bad_eff = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"medium\"}";
+    /* OpenAI's words map as Qwen4's do: medium (a client's default) -> high, minimal -> low; others refused */
+    static const char *const m5_map[][2] = {{"medium", "high"}, {"minimal", "low"}, {"low", "low"}, {"high", "high"}};
+    for (size_t k = 0; k < sizeof m5_map / sizeof *m5_map; k++)
+    {
+      char body[160];
+      snprintf(body, sizeof body, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"%s\"}",
+               m5_map[k][0]);
+      jm = json_parse(body, strlen(body), err);
+      CHECK(jm && request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+      CHECK(!strcmp(rm.level, m5_map[k][1]) && rm.mode == CHAT_THINKING);
+      request_free(&rm), json_free(jm);
+    }
+    const char *m5_bad_eff = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"xhigh\"}";
     jm = json_parse(m5_bad_eff, strlen(m5_bad_eff), err);
     CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
     json_free(jm);
