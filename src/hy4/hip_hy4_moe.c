@@ -115,7 +115,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     const uint64_t ml = (uint64_t)(l - g->n_dense);
     for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
       et.tab[j] = f->exp_tab + (ml * 3 + (uint64_t)j) * E;
-    MoeStage st = {NULL, f->moe_dev, f->moe_dev_cap, 0};
+    MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};
     if (!moe_stage_carve_tiles(&st, &bd, E, &et))
       return false;
     *sidx_out = f->sidx;

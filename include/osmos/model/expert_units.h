@@ -8,11 +8,12 @@
 #include "osmos/model/gguf.h"
 
 /* a layer's expert tensors, each n_experts equal slices one after another; fused: gate holds each expert's gate then
-   its up (Inkling's ffn_gate_up_exps: half a slice each), up unused */
+   its up (Inkling's ffn_gate_up_exps: half a slice each), up unused; no_gate: non-gated 2-part experts (up, down) */
 typedef struct ExpertTensors
 {
   const GgufTensor *gate, *up, *down;
   bool fused;
+  bool no_gate;
 } ExpertTensors;
 
 /*

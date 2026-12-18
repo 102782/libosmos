@@ -8,6 +8,7 @@
 #include "osmos/text/chat_hy4.h"
 #include "osmos/text/chat_ink2.h"
 #include "osmos/text/chat_lfm3.h"
+#include "osmos/text/chat_m5.h"
 #include "osmos/text/chat_mc5.h"
 #include "osmos/text/chat_qwen.h"
 #include "osmos/text/chat_qwen4.h"
@@ -117,6 +118,32 @@ static long ink2_header(const char *p, size_t n, DialectField *field)
   return h;
 }
 
+static bool m5_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  (void)d;
+  const char *eff = r->level[0] ? r->level : (r->mode == CHAT_PLAIN ? "none" : "high");
+  return m5chat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, eff, out, err);
+}
+
+static bool m5_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
+                     char err[OSMOS_ERR])
+{
+  (void)d, (void)r;
+  return m5chat_parse_shaped(text, shape, n, out, err);
+}
+
+static long m5_header(const char *p, size_t n, DialectField *field)
+{
+  M5chatBlock kind;
+  const long h = m5chat_header(p, n, &kind);
+  if (h < 0)
+    return h;
+  *field = kind == M5CHAT_BLOCK_THINKING ? DIALECT_REASONING
+         : kind == M5CHAT_BLOCK_TEXT     ? DIALECT_CONTENT
+                                         : DIALECT_DONE;
+  return h;
+}
+
 static const char *hy4_effort(const Request *r)
 {
   return r->mode == CHAT_PLAIN ? "no_think" : r->level[0] ? r->level : NULL;
@@ -200,6 +227,8 @@ static const Dialect kDialects[] = {
      NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
      NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
+    {"mistral5", M5CHAT_EOS, M5CHAT_THINK_END, M5CHAT_CALLS, false, m5chat_refused, request_m5, m5_render, m5_parse,
+     NULL, M5CHAT_THINK_END, m5_header, NULL, m5chat_loose, false, false, false, M5CHAT_IMAGE_PAD, NULL},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,

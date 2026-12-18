@@ -203,7 +203,7 @@ __device__ inline uint32_t samp_sum_u32(uint32_t v, uint32_t* lds) {
 
 __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const float* x, uint32_t n, uint32_t stride,
                                                                           float temp, float top_p, uint32_t top_k,
-                                                                          SampU su, int32_t* out) {
+                                                                          float min_p, SampU su, int32_t* out) {
   __shared__ union {
     float f[kSampThreads];
     uint32_t u[kSampThreads];
@@ -237,7 +237,7 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
     if (!t) out[row_id] = -1;
     return;
   }
-  uint32_t kb = 0;
+  uint32_t kb = min_p > 0.0f ? __float_as_uint(min_p) : 0u;
   if (top_k && top_k < n) {
     uint32_t a = 0x007FFFFFu, b = samp_to_ord(m) + 1u;
     while (b - a > 1) {
@@ -248,7 +248,8 @@ __global__ __launch_bounds__(kSampThreads) void sample_batch_small_kernel(const 
       if (samp_sum_u32(c, lds_u.u) >= top_k) a = mid;
       else b = mid;
     }
-    kb = __float_as_uint(expf((samp_from_ord(a) - m) / temp));
+    const uint32_t kcut = __float_as_uint(expf((samp_from_ord(a) - m) / temp));
+    if (kcut > kb) kb = kcut;
   }
   uint32_t tb = kb;
   if (top_p < 1.0f) {
@@ -335,7 +336,7 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_max_kernel(const float
 }
 
 __global__ __launch_bounds__(kSampBlocks) void samp_max_merge_kernel(uint32_t n, uint32_t top_k, float top_p,
-                                                                     SampState* st) {
+                                                                     float min_p, SampState* st) {
   __shared__ float lm[kSampBlocks];
   __shared__ int lb[kSampBlocks];
   const uint32_t r = blockIdx.x;
@@ -347,12 +348,13 @@ __global__ __launch_bounds__(kSampBlocks) void samp_max_merge_kernel(uint32_t n,
     __syncthreads();
   }
   if (!t) {
+    const uint32_t mb = min_p > 0.0f ? __float_as_uint(min_p) : 0u;
     st[r].m = lm[0];
     st[r].bad = lb[0] || lm[0] == -INFINITY;
     st[r].prefix = 0;
     st[r].need = top_k;
-    st[r].kb = 0;
-    st[r].tb = 0;
+    st[r].kb = mb;
+    st[r].tb = mb;
     st[r].total_mass = 0;
     st[r].need_mass = 0;
   }
@@ -421,7 +423,8 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_pick_kernel(uint3
     st[r].need = need - above;
     if (shift == 0) {
       const float au = samp_from_ord(st[r].prefix);
-      st[r].kb = __float_as_uint(expf((au - st[r].m) / temp));
+      const uint32_t kcut = __float_as_uint(expf((au - st[r].m) / temp));
+      if (kcut > st[r].kb) st[r].kb = kcut;
       st[r].tb = st[r].kb;
       st[r].prefix = 0;
     }
@@ -662,22 +665,22 @@ extern "C" uint64_t ops_sample_scratch(uint32_t rows) {
   return (uint64_t) (cap ? cap : 1u) * (uint64_t) sizeof(SampState);
 }
 
-extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u,
-                           int32_t* out, void* stream) {
+extern "C" bool ops_sample(const float* x, uint32_t n, float temperature, float top_p, uint32_t top_k, float min_p,
+                           float u, int32_t* out, void* stream) {
   if (!x || !out || !n || n >= (uint32_t) INT32_MAX || !(temperature > 0) || !std::isfinite(temperature) ||
-      !(top_p > 0 && top_p <= 1) || !(u >= 0 && u < 1))
+      !(top_p > 0 && top_p <= 1) || !(min_p >= 0.0f && min_p <= 1.0f) || !(u >= 0 && u < 1))
     return false;
   SampU su{};
   su.v[0] = u;
-  sample_batch_small_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, n, temperature, top_p, top_k, su, out);
+  sample_batch_small_kernel<<<1, kSampThreads, 0, st(stream)>>>(x, n, n, temperature, top_p, top_k, min_p, su, out);
   return ok();
 }
 
 extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint32_t stride, float temperature,
-                                 float top_p, uint32_t top_k, const float* u, int32_t* out, void* scratch,
+                                 float top_p, uint32_t top_k, float min_p, const float* u, int32_t* out, void* scratch,
                                  void* stream) {
   if (!x || !out || !u || !scratch || !n || n >= (uint32_t) INT32_MAX || !rows || stride < n || !(temperature > 0) ||
-      !std::isfinite(temperature) || !(top_p > 0 && top_p <= 1))
+      !std::isfinite(temperature) || !(top_p > 0 && top_p <= 1) || !(min_p >= 0.0f && min_p <= 1.0f))
     return false;
   for (uint32_t r = 0; r < rows; r++)
     if (!(u[r] >= 0.0f && u[r] < 1.0f)) return false;
@@ -691,14 +694,14 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
     const float* xr = x + (uint64_t) off * stride;
     int32_t* orow = out + off;
     if (n <= 4096u) {
-      sample_batch_small_kernel<<<nr, kSampThreads, 0, s>>>(xr, n, stride, temperature, top_p, top_k, su, orow);
+      sample_batch_small_kernel<<<nr, kSampThreads, 0, s>>>(xr, n, stride, temperature, top_p, top_k, min_p, su, orow);
       if (!ok()) return false;
       continue;
     }
     const dim3 grid_b(kSampBlocks, nr);
     samp_max_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, sst);
     if (!ok()) return false;
-    samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, sst);
+    samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, min_p, sst);
     if (!ok()) return false;
     if (top_k && top_k < n) {
       samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 21u, 2048u, 0u, sst);

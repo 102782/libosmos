@@ -277,7 +277,7 @@ void answer_advance(Answer *s)
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
     delta(s, said, e);
-    if (which == 0 && s->d->header)
+    if (which == 0 && s->d->header && (s->d->block_end || s->phase == PHASE_REASONING))
       s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent, s->boundary = true;
     else if (which == 0 && s->phase == PHASE_REASONING)
       s->phase = PHASE_CONTENT, s->begun = false, s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent;
@@ -297,7 +297,7 @@ void answer_flush(Answer *s)
   n -= s->sent;
   if (s->phase == PHASE_DONE)
     s->phase = s->cut;
-  if (s->d->header)
+  if (s->d->header && s->d->block_end)
   {
     const size_t end_n = strlen(s->d->block_end), limit = s->sent + n;
     while (s->sent < limit)
@@ -319,6 +319,17 @@ void answer_flush(Answer *s)
         s->boundary = true;
     }
     return;
+  }
+  if (s->d->header && s->boundary)
+  {
+    DialectField field;
+    long h = s->d->header(shp + s->sent, n, &field);
+    if (h < 0) /* the cut's last bytes only begin a header ("[", "[THI"): text, as the non-stream parse reads them */
+      h = 0, field = DIALECT_CONTENT;
+    if (field == DIALECT_DONE)
+      return;
+    s->phase = field == DIALECT_REASONING ? PHASE_REASONING : PHASE_CONTENT;
+    s->sent += (size_t)h, n -= (size_t)h, s->boundary = false;
   }
   if (s->phase == PHASE_REASONING)
   {

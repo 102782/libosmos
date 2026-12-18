@@ -154,7 +154,7 @@ static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
     return 0;
   const char *shp = answer_shape_ptr(s);
   const size_t n = s->text.n;
-  if (s->d->header)
+  if (s->d->header && s->d->block_end)
   {
     size_t rtoks = 0, tok_i = 0, tok_off = 0, pos = 0;
     const size_t end_n = strlen(s->d->block_end);
@@ -175,6 +175,27 @@ static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
         tok_off = next, tok_i++;
       }
       pos = be ? body_end + end_n : n;
+    }
+    return rtoks;
+  }
+  if (s->d->header)
+  {
+    DialectField field;
+    const long h = s->d->header(shp, n, &field);
+    if (h <= 0 || field != DIALECT_REASONING)
+      return 0;
+    const size_t lim = api_strip_eos(shp, n, s->d->eos);
+    const size_t body_start = (size_t)h;
+    const char *te = memmem(shp + body_start, lim > body_start ? lim - body_start : 0, s->d->think_end,
+                            strlen(s->d->think_end));
+    const size_t body_end = te ? (size_t)(te - shp) : lim;
+    size_t rtoks = 0, off = 0;
+    for (size_t i = 0; i < s->tok_n && off < body_end; i++)
+    {
+      const size_t next = off + s->tok_lens[i];
+      if (off >= body_start && next <= body_end && s->tok_lens[i] > 0)
+        rtoks++;
+      off = next;
     }
     return rtoks;
   }
@@ -206,7 +227,7 @@ void api_chat(Api *a, Http *h)
   }
   Request rq;
   const bool ok = request_read_with(body, a->d, a->fill_orphans, a->preserve_thinking, a->preserve_set, a->temperature,
-                                    a->top_p, a->top_k, budget, &a->ignore, &a->ignore_log, &rq, err);
+                                    a->top_p, a->top_k, a->min_p, budget, &a->ignore, &a->ignore_log, &rq, err);
   json_free(body);
   if (!ok)
   {
@@ -254,7 +275,7 @@ void api_chat(Api *a, Http *h)
     else if ((rq.max_tokens && n + rq.max_tokens > lim) || (!rq.max_tokens && kvt && kvt < ctx))
       rq.max_tokens = (unsigned)(lim - n);
   }
-  const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
+  const Sampling samp = {rq.temperature, rq.top_p, rq.min_p, rq.seed, rq.top_k};
   Run *r = !ids ? NULL
            : pre ? (engine_gen(&a->engine, pre, ids, n, rq.max_tokens, mark, &samp, spans, im.n), pre)
                  : engine_run(&a->engine, ids, n, rq.max_tokens, mark, &samp, err);

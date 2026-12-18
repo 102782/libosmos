@@ -362,7 +362,7 @@ size_t q4x_weights_experts(const Q4xWeights *w, const int *model_fds, PoolUnit *
   for (int l = 0; l < w->geo.n_layers; l++) /* (an overlay's expert tensor not the model's file: not units) */
   {
     const Q4xLayer *L = &w->layer[l];
-    t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false};
+    t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
     for (int k = 0; k < POOL_PARTS; k++)
       if (!(&t[l].gate)[k] || !models(w, (&t[l].gate)[k]))
         return 0;

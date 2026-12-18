@@ -37,8 +37,8 @@ typedef struct Request
   bool preserve_set;      /* true when osmos.json explicitly set preserve_thinking (honored by Hy4 too) */
   Json *effort_value;     /* Inkling's reasoning effort as asked - a name or a number (owned; NULL: template default) */
   unsigned max_tokens;    /* 0: as many as the context leaves */
-  double temperature, top_p; /* as asked, else the pack's (temperature 0 greedy) */
-  unsigned top_k;            /* as asked (0 or -1 every token), else the pack's */
+  double temperature, top_p, min_p; /* as asked, else the pack's (temperature 0 greedy; min_p 0 off) */
+  unsigned top_k;                   /* as asked (0 or -1 every token), else the pack's */
   unsigned long long seed;   /* as asked, else drawn (sampled: returned in x-osmos-seed) */
   bool sampled;              /* temperature above 0 */
   bool stream, usage;
@@ -49,8 +49,9 @@ typedef struct Request
 /* ignore: osmos.json's ignore_fields (api.h), the unknown fields dropped unread (NULL: every unknown one refused);
    ig_log: optional per-server dedup log for ignored fields (NULL: log without dedup or silent in unit tests) */
 bool request_read_with(const Json *body, const struct Dialect *d, bool fill_orphans, bool preserve_default,
-                       bool preserve_set, double temperature, double top_p, unsigned top_k, size_t tree_budget,
-                       const struct ApiIgnore *ignore, struct ApiIgnoreLog *ig_log, Request *r, char err[OSMOS_ERR]);
+                       bool preserve_set, double temperature, double top_p, unsigned top_k, double min_p,
+                       size_t tree_budget, const struct ApiIgnore *ignore, struct ApiIgnoreLog *ig_log, Request *r,
+                       char err[OSMOS_ERR]);
 bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, bool preserve_default,
                   double temperature, double top_p, unsigned top_k, const struct ApiIgnore *ignore, Request *r,
                   char err[OSMOS_ERR]);

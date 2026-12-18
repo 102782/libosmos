@@ -263,10 +263,10 @@ bool ops_argmax_add_margin(const float *x, uint32_t x_stride, const float *a, ui
                            uint32_t rows, int32_t *out, float *margin, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);
 uint64_t ops_sample_scratch(uint32_t rows);
-bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint32_t top_k, float u, int32_t *out,
-                void *stream);
+bool ops_sample(const float *x, uint32_t n, float temperature, float top_p, uint32_t top_k, float min_p, float u,
+                int32_t *out, void *stream);
 bool ops_sample_batch(const float *x, uint32_t n, uint32_t rows, uint32_t stride, float temperature, float top_p,
-                      uint32_t top_k, const float *u, int32_t *out, void *scratch, void *stream);
+                      uint32_t top_k, float min_p, const float *u, int32_t *out, void *scratch, void *stream);
 bool ops_wait(const uint32_t *flag, uint32_t value, void *stream);
 bool ops_copy_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
 

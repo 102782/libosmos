@@ -20,7 +20,7 @@ int main(void)
   {
     for (int k = 0; k < 3; k++)
       t[l][k] = (GgufTensor){.file = (l + k) % 2, .offset = 1000u * (l * 3 + k + 1), .bytes = (uint64_t)E * (64 + 16 * k)};
-    lt[l] = (ExpertTensors){&t[l][0], &t[l][1], &t[l][2], false};
+    lt[l] = (ExpertTensors){&t[l][0], &t[l][1], &t[l][2], false, false};
   }
   PoolUnit u[L * E];
   assert(expert_units(lt, L, E, NULL, NULL, 0) == L * E);
@@ -54,7 +54,20 @@ int main(void)
   lt[1].fused = false, lt[1].up = NULL; /* a tensor missing */
   assert(!expert_units(lt, L, E, fds, u, L * E));
   assert(!memcmp(before, u, sizeof u)); /* nothing written */
-  printf("  %d layers x %d experts: every unit's parts the old slicing's; a fused layer's halves; refusals write nothing\n", L, E);
+  /* 2-part no_gate layer (Mistral 5): gate NULL, up + down -> 2 parts */
+  t[1][0].bytes = (uint64_t)E * 64;
+  lt[1] = (ExpertTensors){NULL, &t[1][1], &t[1][2], false, true};
+  assert(expert_units(lt, L, E, fds, u, L * E) == L * E);
+  for (int e = 0; e < E; e++)
+  {
+    const PoolUnit *x = &u[E + e];
+    assert(x->n_parts == 2);
+    assert(x->part[0].offset == t[1][1].offset + (uint64_t)e * (t[1][1].bytes / E));
+    assert(x->part[1].offset == t[1][2].offset + (uint64_t)e * (t[1][2].bytes / E));
+  }
+  lt[1].fused = true; /* fused + no_gate refused */
+  assert(!expert_units(lt, L, E, fds, u, L * E));
+  printf("  %d layers x %d experts: 3-part, fused, 2-part no_gate; refusals write nothing\n", L, E);
   printf("[test_expert_units] ok\n");
   return 0;
 }

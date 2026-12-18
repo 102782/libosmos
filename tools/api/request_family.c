@@ -164,3 +164,41 @@ bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
   (void)d;
   return check_binary_effort(request_effort(body), "MiniCPM5", err) && finish_family(body, r, err);
 }
+
+bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
+{
+  (void)d;
+  const Json *eff = request_effort(body);
+  const Json *et = json_get(json_get(body, "chat_template_kwargs"), "enable_thinking");
+  const Json *tt = json_get(json_get(body, "thinking"), "type");
+  const bool forced_on = (et && et->type == JSON_TRUE) ||
+                         (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "enabled"));
+  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
+    return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
+  if (eff && eff->type == JSON_STRING)
+  {
+    if (json_eq(eff->s, eff->len, "none"))
+    {
+      if (forced_on)
+        return osmos_fail(err, "conflict thinking settings: enable_thinking=true with reasoning_effort=none");
+      r->mode = CHAT_PLAIN;
+      snprintf(r->level, sizeof r->level, "none");
+    }
+    else
+    {
+      /* the pack's own levels, plus OpenAI's words mapped as Qwen4 does (medium, a client's default -> high) */
+      const char *word = json_eq(eff->s, eff->len, "low") || json_eq(eff->s, eff->len, "minimal") ? "low"
+                         : json_eq(eff->s, eff->len, "high") || json_eq(eff->s, eff->len, "medium") ? "high"
+                         : json_eq(eff->s, eff->len, "max")                                         ? "max"
+                                                                                                    : NULL;
+      if (!word)
+        return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
+      if (r->mode == CHAT_PLAIN)
+        return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%s", eff->s);
+      snprintf(r->level, sizeof r->level, "%s", word);
+    }
+  }
+  else if (r->mode == CHAT_PLAIN)
+    snprintf(r->level, sizeof r->level, "none");
+  return finish_family(body, r, err);
+}

@@ -185,6 +185,12 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return v->type == JSON_INT && v->s[0] != '-' && v->len <= 9
                ? (c->top_k = (unsigned)atol(v->s), true)
                : config_fail(err, "an integer, 0 (every token) or more", k);
+  if (!strcmp(k, "min_p"))
+    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
+                   isfinite(c->min_p = v->type == JSON_INT ? strtod(v->s, NULL) : v->f) && c->min_p >= 0 &&
+                   c->min_p <= 1
+               ? true
+               : config_fail(err, "a float in [0, 1] (0 off)", k);
   if (!strcmp(k, "keep"))
     return v->type == JSON_INT && v->s[0] != '-' && v->s[0] != '0' && v->len <= 9
                ? (snprintf(c->keep, sizeof c->keep, "%s", v->s), true)

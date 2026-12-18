@@ -73,7 +73,8 @@ class Manifest(unittest.TestCase):
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b-q8", "osmos1.7b-q4", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
-                                           "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b",
+                                           "nemochonk-nano"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
             self.assertEqual(m["files"][nid]["release"], "v0.21.0", nid)
         o17_settings = {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": True, "temperature": 0.1,
@@ -121,7 +122,8 @@ class Manifest(unittest.TestCase):
                    "qwen4-35b-a3b-q4": (1.0, 0.95, 20),  # (0.24.0; 0.25.1: renamed -q4, streamed BF16 Engram, inline MTP)
                    "qwen4-35b-a3b-fp8": (1.0, 0.95, 20),  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
                    "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20),  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
-                   "osmos35b": (1.0, 0.95, 20)}  # (0.29.2: Q2_0-QAT-Q8_0 post-trained Qwen4-35B-A3B, Qwen4's sampling)
+                   "osmos35b": (1.0, 0.95, 20),  # (0.29.2: Q2_0-QAT-Q8_0 post-trained Qwen4-35B-A3B, Qwen4's sampling)
+                   "nemochonk-nano": (1.0, 1.0, None)}  # (0.32.0: Mistral 5 NemoChonk-Nano-95B, T=1.0, top_p=1.0, min_p=0.005)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -167,7 +169,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
                           "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16", "osmos35b": "qwen4-35b-mmproj-bf16",
-                          "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16"})
+                          "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16",
+                          "nemochonk-nano": "m5-nano-mmproj-bf16"})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
         self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
                          (["qwen4-35b-gsq-iq3xxs-1"], 22, "qwen4-35b-engram-bf16", None, [], "inline", None))
@@ -206,6 +209,23 @@ class Manifest(unittest.TestCase):
                          ["osmos35b-q2_0-qat-q8_0", "qwen4-35b-engram-bf16"])
         self.assertEqual(osmos_install.needed(m, ["osmos35b"], False, dflash2=True)[-1], "qwen4-35b-dflash2-q8")
         self.assertIn("qwen4-35b-mmproj-bf16", osmos_install.needed(m, ["osmos35b"], False, vision=True))
+        m5 = m["packs"]["nemochonk-nano"]  # 0.32.0: Mistral 5 NemoChonk-Nano-95B lossless + opt-in Q8_0 overlay & Pixtral 30L
+        self.assertEqual((m5["shards"], m5["gpu_gib"], m5["table"], m5["drafter"], m5["drafter_kind"], m5["overlay"],
+                          m5["dense_q8"], m5["mmproj"]),
+                         (["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], 22, None, [], "inline", None,
+                          "m5-nano-dense-q8", "m5-nano-mmproj-bf16"))
+        self.assertEqual(m5["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0,
+                                          "min_p": 0.005})
+        self.assertEqual((m5["rig"]["efforts"], m5["rig"]["effort"], m5["rig"]["aliases"]),
+                         (["none", "low", "high", "max"], "high", ["nemochonk", "m5-nano", "mistral5-nano"]))
+        self.assertEqual({m["files"][f]["repo"] for f in m5["shards"] + [m5["dense_q8"], m5["mmproj"]]},
+                         {"mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF"})
+        self.assertEqual(osmos_install.needed(m, ["nemochonk-nano"], False),
+                         ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"])
+        self.assertEqual(osmos_install.needed(m, ["nemochonk-nano"], False, q8_dense=True),
+                         ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8"])
+        self.assertEqual(osmos_install.needed(m, ["nemochonk-nano"], False, q8_dense=True, vision=True),
+                         ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8", "m5-nano-mmproj-bf16"])
         g1 = m["files"]["qwen4-35b-gsq-iq3xxs-1"]
         self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
                          "5ad37d0645bfce69cab202c1077fad1243e25bed",
@@ -1758,6 +1778,45 @@ class Derived(unittest.TestCase):
             with self.assertRaises(layout.LayoutError):
                 layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False, fetch=None, q5k_dense=True)
 
+    def test_q8_dense_overlay(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "m5-00001-of-00001.gguf")
+            q8 = os.path.join(have, "m5-nano-dense-q8.gguf")
+            q5k = os.path.join(have, "dense-q5k.gguf")
+            put(shard, b"m5-model-shard")
+            put(q8, b"q8-dense-overlay")
+            put(q5k, b"q5k-dense-overlay")
+            m = {
+                "version": 1, "rig": RIG_PIN,
+                "files": {"s1": entry(shard), "dq8": entry(q8), "dq5": entry(q5k)},
+                "packs": {
+                    "p": {"title": "m5", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                          "drafter_kind": "inline", "overlay": None, "dense_q8": "dq8", "dense_q5k": "dq5",
+                          "rig": ROW, "settings": {}},
+                    "plain": {"title": "t2", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                              "overlay": None, "rig": dict(ROW, id="t2"), "settings": {}},
+                },
+            }
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["p"], False, q8_dense=False), ["s1"])
+            self.assertEqual(osmos_install.needed(m, ["p"], False, q8_dense=True), ["s1", "dq8"])
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q8-dense"]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q8-dense"]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q8-dense", "--q5k-dense"]))
+            cfg = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=False,
+                                                fetch=None, q8_dense=True))
+            self.assertEqual(cfg["overlay"], os.path.join(models, "p", "m5-nano-dense-q8.gguf"))
+            self.assertEqual(sha(cfg["overlay"]), sha(q8))
+            with self.assertRaises(layout.LayoutError):
+                layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None,
+                           q5k_dense=True, q8_dense=True)
+            with self.assertRaises(layout.LayoutError):
+                layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False, fetch=None, q8_dense=True)
+
 
 class DerivedSet(unittest.TestCase):
     """a pack's shards made from a published base set and a delta (gguf_assemble), each pinned by its SHA-256"""
@@ -2425,7 +2484,7 @@ class Rig(unittest.TestCase):
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
                        "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
                        "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs",
-                       "osmos35b": "osmos35b"})
+                       "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

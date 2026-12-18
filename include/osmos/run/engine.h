@@ -194,12 +194,13 @@ const float *osmos_logits(const Osmos *e, uint32_t row);
 bool osmos_greedy(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t n, int32_t *id, char err[OSMOS_ERR]);
 /* a request's sampling: temperature 0 greedy (the family's pick, the bits as ever); top_p 1 every token; top_k 0
-   every token (else the k most likely, then top_p within them) */
+   every token; min_p 0 off (else tokens with p_i >= min_p * p_max kept, combined with top_k before top_p) */
 typedef struct OsmosSampling
 {
   float temperature, top_p;
   uint64_t seed;
   uint32_t top_k;
+  float min_p;
 } OsmosSampling;
 bool osmos_sampled(const OsmosSampling *s);
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,

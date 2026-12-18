@@ -197,7 +197,7 @@ uint64_t prompt_hash_ids(const int32_t *ids, size_t n, const Sampling *s, const 
     h = fnv_u64(spans[i].hash, fnv_u64(spans[i].at, h));
   if (s->temperature > 0)
   {
-    const double v[2] = {s->temperature, s->top_p};
+    const double v[3] = {s->temperature, s->top_p, s->min_p};
     h = fnv(&s->seed, sizeof s->seed, fnv(&s->top_k, sizeof s->top_k, fnv(v, sizeof v, h)));
   }
   return h;

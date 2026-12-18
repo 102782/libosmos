@@ -77,8 +77,8 @@ static void write_model_obj(Api *a, JsonBuf *b)
   }
   if (kvt)
     snprintf(t, sizeof t, ", \"kv_tokens\": %" PRIu64, kvt), json_puts(b, t);
-  snprintf(t, sizeof t, ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u}}",
-           a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k);
+  snprintf(t, sizeof t, ", \"parallel\": %u, \"temperature\": %.9g, \"top_p\": %.9g, \"top_k\": %u, \"min_p\": %.9g}}",
+           a->parallel ? a->parallel : 1u, a->temperature, a->top_p, a->top_k, a->min_p);
   json_puts(b, t);
 }
 

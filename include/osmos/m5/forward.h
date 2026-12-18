@@ -1,0 +1,107 @@
+#ifndef OSMOS_M5_FORWARD_H
+#define OSMOS_M5_FORWARD_H
+
+#include "osmos/err.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/gpu/kept.h"
+#include "osmos/m5/weights.h"
+#include "osmos/model/state_io.h"
+#include "osmos/run/fit.h"
+#include "osmos/run/probe.h"
+
+#define M5_MAX_BACK 8      /* rollback ring depth behind latest committed position (OSMOS_MAX_BLOCK) */
+#define M5_MAX_RUNS 64     /* maximum concurrent sequences per step */
+#define M5_MTP_BLOCK 6     /* max inline MTP drafts per round (adaptive via DraftDepth, <= M5_MAX_BACK) */
+#define M5_MTP_VOCAB 65536 /* Tekken v15 BPE-frequency shortlist for MTP lm_head (92.6% coverage, 4x faster) */
+/* measured marginal verify row cost / 1-token step on gfx1151, by lanes in the step: 1, 2, <= 4, <= 8, more */
+#define M5_MTP_LANES {1u, 2u, 4u, 8u}
+#define M5_MTP_ROW_BF16 {0.08f, 0.15f, 0.36f, 0.66f, 0.76f} /* lossless (BF16 dense/head) */
+#define M5_MTP_ROW_Q8 {0.12f, 0.22f, 0.45f, 0.68f, 0.78f}   /* --q8-dense (Q8_0 dense overlay) */
+#define M5_MTP_STEP 0.034f    /* MTP draft step cost / 1-token step, Q4_0 shortlist head, lossless (1.45 / 43.4 ms) */
+#define M5_MTP_STEP_Q8 0.043f /* the same under the Q8_0 dense overlay (a faster 1-token step) */
+#define M5_MTP_GAMMA 1.3f     /* draft confidence calibration exponent */
+
+typedef struct M5Forward M5Forward;
+typedef struct M5Seq M5Seq;
+
+typedef struct M5Options
+{
+  uint32_t max_ctx;
+  uint32_t max_tokens;
+  uint64_t budget;            /* 0 = minimum, FIT_BUDGET_NOW = auto-fit available memory */
+  struct OsmosLedger *ledger; /* borrowed, outlives forward; NULL counts nothing */
+  bool no_int8;               /* disable int8/Q8 expert decode fast path */
+  uint32_t kv_tokens;         /* shared KV pool capacity in tokens (0: max_ctx) */
+  uint64_t kv_bytes;          /* or byte cap for shared KV pool (0: kv_tokens) */
+  bool no_mtp;                /* disable inline MTP drafter even if checkpoint carries one */
+  bool no_draft_depth;        /* draft up to M5_MTP_BLOCK under floors alone (skip the M5_MTP_ROW_* / M5_MTP_STEP* cost table) */
+  bool vision;                /* enable vision embedding spans in steps */
+  uint32_t logit_rows;        /* kept logits rows on device (0: max_tokens) */
+} M5Options;
+
+/* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
+typedef struct M5Span
+{
+  uint32_t t, n;
+  const float *rows; /* [n][n_embd] F32 host pointer */
+} M5Span;
+
+M5Forward *m5_forward_create(const M5Weights *w, uint32_t max_ctx, uint32_t max_tokens, char err[OSMOS_ERR]);
+M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char err[OSMOS_ERR]);
+void m5_forward_destroy(M5Forward *f);
+void m5_forward_probe(M5Forward *f, OsmosProbe fn, void *arg);
+
+uint64_t m5_forward_bytes(const M5Forward *f);
+uint64_t m5_forward_kv_bytes(const M5Forward *f);
+uint32_t m5_forward_kv_pages(const M5Forward *f);
+uint32_t m5_forward_kv_used(const M5Forward *f);
+bool m5_forward_kv_full(const M5Forward *f);
+bool m5_forward_whole(const M5Forward *f);
+float m5_forward_resident_frac(const M5Forward *f);
+bool m5_forward_has_mtp(const M5Forward *f);
+uint32_t m5_forward_mtp_depth(const M5Forward *f);
+
+M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR]);
+bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR]);
+void m5_seq_destroy(M5Seq *s);
+int32_t m5_seq_position(const M5Seq *s);
+uint32_t m5_seq_pages(const M5Seq *s);
+uint32_t m5_seq_reach(const M5Seq *s);
+bool m5_seq_rollback(M5Seq *s, uint32_t n);
+bool m5_seq_prompt(M5Seq *s, uint32_t end);
+bool m5_seq_draft_ready(const M5Seq *s);
+void m5_seq_fail(M5Seq *s);
+
+uint64_t m5_identity(const M5Forward *f);
+uint64_t m5_seq_state_bytes(const M5Seq *s);
+bool m5_seq_save_to(const M5Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
+bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
+uint64_t m5_seq_mark_bytes(const M5Seq *s);
+bool m5_seq_mark_save(const M5Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
+
+/* forward step over n_seqs sequences; keep[r] requests logits for token row r (NULL = keep all rows past prompt_end) */
+bool m5_step(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, uint32_t n_seqs, const int32_t *tokens,
+             const bool *keep, char err[OSMOS_ERR]);
+bool m5_step_spans(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, uint32_t n_seqs, const int32_t *tokens,
+                   const M5Span *spans, uint32_t n_spans, const bool *keep, char err[OSMOS_ERR]);
+bool m5_step_mode(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, uint32_t n_seqs, const int32_t *tokens,
+                  const M5Span *spans, uint32_t n_spans, const bool *keep, bool read, char err[OSMOS_ERR]);
+const float *m5_logits(const M5Forward *f, uint32_t row);
+bool m5_greedy(M5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR]);
+KeptView m5_kept(const M5Forward *f);
+void *m5_stream(const M5Forward *f);
+
+/* 3-step sequential MTP drafter: seed committed ranges [from, to) from last step's hidden states, then draft */
+bool m5_mtp_seed_seq(M5Forward *f, M5Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
+bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n_seqs,
+                     char err[OSMOS_ERR]);
+bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32_t n_seqs, uint32_t max_depth,
+                      float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                      char err[OSMOS_ERR]);
+/* device pointer to last step's trunk post-norm hidden states [n_tokens, n_embd] F32 (for parity tests) */
+const float *m5_step_hidden(const M5Forward *f);
+
+#endif

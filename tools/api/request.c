@@ -139,7 +139,7 @@ static unsigned long long drawn_seed(void)
 }
 
 static const char *const kFields[] = {
-    "messages",          "temperature",          "top_p",       "top_k",         "seed",
+    "messages",          "temperature",          "top_p",       "top_k",         "min_p",        "seed",
     "stop",              "n",                    "presence_penalty", "frequency_penalty", "top_logprobs",
     "repetition_penalty", "logit_bias",          "logprobs",    "tools",         "tool_choice",
     "thinking",          "reasoning_effort",     "chat_template_kwargs", "osmos", "max_tokens",
@@ -291,8 +291,8 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
 }
 
 bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default, bool preserve_set,
-                       double temperature, double top_p, unsigned top_k, size_t tree_budget, const ApiIgnore *ignore,
-                       ApiIgnoreLog *ig_log, Request *r, char err[OSMOS_ERR])
+                       double temperature, double top_p, unsigned top_k, double min_p, size_t tree_budget,
+                       const ApiIgnore *ignore, ApiIgnoreLog *ig_log, Request *r, char err[OSMOS_ERR])
 {
   memset(r, 0, sizeof *r);
   if (!body || body->type != JSON_OBJECT)
@@ -329,6 +329,9 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
       return osmos_fail(err, "top_k: an integer, 0 or -1 (every token) or more");
     r->top_k = atol(tk->s) > 0 ? (unsigned)atol(tk->s) : 0;
   }
+  r->min_p = min_p;
+  if (!number(json_get(body, "min_p"), 0, false, 1, &r->min_p))
+    return osmos_fail(err, "min_p: a float in [0, 1] (0 off)");
   const Json *seed = json_get(body, "seed");
   if (seed && seed->type != JSON_NULL && (seed->type != JSON_INT || seed->s[0] == '-' || seed->len > 19))
     return osmos_fail(err, "seed: an integer, 0 or more");
@@ -418,6 +421,6 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
 bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default, double temperature,
                   double top_p, unsigned top_k, const ApiIgnore *ignore, Request *r, char err[OSMOS_ERR])
 {
-  return request_read_with(body, d, fill_orphans, preserve_default, false, temperature, top_p, top_k, API_TREE_MAX,
-                           ignore, NULL, r, err);
+  return request_read_with(body, d, fill_orphans, preserve_default, false, temperature, top_p, top_k, 0.0,
+                           API_TREE_MAX, ignore, NULL, r, err);
 }

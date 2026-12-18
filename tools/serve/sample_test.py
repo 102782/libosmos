@@ -34,8 +34,12 @@ PROMPT = 400
 ANSWER = 160
 
 
-def keys(temp, top_p, seed, top_k=0):
-    return f" temp={temp} top_p={top_p} seed={seed}" + (f" top_k={top_k}" if top_k else "")
+def keys(temp, top_p, seed, top_k=0, min_p=0):
+    return (
+        f" temp={temp} top_p={top_p} seed={seed}"
+        + (f" top_k={top_k}" if top_k else "")
+        + (f" min_p={min_p}" if min_p else "")
+    )
 
 
 def main():
@@ -72,15 +76,19 @@ def main():
         r_greedy = e.gen(prompt, ANSWER, spec=0)
         chk.check("greedy baseline answered cleanly", "err" not in r_greedy and len(r_greedy["tokens"]) > 0)
         greedy = r_greedy["tokens"]
-        for top_p, top_k in ((1, 0), (0.9, 0), (0.95, 20)):  # (0.15.2: Qwen's release sampling - top-k then top-p)
-            k = keys(1.0, top_p, 1017, top_k)
+        for top_p, top_k, min_p in ((1, 0, 0), (0.9, 0, 0), (0.95, 20, 0), (1, 0, 0.005)):
+            k = keys(1.0, top_p, 1017, top_k, min_p)
             plain = e.gen(prompt, ANSWER, spec=0, extra=k)
             drafted = e.gen(prompt, ANSWER, spec=1, extra=k)
             for r in (plain, drafted):
                 if "err" in r:
                     print(f"  {r['err']}", flush=True)
             acc, dr = drafted.get("accepted", 0), drafted.get("drafted", 0)
-            what = f"temperature 1, top_p {top_p}" + (f", top_k {top_k}" if top_k else "")
+            what = (
+                f"temperature 1, top_p {top_p}"
+                + (f", top_k {top_k}" if top_k else "")
+                + (f", min_p {min_p}" if min_p else "")
+            )
             chk.check(f"{what}: drafted == plain ({len(plain['tokens'])} tokens; drafts {acc} of {dr} taken)",
                       "err" not in plain and "err" not in drafted and
                       plain["tokens"] == drafted["tokens"] and len(plain["tokens"]) > 0)
@@ -96,7 +104,9 @@ def main():
                   e.gen(prompt, ANSWER, spec=1, extra=keys(0, 1, 5))["tokens"] == greedy)
         chk.check("temp=1 top_k=1: the greedy answer (the one most likely token kept: top_k reaches the draw)",
                   e.gen(prompt, ANSWER, spec=1, extra=keys(1.0, 1, 5, 1))["tokens"] == greedy)
-        for bad in (keys(-1, 1, 1), keys(1, 0, 1), keys(1, 1.5, 1)):
+        chk.check("temp=1 min_p=1: the greedy answer (min_p=1 keeps only max-probability tokens)",
+                  e.gen(prompt, ANSWER, spec=1, extra=keys(1.0, 1, 5, 0, 1))["tokens"] == greedy)
+        for bad in (keys(-1, 1, 1), keys(1, 0, 1), keys(1, 1.5, 1), keys(1, 1, 1, 0, -0.1), keys(1, 1, 1, 0, 1.5)):
             chk.check(f"refused:{bad}", "err" in e.gen(prompt, 4, spec=0, extra=bad))
 
     with Multi(a.exe, base + ["--parallel", "2"], env=env) as m:

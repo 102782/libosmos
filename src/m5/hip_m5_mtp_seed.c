@@ -1,0 +1,208 @@
+/* Mistral 5 inline MoE MTP KV-only batched seeding from the trunk's last step hiddens (osmos/m5/forward.h) */
+#include <hip/hip_runtime_api.h>
+#include <string.h>
+
+#include "m5_impl.h"
+#include "osmos/err.h"
+#include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/ops.h"
+#include "osmos/run/gpu.h"
+
+static bool d2d(void *dst, const void *src, uint64_t bytes, void *st)
+{
+  return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
+}
+
+static bool zero_paged(void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t a, uint64_t b, void *st)
+{
+  while (a < b)
+  {
+    const uint64_t pg = a / KV_PAGE_TOKENS, off = a % KV_PAGE_TOKENS;
+    const uint64_t n = b - a < KV_PAGE_TOKENS - off ? b - a : KV_PAGE_TOKENS - off;
+    if (pages[pg] < 0)
+      return false;
+    uint8_t *at = (uint8_t *)slab + ((uint64_t)pages[pg] * KV_PAGE_TOKENS + off) * row_bytes;
+    if (hipMemsetAsync(at, 0, n * row_bytes, (hipStream_t)st) != hipSuccess)
+      return false;
+    a += n;
+  }
+  return true;
+}
+
+/* Overwrite seeded token embeddings in f->mtp_tmp with the last step's vision rows (matching mtp.py) */
+static bool apply_seed_spans(M5Forward *f, M5Seq *const *seqs, const int32_t *pstart, const int32_t *to, uint32_t ntodo)
+{
+  if (!f->last_n_spans)
+    return true;
+  const uint64_t D = (uint64_t)f->w->geo.n_embd;
+  uint64_t off = 0;
+  for (uint32_t i = 0; i < ntodo; i++)
+  {
+    const M5Seq *s = seqs[i];
+    const int32_t ps = pstart[i], pe = to[i];
+    if (ps >= pe)
+      continue;
+    for (uint32_t k = 0; k < f->last_n_spans; k++)
+    {
+      const M5StepSpan *sp = &f->last_spans[k];
+      if (!sp->n || sp->t < s->step_off || sp->t >= s->step_off + s->step_n)
+        continue;
+      const int64_t s0 = (int64_t)s->step_pos0 + (int64_t)(sp->t - s->step_off), s1 = s0 + sp->n;
+      const int64_t a = s0 > ps ? s0 : ps, b = s1 < pe ? s1 : pe;
+      if (a < b && !d2d(f->mtp_tmp + (off + (uint64_t)(a - ps)) * D, f->vis_dev + (sp->vis_off + (uint64_t)(a - s0)) * D,
+                        (uint64_t)(b - a) * D * M5_F, f->st))
+        return false;
+    }
+    off += (uint64_t)(pe - ps);
+  }
+  return true;
+}
+
+/* KV-only MTP seeding pass: computes [norm_e(e), norm_h(h)] -> mtp_linear -> attn_norm -> K, V, ix_k -> MTP KV pool!
+   Skips attention Q@K^T, o_proj, and MoE (0-ULP exact for all downstream drafts; never touches f->h_out) */
+static bool mtp_seed_kv(M5Forward *f, M5Seq *const *seqs, const int32_t *pstart, const int32_t *to, uint32_t ntodo,
+                        uint32_t n_seqs_kv, uint32_t total_kv, bool read)
+{
+  const M5Geometry *g = &f->w->geo;
+  const M5MtpLayer *M = &f->w->mtp;
+  const M5MtpF32 *F = &f->mf;
+  const uint32_t D = (uint32_t)g->n_embd, HD = (uint32_t)g->head_dim, ID = (uint32_t)g->ix_dim;
+
+  f->x16 = f->x16_mtp;
+  const bool lin_side =
+      read && total_kv <= f->x16_tokens && m5_mm_known(M->linear->type) && mm_fits(M->linear->type, D, 2u * D);
+  const Q4xX16 s_cat = {f->x16_mtp, f->overflow, 2u * D, 0};
+  bool cat_ready = lin_side;
+
+  const bool dsa_side =
+      read && total_kv <= f->x16_tokens && m5_mm_known(M->dsa.k->type) && mm_fits(M->dsa.k->type, HD, D);
+  bool dsa_ready = dsa_side;
+  const M5DsaBatch db = {n_seqs_kv, total_kv, KV_PAGE_SHIFT, f->mtp_kv_page_stride, f->ix_page_stride,
+                         f->mtp_kv_pool, f->mtp_ix_pool, f->seq_of, f->pos_of, f->d_pages};
+
+  bool ok = ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, total_kv, 1u, f->mtp_tmp, f->st) &&
+            apply_seed_spans(f, seqs, pstart, to, ntodo) &&
+            ops_rms(f->mtp_tmp, D, D, F->norm_e, g->rms_eps, total_kv, f->mtp_e, D, f->st) &&
+            ops_rms(f->mtp_x, D, D, F->norm_h, g->rms_eps, total_kv, f->mtp_h, D, f->st) &&
+            m5_concat2(f->mtp_e, f->mtp_h, total_kv, D, f->mtp_cat, lin_side ? &s_cat : NULL, f->st) &&
+            m5_mat_on(f, M->linear, D, f->mtp_x, f->mtp_cat, 2u * D, total_kv, read, &cat_ready);
+  f->x16 = f->x16_dsa;
+  ok = ok &&
+       (dsa_side ? ops_rms_x16(f->mtp_x, D, D, F->attn_norm, g->rms_eps, total_kv, f->xn, D, f->x16_dsa, f->overflow,
+                               f->st)
+                 : ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, total_kv, f->xn, D, f->st)) &&
+       m5_mat_pair(f, M->dsa.k, HD, f->dsa_k, M->dsa.v, HD, f->dsa_v, f->xn, D, total_kv, read, &dsa_ready) &&
+       m5_mat_on(f, M->dsa.ix_k, ID, f->dsa_ik, f->xn, D, total_kv, read, &dsa_ready) &&
+       m5_dsa_kv_store(&db, f->dsa_k, f->dsa_v, HD, g->mtp_fp8_kv, f->st) &&
+       m5_dsa_ix_k_store(&db, f->dsa_ik, F->ix_k_norm_w, F->ix_k_norm_b, g->ix_eps, ID, f->st);
+  return ok;
+}
+
+bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n_seqs,
+                     char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!f || !f->has_mtp || !seqs || !from || !to || !n_seqs || n_seqs > M5_MAX_RUNS)
+    return osmos_fail(err, "m5_mtp_seed_all: invalid arguments or MTP disabled");
+  if (!overflow_settle(&f->ovf, err))
+    return false;
+
+  M5Seq *todo[M5_MAX_RUNS];
+  int32_t t_from[M5_MAX_RUNS], t_ps[M5_MAX_RUNS], t_to[M5_MAX_RUNS];
+  uint32_t ntodo = 0;
+  for (uint32_t i = 0; i < n_seqs; i++)
+  {
+    M5Seq *s = seqs[i];
+    if (!s || s->f != f)
+      return osmos_fail(err, "m5_mtp_seed_all: invalid sequence");
+    if (s->broken)
+      return osmos_fail(err, "m5_mtp_seed_all: broken sequence");
+    for (uint32_t j = 0; j < i; j++)
+      if (seqs[j] == s)
+        return osmos_fail(err, "m5_mtp_seed_all: duplicate sequence");
+    if (!s->step_n || s->step_id != f->step_id)
+      return osmos_fail(err, "m5_mtp_seed_all: seed must immediately follow the sequence's step");
+    if (from[i] < s->step_pos0 || from[i] >= to[i] || to[i] > s->step_pos0 + (int32_t)s->step_n || to[i] > s->pos)
+      return osmos_fail(err, "m5_mtp_seed_all: range outside sequence's last step");
+    if (s->mtp_seed_step == f->step_id && s->mtp_pend_pos == to[i] - 1 && s->mtp_pos == to[i] - 1 &&
+        s->mtp_seed_from >= 0 && from[i] >= s->mtp_seed_from)
+      continue; /* idempotent retry */
+    todo[ntodo] = s, t_from[ntodo] = from[i], t_ps[ntodo] = from[i] == 0 ? 1 : from[i], t_to[ntodo] = to[i], ntodo++;
+  }
+  if (!ntodo)
+    return true;
+
+  const M5Geometry *g = &f->w->geo;
+  const uint64_t D = (uint64_t)g->n_embd;
+  const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+  bool ok = true;
+  uint32_t kv_seq = 0, off = 0;
+  for (uint32_t i = 0; ok && i < ntodo; i++)
+  {
+    M5Seq *s = todo[i];
+    const int32_t ps = t_ps[i], pe = t_to[i];
+    if (ps >= pe)
+      continue;
+    const uint32_t cnt = (uint32_t)(pe - ps);
+    const uint32_t at = (uint32_t)(ps - s->step_pos0);
+    if (ps - 1 > s->mtp_pos) /* zero any unseeded gap so shared pages never expose another lane's KV */
+      ok = zero_paged(f->mtp_kv_pool, s->kv.h_pages, mtp_kv_row, (uint64_t)s->mtp_pos, (uint64_t)(ps - 1), f->st) &&
+           zero_paged(f->mtp_ix_pool, s->kv.h_pages, M5_IX_FP8_BYTES, (uint64_t)s->mtp_pos, (uint64_t)(ps - 1), f->st);
+    memcpy(f->pin_tok + off, f->last_tok + s->step_off + at, (size_t)cnt * 4);
+    f->pin_pages[kv_seq] = s->kv.d_pages;
+    for (uint32_t k = 0; k < cnt; k++)
+      f->pin_seq_of[off + k] = kv_seq, f->pin_pos_of[off + k] = (uint32_t)(ps - 1 + (int32_t)k);
+    /* Assemble h_{p-1} rows into f->mtp_x (never modifies f->h_out!) */
+    const float *step_h = f->h_out + (uint64_t)s->step_off * D;
+    float *dst = f->mtp_x + (uint64_t)off * D;
+    if (ok && at > 0)
+      ok = d2d(dst, step_h + (uint64_t)(at - 1u) * D, (uint64_t)cnt * D * M5_F, f->st);
+    else if (ok)
+    {
+      ok = (s->mtp_pend_pos == ps - 1) ? d2d(dst, s->mtp_pend_h, D * M5_F, f->st)
+                                       : (hipMemsetAsync(dst, 0, D * M5_F, (hipStream_t)f->st) == hipSuccess);
+      if (ok && cnt > 1u)
+        ok = d2d(dst + D, step_h, (uint64_t)(cnt - 1u) * D * M5_F, f->st);
+    }
+    off += cnt, kv_seq++;
+  }
+  const bool read = f->last_read;
+  if (ok && off > 0)
+    ok = mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
+  /* Save last seeded trunk hidden h_{to - 1} into each sequence's mtp_pend_h */
+  for (uint32_t i = 0; ok && i < ntodo; i++)
+  {
+    const M5Seq *s = todo[i];
+    const uint32_t last_at = (uint32_t)(t_to[i] - 1 - s->step_pos0);
+    ok = d2d(s->mtp_pend_h, f->h_out + (uint64_t)(s->step_off + last_at) * D, D * M5_F, f->st);
+  }
+  bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
+  if (!drained)
+    drained = gpu_stream_drain(f->st);
+  ok = ok && drained;
+  const int32_t over = ok ? f->pin_flags[0] : 0, fault = ok ? f->pin_flags[1] : 0;
+  if (!ok || over || fault)
+  {
+    for (uint32_t i = 0; i < ntodo; i++)
+      todo[i]->mtp_pend_pos = -1, todo[i]->mtp_seed_from = -1, todo[i]->mtp_ready = false;
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->ovf, rerr);
+    return osmos_fail(err, "m5_mtp_seed_all: GPU seeding step failed");
+  }
+  for (uint32_t i = 0; i < ntodo; i++)
+  {
+    M5Seq *s = todo[i];
+    s->mtp_pend_pos = t_to[i] - 1;
+    s->mtp_pos = t_to[i] - 1;
+    s->mtp_seed_from = t_from[i];
+    s->mtp_seed_step = f->step_id;
+    s->mtp_ready = (s->mtp_pos == s->pos - 1 && s->mtp_pend_pos == s->pos - 1);
+  }
+  return true;
+}
+
+bool m5_mtp_seed_seq(M5Forward *f, M5Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+{
+  return m5_mtp_seed_all(f, &s, &from, &to, 1u, err);
+}

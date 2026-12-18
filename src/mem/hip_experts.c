@@ -78,12 +78,20 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   if (ok && (*s->whole = membrane_whole(s->ex->mem)))
   {
     const void **tab = experts_ready_tab(s->ex->mem, ML, E, 3);
+    if (tab)
+    {
+      /* 2-part (no_gate) units hold [up, down] in slots 0..1; duplicate down into slot 2 so 3-slot routers never fault */
+      for (uint32_t l = 0; l < ML; l++)
+        if (s->tensors[l].no_gate)
+          for (uint32_t e = 0; e < E; e++)
+            tab[((size_t)l * 3 + 2) * E + e] = tab[((size_t)l * 3 + 1) * E + e];
+    }
     ok = (tab && gpu_bufs_one(s->bufs, s->ledger, s->exp_tab, n * 3 * sizeof *tab) &&
           hipMemcpy((void *)*s->exp_tab, tab, n * 3 * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess) ||
          osmos_fail(err, "the experts' address table not made");
     *s->h_tab = tab;
   }
-  ok = ok && ((*s->h_ex = malloc(E * sizeof **s->h_ex)) || osmos_fail(err, "out of memory"));
+  ok = ok && ((*s->h_ex = calloc(E, sizeof **s->h_ex)) || osmos_fail(err, "out of memory"));
   free(units), free(order);
   return ok;
 }

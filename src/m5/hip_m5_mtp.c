@@ -1,0 +1,180 @@
+/* Mistral 5 inline MoE MTP multi-lane speculative drafting with Tekken shortlist & lane-scaled DraftDepth
+   (osmos/m5/forward.h; seeding lives in hip_m5_mtp_seed.c) */
+#include <hip/hip_runtime_api.h>
+#include <string.h>
+
+#include "m5_impl.h"
+#include "osmos/err.h"
+#include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/mv.h"
+#include "osmos/gpu/ops.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/run/draft.h"
+#include "osmos/run/gpu.h"
+
+static bool d2d(void *dst, const void *src, uint64_t bytes, void *st)
+{
+  return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
+}
+
+/* Full single-pass MTP block (used during speculative drafting: writes temporary KV + outputs h_out for lm_head) */
+static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *h_in, float *h_out)
+{
+  const M5Geometry *g = &f->w->geo;
+  const M5MtpLayer *M = &f->w->mtp;
+  const M5MtpF32 *F = &f->mf;
+  const uint32_t D = (uint32_t)g->n_embd;
+  bool cat_ready = false;
+
+  return ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, n, 1u, f->mtp_tmp, f->st) &&
+         ops_rms(f->mtp_tmp, D, D, F->norm_e, g->rms_eps, n, f->mtp_e, D, f->st) &&
+         ops_rms(h_in, D, D, F->norm_h, g->rms_eps, n, f->mtp_h, D, f->st) &&
+         m5_concat2(f->mtp_e, f->mtp_h, n, D, f->mtp_cat, NULL, f->st) &&
+         m5_mat_on(f, M->linear, D, f->mtp_x, f->mtp_cat, 2u * D, n, false, &cat_ready) &&
+         ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, n, f->xn, D, f->st) &&
+         m5_dsa_run(f, &M->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b, f->mtp_kv_pool,
+                    f->mtp_ix_pool, f->mtp_kv_page_stride, g->mtp_fp8_kv, n_seqs, n, max_pos, f->xn, false, false,
+                    f->dsa_out, -2) &&
+         ops_copy(f->mtp_tmp, f->mtp_x, (uint64_t)n * D * M5_F, f->st) &&
+         ops_add(f->mtp_tmp, f->dsa_out, (uint64_t)n * D, f->st) &&
+         ops_rms(f->mtp_tmp, D, D, F->ffn_norm, g->rms_eps, n, f->xn, D, f->st) &&
+         ops_rms(f->mtp_x, D, D, F->sc_norm, g->rms_eps, n, f->x_sc, D, f->st) &&
+         m5_moe_run(f, &M->moe, F->router_bias, F->lat_norm, (uint32_t)g->n_moe, n, false, f->xn, false, f->x_sc,
+                    false, f->out_moe, f->sh_o, -2) &&
+         ops_add(f->mtp_tmp, f->out_moe, (uint64_t)n * D, f->st) &&
+         ops_add(f->mtp_tmp, f->sh_o, (uint64_t)n * D, f->st) &&
+         ops_rms(f->mtp_tmp, D, D, F->output_norm, g->rms_eps, n, h_out, D, f->st);
+}
+
+bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32_t n_seqs, uint32_t max_depth,
+                      float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
+                      char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (f)
+    f->kv_full = false, f->rows = 0, f->kept_rows = 0;
+  if (!f || !f->has_mtp || !seqs || !y || !counts || !n_seqs || n_seqs > M5_MAX_RUNS || n_seqs > f->logit_rows ||
+      (max_depth && (!drafts || !conf || stride < max_depth)))
+    return osmos_fail(err, "m5_mtp_draft_all: invalid arguments or MTP disabled");
+  if (!overflow_settle(&f->ovf, err))
+    return false;
+
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
+  const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V; /* Tekken v15 BPE-frequency shortlist (0-ULP lossless) */
+  const uint32_t cap_d = max_depth < f->mtp_depth ? max_depth : f->mtp_depth;
+  /* deterministic lane-scaled verify & draft cost (measured gfx1151 curves: lossless BF16 vs Q8_0 dense overlay) */
+  const bool quant_dense = f->w->output->type != QTYPE_BF16;
+  static const uint32_t lanes[] = M5_MTP_LANES;
+  static const float row_bf16[] = M5_MTP_ROW_BF16, row_q8[] = M5_MTP_ROW_Q8;
+  _Static_assert(sizeof row_bf16 / sizeof *row_bf16 == sizeof lanes / sizeof *lanes + 1, "a cost per lane bucket");
+  _Static_assert(sizeof row_q8 / sizeof *row_q8 == sizeof lanes / sizeof *lanes + 1, "a cost per lane bucket");
+  size_t bucket = 0;
+  while (bucket < sizeof lanes / sizeof *lanes && n_seqs > lanes[bucket])
+    bucket++;
+  const float row_cost = quant_dense ? row_q8[bucket] : row_bf16[bucket];
+  const float step_cost = quant_dense ? M5_MTP_STEP_Q8 : M5_MTP_STEP;
+  const DraftDepth depth_cfg = {row_cost, step_cost, M5_MTP_GAMMA};
+  for (uint32_t i = 0; i < n_seqs; i++)
+  {
+    if (!seqs[i] || seqs[i]->f != f || seqs[i]->broken)
+      return osmos_fail(err, "m5_mtp_draft_all: invalid or broken sequence");
+    if (y[i] < 0 || y[i] >= g->n_vocab)
+      return osmos_fail(err, "m5_mtp_draft_all: anchor token outside vocabulary");
+    for (uint32_t j = 0; j < i; j++)
+      if (seqs[j] == seqs[i])
+        return osmos_fail(err, "m5_mtp_draft_all: duplicate sequence");
+  }
+
+  M5Seq *as[M5_MAX_RUNS];
+  uint32_t who[M5_MAX_RUNS], limit[M5_MAX_RUNS], na = 0;
+  int32_t tok[M5_MAX_RUNS], pos[M5_MAX_RUNS];
+  float cum[M5_MAX_RUNS];
+  DraftRound rd[M5_MAX_RUNS];
+  bool ok = true;
+  for (uint32_t i = 0; i < n_seqs; i++)
+  {
+    M5Seq *s = seqs[i];
+    counts[i] = 0, limit[i] = 0;
+    if (!cap_d || !m5_seq_draft_ready(s))
+      continue;
+    const uint32_t room = f->max_ctx - 1u - (uint32_t)s->pos;
+    const uint32_t lane_max = cap_d < room ? cap_d : room;
+    const uint64_t want = (uint64_t)s->mtp_pos + lane_max;
+    if (want > (uint64_t)s->kv.n_pages * KV_PAGE_TOKENS)
+      (void)kv_pool_reserve_one_gpu(f->kv_pool, &s->kv, want, f->st, NULL, NULL);
+    const uint64_t cap = (uint64_t)s->kv.n_pages * KV_PAGE_TOKENS;
+    const uint32_t avail = cap > (uint64_t)s->mtp_pos ? (uint32_t)(cap - (uint64_t)s->mtp_pos) : 0u;
+    limit[i] = lane_max < avail ? lane_max : avail;
+    if (limit[i] > 0)
+    {
+      who[na] = i, as[na] = s, tok[na] = y[i], pos[na] = s->mtp_pos, cum[na] = 1.0f, rd[na] = draft_round_start();
+      ok = ok && d2d(f->mtp_in_h + (uint64_t)na * D, s->mtp_pend_h, (uint64_t)D * M5_F, f->st);
+      na++;
+    }
+  }
+
+  while (ok && na > 0)
+  {
+    uint32_t max_pos = 0;
+    memcpy(f->pin_tok, tok, (size_t)na * 4);
+    for (uint32_t j = 0; j < na; j++)
+    {
+      f->pin_pages[j] = as[j]->kv.d_pages;
+      f->pin_seq_of[j] = j;
+      f->pin_pos_of[j] = (uint32_t)pos[j];
+      if ((uint32_t)pos[j] > max_pos)
+        max_pos = (uint32_t)pos[j];
+    }
+    ok = mtp_block(f, na, na, max_pos, f->mtp_in_h, f->mtp_out_h) &&
+         (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, f->mtp_out_h, D, na, f->logits, dv, f->st)
+                      : m5_mat(f, f->w->output, dv, D, f->mtp_out_h, na, f->logits, false)) &&
+         q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+    /* wait even when a launch failed (as step_impl does): the membrane's holds end only once the stream drained */
+    bool drained = gpu_stream_wait(f->wait_ev, f->st, true);
+    if (!drained)
+      drained = gpu_stream_drain(f->st);
+    ok = ok && drained;
+    if (f->ex.mem && drained)
+      membrane_end(f->ex.mem);
+    if (!ok || f->pin_flags[0] || f->pin_flags[1])
+    {
+      ok = false;
+      break;
+    }
+    uint32_t kept = 0;
+    for (uint32_t j = 0; j < na; j++)
+    {
+      const uint32_t i = who[j];
+      const int32_t id = f->mtp_id_host[j];
+      const float p = f->mtp_p_host[j];
+      if (id < 0 || id >= (int32_t)dv || !draft_accept(p, conf_min, cum_min, &cum[j]) ||
+          (f->draft_depth && !draft_depth_keep(&depth_cfg, p, &rd[j])))
+        continue;
+      drafts[(uint64_t)i * stride + (uint32_t)counts[i]] = id;
+      conf[(uint64_t)i * stride + (uint32_t)counts[i]] = p;
+      counts[i]++;
+      if ((uint32_t)counts[i] >= limit[i] || (f->draft_depth && !draft_depth_more(&depth_cfg, p, &rd[j])))
+        continue;
+      ok = ok && d2d(f->mtp_in_h + (uint64_t)kept * D, f->mtp_out_h + (uint64_t)j * D, (uint64_t)D * M5_F, f->st);
+      who[kept] = i, as[kept] = as[j], tok[kept] = id, pos[kept] = pos[j] + 1, cum[kept] = cum[j], rd[kept] = rd[j],
+      kept++;
+    }
+    na = kept;
+  }
+
+  const bool drained = ok || gpu_stream_drain(f->st);
+  for (uint32_t i = 0; i < n_seqs; i++)
+    if (drained)
+      kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
+    else
+      seqs[i]->broken = true;
+
+  if (!ok)
+  {
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->ovf, rerr);
+    return osmos_fail(err, "m5_mtp_draft_all: speculative MTP step failed");
+  }
+  return true;
+}

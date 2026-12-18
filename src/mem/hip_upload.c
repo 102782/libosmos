@@ -36,7 +36,9 @@ static const char *read_tensor_fd(OsmosLedger *l, int fd, const GgufTensor *t, v
       }
       got += (size_t)k;
     }
-    if (!why && hipMemcpy((uint8_t *)*dev + at, pin, n, hipMemcpyHostToDevice) != hipSuccess)
+    /* pin is pinned host memory: hipMemcpy H2D may return asynchronously before GPU reads pin; sync before reusing pin */
+    if (!why && (hipMemcpy((uint8_t *)*dev + at, pin, n, hipMemcpyHostToDevice) != hipSuccess ||
+                 hipStreamSynchronize(NULL) != hipSuccess))
       why = "the copy to GPU memory failed";
   }
   if (!why && t->bytes)
@@ -53,6 +55,8 @@ const char *gpu_read_tensor(OsmosLedger *l, const Gguf *g, const GgufTensor *t, 
     return "its file not opened";
   const char *why = read_tensor_fd(l, fd, t, pin, piece, dev);
   close(fd);
+  if (!why && hipStreamSynchronize(NULL) != hipSuccess)
+    return "the copy to GPU memory failed to synchronize";
   return why;
 }
 
@@ -86,6 +90,13 @@ bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_
     const char *why = fds[t->file] < 0 ? "its file not opened" : read_tensor_fd(l, fds[t->file], t, pin, piece, &(*dev)[i]);
     if ((ok = !why) == false && err)
       osmos_fail(err, "%s: not read into GPU memory (%s)", t->name, why);
+  }
+  /* hipMemcpy H2D <= 64 KB may return asynchronously on stream 0; drain stream 0 before non-blocking streams read *dev */
+  if (ok && hipStreamSynchronize(NULL) != hipSuccess)
+  {
+    ok = false;
+    if (err)
+      osmos_fail(err, "the weights' copy to GPU memory failed to synchronize");
   }
   for (int f = 0; f < g->n_files; f++)
     if (fds[f] >= 0)

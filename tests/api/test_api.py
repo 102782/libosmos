@@ -1007,7 +1007,7 @@ class Models(Served, unittest.TestCase):
         self.assertEqual(loading["quantization"], weights)
         self.assertEqual(loading["osmos"], {"ready": False, "pack": "ud-iq1_m", "bpw": wbpw, "file_type": 7,
                                             "engram": {"quantization": engram, "bpw": ebpw},
-                                            "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0})
+                                            "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0})
         self.assertTrue(engram)  # the table apart (this file's IQ4_NL; the installed pack's relinked MXFP8)
         self.ready()
         ready = json.loads(self.get("/v1/models")[1])["data"][0]
@@ -1082,7 +1082,7 @@ class ModelsOverlay(unittest.TestCase):
         self.assertIsNone(code, p if isinstance(p, str) else "")
         got, err = unreported(p, port)
         self.assertEqual(got["osmos"], {"ready": False, "pack": "patched",
-                                        "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0})
+                                        "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0})
         self.assertIn("blk.999.not_a_tensor.weight: an overlay tensor the model does not have", err)
 
 
@@ -1117,7 +1117,7 @@ class ModelsFirstShard(unittest.TestCase):
             got, err = unreported(p, port)
             self.assertEqual((got["id"], got["osmos"]),
                              ("osmos-partial", {"ready": False, "pack": "partial",
-                                                "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0}))
+                                                "parallel": 1, "temperature": 0, "top_p": 1, "top_k": 0, "min_p": 0}))
             self.assertIn("osmos-api: no quantization report", err)
             self.assertIn("-00002-of-", err)  # the missing shard named
 
@@ -2862,10 +2862,26 @@ class Sampling(Served, unittest.TestCase):
             self.assertEqual(r.status, 400)
             self.assertIn("top_k", r.read().decode())
 
+    def test_6_min_p(self):  # 0.32.0: GEN's min_p= as asked; 0 disabled (no key); out of [0, 1] refused
+        self.ready()
+        _, k = self.ask(min_p=0.005)
+        self.assertAlmostEqual(float(k["min_p"]), 0.005, places=6)
+        for off in (0, 0.0, None):
+            _, k = self.ask(min_p=off)
+            self.assertNotIn("min_p", k)
+        _, k = self.ask(temperature=0, min_p=0.005)  # greedy: no sampling keys at all
+        self.assertNotIn("min_p", k)
+        for bad in (-0.1, 1.1, "0.05"):
+            self.reply("ok" + EOS)
+            r = self.post({"messages": [{"role": "user", "content": "x"}], "min_p": bad})
+            self.assertEqual(r.status, 400)
+            self.assertIn("min_p", r.read().decode())
+
     def test_3_pack_refused(self):
         with tempfile.TemporaryDirectory(prefix="osmos_samp_") as d:
             cfg = os.path.join(d, "osmos.json")
-            for bad in ({"temperature": -1}, {"top_p": 0}, {"top_p": 2}, {"top_k": -1}, {"top_k": 2.5}):
+            for bad in ({"temperature": -1}, {"top_p": 0}, {"top_p": 2}, {"top_k": -1}, {"top_k": 2.5},
+                        {"min_p": -0.01}, {"min_p": 1.01}):
                 with open(cfg, "w") as f:
                     json.dump(dict({"pack": "test", "model": self.model, "max_context": 4096}, **bad), f)
                 r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],

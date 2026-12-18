@@ -26,9 +26,10 @@ struct Bpe
   char *arena;
   Map vocab;           /* every token (for bpe_id / tokenizer_find) */
   Map normal;          /* TYPE_NORMAL tokens alone (for bpe_word / bpe_whole: never emits special tokens) */
-  Map merge;           /* "left right" -> rank */
+  Map merge;           /* "left right" -> rank (unused when rank_bpe is true) */
   int32_t single_byte[256]; /* O(1) normal token id for each single raw byte, or -1 */
   size_t max_normal_len;    /* longest byte-level UTF-8 text of any normal token */
+  bool rank_bpe;            /* true when n_merges == 0: rank is normal token id of concatenated pair (Tekken/tiktoken) */
 };
 
 static uint16_t byte_cp[256];
@@ -131,8 +132,9 @@ Bpe *bpe_create(char **tokens, const uint8_t *types, uint8_t normal_type, size_t
   for (size_t i = 0; i < n_merges; i++)
     bytes += strlen(merges[i]) + 1;
   if (!b || !(b->arena = malloc(bytes + 1)) || !map_init(&b->vocab, n_tokens) || !map_init(&b->normal, n_normal) ||
-      !map_init(&b->merge, n_merges))
+      (n_merges && !map_init(&b->merge, n_merges)))
     return bpe_destroy(b), NULL;
+  b->rank_bpe = n_merges == 0;
   char *at = b->arena;
   for (size_t i = 0; i < n_tokens; i++)
   {
@@ -220,7 +222,14 @@ static void queue(const Bpe *b, const char *buf, const uint32_t *start, const ui
 {
   if (i < 0 || j < 0)
     return;
-  const int32_t r = map_get_pair(&b->merge, buf + start[i], size[i], buf + start[j], size[j]);
+  int32_t r;
+  if (b->rank_bpe)
+  {
+    const size_t nbytes = (size_t)size[i] + (size_t)size[j];
+    r = nbytes <= b->max_normal_len ? map_get(&b->normal, buf + start[i], nbytes) : -1;
+  }
+  else
+    r = map_get_pair(&b->merge, buf + start[i], size[i], buf + start[j], size[j]);
   if (r >= 0)
     heap_push(h, n, (Pair){r, i, j, size[i], size[j]});
 }

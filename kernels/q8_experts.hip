@@ -85,3 +85,23 @@ extern "C" bool q8_experts_dn(const Q8Experts* e, void* stream) {
 extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   return q8_experts_check(e, true, true) && q8_experts_gu(e, stream) && q8_experts_dn(e, stream);
 }
+
+extern "C" bool q8_group_by_count(uint32_t type, const void* const* w, const int32_t* h_cnt, const int32_t* cnt,
+                                  const int32_t* xrow, const int32_t* xin, uint32_t n, uint32_t max_cnt,
+                                  uint32_t max_entries, bool by_count, uint32_t rows, uint32_t cols, const int8_t* q,
+                                  const float* d, float* y, uint32_t ys, void* stream) {
+  if (!q8_takes(type) || !w || !cnt || !xrow || !q || !d || !y || !n || n > MV_MAX_GROUP || !max_cnt ||
+      max_cnt > Q8_MAX_TOKENS || !rows || !cols || cols % LANE_Q8_VALUES || ys < rows)
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  if (!h_cnt)
+    return q8::group(type, w, cnt, xrow, xin, n, max_cnt, rows, cols, q, d, y, ys, true, by_count, max_entries, s);
+  bool ok = true;
+  for (uint32_t a = 0, z; ok && a < n; a = z) {
+    for (z = a + 1; z < n && h_cnt[z] == h_cnt[a];) z++;
+    if (h_cnt[a] > 0)
+      ok = q8::group(type, w + a, cnt + a, xrow + a, xin, z - a, (uint32_t) h_cnt[a], rows, cols, q, d, y, ys, false,
+                     false, 0u, s);
+  }
+  return ok;
+}

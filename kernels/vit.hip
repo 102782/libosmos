@@ -58,11 +58,15 @@ __global__ void patch_embed_kernel(const float* px, uint32_t n, uint32_t k, cons
     for (int j = 0; j < 4; j++) {
       const uint32_t o = o0 + tx + 16 * j;
       if (o >= dim) continue;
-      float p = pos[(uint64_t) tp[0] * dim + o] * tw[0];
-      p = p + pos[(uint64_t) tp[1] * dim + o] * tw[1];
-      p = p + pos[(uint64_t) tp[2] * dim + o] * tw[2];
-      p = p + pos[(uint64_t) tp[3] * dim + o] * tw[3];
-      h[(uint64_t) t * dim + o] = (acc[i][j] + b[o]) + p;
+      float v = b ? (acc[i][j] + b[o]) : acc[i][j];
+      if (pos) {
+        float p = pos[(uint64_t) tp[0] * dim + o] * tw[0];
+        p = p + pos[(uint64_t) tp[1] * dim + o] * tw[1];
+        p = p + pos[(uint64_t) tp[2] * dim + o] * tw[2];
+        p = p + pos[(uint64_t) tp[3] * dim + o] * tw[3];
+        v = v + p;
+      }
+      h[(uint64_t) t * dim + o] = v;
     }
   }
 }
@@ -130,6 +134,53 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
   if (bad) atomicOr(overflow, 1);
 }
 
+// ---- RMSNorm (Pixtral pre_ln, ln1, ln2, post_ln): exact analog of layernorm_kernel ----
+__global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t dim, const float* __restrict__ w,
+                               float eps, float* __restrict__ y, _Float16* __restrict__ x16, uint32_t group,
+                               int32_t* overflow) {
+  __shared__ float lds[kThreads];
+  const uint32_t t = blockIdx.x, xts = group * dim, row = t / group, c0 = t % group * dim;
+  if (t >= n) {
+    for (uint32_t c = threadIdx.x; c < dim; c += kThreads) x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) 0.0f;
+    return;
+  }
+  const float* xr = x + (uint64_t) t * dim;
+  if (dim <= kThreads * kLnCache) {
+    float xv[kLnCache];
+    float v = 0.0f;
+    for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
+      const float val = xr[c];
+      xv[k] = val;
+      v = fmaf(val, val, v);
+    }
+    const float rstd = rsqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
+    bool bad = false;
+    for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
+      const float o = xv[k] * rstd * w[c];
+      if (y) y[(uint64_t) t * dim + c] = o;
+      if (x16) {
+        bad |= !(fabsf(o) <= mm::kF16Max);
+        x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
+      }
+    }
+    if (bad) atomicOr(overflow, 1);
+    return;
+  }
+  float v = 0.0f;
+  for (uint32_t c = threadIdx.x; c < dim; c += kThreads) v = fmaf(xr[c], xr[c], v);
+  const float rstd = rsqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
+  bool bad = false;
+  for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
+    const float o = xr[c] * rstd * w[c];
+    if (y) y[(uint64_t) t * dim + c] = o;
+    if (x16) {
+      bad |= !(fabsf(o) <= mm::kF16Max);
+      x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
+    }
+  }
+  if (bad) atomicOr(overflow, 1);
+}
+
 // ---- the MLP's bias and GELU, vectorized 8 columns/thread into contiguous 16-byte fragment-row stores ----
 
 __device__ inline float gelu_tanh(float x) {  // ATen's GeluType::Tanh, F32
@@ -151,10 +202,14 @@ __global__ void bias_act_vec_kernel(const float* __restrict__ y, uint32_t n, uin
   if (t < n && c < cols) {
     if (aligned && c + kActVec <= cols) {
       const float4* yp = (const float4*) (y + (uint64_t) t * ys + c);
-      const float4* bp = (const float4*) (b + c);
-      const float4 y0 = yp[0], y1 = yp[1], b0 = bp[0], b1 = bp[1];
-      const float z[kActVec] = {y0.x + b0.x, y0.y + b0.y, y0.z + b0.z, y0.w + b0.w,
-                                y1.x + b1.x, y1.y + b1.y, y1.z + b1.z, y1.w + b1.w};
+      const float4 y0 = yp[0], y1 = yp[1];
+      float z[kActVec] = {y0.x, y0.y, y0.z, y0.w, y1.x, y1.y, y1.z, y1.w};
+      if (b) {
+        const float4* bp = (const float4*) (b + c);
+        const float4 b0 = bp[0], b1 = bp[1];
+        z[0] += b0.x, z[1] += b0.y, z[2] += b0.z, z[3] += b0.w;
+        z[4] += b1.x, z[5] += b1.y, z[6] += b1.z, z[7] += b1.w;
+      }
       if (act == VIT_GELU_TANH) {
 #pragma unroll
         for (uint32_t e = 0; e < kActVec; e++) v[e] = gelu_tanh(z[e]);
@@ -167,11 +222,41 @@ __global__ void bias_act_vec_kernel(const float* __restrict__ y, uint32_t n, uin
 #pragma unroll
       for (uint32_t e = 0; e < kActVec; e++) {
         if (c + e < cols) {
-          const float z = yr[c + e] + b[c + e];
+          const float z = b ? (yr[c + e] + b[c + e]) : yr[c + e];
           v[e] = act == VIT_GELU_TANH ? gelu_tanh(z) : gelu_erf(z);
         }
       }
     }
+  }
+  __attribute__((aligned(16))) _Float16 hi[kActVec], lo[kActVec];
+  bool bad = false;
+#pragma unroll
+  for (uint32_t e = 0; e < kActVec; e++) {
+    bad |= !(fabsf(v[e]) <= mm::kF16Max);
+    const _Float16 h = (_Float16) v[e];
+    hi[e] = h;
+    if (x16_lo) lo[e] = (_Float16) (v[e] - (float) h);
+  }
+  if (bad) atomicOr(overflow, 1);
+  const uint64_t off = mm::x16_at(t, c, xts);
+  *(uint4*) (x16 + off) = *(const uint4*) hi;
+  if (x16_lo) *(uint4*) (x16_lo + off) = *(const uint4*) lo;
+}
+
+// ---- Pixtral SwiGLU (silu(g) * u) -> dual-part tiled f16 ----
+__global__ void swiglu_vec_kernel(const float* __restrict__ g, const float* __restrict__ u, uint32_t n, uint32_t cols,
+                                  _Float16* __restrict__ x16, _Float16* __restrict__ x16_lo, uint32_t xts,
+                                  int32_t* overflow) {
+  const uint32_t c = (blockIdx.x * kThreads + threadIdx.x) * kActVec;
+  const uint32_t t = blockIdx.y;
+  if (c >= xts) return;
+  float v[kActVec] = {};
+  if (t < n && c < cols) {
+    const float* gr = g + (uint64_t) t * cols;
+    const float* ur = u + (uint64_t) t * cols;
+#pragma unroll
+    for (uint32_t e = 0; e < kActVec; e++)
+      if (c + e < cols) v[e] = silu(gr[c + e]) * ur[c + e];
   }
   __attribute__((aligned(16))) _Float16 hi[kActVec], lo[kActVec];
   bool bad = false;
@@ -643,8 +728,10 @@ __global__ __launch_bounds__(kThreads) void qkv_rope_tile_kernel(const float* __
                                                                  const float* __restrict__ b, uint32_t n,
                                                                  uint32_t n_pad, uint32_t heads, uint32_t hd,
                                                                  uint32_t gw, uint32_t merge,
-                                                                 const float* __restrict__ cos_t,
-                                                                 const float* __restrict__ sin_t,
+                                                                 const float* __restrict__ cos_h,
+                                                                 const float* __restrict__ sin_h,
+                                                                 const float* __restrict__ cos_w,
+                                                                 const float* __restrict__ sin_w,
                                                                  _Float16* __restrict__ q16, _Float16* __restrict__ k16,
                                                                  _Float16* __restrict__ vt16, int32_t* overflow) {
   __shared__ __attribute__((aligned(16))) _Float16 s_qh[kTile][VIT_HEAD_MAX];
@@ -667,12 +754,15 @@ __global__ __launch_bounds__(kThreads) void qkv_rope_tile_kernel(const float* __
     const uint32_t hbase = h * hd;
     for (uint32_t d = lane; d < half; d += 16) {
       const uint32_t d2 = d + half;
-      const uint64_t ti = d < quarter ? (uint64_t) pr * quarter + d : (uint64_t) pc * quarter + (d - quarter);
-      const float c = cos_t[ti], s = sin_t[ti];
+      const float c = d < quarter ? cos_h[(uint64_t) pr * quarter + d] : cos_w[(uint64_t) pc * quarter + (d - quarter)];
+      const float s = d < quarter ? sin_h[(uint64_t) pr * quarter + d] : sin_w[(uint64_t) pc * quarter + (d - quarter)];
       const uint32_t a0 = hbase + d, a1 = hbase + d2;
-      const float q0 = row[a0] + b[a0], q1 = row[a1] + b[a1];
-      const float k0 = row[dim + a0] + b[dim + a0], k1 = row[dim + a1] + b[dim + a1];
-      const float v0 = row[2 * dim + a0] + b[2 * dim + a0], v1 = row[2 * dim + a1] + b[2 * dim + a1];
+      const float q0 = b ? (row[a0] + b[a0]) : row[a0];
+      const float q1 = b ? (row[a1] + b[a1]) : row[a1];
+      const float k0 = b ? (row[dim + a0] + b[dim + a0]) : row[dim + a0];
+      const float k1 = b ? (row[dim + a1] + b[dim + a1]) : row[dim + a1];
+      const float v0 = b ? (row[2 * dim + a0] + b[2 * dim + a0]) : row[2 * dim + a0];
+      const float v1 = b ? (row[2 * dim + a1] + b[2 * dim + a1]) : row[2 * dim + a1];
       const float qa = q0 * c + (-q1) * s, qb = q1 * c + q0 * s;
       const float ka = k0 * c + (-k1) * s, kb = k1 * c + k0 * s;
       bad |= !(fabsf(qa) <= mm::kF16Max && fabsf(qb) <= mm::kF16Max && fabsf(ka) <= mm::kF16Max &&
@@ -914,7 +1004,8 @@ bool attn_launch(const void* q16, const void* k16, const void* vt16, uint32_t n,
 
 extern "C" bool vit_patch_embed(const float* px, uint32_t n, uint32_t k, const float* w, const float* b, uint32_t dim,
                                 const int32_t* taps, const float* wts, const float* pos, float* h, void* stream) {
-  if (!px || !n || !k || !w || !b || !dim || !taps || !wts || !pos || !h) return false;
+  const bool has_pos = taps || wts || pos;
+  if (!px || !n || !k || !w || !dim || !h || (has_pos && (!taps || !wts || !pos))) return false;
   patch_embed_kernel<<<dim3(whole(dim, kPeTile) / kPeTile, whole(n, kPeTile) / kPeTile), kThreads, 0, st(stream)>>>(
       px, n, k, w, b, dim, taps, wts, pos, h);
   return ok();
@@ -929,16 +1020,37 @@ extern "C" bool vit_layernorm(const float* x, uint32_t n, uint32_t dim, const fl
   return ok();
 }
 
+extern "C" bool vit_rmsnorm(const float* x, uint32_t n, uint32_t dim, const float* w, float eps, float* y, void* x16,
+                            uint32_t group, int32_t* overflow, void* stream) {
+  if (!x || !n || !dim || !w || (!y && !x16) || !group || n % group || (x16 && (!overflow || (group * dim) % kTile)))
+    return false;
+  const uint32_t rows = x16 ? whole(n / group, kTile) * group : n;
+  rmsnorm_kernel<<<rows, kThreads, 0, st(stream)>>>(x, n, dim, w, eps, y, (_Float16*) x16, group, overflow);
+  return ok();
+}
+
 extern "C" bool vit_bias_act(const float* y, uint32_t n, uint32_t cols, uint32_t ys, const float* b, VitAct act,
                              void* x16, void* x16_lo, uint32_t xts, int32_t* overflow, void* stream) {
-  if (!y || !n || !cols || ys < cols || !b || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
+  if (!y || !n || !cols || ys < cols || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
       (act != VIT_GELU_TANH && act != VIT_GELU_ERF) || whole(n, kTile) > launches::kMaxGridY)
     return false;
   const uint32_t rows = whole(n, kTile);
   const uint32_t gx = (xts / kActVec + kThreads - 1) / kThreads;
-  const bool aligned = ((uintptr_t) y % 16 == 0) && (ys % 4 == 0) && ((uintptr_t) b % 16 == 0);
+  const bool aligned = ((uintptr_t) y % 16 == 0) && (ys % 4 == 0) && (!b || (uintptr_t) b % 16 == 0);
   bias_act_vec_kernel<<<dim3(gx, rows), kThreads, 0, st(stream)>>>(
       y, n, cols, ys, b, act, (_Float16*) x16, (_Float16*) x16_lo, xts, aligned, overflow);
+  return ok();
+}
+
+extern "C" bool vit_swiglu(const float* g, const float* u, uint32_t n, uint32_t cols, void* x16, void* x16_lo,
+                           uint32_t xts, int32_t* overflow, void* stream) {
+  if (!g || !u || !n || !cols || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
+      whole(n, kTile) > launches::kMaxGridY)
+    return false;
+  const uint32_t rows = whole(n, kTile);
+  const uint32_t gx = (xts / kActVec + kThreads - 1) / kThreads;
+  swiglu_vec_kernel<<<dim3(gx, rows), kThreads, 0, st(stream)>>>(
+      g, u, n, cols, (_Float16*) x16, (_Float16*) x16_lo, xts, overflow);
   return ok();
 }
 
@@ -1004,17 +1116,26 @@ extern "C" bool vit_bias(float* y, const float* b, uint32_t n, uint32_t dim, voi
   return ok();
 }
 
+extern "C" bool vit_qkv_rope_2d(const float* qkv, const float* b, uint32_t n, uint32_t n_pad, uint32_t heads,
+                                uint32_t head_dim, uint32_t gw, uint32_t merge, const float* cos_h, const float* sin_h,
+                                const float* cos_w, const float* sin_w, void* q16, void* k16, void* vt16,
+                                int32_t* overflow, void* stream) {
+  if (!qkv || !n || n_pad < n || n_pad % VIT_QUERIES || n_pad / kTile > launches::kMaxGridY || !heads || !head_dim ||
+      head_dim % 4 || head_dim > VIT_HEAD_MAX || !gw || !merge || gw % merge || !cos_h || !sin_h || !cos_w || !sin_w ||
+      !q16 || !k16 || !vt16 || !overflow)
+    return false;
+  qkv_rope_tile_kernel<<<dim3(heads, n_pad / kTile), kThreads, 0, st(stream)>>>(
+      qkv, b, n, n_pad, heads, head_dim, gw, merge, cos_h, sin_h, cos_w, sin_w, (_Float16*) q16, (_Float16*) k16,
+      (_Float16*) vt16, overflow);
+  return ok();
+}
+
 extern "C" bool vit_qkv_rope(const float* qkv, const float* b, uint32_t n, uint32_t n_pad, uint32_t heads,
                              uint32_t head_dim, uint32_t gw, uint32_t merge, const float* cos_t, const float* sin_t,
                              void* q16, void* k16, void* vt16, int32_t* overflow, void* stream) {
-  if (!qkv || !b || !n || n_pad < n || n_pad % VIT_QUERIES || n_pad / kTile > launches::kMaxGridY || !heads ||
-      !head_dim || head_dim % 4 || head_dim > VIT_HEAD_MAX || !gw || !merge || gw % merge || !cos_t || !sin_t || !q16 ||
-      !k16 || !vt16 || !overflow)
-    return false;
-  qkv_rope_tile_kernel<<<dim3(heads, n_pad / kTile), kThreads, 0, st(stream)>>>(
-      qkv, b, n, n_pad, heads, head_dim, gw, merge, cos_t, sin_t, (_Float16*) q16, (_Float16*) k16,
-      (_Float16*) vt16, overflow);
-  return ok();
+  if (!b) return false;
+  return vit_qkv_rope_2d(qkv, b, n, n_pad, heads, head_dim, gw, merge, cos_t, sin_t, cos_t, sin_t, q16, k16, vt16,
+                         overflow, stream);
 }
 
 extern "C" bool vit_attn(const void* q16, const void* k16, const void* vt16, uint32_t n, uint32_t n_pad,

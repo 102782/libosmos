@@ -527,6 +527,27 @@ static void test_a10_answer_hardening(void)
   CHECK(s.mc.nm <= 2 + DIALECT_REFUSED_MAX);
   answer_free(&s);
 
+  /* 0.32.0: a cut whose last bytes only begin an m5 block header ("[", "[THI") flushes them as text, as m5chat_loose
+     reads them; a whole [TOOL_CALLS] / </s> header still ends the stream */
+  const Dialect *dm5 = dialect_of("mistral5", "tekken-num3", NULL);
+  CHECK(dm5 != NULL);
+  static const struct
+  {
+    const char *text;
+    size_t sent;
+  } cut[] = {{"[", 1}, {"[THI", 4}, {"[TOOL_CA", 8}, {"[THINK]r[/THINK][", 17}, {"[TOOL_CALLS]f", 0}};
+  for (size_t i = 0; i < sizeof cut / sizeof *cut; i++)
+  {
+    s = (Answer){.fd = -1, .stream = false, .d = dm5, .phase = PHASE_CONTENT, .boundary = true};
+    json_puts(&s.text, cut[i].text);
+    answer_advance(&s);
+    answer_flush(&s);
+    if (s.sent != cut[i].sent)
+      fprintf(stderr, "m5 cut %zu (%s): sent %zu, want %zu\n", i, cut[i].text, s.sent, cut[i].sent);
+    CHECK(s.sent == cut[i].sent);
+    answer_free(&s);
+  }
+
   printf("  A10+0.31.3 answer_advance linear (%lld ms), held prefix, COW shape & marks[] cap guard ok\n", (long long)dt);
 }
 
@@ -741,7 +762,7 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
   free(req_b.p);
   CHECK(jb != NULL);
   Request rq;
-  CHECK(request_read_with(jb, a.d, false, false, false, 0.0, 1.0, 0, 64u << 10, NULL, NULL, &rq, err));
+  CHECK(request_read_with(jb, a.d, false, false, false, 0.0, 1.0, 0, 0.0, 64u << 10, NULL, NULL, &rq, err));
   json_free(jb);
   size_t pn = 0;
   bool oom = false;
@@ -813,6 +834,52 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
   }
   CHECK(ans.shape.p != NULL && ans.shape.n == ans.text.n);
   CHECK(memcmp(ans.shape.p + 1, "<think>", 7) != 0); /* defused in shape */
+  /* 5. min_p and mistral5 dialect request validation */
+  {
+    const Dialect *dm5 = dialect_of("mistral5", "tekken-num3", NULL);
+    CHECK(dm5 != NULL && !strcmp(dm5->arch, "mistral5") && !strcmp(dm5->eos, "</s>") && dm5->header != NULL);
+    const char *m5_ok = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"max\","
+                        "\"temperature\":1.0,\"top_p\":1.0,\"min_p\":0.005}";
+    Json *jm = json_parse(m5_ok, strlen(m5_ok), err);
+    Request rm;
+    CHECK(jm && request_read_with(jm, dm5, false, false, false, 1.0, 1.0, 0, 0.02, API_TREE_MAX, NULL, NULL, &rm, err));
+    CHECK(!strcmp(rm.level, "max") && rm.min_p > 0.0049 && rm.min_p < 0.0051 && rm.mode == CHAT_THINKING);
+    request_free(&rm), json_free(jm);
+
+    const char *m5_def = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    jm = json_parse(m5_def, strlen(m5_def), err);
+    CHECK(jm && request_read_with(jm, dm5, false, false, false, 1.0, 1.0, 0, 0.005, API_TREE_MAX, NULL, NULL, &rm, err));
+    CHECK(rm.min_p > 0.0049 && rm.min_p < 0.0051);
+    request_free(&rm), json_free(jm);
+
+    const char *m5_bad_minp = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"min_p\":1.5}";
+    jm = json_parse(m5_bad_minp, strlen(m5_bad_minp), err);
+    CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    json_free(jm);
+
+    /* OpenAI's words map as Qwen4's do: medium (a client's default) -> high, minimal -> low; others refused */
+    static const char *const m5_map[][2] = {{"medium", "high"}, {"minimal", "low"}, {"low", "low"}, {"high", "high"}};
+    for (size_t k = 0; k < sizeof m5_map / sizeof *m5_map; k++)
+    {
+      char body[160];
+      snprintf(body, sizeof body, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"%s\"}",
+               m5_map[k][0]);
+      jm = json_parse(body, strlen(body), err);
+      CHECK(jm && request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+      CHECK(!strcmp(rm.level, m5_map[k][1]) && rm.mode == CHAT_THINKING);
+      request_free(&rm), json_free(jm);
+    }
+    const char *m5_bad_eff = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"xhigh\"}";
+    jm = json_parse(m5_bad_eff, strlen(m5_bad_eff), err);
+    CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    json_free(jm);
+
+    const char *m5_conflict = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\","
+                              "\"chat_template_kwargs\":{\"enable_thinking\":true}}";
+    jm = json_parse(m5_conflict, strlen(m5_conflict), err);
+    CHECK(jm && !request_read(jm, dm5, false, false, 1.0, 1.0, 0, NULL, &rm, err));
+    json_free(jm);
+  }
   CHECK(memcmp(ans.text.p + 1, "<think>", 7) == 0);  /* preserved in text */
   answer_free(&ans);
 

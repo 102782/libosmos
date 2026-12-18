@@ -1,0 +1,242 @@
+/* Mistral 5 (general.architecture = "mistral5") internal forward and sequence definitions */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/overflow.h"
+#include "osmos/m5/forward.h"
+#include "osmos/mem/experts.h"
+#include "osmos/mem/kv_pool_hip.h"
+#include "osmos/mem/ledger_hip.h"
+#include "osmos/mem/moe_stage.h"
+#include "osmos/model/moe_route.h"
+#include "osmos/model/qtype.h"
+#include "osmos/run/gpu.h"
+
+/* m5 enables WMMA matrix cores for BF16 as well as QTYPE_MM types (MXFP8, MXFP4, etc.) */
+static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_known(type); }
+
+#define M5_F sizeof(float)
+#define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
+#define M5_EXPERT_READERS 8
+#define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
+#define M5_IX_SCORE_CAP_BYTES (128ull << 20)
+
+/* F32 device pointers for one decoder block's 1D norms/scales/conv weights (dequantized from BF16 if needed) */
+typedef struct M5LayerF32
+{
+  const float *attn_norm, *attn_res_read, *attn_res_write, *attn_res_ret;
+  const float *gdp_qkv_conv, *gdp_a_log, *gdp_dt_bias, *gdp_o_norm;
+  const float *ix_q_norm_w, *ix_q_norm_b, *ix_k_norm_w, *ix_k_norm_b;
+  const float *ffn_norm, *ffn_res_read, *ffn_res_write, *ffn_res_ret;
+  const float *sc_res_read, *sc_norm, *router_bias, *lat_norm;
+} M5LayerF32;
+
+/* F32 device pointers for inline MTP layer */
+typedef struct M5MtpF32
+{
+  const float *norm_e, *norm_h, *output_norm, *attn_norm, *ffn_norm;
+  const float *ix_q_norm_w, *ix_q_norm_b, *ix_k_norm_w, *ix_k_norm_b;
+  const float *sc_norm, *router_bias, *lat_norm;
+} M5MtpF32;
+
+struct M5Forward
+{
+  OsmosLedger *ledger;
+  const M5Weights *w;
+  uint32_t max_tokens, max_ctx, logit_rows, x16_tokens;
+  uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
+  uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk (caps score scratch <= 64 MiB) */
+  bool whole, q8, kv_full, has_mtp, draft_depth, vision;
+  uint32_t mtp_depth;
+  uint64_t identity;
+
+  void *st;
+  void *wait_ev;
+  void **dev, **ov_dev; /* per-GgufTensor device pointers (model + optional overlay) */
+  bool *in_joint, *in_joint_ov;
+  void *j_gdp[M5_MAX_LAYERS]; /* concatenated [gdp_qkv, gdp_o_gate, gdp_decay, gdp_beta] (indexed by gdp_idx) */
+  void *j_dsa[M5_MAX_LAYERS]; /* concatenated [q, k, v] (indexed by dsa_idx) */
+  void *j_moe[M5_MAX_LAYERS]; /* concatenated [router, lat_down] when same qtype (indexed by moe_idx) */
+  void *j_mtp_dsa, *j_mtp_moe;
+  void *mtp_head;         /* quantized shortlist lm_head [M5_MTP_VOCAB, D] for draft-only proposal */
+  uint32_t mtp_head_type; /* QTYPE_Q4_0 or QTYPE_Q8_0 (0 = use full w->output) */
+  M5LayerF32 lf[M5_MAX_LAYERS];
+  M5MtpF32 mf;
+  const float *out_norm_f, *out_res_read_f;
+
+  /* Persistent step buffers (live across sublayers / after step) */
+  float *R;          /* [max_tokens][S][D] wide residual streams */
+  float *xn;         /* [max_tokens][D] active normalized input */
+  float *x_sc;       /* [max_tokens][D] pre-mixer shortcut MoE input */
+  float *h_out;      /* [max_tokens][D] post-output-norm hidden states (for head & MTP seeding) */
+  float *logits;     /* [logit_rows][V] device logits */
+  float *pin_logits; /* lazy pinned host mirror for m5_logits */
+  int32_t *slot, *ids, *pin_ids;
+  void *argmax;
+
+  /* Coherent mapped host/device step controls (zero H2D/D2H copies per step) */
+  int32_t *pin_tok, *tok;
+  uint32_t *pin_seq_of, *seq_of;
+  uint32_t *pin_pos_of, *pos_of;
+  uint32_t *pin_tok_off, *tok_off;
+  uint32_t *pin_tok_len, *tok_len;
+  int32_t *pin_pos0, *pos0;
+  const int32_t **pin_pages, **d_pages;
+  float **pin_conv_ptrs, **d_conv_ptrs; /* [n_gdp][M5_MAX_RUNS] per-layer seq conv state ptrs */
+  float **pin_ssm_ptrs, **d_ssm_ptrs;   /* [n_gdp][M5_MAX_RUNS] per-layer seq ssm state ptrs */
+  int32_t *pin_flags, *overflow, *fault;
+  OverflowFlag ovf;
+
+  /* Optional vision span staging & last-step span metadata (for multimodal MTP seeding) */
+  float *vis_dev;
+  uint64_t vis_cap_rows;
+  struct M5StepSpan *last_spans;
+  uint32_t last_n_spans, last_spans_cap;
+  int32_t *last_tok; /* [max_tokens] host copy of last step's tokens (for MTP seeding) */
+  uint64_t step_id;
+  bool last_read;
+
+  /* Phase-aliased device scratch arena */
+  uint8_t *scratch;
+  uint64_t scratch_bytes;
+  void *x16; /* active x16 pointer set per phase */
+
+  /* Phase: Head */
+  float *hx;
+  void *x16_head;
+
+  /* Phase: GDP */
+  float *gdp_qkv_in, *gdp_qkv_out, *gdp_z, *gdp_decay, *gdp_beta, *gdp_o, *gdp_og, *gdp_out;
+  void *x16_gdp;
+
+  /* Phase: DSA (also used by MTP) */
+  float *dsa_q, *dsa_k, *dsa_v, *dsa_ik, *dsa_iw, *dsa_iqn, *dsa_iq, *dsa_iq_deq, *dsa_iw_sc, *dsa_ao, *dsa_out;
+  int32_t *dsa_sel, *dsa_npick;
+  void *dsa_ix_scr, *dsa_attn_scr, *x16_dsa;
+  uint64_t dsa_ix_scr_bytes, dsa_attn_scr_bytes;
+
+  /* Phase: Dense FFN */
+  float *ff_u, *ff_a, *ff_o;
+  void *x16_dense;
+
+  /* Phase: Shortcut Latent MoE (also used by MTP) */
+  float *sh_u, *sh_a, *sh_o, *logit_r, *wtok, *rin, *wsel, *rsum, *rnorm, *out_moe;
+  float *eg_u, *eg_h, *eg_y, *xg;
+  int8_t *xq, *hq;
+  float *xqd, *hqd;
+  int32_t *idx, *gidx, *sidx, *cnt, *xrow;
+  void **wptr;
+  void *x16_moe, *xe16, *x16_mtp;
+  uint8_t *moe_dev;
+  uint64_t moe_dev_cap;
+
+  /* Phase: MTP input/residual & top-1 confidence readback */
+  float *mtp_h, *mtp_e, *mtp_cat, *mtp_x, *mtp_tmp;
+  float *mtp_in_h, *mtp_out_h; /* [M5_MAX_RUNS][D] chained draft hidden ping-pong */
+  int32_t *mtp_id_host, *mtp_id_dev;
+  float *mtp_p_host, *mtp_p_dev;
+  void *mtp_top_scr;
+
+  /* Streamed-MoE host/pinned buffers (allocated ONLY when !f->whole) */
+  int32_t *h_rgidx, *h_rhidx, *h_rcnt, *h_sidx;
+  uint64_t *rkey;
+  uint32_t *h_estart, *h_by, *h_run;
+  MoeEntry *h_ent;
+  uint8_t *moe_build, *moe_pin;
+  uint64_t moe_cap;
+  int32_t *pin_idx;
+  float *pin_w;
+
+  /* Routed experts behind membrane (trunk n_moe slots + optional MTP slot n_moe) */
+  Experts ex;
+  int *xfds;
+  const void **exp_tab, **h_tab;
+  const void *(*h_ex)[POOL_PARTS];
+  uint64_t fixed_bytes, pinned_bytes;
+
+  /* Shared paged KV + indexer K pool (n_dsa trunk layers + optional 1 MTP layer) */
+  KvPool *kv_pool;
+  uint64_t kv_bytes;
+  uint64_t kv_page_stride, ix_page_stride, mtp_kv_page_stride;
+  uint8_t *kv_pool_dev[M5_MAX_LAYERS]; /* indexed by dsa_idx [0..n_dsa-1] */
+  uint8_t *ix_pool_dev[M5_MAX_LAYERS]; /* indexed by dsa_idx [0..n_dsa-1] */
+  uint8_t *mtp_kv_pool, *mtp_ix_pool;
+
+  uint32_t rows, kept_rows;
+  OsmosProbe probe;
+  void *probe_arg;
+  GpuBufs bufs;
+};
+
+struct M5Seq
+{
+  GpuBufs bufs;
+  M5Forward *f;
+  KvSeqPages kv;
+  int32_t pos;          /* committed trunk token count (0 = empty; last token at pos - 1) */
+  int32_t mtp_pos;      /* committed MTP KV slot count (synchronized to pos - 1 by m5_mtp_seed_all) */
+  int32_t mtp_pend_pos; /* trunk position whose hidden state sits in mtp_pend_h (-1 = none) */
+  int32_t mtp_seed_from;
+  uint64_t mtp_seed_step;
+  uint64_t step_id;   /* f->step_id of the last step that included this sequence */
+  int32_t step_pos0;  /* trunk pos of token 0 in that step */
+  uint32_t step_off;  /* row offset in f->h_out / f->last_tok of that step */
+  uint32_t step_n;    /* token count of that step */
+  uint32_t back, prompt_end;
+  bool broken, mtp_ready;
+  uint8_t *conv_slab, *ssm_slab;
+  float *conv_st[M5_MAX_LAYERS]; /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][d_conv][k_conv-1] */
+  float *ssm_st[M5_MAX_LAYERS];  /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][H][V][K] */
+  float *mtp_pend_h;             /* [D] trunk post-norm hidden at mtp_pend_pos (for next seed/draft) */
+};
+
+typedef struct M5StepSpan
+{
+  uint32_t t, n;
+  uint64_t vis_off;
+} M5StepSpan;
+
+typedef struct M5Run
+{
+  M5Seq *s;
+  uint32_t off, len;
+} M5Run;
+
+static inline const void *m5_dev(const M5Forward *f, const GgufTensor *t)
+{
+  const Gguf *o = f->w->overlay;
+  if (o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->ov_dev[t - o->tensors];
+  return f->dev[t - f->w->model->tensors];
+}
+
+/* Lifecycle, resident upload & buffers (hip_m5_make.c / hip_m5_resident.c / hip_m5_bufs.c) */
+bool m5_alloc(GpuBufs *b, void *p, uint64_t bytes);
+bool m5_pinned(GpuBufs *b, void *p, uint64_t bytes);
+bool m5_resident_load(M5Forward *f, char *err);
+uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp);
+bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err);
+bool m5_stream_bufs_make(M5Forward *f, char *err);
+bool m5_seen(M5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
+
+/* Matrix multiplications (hip_m5_mat.c) */
+bool m5_mat(M5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
+            bool read);
+bool m5_mat_on(M5Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,
+               bool read, bool *ready);
+bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
+                 float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
+
+/* Layers & MoE (hip_m5_layer.c / hip_m5_moe.c) */
+bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
+                const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, bool fp8_kv,
+                uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *x_in, bool on_x, bool read, float *out,
+                int layer_id);
+bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
+                uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
+                float *out_sh, int layer_id);
+bool m5_layer_prep0(M5Forward *f, uint32_t n);
+bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l, bool read);

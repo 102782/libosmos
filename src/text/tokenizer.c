@@ -44,13 +44,14 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   const bool o200k = pre && pre->type == GGUF_STRING && (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2"));
   const bool llama3 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "lfm2");
   const bool minicpm5 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "minicpm5");
+  const bool tekken = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "tekken-num3");
   if (!pre || pre->type != GGUF_STRING ||
       (strcmp(pre->v.s, "deepseek-v3") && strcmp(pre->v.s, "joyai-llm") && strcmp(pre->v.s, "hy_v4") && !qwen &&
-       !qwen4 && !o200k && !llama3 && !minicpm5))
+       !qwen4 && !o200k && !llama3 && !minicpm5 && !tekken))
     return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, qwen4, "
-                     "inkling, inkling2, lfm2, minicpm5)"),
+                     "inkling, inkling2, lfm2, minicpm5, tekken-num3)"),
            NULL;
-  if (!tok || !mer || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX)
+  if (!tok || (!mer && !tekken) || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX)
     return fail(err, "no tokens, token types or merges, or of unequal lengths"), NULL;
   Tokenizer *t = calloc(1, sizeof *t);
   bool ok = t != NULL;
@@ -58,10 +59,11 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   {
     t->split = (qwen || qwen4) ? pretok_split_qwen35
                : o200k         ? pretok_split_o200k
+               : tekken        ? pretok_split_tekken
                : llama3        ? pretok_split_llama3
                : minicpm5      ? pretok_split_minicpm5
                                : pretok_split;
-    t->ignore_merges = llama3 || qwen4;
+    t->ignore_merges = llama3 || qwen4 || tekken;
     t->n = (int32_t)tok->n;
     ok = (t->type = calloc(tok->n, 1)) && (t->text = calloc(tok->n, sizeof *t->text)) &&
          (t->special = malloc(tok->n * sizeof *t->special));
@@ -71,17 +73,23 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   {
     int64_t ty;
     unsigned char piece[TOKENIZER_PIECE_MAX];
-    ok = gguf_int(typ, (size_t)i, &ty) && ty >= 0 && ty <= UINT8_MAX && (t->text[i] = strdup(texts[i])) &&
-         strlen(texts[i]) < TOKENIZER_PIECE_MAX;
+    ok = gguf_int(typ, (size_t)i, &ty) && ty >= 0 && ty <= UINT8_MAX && (t->text[i] = strdup(texts[i]));
     t->type[i] = ok ? (uint8_t)ty : 0;
     if (ok && (ty == TOK_TYPE_CONTROL || ty == TOK_TYPE_USER || ty == TOK_TYPE_UNKNOWN))
-      t->special[t->n_special++] = i;
+    {
+      ok = strlen(texts[i]) < TOKENIZER_PIECE_MAX;
+      if (ok)
+        t->special[t->n_special++] = i;
+    }
     else if (ok && ty == TOK_TYPE_NORMAL)
-      ok = bpe_decode(texts[i], piece, sizeof piece) >= 0;
+      ok = bpe_decode(texts[i], piece, TOKENIZER_PIECE_MAX - 1) >= 0;
+    else if (ok)
+      ok = strlen(texts[i]) < TOKENIZER_PIECE_MAX;
   }
   if (!ok)
     fail(err, "a token type, text or byte it does not read");
-  else if (!(t->bpe = bpe_create(texts, t->type, TOK_TYPE_NORMAL, tok->n, (char **)mer->v.items, mer->n)))
+  else if (!(t->bpe = bpe_create(texts, t->type, TOK_TYPE_NORMAL, tok->n, mer ? (char **)mer->v.items : NULL,
+                                 mer ? mer->n : 0)))
     ok = fail(err, "out of memory");
   if (ok)
   {

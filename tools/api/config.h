@@ -29,7 +29,7 @@ typedef struct Config
   bool profile;
   char drafter_feature[16];
   char rope_stages[256];
-  double temperature, top_p;
+  double temperature, top_p, min_p;
   unsigned top_k;
   char npu[PATH_MAX];
   double npu_share;
