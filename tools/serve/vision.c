@@ -236,7 +236,10 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
   if (token_px != VISION_QWEN_TOKEN_PX)
   {
     OsmosVisionOpts own = o;
+    own.min_pixels = 64u * token_px;
     own.max_pixels = (uint64_t)tokens * token_px;
+    if (own.min_pixels > own.max_pixels)
+      own.min_pixels = own.max_pixels;
     osmos_vision_destroy(c->v);
     if (!(c->v = osmos_vision_create(&own, c->ledger, err)))
     {
