@@ -63,12 +63,11 @@ static bool as_f32(M5Forward *f, const GgufTensor *t, const float **out, bool *n
   uint64_t n = 1;
   for (uint32_t i = 0; i < t->n_dims; i++)
     n *= t->dims[i];
-  float *dst = NULL;
-  if (!m5_alloc(&f->bufs, &dst, n * M5_F))
+  if (!m5_alloc(&f->bufs, out, n * M5_F))
     return false;
-  if (!quant_dequant(t->type, m5_dev(f, t), n, dst, f->st))
+  if (!quant_dequant(t->type, m5_dev(f, t), n, (float *)*out, f->st))
     return false;
-  *out = dst, *needs_sync = true;
+  *needs_sync = true;
   return true;
 }
 

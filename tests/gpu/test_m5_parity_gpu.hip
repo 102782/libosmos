@@ -342,6 +342,7 @@ int main() {
   long_p.push_back(cur);
   long_p.push_back(1);
   CHECK(long_p.size() == 12u);
+  std::vector<float> lg_mm_saved;
   {
     uint32_t n12 = 12;
     if (!m5_step(f, &s2, &n12, 1, long_p.data(), nullptr, err)) {
@@ -349,6 +350,7 @@ int main() {
       return 1;
     }
     std::vector<float> lg_mm(m5_logits(f, 11), m5_logits(f, 11) + g.vocab);
+    lg_mm_saved = lg_mm;
     int32_t id_mm = -1;
     CHECK(m5_greedy(f, 11, 1, &id_mm, err));
     for (uint32_t i = 0; i < 12; i++) {
@@ -431,8 +433,42 @@ int main() {
   m5_seq_destroy(s2);
   m5_seq_destroy(s);
   m5_forward_destroy(f);
+
+  // 10. 0-ULP streamed (!whole, budget=1 GiB, small max_tokens=64) == all-resident across decode, MTP & WMMA prefill!
+  {
+    M5Options sopts = opts;
+    sopts.budget = 1ull << 30;
+    M5Forward* fs = m5_forward_create_with(w, &sopts, err);
+    if (!fs) { fprintf(stderr, "m5_forward_create_with(streamed) failed: %s\n", err); return 1; }
+    printf("Loaded m5-nano streamed: %.2f GiB total (whole=%d, resident=%.1f%%)\n",
+           (double) m5_forward_bytes(fs) / (1024.0 * 1024.0 * 1024.0), (int) m5_forward_whole(fs),
+           100.0f * m5_forward_resident_frac(fs));
+    CHECK(!m5_forward_whole(fs));
+    M5Seq* ss = m5_seq_create(fs, err);
+    CHECK(ss != nullptr);
+    uint32_t l6 = g.n_prompt, one = 1, n12 = 12;
+    CHECK(m5_step(fs, &ss, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    check_bit_exact(m5_logits(fs, l6 - 1), plg_copy.data(), g.vocab, "streamed decode(6) == resident");
+    CHECK(m5_mtp_seed_seq(fs, ss, 0, (int32_t) l6, err));
+    int32_t sd[M5_MTP_BLOCK] = {-1, -1, -1};
+    float sc[M5_MTP_BLOCK] = {0};
+    int sk = 0;
+    CHECK(m5_mtp_draft_all(fs, &ss, &top1, 1, g.n_mtp, 0.0f, 0.0f, sd, sc, M5_MTP_BLOCK, &sk, err));
+    CHECK(sk == (int) g.n_mtp);
+    for (int i = 0; i < (int) g.n_mtp; i++)
+      CHECK(sd[i] == drafts[i] && memcmp(&sc[i], &confs[i], 4) == 0);
+    CHECK(m5_step(fs, &ss, &one, 1, &dec_toks[0], nullptr, err));
+    check_bit_exact(m5_logits(fs, 0), step0_logits.data(), g.vocab, "streamed decode(1) == resident");
+    CHECK(m5_seq_reset_to(ss, err));
+    CHECK(m5_step(fs, &ss, &n12, 1, long_p.data(), nullptr, err));
+    check_bit_exact(m5_logits(fs, 11), lg_mm_saved.data(), g.vocab, "streamed WMMA prefill(12) == resident");
+    printf("PASS 0-ULP streamed (!whole, max_tokens=64) == resident (decode, MTP 3-step, WMMA prefill)\n");
+    m5_seq_destroy(ss);
+    m5_forward_destroy(fs);
+  }
+
   m5_weights_destroy(w);
   gguf_destroy(gg);
-  printf("ALL LIVE 95B M5 PARITY, MTP & 0-ULP TESTS PASSED!\n");
+  printf("ALL LIVE 95B M5 PARITY, MTP, STREAMING & 0-ULP TESTS PASSED!\n");
   return 0;
 }

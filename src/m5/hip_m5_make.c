@@ -96,6 +96,8 @@ void m5_forward_destroy(M5Forward *f)
     gpu_free_table(f->ledger, f->w->overlay, f->ov_dev, f->in_joint_ov);
   free(f->in_joint), free(f->in_joint_ov);
   kv_pool_destroy(f->kv_pool);
+  if (f->vis_dev)
+    ledger_free(f->ledger, f->vis_dev), f->vis_dev = NULL;
   gpu_bufs_free(&f->bufs);
   free(f->slot), free(f->last_tok), free(f->last_spans), free(f->h_sidx), free(f->h_rcnt), free(f->rkey);
   free(f->h_rgidx), free(f->h_rhidx), free(f->moe_build);

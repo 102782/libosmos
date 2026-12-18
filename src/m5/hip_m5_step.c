@@ -40,9 +40,12 @@ static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint
       total_rows += spans[i].n;
     if (total_rows > f->vis_cap_rows)
     {
-      if (!m5_alloc(&f->bufs, &f->vis_dev, total_rows * D * M5_F))
+      float *nv = NULL;
+      if (ledger_malloc(f->ledger, (void **)&nv, total_rows * D * M5_F) != hipSuccess)
         return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (vision span buffer)");
-      f->vis_cap_rows = total_rows;
+      if (f->vis_dev)
+        ledger_free(f->ledger, f->vis_dev);
+      f->vis_dev = nv, f->vis_cap_rows = total_rows;
     }
     uint64_t off = 0;
     for (uint32_t i = 0; i < n_spans; i++)

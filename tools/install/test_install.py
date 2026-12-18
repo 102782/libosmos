@@ -212,7 +212,7 @@ class Manifest(unittest.TestCase):
         m5 = m["packs"]["nemochonk-nano"]  # 0.32.0: Mistral 5 NemoChonk-Nano-95B lossless + opt-in Q8_0 overlay & Pixtral 30L
         self.assertEqual((m5["shards"], m5["gpu_gib"], m5["table"], m5["drafter"], m5["drafter_kind"], m5["overlay"],
                           m5["dense_q8"], m5["mmproj"]),
-                         (["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], 64, None, [], "inline", None,
+                         (["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], 22, None, [], "inline", None,
                           "m5-nano-dense-q8", "m5-nano-mmproj-bf16"))
         self.assertEqual(m5["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0,
                                           "min_p": 0.005})

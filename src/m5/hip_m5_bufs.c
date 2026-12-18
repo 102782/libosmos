@@ -160,10 +160,10 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->eg_u, has_moe ? nk * ffe * M5_F : 0},
       {(void **)&f->eg_y, has_moe ? nk * L * M5_F : 0},
       {(void **)&f->eg_h, has_moe ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * M5_F : 0},
+      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_read[] = {
       {(void **)&f->xe16, has_moe ? scap * xe * 2 : 0},
-      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_dec[] = {
       {(void **)&f->xq, has_moe ? n * L : 0},
@@ -176,7 +176,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->wptr, has_moe ? 3 * nk * sizeof(void *) : 0},
   };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 2), gpu_arena_bytes(moe_b1, moe_dec, 8));
+  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 1), gpu_arena_bytes(moe_b1, moe_dec, 8));
 
   const GpuArenaSlice ph_mtp[] = {
       {(void **)&f->x16_mtp, f->has_mtp ? x16_t * (2 * D) * 2 : 0},
@@ -197,7 +197,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, 0, ph_dense, 4);
   gpu_arena_carve(f->scratch, 0, ph_mtp, 1);
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
-  gpu_arena_carve(f->scratch, moe_b1, moe_read, 2);
+  gpu_arena_carve(f->scratch, moe_b1, moe_read, 1);
   gpu_arena_carve(f->scratch, moe_b1, moe_dec, 8);
   f->dsa_attn_scr = f->dsa_ix_scr; /* disjoint: ix_select completes before m5_dsa_attn reads dsa_attn_scr */
   f->xg = f->eg_h; /* disjoint: xg dies before clamped_relu2 writes eg_h */

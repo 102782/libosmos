@@ -782,7 +782,7 @@
     },
     "nemochonk-nano": {
       "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q8-dense Q8_0 overlay & --vision Pixtral 30L), all-resident 1M native context",
-      "shards": ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], "gpu_gib": 64,
+      "shards": ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], "gpu_gib": 22,
       "table": null, "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q8": "m5-nano-dense-q8",
       "mmproj": "m5-nano-mmproj-bf16",
       "rig": {"id": "nemochonk-nano", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high",
