@@ -74,6 +74,17 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
   }
 }
 
+// Prologue tap src_t (-km1..-1) of a chunk-0 window, by unrolled select (a runtime index would spill win[] to scratch)
+template <uint32_t N>
+__device__ __forceinline__ float conv_tap(const float (&win)[N], uint32_t km1, int32_t src_t) {
+  const uint32_t k = (uint32_t) ((int32_t) km1 + src_t);
+  float v = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < N; j++)
+    if (j == k) v = win[j];
+  return v;
+}
+
 // Prefill token-chunked parallel depthwise conv1d + SiLU (kConvChunk=32 tokens/block, 0-ULP identical to serial).
 // Specialized for K_CONST=4 (Nano & Flash exact conv width) so w[4]/win[4] stay 100% in VGPRs with zero scratch spills!
 template <uint32_t K_CONST>
@@ -116,40 +127,30 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_chunk_kernel(
       win[j] = prev ? prev[(uint32_t) ((int32_t) km1 + src_t)] : 0.0f;
   }
 
-  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
-  const uint32_t hot_end = t1 < save_from ? t1 : (t0 < save_from ? save_from : t0);
-  for (uint32_t t = t0; t < hot_end; t++) {
-    const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
-    if constexpr (K_CONST == 4u) {
-      const float acc = fmaf(cur, w[3], fmaf(win[2], w[2], fmaf(win[1], w[1], fmaf(win[0], w[0], 0.0f))));
-      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
-      win[0] = win[1], win[1] = win[2], win[2] = cur;
-    } else {
-      win[km1] = cur;
-      float acc = 0.0f;
-      for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
-      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
-      for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
-    }
-  }
-  for (uint32_t t = hot_end; t < t1; t++) {
-    const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
-    if constexpr (K_CONST == 4u) {
-      const float acc = fmaf(cur, w[3], fmaf(win[2], w[2], fmaf(win[1], w[1], fmaf(win[0], w[0], 0.0f))));
-      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
-      win[0] = win[1], win[1] = win[2], win[2] = cur;
-      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
-      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c) * 3u;
-      dst[0] = win[0], dst[1] = win[1], dst[2] = win[2];
-    } else {
-      win[km1] = cur;
-      float acc = 0.0f;
-      for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
-      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
-      for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
+  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into win[], so
+  // the one save that lands on that slot (t + 1 == 0 mod n_slots) can never race another block's read of it.
+  if (t0 == 0u) {
+    for (uint32_t t = len > n_slots ? len - n_slots : 0u; t < len; t++) {
       const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
       float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c) * km1;
-      for (uint32_t j = 0; j < km1; j++) dst[j] = win[j];
+      for (uint32_t j = 0; j < km1; j++) {
+        const int32_t src_t = (int32_t) t - (int32_t) km1 + 1 + (int32_t) j;
+        dst[j] = src_t >= 0 ? qkv_in[(uint64_t) (off + (uint32_t) src_t) * d_conv + c] : conv_tap(win, km1, src_t);
+      }
+    }
+  }
+  for (uint32_t t = t0; t < t1; t++) {
+    const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
+    if constexpr (K_CONST == 4u) {
+      const float acc = fmaf(cur, w[3], fmaf(win[2], w[2], fmaf(win[1], w[1], fmaf(win[0], w[0], 0.0f))));
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      win[0] = win[1], win[1] = win[2], win[2] = cur;
+    } else {
+      win[km1] = cur;
+      float acc = 0.0f;
+      for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
     }
   }
 }
@@ -200,7 +201,7 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
     }
   }
 
-  auto emit_tok = [&](uint32_t t, bool save_ring) {
+  auto emit_tok = [&](uint32_t t) {
     const float4 cur = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
     const float a0 = fmaf(cur.x, w0.w, fmaf(win[2].x, w0.z, fmaf(win[1].x, w0.y, fmaf(win[0].x, w0.x, 0.0f))));
     const float a1 = fmaf(cur.y, w1.w, fmaf(win[2].y, w1.z, fmaf(win[1].y, w1.y, fmaf(win[0].y, w1.x, 0.0f))));
@@ -219,20 +220,28 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
     }
     *(float4*) (qkv_out + (uint64_t) (off + t) * d_conv + c0) = cv;
     win[0] = win[1], win[1] = win[2], win[2] = cur;
-    if (save_ring) {
-      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
-      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u;
-      dst[0] = win[0].x, dst[1] = win[1].x, dst[2] = win[2].x;
-      dst[3] = win[0].y, dst[4] = win[1].y, dst[5] = win[2].y;
-      dst[6] = win[0].z, dst[7] = win[1].z, dst[8] = win[2].z;
-      dst[9] = win[0].w, dst[10] = win[1].w, dst[11] = win[2].w;
-    }
   };
 
-  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
-  const uint32_t hot_end = t1 < save_from ? t1 : (t0 < save_from ? save_from : t0);
-  for (uint32_t t = t0; t < hot_end; t++) emit_tok(t, false);
-  for (uint32_t t = hot_end; t < t1; t++) emit_tok(t, true);
+  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into win[], so
+  // the one save that lands on that slot (t + 1 == 0 mod n_slots) can never race another block's read of it.
+  if (t0 == 0u) {
+    for (uint32_t t = len > n_slots ? len - n_slots : 0u; t < len; t++) {
+      float4 sw[3];
+#pragma unroll
+      for (uint32_t j = 0; j < 3u; j++) {
+        const int32_t src_t = (int32_t) t - 2 + (int32_t) j;
+        sw[j] = src_t >= 0 ? *(const float4*) (qkv_in + (uint64_t) (off + (uint32_t) src_t) * d_conv + c0)
+                           : (src_t == -1 ? win[2] : (src_t == -2 ? win[1] : win[0]));
+      }
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u;
+      dst[0] = sw[0].x, dst[1] = sw[1].x, dst[2] = sw[2].x;
+      dst[3] = sw[0].y, dst[4] = sw[1].y, dst[5] = sw[2].y;
+      dst[6] = sw[0].z, dst[7] = sw[1].z, dst[8] = sw[2].z;
+      dst[9] = sw[0].w, dst[10] = sw[1].w, dst[11] = sw[2].w;
+    }
+  }
+  for (uint32_t t = t0; t < t1; t++) emit_tok(t);
 }
 
 // Parallel decay & beta gate preparation (from packed [n][H + H*P] or in-place; 0-ULP identical to inline path)

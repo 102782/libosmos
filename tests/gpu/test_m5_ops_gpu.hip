@@ -594,6 +594,92 @@ static void test_gdp_one(float decay_min, uint32_t len) {
   std::vector<float> tail_rb(rb_out.begin() + off_rb * H * V, rb_out.end());
   check_bit_exact(tail_ref, tail_rb, "gdp rollback + replay");
 
+  // 3b. Continuing prefill == one step, outputs and conv ring, split and prenorm paths both: two steps (the second at
+  // pos0 >= 0, long enough to span several conv chunks so a later chunk's ring save lands on slot pos0 % n_slots),
+  // and token by token (decode: every ring save reads the previous step's taps).
+  const auto conv_ring_ref = d_dn(dconv_st2, n_slots * d_conv * (k_conv - 1));
+  for (int mode = 0; mode < 4; mode++) {
+    const int pre = mode & 1, per_tok = mode >> 1;
+    std::vector<uint32_t> lens;
+    if (per_tok)
+      lens.assign(len, 1u);
+    else
+      lens = {len / 8u + 1u, len - (len / 8u + 1u)};
+    {
+      float *dcs = d_alloc<float>(n_slots * d_conv * (k_conv - 1)), *dss = d_alloc<float>(n_slots * H * V * K);
+      float *ddc = d_up(decay_raw), *dbc = d_up(beta_raw);
+      float **dcp = d_up(std::vector<float*>{dcs}), **dsp = d_up(std::vector<float*>{dss});
+      HIP_CHECK(hipMemset(do_raw, 0, len * H * V * sizeof(float)));
+      const uint32_t zero = 0;
+      uint64_t t0 = 0;  // each step's rows start at 0 of its own buffers, as in the engine
+      for (size_t part = 0; part < lens.size(); t0 += lens[part], part++) {
+        const int32_t p0 = (int32_t) t0 - 1;
+        HIP_CHECK(hipMemcpy(doff, &zero, 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dlen, &lens[part], 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dpos0, &p0, 4, hipMemcpyHostToDevice));
+        M5GdpBatch bp = {1, doff, dlen, dpos0, n_slots, dcp, dsp, lens[part]};
+        const float* qi = dqkv_in + t0 * d_conv;
+        float *qo = dqkv_out + t0 * d_conv, *dec = (pre ? ddc : ddec) + t0 * H, *bet = (pre ? dbc : dbeta) + t0 * H * P;
+        if (pre) {
+          CHECK(m5_gdp_conv_norm_gates(&bp, qi, dconv_w, d_conv, k_conv, qo, nullptr, dec, bet, dalog, ddtb, decay_min,
+                                       H, K, V, P, lens[part], nullptr));
+        } else {
+          CHECK(m5_gdp_conv_silu(&bp, qi, dconv_w, d_conv, k_conv, qo, nullptr));
+        }
+        CHECK(m5_gdp_recur(&bp, qo, dec, bet, dalog, ddtb, decay_min, H, K, V, P, pre != 0, do_raw + t0 * H * V,
+                           nullptr));
+      }
+      CHECK(m5_gdp_o_gate_norm(do_raw, dz, dow, 1e-5f, len, H, V, do_fin, nullptr, nullptr));
+      HIP_CHECK(hipDeviceSynchronize());
+      static const char* const tags[4][2] = {{"gdp 2-step prefill", "gdp 2-step conv ring"},
+                                             {"gdp prenorm 2-step prefill", "gdp prenorm 2-step conv ring"},
+                                             {"gdp per-token", "gdp per-token conv ring"},
+                                             {"gdp prenorm per-token", "gdp prenorm per-token conv ring"}};
+      check_bit_exact(prefill_out, d_dn(do_fin, len * H * V), tags[mode][0]);
+      check_bit_exact(conv_ring_ref, d_dn(dcs, n_slots * d_conv * (k_conv - 1)), tags[mode][1]);
+      d_free(dcs); d_free(dss); d_free(ddc); d_free(dbc); d_free(dcp); d_free(dsp);
+    }
+  }
+
+  // 3c. Per-token decode batched with a fresh 40-token sequence (a lane prefilling beside one decoding): the batch's
+  // max_len > kConvChunk takes the chunked conv kernel, whose ring saves for the 1-token lane read the previous taps.
+  {
+    const uint32_t L2 = 40;
+    std::vector<float> fill_q(L2 * d_conv), fill_d(L2 * H), fill_b(L2 * H * P);
+    for (auto& v : fill_q) v = frand(-1.0f, 1.0f);
+    for (auto& v : fill_d) v = frand(-2.0f, 2.0f);
+    for (auto& v : fill_b) v = frand(-2.0f, 2.0f);
+    float *dcs = d_alloc<float>(n_slots * d_conv * (k_conv - 1)), *dss = d_alloc<float>(n_slots * H * V * K);
+    float *dcs_f = d_alloc<float>(n_slots * d_conv * (k_conv - 1)), *dss_f = d_alloc<float>(n_slots * H * V * K);
+    float **dcp = d_up(std::vector<float*>{dcs, dcs_f}), **dsp = d_up(std::vector<float*>{dss, dss_f});
+    float *mq = d_alloc<float>((1 + L2) * d_conv), *mqo = d_alloc<float>((1 + L2) * d_conv);
+    float *md = d_alloc<float>((1 + L2) * H), *mb = d_alloc<float>((1 + L2) * H * P);
+    float *mo = d_alloc<float>((1 + L2) * H * V);
+    HIP_CHECK(hipMemcpy(mq + d_conv, fill_q.data(), L2 * d_conv * 4, hipMemcpyHostToDevice));
+    uint32_t *moff = d_up(std::vector<uint32_t>{0, 1}), *mlen = d_up(std::vector<uint32_t>{1, L2});
+    int32_t* mpos = d_up(std::vector<int32_t>{-1, -1});
+    HIP_CHECK(hipMemset(do_raw, 0, len * H * V * sizeof(float)));
+    for (uint32_t t = 0; t < len; t++) {
+      const int32_t p0 = (int32_t) t - 1;
+      HIP_CHECK(hipMemcpy(mpos, &p0, 4, hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(mq, &qkv_in[t * d_conv], d_conv * 4, hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(md, &decay_raw[t * H], H * 4, hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(md + H, fill_d.data(), L2 * H * 4, hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(mb, &beta_raw[t * H * P], H * P * 4, hipMemcpyHostToDevice));
+      HIP_CHECK(hipMemcpy(mb + H * P, fill_b.data(), L2 * H * P * 4, hipMemcpyHostToDevice));
+      M5GdpBatch bm = {2, moff, mlen, mpos, n_slots, dcp, dsp, L2};
+      CHECK(m5_gdp_conv_silu(&bm, mq, dconv_w, d_conv, k_conv, mqo, nullptr));
+      CHECK(m5_gdp_recur(&bm, mqo, md, mb, dalog, ddtb, decay_min, H, K, V, P, false, mo, nullptr));
+      HIP_CHECK(hipMemcpy(do_raw + t * H * V, mo, H * V * 4, hipMemcpyDeviceToDevice));
+    }
+    CHECK(m5_gdp_o_gate_norm(do_raw, dz, dow, 1e-5f, len, H, V, do_fin, nullptr, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    check_bit_exact(prefill_out, d_dn(do_fin, len * H * V), "gdp per-token beside a prefill");
+    check_bit_exact(conv_ring_ref, d_dn(dcs, n_slots * d_conv * (k_conv - 1)), "gdp per-token beside a prefill ring");
+    d_free(dcs); d_free(dss); d_free(dcs_f); d_free(dss_f); d_free(dcp); d_free(dsp);
+    d_free(mq); d_free(mqo); d_free(md); d_free(mb); d_free(mo); d_free(moff); d_free(mlen); d_free(mpos);
+  }
+
   // 4. Multi-sequence batching invariance (2 sequences with different lengths in one batch)
   std::vector<float> qkv_b2(2 * len * d_conv), dec_b2(2 * len * H), beta_b2(2 * len * H * P);
   memcpy(qkv_b2.data(), qkv_in.data(), len * d_conv * sizeof(float));

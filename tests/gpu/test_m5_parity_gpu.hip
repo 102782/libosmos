@@ -237,11 +237,10 @@ int main() {
   }
   for (uint32_t d = 0; d < g.n_mtp; d++)
     if (drafts[d] != g.mtp_ids[d]) {
-      // f->mtp_head is Q4_0-quantized shortlist; allow near-tie at step 0 (subsequent steps diverge if step 0 flips)
-      if (d == 0) {
-        float margin = g.mtp_logits[0][g.mtp_ids[0]] - g.mtp_logits[0][drafts[0]];
-        CHECK(margin < 0.25f);
-      }
+      // f->mtp_head is a Q4_0-quantized shortlist: the first draft that differs (at any depth) must be a near-tie;
+      // later depths are conditioned on it, so they can differ freely after that
+      float margin = g.mtp_logits[d][g.mtp_ids[d]] - g.mtp_logits[d][drafts[d]];
+      CHECK(margin < 0.25f);
       break;
     }
 

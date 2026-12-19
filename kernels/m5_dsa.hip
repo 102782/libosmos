@@ -1185,14 +1185,23 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
     }
 
+    // WMMA does not treat a P = 0 x real-V product as exactly neutral, so the shorter token's last tile (the one
+    // holding its partner's extra keys) runs the V phase twice: pass 0 with V masked to the shorter token's own keys
+    // (as the BT=1 kernel zeroes them) for its waves, pass 1 unmasked for the partner's -- 0-ULP == BT=1 either way.
+    const uint32_t short_nk = n_keys0 < n_keys1 ? n_keys0 : n_keys1;
+    const bool split_v = n_keys0 != n_keys1 && k0 < short_nk && short_nk < k0 + kWmAttnBK;
+    const uint32_t short_wm = n_keys0 < n_keys1 ? 0u : 1u;
     const uint32_t k_odd = k_loc & 1u;
-    for (uint32_t vh = 0u; vh < 2u; vh++) {
-      if (vh > 0u) __syncthreads();
+    for (uint32_t pv = 0u; pv < (split_v ? 4u : 2u); pv++) {
+      const uint32_t vh = pv & 1u;
+      const uint32_t vlim = (split_v && pv < 2u) ? short_nk - k0 : kWmAttnBK;
+      const bool mine = !split_v || ((pv < 2u) == (wm == short_wm));
+      if (pv > 0u) __syncthreads();
 #pragma unroll 1
       for (uint32_t kb = 0u; kb < kWmAttnBK; kb += kKeysPerStep) {
         const uint32_t ki = kb + wave * 4u + k_loc;
         const uint32_t ki_even = ki & ~1u;
-        const uint64_t off = sh_off[ki];
+        const uint64_t off = ki < vlim ? sh_off[ki] : ~0ull;
         uint32_t w[8] = {};
         if (off != ~0ull) {
           if constexpr (FP8_KV) {
@@ -1234,7 +1243,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
       __syncthreads();
 
-      if (k0 < my_nkeys) {
+      if (mine && k0 < my_nkeys) {
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < 4u; kt++) {
           const osmos_fa pa = osmos_load_a(sh_p + (wm * 16u) * kWmAttnPRow + kt * 16u, kWmAttnPRow);

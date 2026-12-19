@@ -406,6 +406,39 @@ static void test_dsa_dense_and_sparse(bool fp8_kv, uint32_t HQ, uint32_t IX_H) {
   CHECK(worst_w < 2e-3f);
   check_bit_exact(d_dn(dout_w1, HQ * HD), std::vector<float>(out_w.begin() + 3 * HQ * HD, out_w.end()),
                   fp8_kv ? "dsa wmma fp8 solo==batch" : "dsa wmma bf16 solo==batch");
+
+  // Dense tokens: the paired BT=2 kernel (aligned same-seq dense pairs, HQ=16) == the BT=1 kernel (solo, odd tail),
+  // bit for bit, whichever partner a token is paired with -- a prompt's split into steps must not change its bits.
+  {
+    auto run_dense = [&](const std::vector<uint32_t>& tok) {  // tok: indices into q_pos / Q, all dense
+      const uint32_t n = (uint32_t) tok.size();
+      std::vector<uint32_t> ps(n);
+      std::vector<float> qs(n * HQ * HD);
+      for (uint32_t i = 0; i < n; i++) {
+        ps[i] = q_pos[tok[i]];
+        memcpy(&qs[i * HQ * HD], &Q[tok[i] * HQ * HD], HQ * HD * sizeof(float));
+      }
+      uint32_t *dsq = d_up(std::vector<uint32_t>(n, 0u)), *dps = d_up(ps);
+      int32_t* dnp = d_up(std::vector<int32_t>(n, 0));
+      float *dq = d_up(qs), *dov = d_alloc<float>(n * HQ * HD);
+      M5DsaBatch bd = {1, n, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dsq, dps, dptrs};
+      CHECK(m5_dsa_attn(&bd, dq, dsel, dnp, HQ, HD, TOPK, fp8_kv, true, dov, nullptr, nullptr, nullptr));
+      HIP_CHECK(hipDeviceSynchronize());
+      auto o = d_dn(dov, n * HQ * HD);
+      d_free(dsq); d_free(dps); d_free(dnp); d_free(dq); d_free(dov);
+      return o;
+    };
+    auto row = [&](const std::vector<float>& o, uint32_t i) {
+      return std::vector<float>(o.begin() + i * HQ * HD, o.begin() + (i + 1) * HQ * HD);
+    };
+    const auto trio = run_dense({0, 1, 2}), pair = run_dense({1, 2});  // (0,1)+tail 2, then (1,2)
+    for (uint32_t t = 0; t < 3; t++) {
+      const auto solo = run_dense({t});
+      check_bit_exact(solo, row(trio, t), "dsa wmma dense solo==trio");
+      check_bit_exact(solo, row(out_w, t), "dsa wmma dense solo==batch");
+      if (t) check_bit_exact(solo, row(pair, t - 1), "dsa wmma dense solo==pair");
+    }
+  }
   d_free(dout_w); d_free(dout_w1);
   d_free(dsel_r); d_free(dnp_r); d_free(dsel_r1); d_free(dnp_r1);
 

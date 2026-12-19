@@ -28,6 +28,13 @@ Profile-driven **0-ULP bit-exact** decode and prefill engine/kernel optimization
 - **Multi-threaded `--overlay-q5k` & `--overlay-q8` (`m5_gguf.py`):** added `ctypes` `libggml-base.so` multi-threaded `Q5_K` overlay quantization (~`580 MB/s`) with automatic `Q8_0` fallback for rows not divisible by 256 (`test_m5_gguf.py`: 8/8 pass).
 - **Installer pack (`tools/install/packs.json`, `test_install.py`):** added SHA-256-pinned **`nemochonk-flash`** pack (`mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF` commit `88b7cf69`: 8 lossless shards `237.36 GiB`, `osmos-picks.bin`, inline MoE MTP drafter, opt-in `--q5k-dense` `9.59 GiB`, `--q8-dense` `14.80 GiB`, `--vision` `3.16 GiB` Pixtral 30L, `gpu_gib: 59`, rig aliases `m5-flash` / `mistral5-flash` / `flash-422b`, 1M native context, default `T=1.0, top_p=1.0, min_p=0.005`).
 
+### Review Fixes (`kernels/m5_{gdp,dsa}.hip`, `tests/gpu/test_m5_{ops,dsa,parity}_gpu.hip`, `tools/install/packs.json`, `README.md`)
+
+- **GDP conv ring race (`gdp_conv_silu_chunk_kernel`, `gdp_conv_norm_p3_kernel`):** every 32-token block saved its own ring rows, so in a continuing step (`pos0 >= 0`, `len > ~32`) the save landing on slot `pos0 % 9` could race block 0's read of that slot's previous taps. Only the `t0 == 0` block now writes the ring, after its prologue has loaded those taps, rebuilding each saved window from `qkv_in`. Same bits, no extra launch. New tests compare two-step, token-by-token (split and prenorm) and token-by-token-beside-a-40-token-prefill (chunked kernel) runs with one step, outputs and conv ring.
+- **`dsa_attn_wmma_dense2_kernel` == `BT=1`:** WMMA does not treat a `P = 0` × real-`V` product as exactly neutral. A dense token paired with a longer partner therefore came out up to 1 ULP off its `BT=1` result (solo, odd tail), so a prompt's bits depended on its row parity in the step. The shorter token's last tile now runs the V phase twice, masked to its own keys for its waves and unmasked for the partner's. New test: dense tokens solo == in a trio == in each pair, bit for bit.
+- **Tests:** `test_m5_parity_gpu` checks the first differing MTP draft at any depth (it only checked depth 0).
+- **Docs:** `nemochonk-flash`'s attention/shared weights are `BF16` (no `qscale_weight` in the checkpoint), not `MXFP8` (pack title, README).
+
 ### Exact KLD, Benchmarks & Verification (AMD Strix Halo 128 GB, `performance` mode, 100% 0-ULP bit-exact)
 
 - **Exact full-vocab KLD (512 tokens across full Tekken v15 logits vs lossless BF16 reference: 131,072 vocab on Nano, 262,144 on Flash):**
