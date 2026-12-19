@@ -488,14 +488,14 @@ def run():
     for pid in a.packs:
         if pid not in m["packs"]:
             raise SystemExit(f"no pack {pid!r}: --list names them")
+    if a.int4 and a.npu:
+        raise SystemExit("--int4 --npu: whole-engine W4A4 runs on the GPU alone - cannot be combined with --npu")
     if a.rig:
         rig_rooms(m, a.packs, a.ctx)
     recur = recur_ask(m, a)
     print("the machine:")
     if not (check(host.gpu()) & check(host.gpu_memory(gpu_need(m, a.packs)))):
         raise SystemExit("not a machine osmos runs on as it is: the lines above say why")
-    if a.int4 and a.npu:
-        raise SystemExit("--int4 --npu: whole-engine W4A4 runs on the GPU alone - cannot be combined with --npu")
     if a.npu:
         if not check(host.npu()):
             raise SystemExit("--npu: no NPU osmos can use here - the line above says why (without --npu the GPU runs it)")
