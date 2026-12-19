@@ -45,7 +45,9 @@ ROCM ?= /opt/rocm
 HIPCC := $(ROCM)/bin/hipcc
 # the HIP binaries find ROCm's libraries where they were built against (a RUNPATH: LD_LIBRARY_PATH still wins) - a
 # ROCm outside the system's library path (a vendored SDK, ROCM=...) runs as built, not only /opt/rocm's in ld.so.conf
-HIP_RUNPATH := -Wl,-rpath,$(ROCM)/lib -Wl,--enable-new-dtags
+# -no-pie: the objects are not -fPIC, and ROCm 10.x's clang (TheRock) links PIE by default (ld.lld: relocation
+# R_X86_64_32 cannot be used against local symbol; recompile with -fPIC)
+HIP_RUNPATH := -Wl,-rpath,$(ROCM)/lib -Wl,--enable-new-dtags -no-pie
 HIP_ARCH ?= gfx1151
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 TESTS := $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(wildcard $(TEST_DIR)/*.c))
