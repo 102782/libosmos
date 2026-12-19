@@ -2,11 +2,13 @@
 #include <hip/hip_runtime_api.h>
 #include <limits.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "m5_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/q8.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/fnv.h"
@@ -31,12 +33,13 @@ bool m5_seen(M5Forward *f, const char *step, int layer, void *dev, uint64_t n, b
   return true;
 }
 
-static bool setup_experts(M5Forward *f, uint64_t budget, char *err)
+static bool setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks, char *err)
 {
   const M5Weights *w = f->w;
   const M5Geometry *g = &w->geo;
   const uint32_t E = (uint32_t)g->n_experts;
   const uint32_t ml = (uint32_t)g->n_moe + (f->has_mtp ? 1u : 0u);
+  f->n_moe_slots = ml;
   if (!ml)
     return f->whole = true, true;
   ExpertTensors t[M5_MAX_LAYERS + 1];
@@ -47,8 +50,16 @@ static bool setup_experts(M5Forward *f, uint64_t budget, char *err)
   if (f->has_mtp)
     t[k++] = (ExpertTensors){NULL, w->mtp.moe.exp_up, w->mtp.moe.exp_down, false, true};
   const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, M5_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex};
-  return experts_setup_tensors(&s, err);
+                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, picks,
+                          false};
+  if (!experts_setup_tensors(&s, err))
+    return false;
+  const size_t np = (size_t)ml * E;
+  if (!(f->picks_all = calloc(np, sizeof *f->picks_all)))
+    return osmos_fail(err, "out of memory (expert pick counters)");
+  if (f->whole && (!m5_alloc(&f->bufs, &f->picks_d, np * 4u) || hipMemset(f->picks_d, 0, np * 4u) != hipSuccess))
+    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (expert pick counters)");
+  return true;
 }
 
 static uint64_t compute_identity(const M5Forward *f)
@@ -63,6 +74,10 @@ static uint64_t compute_identity(const M5Forward *f)
   h = fnv_u64((uint64_t)g->gdp_qk_heads, h), h = fnv_u64((uint64_t)g->gdp_qk_dim, h);
   h = fnv_u64((uint64_t)g->gdp_v_dim, h), h = fnv_u64((uint64_t)g->gdp_conv, h);
   h = fnv_u64((uint64_t)g->gdp_householder, h), h = fnv_u64((uint64_t)f->has_mtp, h);
+  uint32_t dmin_bits = 0;
+  memcpy(&dmin_bits, &g->gdp_decay_min, 4);
+  h = fnv_u64((uint64_t)dmin_bits, h);
+  h = fnv_u64((uint64_t)((g->router_logit_bias ? 1u : 0u) | (g->mtp_shortcut_moe ? 2u : 0u)), h);
   for (int l = 0; l < g->n_layers; l++)
     h = fnv_u64((uint64_t)((g->is_gdp[l] ? 1u : 0u) | ((uint32_t)g->ffn_kind[l] << 2)), h);
   for (int i = 0; i < f->w->model->n_files; i++)
@@ -90,7 +105,7 @@ void m5_forward_destroy(M5Forward *f)
     if (f->xfds[i] >= 0)
       close(f->xfds[i]);
   free(f->xfds);
-  free((void *)f->h_tab), free(f->h_ex);
+  free((void *)f->h_tab), free(f->h_ex), free(f->picks_all);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   if (f->w->overlay)
     gpu_free_table(f->ledger, f->w->overlay, f->ov_dev, f->in_joint_ov);
@@ -123,7 +138,7 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
-  f->q8 = !o->no_int8;
+  f->q8 = !o->no_int8 && q8_enabled();
   f->vision = o->vision;
   f->has_mtp = !o->no_mtp && g->mtp_layers > 0 && g->mtp_depth > 0;
   f->draft_depth = !o->no_draft_depth;
@@ -142,10 +157,11 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
             m5_resident_load(f, err) && m5_bufs_make(f, kvt, err);
   if (ok)
     f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) +
-                     (w->overlay ? gpu_table_bytes(w->overlay, f->ov_dev, f->in_joint_ov) : 0) + f->bufs.bytes;
+                     (w->overlay ? gpu_table_bytes(w->overlay, f->ov_dev, f->in_joint_ov) : 0) + f->repack_extra +
+                     f->bufs.bytes;
   const uint64_t bufs_before = f->bufs.bytes;
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
-  ok = ok && setup_experts(f, budget, err) && m5_stream_bufs_make(f, err);
+  ok = ok && setup_experts(f, budget, o->picks, err) && m5_stream_bufs_make(f, err);
   if (ok)
   {
     f->fixed_bytes += f->bufs.bytes - bufs_before;
@@ -175,3 +191,46 @@ float m5_forward_resident_frac(const M5Forward *f)
 bool m5_forward_has_mtp(const M5Forward *f) { return f && f->has_mtp; }
 uint32_t m5_forward_mtp_depth(const M5Forward *f) { return f ? f->mtp_depth : 0; }
 uint64_t m5_identity(const M5Forward *f) { return f ? f->identity : 0; }
+
+const uint64_t *m5_forward_picks(const M5Forward *f)
+{
+  if (!f || !f->picks_all || !f->n_moe_slots)
+    return NULL;
+  if (f->whole && f->picks_d)
+  {
+    const size_t np = (size_t)f->n_moe_slots * (size_t)f->w->geo.n_experts;
+    uint32_t *tmp = malloc(np * sizeof *tmp);
+    if (tmp && gpu_stream_drain(f->st) && hipMemcpy(tmp, f->picks_d, np * sizeof *tmp, hipMemcpyDeviceToHost) == hipSuccess)
+    {
+      for (size_t i = 0; i < np; i++)
+        f->picks_all[i] += tmp[i];
+      (void)hipMemset(f->picks_d, 0, np * sizeof *tmp);
+    }
+    free(tmp);
+  }
+  return f->picks_all;
+}
+
+void m5_forward_waits(const M5Forward *f, uint64_t waits[2], uint64_t wait_ns[2])
+{
+  MembraneStats st = {0};
+  if (f && f->ex.mem)
+    membrane_stats(f->ex.mem, &st);
+  if (waits)
+    waits[0] = st.waits[0], waits[1] = st.waits[1];
+  if (wait_ns)
+    wait_ns[0] = st.wait_ns[0], wait_ns[1] = st.wait_ns[1];
+}
+
+void m5_forward_streamed(const M5Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *guess_read)
+{
+  MembraneStats st = {0};
+  if (f && f->ex.mem)
+    membrane_stats(f->ex.mem, &st);
+  if (streamed)
+    *streamed = st.streamed;
+  if (guessed)
+    *guessed = st.guessed;
+  if (guess_read)
+    *guess_read = st.guess_read;
+}

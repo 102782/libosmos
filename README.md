@@ -33,7 +33,8 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 
 | Pack | Model | Size · Context | Install & serve |
 | --- | --- | --- | --- |
-| `nemochonk-nano --q8-dense` | NemoChonk-Nano-95B *(Mistral 5, Q8 dense + MXFP4/MXFP8)* | 61.6 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-nano --q8-dense --serve` |
+| `nemochonk-nano --q8-dense` | NemoChonk-Nano-95B *(Mistral 5, Q8_0 dense + MXFP4/MXFP8)* | 61.6 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-nano --q8-dense --serve` |
+| `nemochonk-flash --q5k-dense` | NemoChonk-Flash-422B *(Mistral 5, 24B active, Q5_KR + MXFP4)* | 265 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-flash --q5k-dense --serve` |
 | `osmos35b` | osmos35b (Q2 QAT + Q8 dense) | 57.5 GB · 1M | `python3 tools/install/osmos_install.py osmos35b --serve` |
 | `qwen4-35b-a3b-gsq-iq3xxs` | Qwen4-35B-A3B (GSQ-RCO) | 56.5 GB · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b-gsq-iq3xxs --serve` |
 | `qwen4-35b-a3b-q4` | Qwen4-35B-A3B (Q4) | 65 GB · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b-q4 --serve` |
@@ -55,14 +56,15 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 >
 > **502 GB 100% Lossless DeepSeek-V4.1-Flash-1214 (`tools/convert/ds4_lossless_gguf.py`):** repack official `deepseek-ai/DeepSeek-V4.1-Flash-1214` safetensors bit-for-bit into standalone `MXFP4` routed experts + `MXFP8` dense + `BF16` embed/head (`299 GB` weights + shared `203 GB` lossless `MXFP8` Engram via `--engram`, zero quantization/pruning) and run locally on Strix Halo 128 GB at **12.0–13.6 tok/s** drafted (**15.2 tok/s** with opt-in `--q5k-dense`).
 >
-> **Mistral 5 / NemoChonk-Nano-95B-A7B-Preview (`nemochonk-nano`):** SHA-256-pinned pack on Hugging Face (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF`, lossless `58.5 GB` `MXFP4` routed experts + `MXFP8` attention/shared + `BF16` GDP/dense/latent/`lm_head` + inline MoE MTP drafter + Tekken v15, plus standalone converter `tools/convert/m5_gguf.py`). Add `--q8-dense` (`+3.1 GB` `Q8_0` dense overlay, `−3.71 GiB` GPU memory, `+38%` plain / `+18–28%` drafted decode) and/or `--vision` (`+3.3 GB` `BF16` Pixtral 30L projector). All-resident at **1M context** in **`60.3 GiB`** (`--q8-dense`) / **`64.0 GiB`** (lossless) with **97.6% HumanEval-164** (all-time `libosmos` high), **53.5 tok/s** single-stream session / **124.7 tok/s** `S=8` drafted decode, and **650 tok/s** prefill / **24.6 tok/s** plain decode at 1M.
+> **Mistral 5 (`nemochonk-nano` 95B-A7B & `nemochonk-flash` 422B-A24B):** SHA-256-pinned packs on Hugging Face (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF` & `mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF`, lossless `MXFP4` routed experts + `BF16` GDP/dense/latent/`lm_head` (attention/shared: `MXFP8` on Nano, `BF16` on Flash) + inline MoE MTP drafter + Tekken v15, plus standalone converter `tools/convert/m5_gguf.py`). **Nano-95B** fits all-resident at **1M context** in **`59.8 GiB`** (`--q8-dense`, `KLD 0.0033`) / **`62.4 GiB`** (lossless) at **64.8 tok/s** (`35.6` plain, `20.4 s` wall) coding session, **2,018 tok/s** 4K / **1,093 tok/s** 512K / **707 tok/s** 1M prefill, **130.0 tok/s** `S=8` drafted decode, and **97.6% HumanEval-164** / **97.0% GSM8K-100**. **Flash-422B** (`237.4 GiB` lossless, 512 experts × 10 active) streams over NVMe with `osmos-picks.bin` + prefill router read-ahead at **1M context** (`40.9–58.9 GiB` min RAM; opt-in **`--q5k-dense`** repacks to coalesced `Q5_KR` on GPU at **`KLD 0.0160`**, freeing `18.3 GiB` VRAM for `42.4%` resident = `86.7%` hit rate @ 108 GiB), reaching **11.7 tok/s** (`10.0` plain, `171.2 s` wall) coding session, **188.1 tok/s** 5,980-tok plain TTFT, and **12.7 tok/s** `S=4` plain (`11.6` drafted). Both packs support **`--q8-dense`** (`KLD 0.0033` / `0.0041`) and **`--vision`** (`BF16` Pixtral 30L).
 
 <details>
-<summary>All 27 packs &amp; installer flags (<code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
+<summary>All 28 packs &amp; installer flags (<code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
 
 | Pack | Size | Context | Notes |
 | --- | --- | ---: | --- |
-| `nemochonk-nano` | 58.5 GB *(+3.1 GB `--q8-dense`, +3.3 GB `--vision`)* | 1M | Lossless Mistral 5 95B-A7B (`MXFP4` experts + `MXFP8` attn/shared + `BF16` GDP/dense + inline MoE MTP; **60.3–64.0 GiB all-resident @ 1M**, **97.6% HumanEval**); supports `--q8-dense`, `--vision` |
+| `nemochonk-nano` | 58.5 GB *(+3.1 GB `--q8-dense`, +3.3 GB `--vision`)* | 1M | Lossless Mistral 5 95B-A7B (`MXFP4` experts + `MXFP8` attn/shared + `BF16` GDP/dense + inline MoE MTP; **59.8–62.4 GiB all-resident @ 1M**, **64.8 tok/s** session / **2,018 tok/s** 4K prefill w/ `--q8-dense`, **97.6% HumanEval**); supports `--q8-dense`, `--vision` |
+| `nemochonk-flash` | 254.9 GB *(+10.3 GB `--q5k-dense`, +15.9 GB `--q8-dense`, +3.4 GB `--vision`)* | 1M | Lossless Mistral 5 422B-A24B (512 experts × 10 active, `MXFP4` experts + `BF16` attn/shared/GDP/dense + inline MoE MTP + `osmos-picks.bin`; **11.7 tok/s** session / **188 tok/s** TTFT w/ `--q5k-dense`, `KLD 0.016`); supports `--q5k-dense`, `--q8-dense`, `--vision` |
 | `osmos35b` | 16.6 GB + 41 GB Engram (SSD) | 1M | Q2_0-QAT + 6 FP8 layers + Q8_0 dense (~34 GiB all-resident); liberated + post-trained; supports `--dflash2`, `--vision`, `--recur` |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 15.5 GB + 41 GB Engram (SSD) | 1M | Fastest 35B MoE (~29 GiB RAM); supports `--dflash2`, `--vision`, `--recur` |
 | `qwen4-35b-a3b-q4` | 23.7 GB + 41 GB Engram (SSD) | 1M | Fast Q4 Qwen4 (~37 GiB RAM); supports `--dflash2`, `--vision`, `--recur` |
@@ -82,8 +84,8 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `gsq-rco-coder` | 72.1 GB + 203 GB Engram (shared) | 1M | 192-expert all-resident DeepSeek coder (`-uncensored` variant available) |
 
 Installer flags:
-- `--q5k-dense`: apply the opt-in 4.25 GB `Q5_K` dense overlay (tiled `Q5_KR` attention, output head, and L27–39 shared experts) on any DeepSeek-V4.1-Flash-1214 pack without modifying base shards (`−0.8 GiB` VRAM; best on `osmos-evo-1214-s` and greedy/multi-stream `ud-iq1_m-1214`; on `osmos-evo-1214`, stock dense stays faster for greedy & multi-stream drafted decode).
-- `--q8-dense`: apply an opt-in `Q8_0` dense overlay (`--overlay-q8` on Mistral 5 / NemoChonk-Nano-95B: 219 `Q8_0` GDP, latent MoE, and `lm_head` tensors; `−3.71 GiB` VRAM, `+38%` plain / `+18–28%` drafted decode with lossless `token_embd`, routers, DSA indexers, convs, and norms).
+- `--q5k-dense`: apply an opt-in `Q5_K` dense overlay (repacked in-place to tiled `Q5_KR` on GPU) without modifying base shards: on **Mistral 5 Flash** (`nemochonk-flash` 10.3 GB: **KLD 0.0160** vs BF16, `−18.3 GiB` VRAM -> `+1,675` resident experts, **11.7 tok/s** session / **+45% to +72%** over lossless); on **DeepSeek-V4.1-Flash-1214** (4.25 GB: `−0.8 GiB` VRAM, best on `osmos-evo-1214-s`, `ud-q2_k_xl-1214`, and greedy/multi-stream `ud-iq1_m-1214`).
+- `--q8-dense`: apply an opt-in `Q8_0` dense overlay on **Mistral 5** (`nemochonk-nano` 3.1 GB / `nemochonk-flash` 15.9 GB: GDP, latent MoE, and `lm_head` tensors; **KLD 0.0033 / 0.0041** vs BF16, `−2.5 / −13.1 GiB` VRAM, lossless `token_embd`, routers, DSA indexers, convs, and norms).
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4, Qwen3.8, and Mistral 5 (Pixtral 30L) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
@@ -170,9 +172,9 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen4-35b-a3b-q4` | 32K | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
 | `minicpm5` | 32K | 69.0 / 102.7 / 147.9 / **197.5 tok/s** | 97.6 / 131.4 / 193.8 / **252.2 tok/s** |
 | `qwen4-35b-a3b-fp8` | 32K | 30.0 / 52.2 / 86.3 / **136.1 tok/s** | 63.9 / 99.9 / 159.9 / **213.0 tok/s** |
-| `nemochonk-nano --q8-dense` *(95B)* | 32K | 32.1 / 53.9 / 86.3 / **115.6 tok/s** | 46.7 / 74.6 / 95.3 / **124.7 tok/s** *(119.3 clean)* |
+| `nemochonk-nano --q8-dense` *(95B)* | 32K | 34.4 / 58.2 / 91.3 / **121.4 tok/s** | 48.1 / 77.0 / 99.1 / **130.0 tok/s** *(122.5 clean)* |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 30.9 / 52.2 / 67.7 (**79.8**) / **100.5 tok/s** | 48.0 / 75.3 / 92.5 (**101.8**) / **124.6 tok/s** |
-| `nemochonk-nano` *(95B lossless)* | 32K | 23.3 / 40.9 / 69.0 / **100.6 tok/s** | 36.6 / 58.5 / 83.1 / **106.1 tok/s** *(101.7 clean)* |
+| `nemochonk-nano` *(95B lossless)* | 32K | 24.6 / 43.6 / 72.3 / **104.6 tok/s** | 39.3 / 61.9 / 87.1 / **110.6 tok/s** *(102.4 clean)* |
 | `inkling-2-mini` | 1M | 29.2 / 42.2 / 58.7 / **82.0 tok/s** | 35.2 / 51.5 / 73.9 / **99.4 tok/s** |
 | `gsq-rco-coder` | 32K | 21.3 / 35.1 / 51.4 / **68.8 tok/s** | 30.5 / 47.2 / 61.5 / **74.4 tok/s** |
 | `osmos-evo-1214-s --q5k-dense` | 32K | 19.0 / 31.9 / 48.9 / **64.6 tok/s** | 30.3 / 42.8 / 53.6 / **70.3 tok/s** |
@@ -185,6 +187,9 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `osmos-evo-inkling` | 512K | 10.8 / 20.8 / **28.2** / 27.4 tok/s | 13.6 / 20.1 / **28.9** / 24.7 tok/s |
 | `ud-q2_k_xl-1214` | 32K | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** *(32.1 clean)* |
 | `ds1214-lossless` *(502 GB, converter)* | 32K | 6.9 / 9.7 / **12.8** / 9.9 tok/s | 8.3 / 10.9 / **12.4** *(13.0 clean)* / 8.2 *(9.2 clean)* tok/s |
+| `nemochonk-flash --q5k-dense` *(422B `Q5_KR`)* | 32K | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | **9.6** / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
+| `nemochonk-flash --q8-dense` *(422B)* | 32K | 7.7 / 10.1 / **12.5 tok/s** *(12.6 clean)* | **9.0** / 10.2 / **11.3 tok/s** *(11.6 clean)* |
+| `nemochonk-flash` *(422B lossless)* | 32K | 5.1 / 7.2 / **8.1 tok/s** *(S=1/2/4)* | **6.1** / 7.4 / **7.6 tok/s** *(S=1/2/4)* |
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 32/32 turns)
 
@@ -274,9 +279,9 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `qwen4-35b-a3b-fp8` | **2,410** | **2,412** | **2,380** | **2,329** | **2,239** | **2,053** @ 256K · **1,760** @ 512K · **1,379** @ 1M |
 | `qwen4-35b-a3b-gsq-iq3xxs` | **2,352** | **2,316** | **2,297** | **2,250** | **2,150** | **1,952** @ 256K · **1,700** @ 512K · **1,341** @ 1M |
 | `qwen4-35b-a3b-q4` | **2,302** | **2,278** | **2,247** | **2,204** | **2,121** | **1,929** @ 256K · **1,702** @ 512K · **1,334** @ 1M |
+| `nemochonk-nano --q8-dense` | **2,018** | **1,997** | **1,965** | **1,898** | **1,751** | **1,494** @ 256K · **1,093** @ 512K · **707** @ 1M |
+| `nemochonk-nano` *(lossless)* | **1,916** | **1,933** | **1,894** | **1,829** | **1,691** | **1,449** @ 256K · **1,075** @ 512K |
 | `inkling-2-mini` | **1,516** | **1,548** | **1,477** | **1,336** | **1,095** | **812** @ 256K · **523** @ 512K |
-| `nemochonk-nano --q8-dense` | **1,361** | **1,335** | **1,315** | **1,277** | **1,208** | **1,082** @ 256K · **886** @ 512K · **650** @ 1M |
-| `nemochonk-nano` *(lossless)* | **1,318** | **1,300** | **1,283** | **1,243** | **1,178** | **1,062** @ 256K · **872** @ 512K |
 | `qwen38-ud-iq3_xxs` | **1,320** | **1,312** | **1,298** | **1,273** | **1,231** | **639** @ 508K |
 | `gsq-rco-coder` | 259\* | **568** | **688** | **750** | **704** | — |
 | `osmos-evo-1214-s --q5k-dense` | 183\* | **464** | **595** | **652** | **637** | **571** @ 256K |
@@ -301,10 +306,10 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `qwen4-35b-a3b-gsq-iq3xxs` | **54.8** | **54.0** | **54.9** | **53.4** | **50.5** | **46.9** @ 256K · **41.8** @ 512K · **35.7** @ 1M | −8.0% |
 | `osmos35b` | **51.1** | **50.5** | **50.8** | **49.5** | **47.1** | **43.9** @ 256K · **39.3** @ 512K · **33.9** @ 1M | −7.8% |
 | `qwen4-35b-a3b-q4` | **47.3** | **47.3** | **47.1** | **46.5** | **44.5** | **42.1** @ 256K · **38.4** @ 512K · **33.6** @ 1M | −5.8% |
-| `nemochonk-nano --q8-dense` | **32.7** | **32.4** | **32.2** | **31.6** | **30.5** | **29.3** @ 256K · **27.6** @ 512K · **24.6** @ 1M | −6.7% |
+| `nemochonk-nano --q8-dense` | **34.7** | **34.6** | **34.3** | **33.6** | **32.4** | **31.1** @ 256K · **29.2** @ 512K · **25.9** @ 1M | −6.7% |
 | `qwen38-ud-iq3_xxs` | **31.1** | **30.9** | **30.6** | **30.2** | **28.9** | — | −6.9% |
 | `qwen4-35b-a3b-fp8` | **29.8** | **29.6** | **29.6** | **29.2** | **28.5** | **27.3** @ 256K · **25.5** @ 512K · **23.1** @ 1M | −4.5% |
-| `nemochonk-nano` *(lossless)* | **23.6** | **23.4** | **23.3** | **23.0** | **22.5** | **21.8** @ 256K · **20.9** @ 512K | −4.8% |
+| `nemochonk-nano` *(lossless)* | **24.7** | **24.6** | **24.5** | **24.1** | **23.5** | **22.8** @ 256K · **21.8** @ 512K | −5.1% |
 | `inkling-2-mini` | **28.9** | **27.6** | **26.2** | **23.7** | **19.8** | **14.9** @ 256K | −31.5% |
 | `osmos-evo-inkling` | **22.6** | **22.1** | **21.2** | **19.7** | **17.2** | — | −23.9% |
 | `gsq-rco-coder` | **21.3** | **21.1** | **21.0** | **20.7** | **20.6** | — | −3.2% |
@@ -341,10 +346,10 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `qwen4-35b-a3b-fp8` | **82.3** / 30.5 (`85.9` greedy · **53.5** `--dflash2`) | **15.1 s** (`13.9 s` greedy · `17.2 s` DF2) | **22.7 GiB** |
 | `minicpm5` | **76.3** / 65.6 | **14.0 s** | **12.0 GiB** |
 | `qwen38-ud-iq3_xxs` | **72.9** / 31.3 | **23.3 s** | **49.6 GiB** |
-| `nemochonk-nano --q8-dense` *(95B)* | **53.5** / 32.4 (**53.5** greedy) | **31.1 s** (**27.9 s** greedy) | **60.3 GiB** *(1M ctx)* |
+| `nemochonk-nano --q8-dense` *(95B)* | **64.8** / 35.6 *(greedy)* | **20.4 s** | **59.8 GiB** *(1M ctx)* |
+| `nemochonk-nano` *(95B lossless)* | **48.8** / 25.3 *(greedy)* | **24.5 s** | **62.4 GiB** *(1M ctx)* |
 | `gsq-rco-coder` | **48.3** / 21.7 (`50.5` greedy) | **52.9 s** | **16.6 GiB** *(77.1 total)* |
 | `osmos-evo-1214-s --q5k-dense` | **39.2** / 19.7 (**48.1** greedy) | **64.8 s** (**63.2 s** greedy) | **17.3 GiB** |
-| `nemochonk-nano` *(95B lossless)* | **44.8** / 23.6 (**45.1** greedy) | **32.8 s** (**31.8 s** greedy) | **64.0 GiB** *(1M ctx)* |
 | `osmos-evo-1214-s` | **38.2** / 18.0 (**46.0** greedy) | **69.8 s** (**65.9 s** greedy) | **18.1 GiB** |
 | `ud-iq1_m-1214` | **39.1** / 17.5 (**42.8** greedy; `--q5k-dense`: **44.4** greedy) | **74.4 s** (**66.3 s** greedy; `63.4 s` Q5) | **17.9 GiB** (`17.3` Q5) |
 | `osmos-evo-1017` | **40.4** / 18.5 (**41.5** greedy) | **75.7 s** (`70.2 s` greedy) | **17.3 GiB** |
@@ -353,6 +358,7 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `osmos-evo-inkling` | **36.0** / 16.7 | **86.8 s** | **21.4 GiB** |
 | `ud-q2_k_xl-1214` | **26.9** / 13.6 (**29.2** greedy; `--q5k-dense`: **32.1** / **34.3** greedy) | **122.1 s** (**109.8 s** greedy; `104.2 s` Q5) | **18.9 GiB** |
 | `ds1214-lossless` *(502 GB, converter)* | **12.0** / 9.5 (**13.6** greedy; **12.3** `T=0.6`; `--q5k-dense`: **15.2** / 10.2) | **213.3 s** (**188.1 s** greedy; `199.7 s` Q5) | **22.7 GiB** (`20.2` Q5) |
+| `nemochonk-flash --q5k-dense` *(422B `Q5_KR`)* | **11.7** / 10.0 *(greedy; `--q8-dense`: **9.9** / 8.2; lossless: **6.8** / 5.5)* | **171.2 s** *(188.5 s Q8 · 232.2 s lossless)* | **40.9 GiB** min *(42.4% res @ 108 GiB)* |
 
 </details>
 

@@ -6,6 +6,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/m5/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -20,9 +21,10 @@ static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_
 
 #define M5_F sizeof(float)
 #define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
-#define M5_EXPERT_READERS 8
+#define M5_EXPERT_READERS 12
 #define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
 #define M5_IX_SCORE_CAP_BYTES (128ull << 20)
+#define M5_ATTN_SCR_CAP_BYTES (512ull << 20)
 
 /* F32 device pointers for one decoder block's 1D norms/scales/conv weights (dequantized from BF16 if needed) */
 typedef struct M5LayerF32
@@ -48,7 +50,8 @@ struct M5Forward
   const M5Weights *w;
   uint32_t max_tokens, max_ctx, logit_rows, x16_tokens;
   uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
-  uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk (caps score scratch <= 64 MiB) */
+  uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
+  uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
   bool whole, q8, kv_full, has_mtp, draft_depth, vision;
   uint32_t mtp_depth;
   uint64_t identity;
@@ -57,7 +60,8 @@ struct M5Forward
   void *wait_ev;
   void **dev, **ov_dev; /* per-GgufTensor device pointers (model + optional overlay) */
   bool *in_joint, *in_joint_ov;
-  void *j_gdp[M5_MAX_LAYERS]; /* concatenated [gdp_qkv, gdp_o_gate, gdp_decay, gdp_beta] (indexed by gdp_idx) */
+  void *j_gdp[M5_MAX_LAYERS];    /* concatenated [gdp_qkv, gdp_o_gate, gdp_decay, gdp_beta] (indexed by gdp_idx) */
+  void *j_gdp_db[M5_MAX_LAYERS]; /* contiguous [gdp_decay, gdp_beta] (H + H*P rows) for prefill WMMA */
   void *j_dsa[M5_MAX_LAYERS]; /* concatenated [q, k, v] (indexed by dsa_idx) */
   void *j_moe[M5_MAX_LAYERS]; /* concatenated [router, lat_down] when same qtype (indexed by moe_idx) */
   void *j_mtp_dsa, *j_mtp_moe;
@@ -88,6 +92,7 @@ struct M5Forward
   float **pin_conv_ptrs, **d_conv_ptrs; /* [n_gdp][M5_MAX_RUNS] per-layer seq conv state ptrs */
   float **pin_ssm_ptrs, **d_ssm_ptrs;   /* [n_gdp][M5_MAX_RUNS] per-layer seq ssm state ptrs */
   int32_t *pin_flags, *overflow, *fault;
+  uint32_t *run_live_h, *run_live_d;
   OverflowFlag ovf;
 
   /* Optional vision span staging & last-step span metadata (for multimodal MTP seeding) */
@@ -123,7 +128,7 @@ struct M5Forward
   void *x16_dense;
 
   /* Phase: Shortcut Latent MoE (also used by MTP) */
-  float *sh_u, *sh_a, *sh_o, *logit_r, *wtok, *rin, *wsel, *rsum, *rnorm, *out_moe;
+  float *sh_u, *sh_a, *sh_o, *logit_r, *wtok, *rin, *wsel, *rnorm, *out_moe;
   float *eg_u, *eg_h, *eg_y, *xg;
   int8_t *xq, *hq;
   float *xqd, *hqd;
@@ -147,7 +152,7 @@ struct M5Forward
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin;
   uint64_t moe_cap;
-  int32_t *pin_idx;
+  int32_t *pin_idx, *pin_gidx;
   float *pin_w;
 
   /* Routed experts behind membrane (trunk n_moe slots + optional MTP slot n_moe) */
@@ -155,7 +160,10 @@ struct M5Forward
   int *xfds;
   const void **exp_tab, **h_tab;
   const void *(*h_ex)[POOL_PARTS];
-  uint64_t fixed_bytes, pinned_bytes;
+  uint32_t n_moe_slots;
+  uint32_t *picks_d;   /* [n_moe_slots * E] device pick counters (when whole) */
+  uint64_t *picks_all; /* [n_moe_slots * E] host cumulative pick counters */
+  uint64_t fixed_bytes, pinned_bytes, repack_extra;
 
   /* Shared paged KV + indexer K pool (n_dsa trunk layers + optional 1 MTP layer) */
   KvPool *kv_pool;
@@ -205,6 +213,33 @@ typedef struct M5Run
   uint32_t off, len;
 } M5Run;
 
+/* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR
+   for coalesced tiled decode/prefill; token_embd.weight stays row-major (ops_embed) */
+static inline bool m5_repacks_q5k(const M5Forward *f, const GgufTensor *t)
+{
+  return t && t != f->w->embed && t->type == QUANT_Q5_K && t->n_dims == 2 && t->dims[1] % MM_TILE == 0 &&
+         t->dims[0] % QUANT_Q5_K_VALUES == 0;
+}
+static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
+{
+  return m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
+}
+static inline bool m5_side_fits_d(const M5Forward *f, uint32_t n)
+{
+  const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) & ~(uint64_t)(MM_TILE - 1u);
+  return n <= f->x16_tokens && (f->w->geo.n_embd % MM_TILE) == 0 && n16 * 2u <= (uint64_t)f->max_tokens * M5_F;
+}
+static inline bool m5_sc_side_ok(const M5Forward *f, int nl, uint32_t n, bool read)
+{
+  const M5Geometry *g = &f->w->geo;
+  if (!read || g->ffn_kind[nl] != M5_FFN_MOE || !m5_side_fits_d(f, n))
+    return false;
+  const M5MoeTensors *mt = &f->w->layer[nl].moe;
+  const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, lat = (uint32_t)g->latent_dim;
+  const uint32_t rt = m5_type(f, mt->router), lt = m5_type(f, mt->lat_down);
+  return m5_mm_known(rt) && mm_fits(rt, E, D) && m5_mm_known(lt) && mm_fits(lt, lat, D);
+}
+
 static inline const void *m5_dev(const M5Forward *f, const GgufTensor *t)
 {
   const Gguf *o = f->w->overlay;
@@ -230,13 +265,26 @@ bool m5_mat_on(M5Forward *f, const GgufTensor *t, uint32_t rows, float *y, const
 bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
 
+typedef struct M5MoePrefetch
+{
+  bool active;
+  uint32_t guess_k;
+  MoeRoute rt;
+} M5MoePrefetch;
+
+/* Streamed next-MoE-layer prompt read-ahead (hip_m5_ahead.c) */
+bool m5_ahead_queue(M5Forward *f, int layer_id, uint32_t n, uint32_t *gk_out);
+void m5_ahead_issue(M5Forward *f, int layer_id, uint32_t n, uint32_t gk);
+
 /* Layers & MoE (hip_m5_layer.c / hip_m5_moe.c) */
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
                 const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, bool fp8_kv,
                 uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *x_in, bool on_x, bool read, float *out,
                 int layer_id);
+bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
+                     uint32_t n, bool read, const float *x_sc, M5MoePrefetch *pf);
 bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
                 uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
-                float *out_sh, int layer_id);
-bool m5_layer_prep0(M5Forward *f, uint32_t n);
-bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l, bool read);
+                float *out_sh, int layer_id, const M5MoePrefetch *pf);
+bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x);
+bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l, bool read, bool *on_x);

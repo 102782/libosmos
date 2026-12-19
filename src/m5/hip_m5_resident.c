@@ -1,4 +1,5 @@
 /* Mistral 5 resident weight upload, overlay resolution, F32 norm conversion, joint concatenation & MTP draft head */
+#include <hip/hip_runtime_api.h>
 #include <stdlib.h>
 
 #include "m5_impl.h"
@@ -133,6 +134,8 @@ static bool try_join(M5Forward *f, const GgufTensor *const *t, int k, void **slo
   if (k < 2)
     return true;
   const uint32_t ty = t[0]->type;
+  if (m5_repacks_q5k(f, t[0]))
+    return true; /* Q5_K dense matrices repack individually to Q5_KR (mv_joint takes row-major types only) */
   const bool ov0 = in_gguf(f->w->overlay, t[0]);
   for (int i = 1; i < k; i++)
     if (t[i]->type != ty || in_gguf(f->w->overlay, t[i]) != ov0)
@@ -156,8 +159,19 @@ static bool build_joints(M5Forward *f, char *err)
     const M5Layer *L = &w->layer[l];
     if (g->is_gdp[l])
     {
+      const int gi = g->gdp_idx[l];
       const GgufTensor *jt[4] = {L->gdp_qkv, L->gdp_o_gate, L->gdp_decay, L->gdp_beta};
-      ok = try_join(f, jt, 4, &f->j_gdp[g->gdp_idx[l]]);
+      ok = try_join(f, jt, 4, &f->j_gdp[gi]);
+      if (ok)
+      {
+        if (f->j_gdp[gi])
+          f->j_gdp_db[gi] = (uint8_t *)f->j_gdp[gi] + L->gdp_qkv->bytes + L->gdp_o_gate->bytes;
+        else
+        {
+          const GgufTensor *db[2] = {L->gdp_decay, L->gdp_beta};
+          ok = try_join(f, db, 2, &f->j_gdp_db[gi]);
+        }
+      }
     }
     else
     {
@@ -199,11 +213,42 @@ static bool build_mtp_head(M5Forward *f, char *err)
   return true;
 }
 
+/* Repack uploaded Q5_K 2D dense matrices (rows%16==0, cols%256==0) to coalesced Q5_KR in-place per tensor */
+static bool repack_q5k_table(M5Forward *f, const Gguf *g, void **dev, const bool *in_joint, char *err)
+{
+  if (!g || !dev)
+    return true;
+  for (size_t i = 0; i < g->n_tensors; i++)
+  {
+    const GgufTensor *t = &g->tensors[i];
+    if (!dev[i] || (in_joint && in_joint[i]) || !m5_repacks_q5k(f, t))
+      continue;
+    void *src = dev[i], *dst = NULL;
+    const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
+    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
+      return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (Q5_K repack)");
+    if (!quant_repack_q5k(src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) ||
+        hipDeviceSynchronize() != hipSuccess)
+    {
+      (void)hipDeviceSynchronize();
+      ledger_free(f->ledger, dst);
+      return osmos_fail(err, "m5: %s Q5_K repack failed", t->name);
+    }
+    ledger_free(f->ledger, src);
+    dev[i] = dst;
+    f->repack_extra += packed - t->bytes;
+  }
+  return true;
+}
+
 bool m5_resident_load(M5Forward *f, char *err)
 {
   const M5Weights *w = f->w;
+  /* build_mtp_head runs before repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
   return gpu_upload_table(f->ledger, w->model, M5_READ_PIECE, not_resident_model, f, &f->dev, err) &&
          (!w->overlay ||
           gpu_upload_table(f->ledger, w->overlay, M5_READ_PIECE, not_resident_ov, f, &f->ov_dev, err)) &&
-         convert_f32_params(f, err) && build_joints(f, err) && build_mtp_head(f, err);
+         convert_f32_params(f, err) && build_joints(f, err) && build_mtp_head(f, err) &&
+         repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
+         repack_q5k_table(f, w->overlay, f->ov_dev, f->in_joint_ov, err);
 }

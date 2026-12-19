@@ -57,6 +57,10 @@ bool m5_route_sigmoid(const float *logits, const float *bias, uint32_t n, uint32
 /* scatter src[i] -> dst[idx[i]] for i < n (for routing weights into expert-sorted rows) */
 bool m5_scatter_f32(float *dst, const float *src, const int32_t *idx, uint32_t n, void *stream);
 
+/* fused gather-sum over K expert rows + RMSNorm (+ optional tiled f16 side output) for M5 Latent MoE */
+bool m5_gather_sum_rms(const float *src, const int32_t *sidx, uint32_t K, uint32_t n, uint32_t dim, const float *gamma,
+                       float eps, float *out, const Q4xX16 *side, void *stream);
+
 /* copy vision span rows [n_rows][dim] into embedding buffer x starting at row t0 */
 bool m5_embed_overwrite(float *x, uint32_t t0, const float *rows, uint32_t n_rows, uint32_t dim, void *stream);
 
@@ -75,17 +79,28 @@ typedef struct M5GdpBatch
   uint32_t n_slots;          /* ring buffer slots per sequence (M5_MAX_BACK + 1 = 9) */
   float *const *conv_states; /* per-seq device ptr: [n_slots][d_conv][k_conv - 1] F32 */
   float *const *ssm_states;  /* per-seq device ptr: [n_slots][H][V][K] F32 */
+  uint32_t max_len;          /* optional upper bound on max_s tok_len[s] (0: single-chunk serial conv) */
 } M5GdpBatch;
 
 /* causal depthwise conv1d (k=4, tap 0 oldest .. tap 3 newest, raw pre-conv F32 state) + SiLU */
 bool m5_gdp_conv_silu(const M5GdpBatch *b, const float *qkv_in, const float *conv_w, uint32_t d_conv, uint32_t k_conv,
                       float *qkv_out, void *stream);
 
-/* Householder-P recurrence: FP32 L2-norm(q, k, 1e-6), q *= 1/sqrt(K), g = -exp(A_log)*softplus(decay + dt_bias),
-   beta = sigmoid(b_raw), decay ONCE before p=0, P sequential Householder updates, readout ONCE after p=P-1 */
+/* causal depthwise conv1d (k=4) + SiLU + fused Q/K L2-norm + decay/beta gate prep (0-ULP with split path).
+   If db_packed != NULL, reads packed [total_tokens][H + H*P] raw decay+beta and writes decay_out / beta_out;
+   otherwise transforms decay_out and beta_out in-place. */
+bool m5_gdp_conv_norm_gates(const M5GdpBatch *b, const float *qkv_in, const float *conv_w, uint32_t d_conv,
+                            uint32_t k_conv, float *qkv_out, const float *db_packed, float *decay_out, float *beta_out,
+                            const float *a_log, const float *dt_bias, float decay_min, uint32_t n_heads, uint32_t k_dim,
+                            uint32_t v_dim, uint32_t n_hh, uint32_t total_tokens, void *stream);
+
+/* Householder-P recurrence: FP32 L2-norm(q, k, 1e-6), q *= 1/sqrt(K),
+   g = max(-exp(A_log)*softplus(decay + dt_bias), decay_min), beta = sigmoid(b_raw),
+   decay ONCE before p=0, P sequential Householder updates, readout ONCE after p=P-1.
+   If prenorm=true, qkv already holds L2-normed q/k and decay_raw/beta_raw hold final decay/beta. */
 bool m5_gdp_recur(const M5GdpBatch *b, const float *qkv, const float *decay_raw, const float *beta_raw,
-                  const float *a_log, const float *dt_bias, uint32_t n_heads, uint32_t k_dim, uint32_t v_dim,
-                  uint32_t n_hh, float *out, void *stream);
+                  const float *a_log, const float *dt_bias, float decay_min, uint32_t n_heads, uint32_t k_dim,
+                  uint32_t v_dim, uint32_t n_hh, bool prenorm, float *out, void *stream);
 
 /* Mamba2 gated per-head RMSNorm: RMSNorm_{v_dim}(o * silu(z), eps) * o_norm_w; optional x16 side output */
 bool m5_gdp_o_gate_norm(const float *o, const float *z, const float *w, float eps, uint32_t n, uint32_t n_heads,
@@ -131,9 +146,9 @@ bool m5_dsa_ix_select(const M5DsaBatch *b, const float *iq_deq, const float *iw_
 /* scratch bytes for split-K sparse MQA attention (max_tokens * max_chunks * n_heads * (head_dim + 2) * 4) */
 uint64_t m5_dsa_attn_scratch(uint32_t max_tokens, uint32_t n_heads, uint32_t head_dim);
 
-/* Split-K deterministic FP32 sparse MQA attention (HQ=16, HKV=1, HD=256; fp8_kv or bf16_kv; NoPE) */
+/* Sparse MQA attention (HQ=16 or 32, HKV=1, HD=256; fp8_kv or bf16_kv; NoPE; read=true uses tiled WMMA) */
 bool m5_dsa_attn(const M5DsaBatch *b, const float *q, const int32_t *sel, const int32_t *npick, uint32_t n_heads,
-                 uint32_t head_dim, uint32_t topk, bool fp8_kv, float *out, const Q4xX16 *side, void *scratch,
-                 void *stream);
+                 uint32_t head_dim, uint32_t topk, bool fp8_kv, bool read, float *out, const Q4xX16 *side,
+                 void *scratch, void *stream);
 
 #endif

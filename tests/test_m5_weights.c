@@ -174,6 +174,8 @@ static void check_synthetic_and_overlay(void)
   if (!w)
     fprintf(stderr, "synthetic m5_weights_create failed: %s\n", err);
   assert(w && !w->overlay && w->output->type == QTYPE_BF16 && w->layer[0].gdp_out->type == QTYPE_BF16);
+  /* backward-compatible defaults for v0.32.0 Nano GGUFs without the new optional keys */
+  assert(!w->geo.router_logit_bias && w->geo.mtp_shortcut_moe && w->geo.gdp_decay_min < -1e30f);
   /* a valid file of shapes the GPU kernels don't run: refused by m5_forward_create's check, before any step */
   osmos_clear(err);
   assert(!m5_geo_kernels_ok(&w->geo, err) && strstr(err, "attention"));
@@ -183,8 +185,13 @@ static void check_synthetic_and_overlay(void)
     k.ix_heads = M5_KERNEL_IX_HEADS, k.ix_topk = M5_KERNEL_TOPK;
     k.gdp_qk_dim = M5_KERNEL_GDP_K, k.gdp_v_dim = M5_KERNEL_GDP_V;
     assert(m5_geo_kernels_ok(&k, err));
+    k.n_heads = M5_KERNEL_HEADS_MAX; /* Flash 32 heads accepted */
+    assert(m5_geo_kernels_ok(&k, err));
     M5Geometry b = k;
-    b.ix_heads = M5_KERNEL_IX_HEADS + 1;
+    b.n_heads = 24;
+    osmos_clear(err);
+    assert(!m5_geo_kernels_ok(&b, err) && strstr(err, "attention"));
+    b = k, b.ix_heads = M5_KERNEL_IX_HEADS + 1;
     osmos_clear(err);
     assert(!m5_geo_kernels_ok(&b, err) && strstr(err, ".dsa"));
     b = k, b.ix_topk = M5_KERNEL_TOPK + 1;
@@ -227,10 +234,135 @@ static void check_synthetic_and_overlay(void)
   gguf_destroy(ov);
 
   gguf_destroy(g);
+
+  /* Flash-style synthetic check: router_bias_space="logit", decay_lower_bound=-20.0, mtp.shortcut_moe=false */
+  {
+    Buf fkvs = {0};
+    int fnk = 0;
+    kv_str(&fkvs, "general.architecture", "mistral5"), fnk++;
+    kv_u32(&fkvs, "mistral5.block_count", 1), fnk++;
+    kv_u32(&fkvs, "mistral5.embedding_length", (uint32_t)D), fnk++;
+    kv_u32(&fkvs, "mistral5.context_length", 1024), fnk++;
+    kv_u32(&fkvs, "mistral5.vocab_size", (uint32_t)V), fnk++;
+    kv_f32(&fkvs, "mistral5.attention.layer_norm_rms_epsilon", 1e-5f), fnk++;
+    kv_str(&fkvs, "mistral5.block_mixer", "*"), fnk++;
+    kv_str(&fkvs, "mistral5.block_ffn", "E"), fnk++;
+    kv_u32(&fkvs, "mistral5.wide_residual.streams", (uint32_t)S), fnk++;
+    kv_f32(&fkvs, "mistral5.wide_residual.max_forget", 0.1f), fnk++;
+    kv_u32(&fkvs, "mistral5.attention.head_count", 32), fnk++;
+    kv_u32(&fkvs, "mistral5.attention.head_count_kv", 1), fnk++;
+    kv_u32(&fkvs, "mistral5.attention.key_length", 256), fnk++;
+    kv_u32(&fkvs, "mistral5.attention.value_length", 256), fnk++;
+    kv_u32(&fkvs, "mistral5.dsa.topk", 2048), fnk++;
+    kv_u32(&fkvs, "mistral5.dsa.head_count", 8), fnk++;
+    kv_u32(&fkvs, "mistral5.dsa.head_dim", 128), fnk++;
+    kv_f32(&fkvs, "mistral5.dsa.norm_eps", 1e-6f), fnk++;
+    kv_bool(&fkvs, "mistral5.dsa.fp8_kv_cache", true), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.qk_head_count", 40), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.v_head_count", 40), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.qk_head_dim", 128), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.v_head_dim", 64), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.conv_kernel", 4), fnk++;
+    kv_u32(&fkvs, "mistral5.gdp.num_householder", 3), fnk++;
+    kv_f32(&fkvs, "mistral5.gdp.decay_lower_bound", -20.0f), fnk++;
+    kv_u32(&fkvs, "mistral5.feed_forward_length", (uint32_t)FF), fnk++;
+    kv_f32(&fkvs, "mistral5.ffn.clamp_scale", 16.0f), fnk++;
+    kv_u32(&fkvs, "mistral5.expert_count", (uint32_t)E), fnk++;
+    kv_u32(&fkvs, "mistral5.expert_used_count", (uint32_t)K), fnk++;
+    kv_u32(&fkvs, "mistral5.expert_feed_forward_length", (uint32_t)FFE), fnk++;
+    kv_u32(&fkvs, "mistral5.expert_shared_count", 1), fnk++;
+    kv_u32(&fkvs, "mistral5.expert_latent_dim", (uint32_t)LAT), fnk++;
+    kv_f32(&fkvs, "mistral5.expert_weights_scale", 3.16f), fnk++;
+    kv_str(&fkvs, "mistral5.moe.router_bias_space", "logit"), fnk++;
+    kv_u32(&fkvs, "mistral5.mtp.layer_count", 1), fnk++;
+    kv_u32(&fkvs, "mistral5.mtp.depth", 3), fnk++;
+    kv_bool(&fkvs, "mistral5.mtp.dsa.fp8_kv_cache", false), fnk++;
+    kv_bool(&fkvs, "mistral5.mtp.shortcut_moe", false), fnk++;
+
+    Spec fts[96];
+    int fnt = 0;
+    add_t(fts, &fnt, "token_embd.weight", QTYPE_BF16, 2, D, V, 0);
+    add_t(fts, &fnt, "output_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "output_res_read", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "output.weight", QTYPE_BF16, 2, D, V, 0);
+    add_t(fts, &fnt, "blk.0.attn_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "blk.0.attn_res_read", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.attn_res_write", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.attn_res_ret", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.attn_q.weight", QTYPE_BF16, 2, D, 32 * 256, 0);
+    add_t(fts, &fnt, "blk.0.attn_k.weight", QTYPE_BF16, 2, D, 256, 0);
+    add_t(fts, &fnt, "blk.0.attn_v.weight", QTYPE_BF16, 2, D, 256, 0);
+    add_t(fts, &fnt, "blk.0.attn_output.weight", QTYPE_BF16, 2, 32 * 256, D, 0);
+    add_t(fts, &fnt, "blk.0.idx_q_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "blk.0.idx_q_norm.bias", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "blk.0.idx_q.weight", QTYPE_BF16, 2, D, 8 * 128, 0);
+    add_t(fts, &fnt, "blk.0.idx_k.weight", QTYPE_BF16, 2, D, 128, 0);
+    add_t(fts, &fnt, "blk.0.idx_k_norm.weight", QTYPE_BF16, 1, 128, 0, 0);
+    add_t(fts, &fnt, "blk.0.idx_k_norm.bias", QTYPE_BF16, 1, 128, 0, 0);
+    add_t(fts, &fnt, "blk.0.idx_w.weight", QTYPE_BF16, 2, D, 8, 0);
+    add_t(fts, &fnt, "blk.0.ffn_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_res_read", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_res_write", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_res_ret", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.sc_moe_res_read", QTYPE_F32, 1, S, 0, 0);
+    add_t(fts, &fnt, "blk.0.sc_moe_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_gate_inp.weight", QTYPE_BF16, 2, D, E, 0);
+    add_t(fts, &fnt, "blk.0.exp_probs_b.bias", QTYPE_F32, 1, E, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_lat_down.weight", QTYPE_BF16, 2, D, LAT, 0);
+    add_t(fts, &fnt, "blk.0.ffn_lat_norm.weight", QTYPE_BF16, 1, LAT, 0, 0);
+    add_t(fts, &fnt, "blk.0.ffn_lat_up.weight", QTYPE_BF16, 2, LAT, D, 0);
+    add_t(fts, &fnt, "blk.0.ffn_up_exps.weight", QTYPE_MXFP4, 3, LAT, FFE, E);
+    add_t(fts, &fnt, "blk.0.ffn_down_exps.weight", QTYPE_MXFP4, 3, FFE, LAT, E);
+    add_t(fts, &fnt, "blk.0.ffn_up_shexp.weight", QTYPE_BF16, 2, D, FFE, 0);
+    add_t(fts, &fnt, "blk.0.ffn_down_shexp.weight", QTYPE_BF16, 2, FFE, D, 0);
+    /* MTP without sc_moe_norm */
+    add_t(fts, &fnt, "mtp.norm_e.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.norm_h.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.linear.weight", QTYPE_BF16, 2, 2 * D, D, 0);
+    add_t(fts, &fnt, "mtp.output_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.attn_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.attn_q.weight", QTYPE_BF16, 2, D, 32 * 256, 0);
+    add_t(fts, &fnt, "mtp.blk.0.attn_k.weight", QTYPE_BF16, 2, D, 256, 0);
+    add_t(fts, &fnt, "mtp.blk.0.attn_v.weight", QTYPE_BF16, 2, D, 256, 0);
+    add_t(fts, &fnt, "mtp.blk.0.attn_output.weight", QTYPE_BF16, 2, 32 * 256, D, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_q_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_q_norm.bias", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_q.weight", QTYPE_BF16, 2, D, 8 * 128, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_k.weight", QTYPE_BF16, 2, D, 128, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_k_norm.weight", QTYPE_BF16, 1, 128, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_k_norm.bias", QTYPE_BF16, 1, 128, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.idx_w.weight", QTYPE_BF16, 2, D, 8, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_norm.weight", QTYPE_BF16, 1, D, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_gate_inp.weight", QTYPE_BF16, 2, D, E, 0);
+    add_t(fts, &fnt, "mtp.blk.0.exp_probs_b.bias", QTYPE_F32, 1, E, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_lat_down.weight", QTYPE_BF16, 2, D, LAT, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_lat_norm.weight", QTYPE_BF16, 1, LAT, 0, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_lat_up.weight", QTYPE_BF16, 2, LAT, D, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_up_exps.weight", QTYPE_MXFP4, 3, LAT, FFE, E);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_down_exps.weight", QTYPE_MXFP4, 3, FFE, LAT, E);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_up_shexp.weight", QTYPE_BF16, 2, D, FFE, 0);
+    add_t(fts, &fnt, "mtp.blk.0.ffn_down_shexp.weight", QTYPE_BF16, 2, FFE, D, 0);
+
+    Buf bfl = gw_model(fts, fnt, 0, 0, 0, &fkvs, fnk);
+    char pf[512];
+    snprintf(pf, sizeof pf, "%s", write_file("flash.gguf", &bfl));
+    free(fkvs.b), free(bfl.b);
+    Gguf *fg = gguf_create(pf, err);
+    assert(fg != NULL);
+    M5Weights *fw = m5_weights_create(fg, err);
+    if (!fw)
+      fprintf(stderr, "synthetic flash m5_weights_create failed: %s\n", err);
+    assert(fw && fw->geo.router_logit_bias && !fw->geo.mtp_shortcut_moe && fw->geo.gdp_decay_min == -20.0f);
+    assert(fw->mtp.moe.sc_norm == NULL && fw->layer[0].moe.sc_norm != NULL);
+    assert(m5_geo_kernels_ok(&fw->geo, err));
+    m5_weights_destroy(fw);
+    gguf_destroy(fg);
+  }
+
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
   assert(system(cmd) == 0);
-  printf("  synthetic 2-layer m5 + overlay checks (valid Q8_0, bad dims, unknown tensor, 3D expert refusal) ok\n");
+  printf("  synthetic 2-layer m5 + Flash-422B metadata + overlay checks ok\n");
 }
 
 static void check_live_gguf(void)

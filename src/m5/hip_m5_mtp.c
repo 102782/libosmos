@@ -26,24 +26,26 @@ static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_po
   const uint32_t D = (uint32_t)g->n_embd;
   bool cat_ready = false;
 
-  return ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, n, 1u, f->mtp_tmp, f->st) &&
-         ops_rms(f->mtp_tmp, D, D, F->norm_e, g->rms_eps, n, f->mtp_e, D, f->st) &&
-         ops_rms(h_in, D, D, F->norm_h, g->rms_eps, n, f->mtp_h, D, f->st) &&
-         m5_concat2(f->mtp_e, f->mtp_h, n, D, f->mtp_cat, NULL, f->st) &&
-         m5_mat_on(f, M->linear, D, f->mtp_x, f->mtp_cat, 2u * D, n, false, &cat_ready) &&
-         ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, n, f->xn, D, f->st) &&
+  M5MoePrefetch pf = {0};
+  bool ok = ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, n, 1u, f->mtp_tmp, f->st) &&
+            ops_rms(f->mtp_tmp, D, D, F->norm_e, g->rms_eps, n, f->mtp_e, D, f->st) &&
+            ops_rms(h_in, D, D, F->norm_h, g->rms_eps, n, f->mtp_h, D, f->st) &&
+            m5_concat2(f->mtp_e, f->mtp_h, n, D, f->mtp_cat, NULL, f->st) &&
+            m5_mat_on(f, M->linear, D, f->mtp_x, f->mtp_cat, 2u * D, n, false, &cat_ready) &&
+            ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, n, f->xn, D, f->st) &&
+            (!g->mtp_shortcut_moe || ops_rms(f->mtp_x, D, D, F->sc_norm, g->rms_eps, n, f->x_sc, D, f->st));
+  if (ok && !f->whole && g->mtp_shortcut_moe)
+    ok = m5_moe_prefetch(f, &M->moe, F->router_bias, (uint32_t)g->n_moe, -2, n, false, f->x_sc, &pf);
+  return ok &&
          m5_dsa_run(f, &M->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b, f->mtp_kv_pool,
                     f->mtp_ix_pool, f->mtp_kv_page_stride, g->mtp_fp8_kv, n_seqs, n, max_pos, f->xn, false, false,
                     f->dsa_out, -2) &&
          ops_copy(f->mtp_tmp, f->mtp_x, (uint64_t)n * D * M5_F, f->st) &&
-         ops_add(f->mtp_tmp, f->dsa_out, (uint64_t)n * D, f->st) &&
-         ops_rms(f->mtp_tmp, D, D, F->ffn_norm, g->rms_eps, n, f->xn, D, f->st) &&
-         ops_rms(f->mtp_x, D, D, F->sc_norm, g->rms_eps, n, f->x_sc, D, f->st) &&
-         m5_moe_run(f, &M->moe, F->router_bias, F->lat_norm, (uint32_t)g->n_moe, n, false, f->xn, false, f->x_sc,
-                    false, f->out_moe, f->sh_o, -2) &&
+         ops_rms_add_rms(f->mtp_tmp, f->dsa_out, NULL, F->ffn_norm, g->rms_eps, D, n, f->xn, f->st) &&
+         m5_moe_run(f, &M->moe, F->router_bias, F->lat_norm, (uint32_t)g->n_moe, n, false, f->xn, false,
+                    g->mtp_shortcut_moe ? f->x_sc : f->xn, false, f->out_moe, f->sh_o, -2, &pf) &&
          ops_add(f->mtp_tmp, f->out_moe, (uint64_t)n * D, f->st) &&
-         ops_add(f->mtp_tmp, f->sh_o, (uint64_t)n * D, f->st) &&
-         ops_rms(f->mtp_tmp, D, D, F->output_norm, g->rms_eps, n, h_out, D, f->st);
+         ops_rms_add_rms(f->mtp_tmp, f->sh_o, NULL, F->output_norm, g->rms_eps, D, n, h_out, f->st);
 }
 
 bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32_t n_seqs, uint32_t max_depth,

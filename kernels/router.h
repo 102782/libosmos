@@ -19,8 +19,8 @@ __device__ inline void token(const float* logits, const float* bias, uint32_t n_
                              int32_t* idx_lds) {
   for (uint32_t e = threadIdx.x; e < n_exp; e += threads) {
     const float l = logits[(uint64_t) t * n_exp + e];
-    sc[e] = Score == OPS_SCORE_SIGMOID ? sigmoid(l) : sqrtf(softplus(l));
-    keys[e] = pick_key(sc[e] + bias[e]);
+    sc[e] = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(l) : sqrtf(softplus(l));
+    keys[e] = pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : sc[e]) + bias[e]);
   }
   __syncthreads();
   if (threadIdx.x < 32u) {
@@ -57,8 +57,8 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
   for (int r = 0; r < R; r++) {
     const uint32_t e = lane + 32u * (uint32_t) r;
     const float l = e < n_exp ? logits[(uint64_t) t * n_exp + e] : 0.0f;
-    sc[r] = Score == OPS_SCORE_SIGMOID ? sigmoid(l) : sqrtf(softplus(l));
-    key[r] = e < n_exp ? pick_key(sc[r] + bias[e]) : 0.0f;
+    sc[r] = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(l) : sqrtf(softplus(l));
+    key[r] = e < n_exp ? pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : sc[r]) + bias[e]) : 0.0f;
   }
   uint32_t taken = 0;
   int32_t pick[OPS_MAX_TOPK];

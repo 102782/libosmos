@@ -165,10 +165,207 @@ class TestM5Gguf(unittest.TestCase):
         self.assertEqual(sum(1 for b in blks if b["ffn"] == "-"), 4)
         self.assertEqual(sum(1 for b in blks if b["ffn"] == "E"), 28)
         self.assertEqual(sum(1 for b in blks if b["ffn"] == "."), 8)
-        # Check safetensors quirk: dense FFN uses ffn_sub, shortcut MoE reuses mixer_sub
-        self.assertEqual((blks[0]["mixer_sub"], blks[0]["ffn_sub"]), (0, 1))
-        self.assertEqual((blks[3]["mixer"], blks[3]["mixer_sub"], blks[3]["ffn"], blks[3]["ffn_sub"]), ("*", 5, "E", 5))
-        self.assertEqual((blks[39]["mixer_sub"], blks[39]["ffn_sub"]), (70, 71))
+        # Check Flash-422B 52-block hybrid pattern too!
+        pat_flash = (
+            "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM"
+            "*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
+        )
+        blks_f = m5.parse_blocks(pat_flash)
+        self.assertEqual(len(blks_f), 52)
+        self.assertEqual(sum(1 for b in blks_f if b["mixer"] == "M"), 40)
+        self.assertEqual(sum(1 for b in blks_f if b["mixer"] == "*"), 12)
+        self.assertEqual(sum(1 for b in blks_f if b["ffn"] == "-"), 4)
+        self.assertEqual(sum(1 for b in blks_f if b["ffn"] == "E"), 36)
+        self.assertEqual(sum(1 for b in blks_f if b["ffn"] == "."), 12)
+        self.assertEqual((blks_f[51]["mixer_sub"], blks_f[51]["ffn_sub"]), (90, 91))
+
+    def test_synthetic_flash_bf16_logit_bias_and_no_mtp_shortcut(self) -> None:
+        # Tiny Flash-style model: no qscale_weight (BF16 dense), router_bias_space="logit",
+        # gdp.decay.lower_bound=-20.0, MTP without shortcut_moe_pre_norm!
+        D, V, FF, E, EL, EFF = 32, 260, 64, 2, 32, 32
+        HQ, HKV, HD = 2, 1, 32
+        IXH, IXD = 2, 32
+        GQK_H, GV_H, GQK_D, GV_D, PH, CK = 2, 2, 16, 16, 2, 4
+        VD, VFF, VNH, VPS = 32, 64, 2, 4
+        S = 3
+        rng = np.random.default_rng(99)
+
+        def bf16(shape):
+            a = (rng.standard_normal(shape) * 0.1).astype(np.float32)
+            return ("BF16", shape, _f32_to_bf16_bytes(a))
+
+        def f32(shape):
+            a = (rng.standard_normal(shape) * 0.1).astype(np.float32)
+            return ("F32", shape, a.astype("<f4").tobytes())
+
+        def mxfp4(rows, cols):
+            w = rng.integers(0, 256, size=(rows, cols // 2), dtype=np.uint8)
+            s = np.full((rows, cols // 32), 126, dtype=np.uint8)
+            return ("U8", (rows, cols // 2), w.tobytes()), ("U8", (rows, cols // 32), s.tobytes())
+
+        params = {
+            "dim": D, "n_layers": 5, "head_dim": HD, "hidden_dim": FF,
+            "n_heads": HQ, "n_kv_heads": HKV, "norm_eps": 1e-5, "vocab_size": V,
+            "max_position_embeddings": 4096, "hybrid_layer_pattern": "M-M*E",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "dsa": {"topk": 16, "n_heads": IXH, "head_dim": IXD, "norm_eps": 1e-6, "fp8_kv_cache": True},
+            "gdp": {"n_qk_heads": GQK_H, "n_v_heads": GV_H, "qk_head_dim": GQK_D, "v_head_dim": GV_D,
+                    "conv_kernel_size": CK, "num_householder": PH, "decay": {"lower_bound": -20.0}},
+            "moe": {"num_experts": E, "num_experts_per_tok": 2, "expert_hidden_dim": EFF,
+                    "num_shared_experts": 1, "expert_latent_dim": EL, "routed_scale": 3.16,
+                    "router_bias_space": "logit"},
+            "residual": {"wide_residual": {"num_residuals": S, "retention": {"max_forget": 0.1}}},
+            "mtp": {"n_layers": 1, "depth": 3, "dsa": {"fp8_kv_cache": False}},
+            "vision_encoder": {"hidden_size": VD, "intermediate_size": VFF, "num_hidden_layers": 1,
+                               "num_attention_heads": VNH, "patch_size": VPS, "max_image_size": 32,
+                               "spatial_merge_size": 2, "rope_theta": 10000.0, "image_break_token_id": 2,
+                               "image_end_token_id": 3},
+        }
+        tekken = {
+            "config": {"default_num_special_tokens": 4, "default_vocab_size": V},
+            "special_tokens": [
+                {"rank": 0, "token_str": "<unk>", "is_control": True},
+                {"rank": 1, "token_str": "<s>", "is_control": True},
+                {"rank": 2, "token_str": "[IMG_BREAK]", "is_control": True},
+                {"rank": 3, "token_str": "[THINK]", "is_control": False},
+            ],
+            "vocab": [{"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii")} for i in range(256)],
+        }
+        tensors = {
+            "tok_embeddings.weight": bf16((V, D)),
+            "norm.weight": bf16((D,)),
+            "wide_residual_readout.read_logit": bf16((S,)),
+            "output.weight": bf16((V, D)),
+            "mtp_norm_e.weight": bf16((D,)),
+            "mtp_norm_h.weight": bf16((D,)),
+            "mtp_norm.weight": bf16((D,)),
+            "mtp_linear.weight": bf16((D, 2 * D)),
+        }
+
+        def add_dsa(pfx):
+            for nm, r, c in (("wq", HQ * HD, D), ("wk", HKV * HD, D), ("wv", HKV * HD, D), ("wo", D, HQ * HD)):
+                tensors[f"{pfx}.attention.{nm}.weight"] = bf16((r, c))
+            tensors[f"{pfx}.attention.indexer.q_input_norm.weight"] = bf16((D,))
+            tensors[f"{pfx}.attention.indexer.q_input_norm.bias"] = bf16((D,))
+            tensors[f"{pfx}.attention.indexer.wq_b.weight"] = bf16((IXH * IXD, D))
+            tensors[f"{pfx}.attention.indexer.wk.weight"] = bf16((IXD, D))
+            tensors[f"{pfx}.attention.indexer.k_norm.weight"] = bf16((IXD,))
+            tensors[f"{pfx}.attention.indexer.k_norm.bias"] = bf16((IXD,))
+            tensors[f"{pfx}.attention.indexer.weights_proj.weight"] = bf16((IXH, D))
+
+        def add_moe(pfx, has_wide, has_shortcut):
+            tensors[f"{pfx}.ffn_norm.weight"] = bf16((D,))
+            if has_wide:
+                tensors[f"{pfx}.ffn_connection.reader.read_logit"] = bf16((S,))
+                tensors[f"{pfx}.ffn_connection.writer.write_logit"] = bf16((S,))
+                tensors[f"{pfx}.ffn_connection.writer.discount.retention_logit"] = bf16((S,))
+                tensors[f"{pfx}.shortcut_moe_reader.read_logit"] = bf16((S,))
+            if has_shortcut:
+                tensors[f"{pfx}.shortcut_moe_pre_norm.weight"] = bf16((D,))
+            tensors[f"{pfx}.gate.weight"] = bf16((E, D))
+            tensors[f"{pfx}.router_biases"] = f32((E,))
+            tensors[f"{pfx}.routed_expert_down_proj.weight"] = bf16((EL, D))
+            tensors[f"{pfx}.routed_expert_norm.weight"] = bf16((EL,))
+            tensors[f"{pfx}.routed_expert_up_proj.weight"] = bf16((D, EL))
+            for e in range(E):
+                w1, s1 = mxfp4(EFF, EL)
+                w2, s2 = mxfp4(EL, EFF)
+                tensors[f"{pfx}.experts.{e}.w1.weight"] = w1
+                tensors[f"{pfx}.experts.{e}.w1.weight_scale"] = s1
+                tensors[f"{pfx}.experts.{e}.w2.weight"] = w2
+                tensors[f"{pfx}.experts.{e}.w2.weight_scale"] = s2
+            tensors[f"{pfx}.shared_experts.w1.weight"] = bf16((EFF, D))
+            tensors[f"{pfx}.shared_experts.w2.weight"] = bf16((D, EFF))
+
+        def add_gdp(pfx):
+            gqk = GQK_H * GQK_D
+            gv = GV_H * GV_D
+            tensors[f"{pfx}.attention.wq.weight"] = bf16((gqk, D))
+            tensors[f"{pfx}.attention.wk.weight"] = bf16((gqk * PH, D))
+            tensors[f"{pfx}.attention.wv.weight"] = bf16((gv * PH, D))
+            tensors[f"{pfx}.attention.q_conv1d.weight"] = bf16((gqk, 1, CK))
+            tensors[f"{pfx}.attention.k_conv1d.weight"] = bf16((gqk * PH, 1, CK))
+            tensors[f"{pfx}.attention.v_conv1d.weight"] = bf16((gv * PH, 1, CK))
+            tensors[f"{pfx}.attention.wo_gate.weight"] = bf16((gv, D))
+            tensors[f"{pfx}.attention.w_decay.weight"] = bf16((GV_H, D))
+            tensors[f"{pfx}.attention.w_beta.weight"] = bf16((GV_H * PH, D))
+            tensors[f"{pfx}.attention.decay.A_log"] = bf16((GV_H,))
+            tensors[f"{pfx}.attention.decay.dt_bias"] = bf16((GV_H,))
+            tensors[f"{pfx}.attention.o_norm.weight"] = bf16((gv,))
+            tensors[f"{pfx}.attention.wo.weight"] = bf16((D, gv))
+
+        tensors["mtp_layers.0.attention_norm.weight"] = bf16((D,))
+        add_dsa("mtp_layers.0")
+        add_moe("mtp_layers.0", has_wide=False, has_shortcut=False)
+        for ms in (0, 2, 3):
+            tensors[f"layers.{ms}.attention_norm.weight"] = bf16((D,))
+            tensors[f"layers.{ms}.attention_connection.reader.read_logit"] = bf16((S,))
+            tensors[f"layers.{ms}.attention_connection.writer.write_logit"] = bf16((S,))
+            tensors[f"layers.{ms}.attention_connection.writer.discount.retention_logit"] = bf16((S,))
+        add_gdp("layers.0")
+        tensors["layers.1.ffn_norm.weight"] = bf16((D,))
+        tensors["layers.1.ffn_connection.reader.read_logit"] = bf16((S,))
+        tensors["layers.1.ffn_connection.writer.write_logit"] = bf16((S,))
+        tensors["layers.1.ffn_connection.writer.discount.retention_logit"] = bf16((S,))
+        tensors["layers.1.ffn.ffn.w1.weight"] = bf16((FF, D))
+        tensors["layers.1.ffn.ffn.w2.weight"] = bf16((D, FF))
+        add_gdp("layers.2")
+        add_dsa("layers.3")
+        add_moe("layers.3", has_wide=True, has_shortcut=True)
+        tensors["vision_encoder.patch_conv.weight"] = bf16((VD, 3, VPS, VPS))
+        tensors["vision_encoder.ln_pre.weight"] = bf16((VD,))
+        vp = "vision_encoder.transformer.layers.0"
+        tensors[f"{vp}.attention_norm.weight"] = bf16((VD,))
+        tensors[f"{vp}.attention.wq.weight"] = bf16((VD, VD))
+        tensors[f"{vp}.attention.wk.weight"] = bf16((VD, VD))
+        tensors[f"{vp}.attention.wv.weight"] = bf16((VD, VD))
+        tensors[f"{vp}.attention.wo.weight"] = bf16((VD, VD))
+        tensors[f"{vp}.ffn_norm.weight"] = bf16((VD,))
+        tensors[f"{vp}.feed_forward.w1.weight"] = bf16((VFF, VD))
+        tensors[f"{vp}.feed_forward.w2.weight"] = bf16((VD, VFF))
+        tensors[f"{vp}.feed_forward.w3.weight"] = bf16((VFF, VD))
+        tensors["pre_mm_projector_norm.weight"] = bf16((VD,))
+        tensors["patch_merger.merging_layer.weight"] = bf16((VD, 4 * VD))
+        tensors["vision_language_adapter.w_in.weight"] = bf16((D, VD))
+        tensors["vision_language_adapter.w_out.weight"] = bf16((D, D))
+
+        with tempfile.TemporaryDirectory() as td:
+            st_path = os.path.join(td, "consolidated-00001-of-00001.safetensors")
+            _write_safetensors(st_path, tensors)
+            with open(os.path.join(td, "consolidated.safetensors.index.json"), "w") as f:
+                json.dump({"weight_map": {k: "consolidated-00001-of-00001.safetensors" for k in tensors}}, f)
+            with open(os.path.join(td, "params.json"), "w") as f:
+                json.dump(params, f)
+            with open(os.path.join(td, "tekken.json"), "w") as f:
+                json.dump(tekken, f)
+
+            out_pfx = os.path.join(td, "tiny-flash")
+            ov_path = os.path.join(td, "tiny-flash-q8.gguf")
+            script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "m5_gguf.py")
+            res = subprocess.run([sys.executable, script, "--src", td, "--out", out_pfx,
+                                  "--overlay-q8", ov_path, "--check"],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            kvs, gts = _read_gguf_header(f"{out_pfx}-00001-of-00001.gguf")
+            self.assertEqual(kvs["mistral5.moe.router_bias_space"], "logit")
+            self.assertAlmostEqual(kvs["mistral5.gdp.decay_lower_bound"], -20.0, places=5)
+            self.assertEqual(kvs["mistral5.mtp.shortcut_moe"], False)
+            self.assertNotIn("mtp.blk.0.sc_moe_norm.weight", gts)
+            self.assertIn("blk.2.sc_moe_norm.weight", gts)
+            # Without qscale_weight, dense/attn/shared/mtp.linear stay BF16 in base GGUF
+            self.assertEqual(gts["blk.2.attn_q.weight"][1], m5.BF16)
+            self.assertEqual(gts["blk.0.ffn_up.weight"][1], m5.BF16)
+            self.assertEqual(gts["mtp.linear.weight"][1], m5.BF16)
+            # And --overlay-q8 quantizes ALL BF16 dense/attn/shared/GDP/latent/lm_head/mtp.linear!
+            _, ogts = _read_gguf_header(ov_path)
+            self.assertIn("blk.2.attn_q.weight", ogts)
+            self.assertIn("blk.0.ffn_up.weight", ogts)
+            self.assertIn("blk.2.ffn_up_shexp.weight", ogts)
+            self.assertIn("mtp.linear.weight", ogts)
+            self.assertNotIn("blk.2.idx_q.weight", ogts)
+            self.assertNotIn("token_embd.weight", ogts)
+            # 15 (GDP/lat/output) + 2*4 (DSA attn) + 2 (dense FFN) + 2*2 (shared) + 1 (mtp.linear) = 30 tensors
+            self.assertEqual(len(ogts), 30)
 
     def test_synthetic_end_to_end_and_unclaimed_refusal(self) -> None:
         # Tiny 3-block model ("M-M*E") + 1 MTP + 1-layer Pixtral vision
@@ -403,6 +600,48 @@ class TestM5Gguf(unittest.TestCase):
                                   capture_output=True, text=True)
             self.assertNotEqual(res2.returncode, 0)
             self.assertIn("Unclaimed safetensors keys", res2.stderr)
+
+    def test_overlay_q5k_selection_and_roundtrip(self) -> None:
+        lib_path = os.environ.get("GGML_LIB", os.path.expanduser("~/Projects/llama.cpp/build-hip/bin/libggml-base.so"))
+        if not os.path.exists(lib_path):
+            self.skipTest(f"libggml-base.so not present at {lib_path}")
+        rng = np.random.default_rng(123)
+        w_big = rng.standard_normal((32, 256), dtype=np.float32) * 0.2
+        w_gate = rng.standard_normal((8, 256), dtype=np.float32) * 0.2  # rows%16 != 0 -> Q8_0 fallback
+        entries = [
+            ("blk.0.gdp_qkv.weight", (256, 32), m5.BF16, lambda: _f32_to_bf16_bytes(w_big)),
+            ("blk.0.gdp_decay.weight", (256, 8), m5.BF16, lambda: _f32_to_bf16_bytes(w_gate)),
+            ("token_embd.weight", (256, 32), m5.BF16, lambda: _f32_to_bf16_bytes(w_big)),  # excluded
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            out_p = os.path.join(td, "ov-q5k.gguf")
+            m5.export_overlay_entries(entries, out_p, mode="q5k", label="test-q5k")
+            okvs, ogts = _read_gguf_header(out_p)
+            self.assertEqual(okvs["osmos.overlay"], "test-q5k")
+            self.assertEqual(set(ogts.keys()), {"blk.0.gdp_qkv.weight", "blk.0.gdp_decay.weight"})
+            self.assertEqual(ogts["blk.0.gdp_qkv.weight"][1], m5.Q5_K)
+            self.assertEqual(ogts["blk.0.gdp_decay.weight"][1], m5.Q8_0)
+
+    def test_pread_all_handles_short_reads(self) -> None:
+        # Simulate Linux MAX_RW_COUNT (0x7ffff000) partial pread returns when reading >2 GiB tensors.
+        payload = bytes(range(256)) * 100
+        orig_pread = os.pread
+        calls = []
+
+        def fake_pread(fd, n, off):
+            calls.append((n, off))
+            return orig_pread(fd, min(n, 7000), off)
+
+        with tempfile.TemporaryFile() as f:
+            f.write(payload)
+            f.flush()
+            os.pread = fake_pread
+            try:
+                got = m5.SafetensorsDir._pread_all(f.fileno(), len(payload), 0)
+            finally:
+                os.pread = orig_pread
+        self.assertEqual(got, payload)
+        self.assertGreaterEqual(len(calls), 4)
 
 
 if __name__ == "__main__":

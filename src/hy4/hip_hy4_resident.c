@@ -76,7 +76,7 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
   const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, HY4_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex};
+                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false};
   return experts_setup_tensors(&s, err);
 }
 

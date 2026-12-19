@@ -8,7 +8,7 @@
 #include "osmos/mem/pool.h"
 #include "osmos/model/gguf.h"
 
-#define M5_MAX_LAYERS 64
+#define M5_MAX_LAYERS 128
 #define M5_MAX_STREAMS 8
 #define M5_MAX_HOUSEHOLDER 8
 #define M5_MAX_CONV 8
@@ -19,7 +19,8 @@
 
 /* the shapes the m5 GPU kernels are built for (kernels/m5_{dsa,gdp}.hip): a model past them is refused at
    m5_forward_create, not at its first step */
-#define M5_KERNEL_HEADS 16      /* sparse MQA query heads (dsa_attn kHQ) */
+#define M5_KERNEL_HEADS 16      /* sparse MQA query heads (dsa_attn kHQ: 16 for Nano, 32 for Flash) */
+#define M5_KERNEL_HEADS_MAX 32
 #define M5_KERNEL_HEAD_DIM 256  /* sparse MQA head dim (kHD; the FP8 KV row's 528 B) */
 #define M5_KERNEL_IX_DIM 128    /* Lightning Indexer head dim (the 132 B FP8 row, the WMMA tile's 128 columns) */
 #define M5_KERNEL_IX_HEADS 8    /* Lightning Indexer heads at most */
@@ -61,16 +62,19 @@ typedef struct M5Geometry
 
   /* GDP (Gated DeltaProduct) Householder linear attention */
   int gdp_qk_heads, gdp_v_heads, gdp_qk_dim, gdp_v_dim, gdp_conv, gdp_householder;
+  float gdp_decay_min; /* lower bound on log-decay g (-INFINITY when unbounded, e.g. Nano; -20.0 for Flash) */
 
   /* FFN / Shortcut Latent MoE (clamped squared-ReLU) */
   int n_ff;
   float clamp_scale;
   int n_experts, n_used, ff_exp, n_shared, latent_dim;
   float routed_scale;
+  bool router_logit_bias; /* false = score-space bias (Nano), true = logit-space bias (Flash) */
 
-  /* built-in sequential MTP drafter (mtp.layer_count = 0 or 1, depth = 3 for Nano) */
+  /* built-in sequential MTP drafter (mtp.layer_count = 0 or 1, depth = 3) */
   int mtp_layers, mtp_depth;
   bool mtp_fp8_kv;
+  bool mtp_shortcut_moe; /* true = pre-attn shortcut MoE (Nano), false = post-attn ffn_norm MoE (Flash) */
 } M5Geometry;
 
 /* DSA attention + independent lightning indexer tensors (shared by trunk '*' blocks and MTP) */

@@ -11,6 +11,7 @@
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/q8.h"
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
@@ -55,7 +56,14 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
     ixc = n;
   f->ix_chunk = (uint32_t)ixc;
   const uint64_t ix_min = m5_dsa_ix_scratch(f->ix_chunk, f->max_ctx);
-  f->dsa_attn_scr_bytes = m5_dsa_attn_scratch((uint32_t)n, (uint32_t)HQ, (uint32_t)HD);
+  const uint64_t attn_one = m5_dsa_attn_scratch(1u, (uint32_t)HQ, (uint32_t)HD);
+  uint64_t ac = M5_ATTN_SCR_CAP_BYTES / (attn_one ? attn_one : 1u);
+  if (ac > n)
+    ac = n;
+  else if (ac >= MM_TILE)
+    ac &= ~(uint64_t)(MM_TILE - 1u);
+  f->attn_chunk = (uint32_t)(ac ? ac : 1u);
+  f->dsa_attn_scr_bytes = m5_dsa_attn_scratch(f->attn_chunk, (uint32_t)HQ, (uint32_t)HD);
   f->dsa_ix_scr_bytes = max_u64(ix_min, f->dsa_attn_scr_bytes);
 
   const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)E);
@@ -94,10 +102,10 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pages, &f->d_pages, M5_MAX_RUNS * sizeof(int32_t *)) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_conv_ptrs, &f->d_conv_ptrs, gdp_ptr_bytes) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_ssm_ptrs, &f->d_ssm_ptrs, gdp_ptr_bytes) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, 8))
+      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, (2u + Q4X_TILE_RUNS) * 4u))
     return fail_alloc(f, err, "m5: mapped host memory refused (step controls)");
   f->pin_flags[0] = 0, f->pin_flags[1] = 0;
-  f->fault = f->overflow + 1;
+  f->fault = f->overflow + 1, f->run_live_h = (uint32_t *)(f->pin_flags + 2), f->run_live_d = (uint32_t *)(f->overflow + 2);
   f->ovf = (OverflowFlag){f->overflow, 8, false, NULL};
   if (!overflow_reset(&f->ovf, err))
     return false;
@@ -142,6 +150,18 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->x16_dense, g->n_dense ? x16_t * max_u64(D, (uint64_t)g->n_ff) * 2 : 0},
   };
   const bool has_moe = g->n_moe > 0 || f->has_mtp;
+  bool need_eg_h = false;
+  if (has_moe)
+  {
+    need_eg_h = !f->q8 || (L % 32u != 0u) || (ffe % 32u != 0u);
+    for (int l = 0; !need_eg_h && l < g->n_layers; l++)
+      if (g->ffn_kind[l] == M5_FFN_MOE &&
+          (!q8_takes(f->w->layer[l].moe.exp_up->type) || !q8_takes(f->w->layer[l].moe.exp_down->type)))
+        need_eg_h = true;
+    if (!need_eg_h && f->has_mtp &&
+        (!q8_takes(f->w->mtp.moe.exp_up->type) || !q8_takes(f->w->mtp.moe.exp_down->type)))
+      need_eg_h = true;
+  }
   const uint64_t moe_w = max_u64(max_u64(D, sh), L);
   const GpuArenaSlice moe_base[] = {
       {(void **)&f->sh_u, has_moe ? n * sh * M5_F : 0},
@@ -153,13 +173,11 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->idx, has_moe ? nk * 4 : 0},
       {(void **)&f->sidx, has_moe ? nk * 4 : 0},
       {(void **)&f->wsel, has_moe ? nk * M5_F : 0},
-      {(void **)&f->rsum, has_moe ? n * L * M5_F : 0},
       {(void **)&f->rnorm, has_moe ? n * L * M5_F : 0},
       {(void **)&f->out_moe, has_moe ? n * D * M5_F : 0},
       {(void **)&f->x16_moe, has_moe ? x16_t * moe_w * 2 : 0},
       {(void **)&f->eg_u, has_moe ? nk * ffe * M5_F : 0},
       {(void **)&f->eg_y, has_moe ? nk * L * M5_F : 0},
-      {(void **)&f->eg_h, has_moe ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * M5_F : 0},
       {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_read[] = {
@@ -174,18 +192,21 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->cnt, has_moe ? nk * 4 : 0},
       {(void **)&f->xrow, has_moe ? nk * 4 : 0},
       {(void **)&f->wptr, has_moe ? 3 * nk * sizeof(void *) : 0},
+      {(void **)&f->eg_h, need_eg_h ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * M5_F : 0},
   };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 1), gpu_arena_bytes(moe_b1, moe_dec, 8));
+  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 1), gpu_arena_bytes(moe_b1, moe_dec, 9));
 
   const GpuArenaSlice ph_mtp[] = {
       {(void **)&f->x16_mtp, f->has_mtp ? x16_t * (2 * D) * 2 : 0},
+      {(void **)&f->mtp_e, f->has_mtp ? n * D * M5_F : 0},
+      {(void **)&f->mtp_cat, f->has_mtp ? n * 2 * D * M5_F : 0},
   };
   uint64_t peak = gpu_arena_bytes(0, ph_head, 2);
   peak = max_u64(peak, gpu_arena_bytes(0, ph_gdp, sizeof ph_gdp / sizeof *ph_gdp));
   peak = max_u64(peak, gpu_arena_bytes(0, ph_dsa, sizeof ph_dsa / sizeof *ph_dsa));
   peak = max_u64(peak, gpu_arena_bytes(0, ph_dense, 4));
-  peak = max_u64(peak, gpu_arena_bytes(0, ph_mtp, 1));
+  peak = max_u64(peak, gpu_arena_bytes(0, ph_mtp, 3));
   peak = max_u64(peak, moe_end);
   f->scratch_bytes = gpu_arena_align(peak);
   if (!m5_alloc(&f->bufs, &f->scratch, f->scratch_bytes))
@@ -200,27 +221,26 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, 0, ph_gdp, sizeof ph_gdp / sizeof *ph_gdp);
   gpu_arena_carve(f->scratch, 0, ph_dsa, sizeof ph_dsa / sizeof *ph_dsa);
   gpu_arena_carve(f->scratch, 0, ph_dense, 4);
-  gpu_arena_carve(f->scratch, 0, ph_mtp, 1);
+  gpu_arena_carve(f->scratch, 0, ph_mtp, 3);
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
   gpu_arena_carve(f->scratch, moe_b1, moe_read, 1);
-  gpu_arena_carve(f->scratch, moe_b1, moe_dec, 8);
+  gpu_arena_carve(f->scratch, moe_b1, moe_dec, 9);
   f->dsa_attn_scr = f->dsa_ix_scr; /* disjoint: ix_select completes before m5_dsa_attn reads dsa_attn_scr */
   f->xg = f->eg_h; /* disjoint: xg dies before clamped_relu2 writes eg_h */
 
-  /* 4. Optional MTP persistent working buffers (small: single layer!) */
+  /* 4. Optional MTP working buffers (mtp_e/cat in ph_mtp; mtp_x/tmp/h alias dead trunk f->R when S >= 3) */
   if (f->has_mtp)
   {
-    const GpuWant mtp_w[] = {
-        {&f->mtp_h, n * D * M5_F},
-        {&f->mtp_e, n * D * M5_F},
-        {&f->mtp_cat, n * 2 * D * M5_F},
-        {&f->mtp_x, n * D * M5_F},
-        {&f->mtp_tmp, n * D * M5_F},
+    const GpuWant mtp_small[] = {
         {&f->mtp_in_h, (uint64_t)M5_MAX_RUNS * D * M5_F},
         {&f->mtp_out_h, (uint64_t)M5_MAX_RUNS * D * M5_F},
         {&f->mtp_top_scr, q4x_top_scratch(M5_MAX_RUNS)},
     };
-    if (!gpu_bufs_alloc(&f->bufs, f->ledger, mtp_w, sizeof mtp_w / sizeof *mtp_w) ||
+    const GpuWant mtp_work[] = {{&f->mtp_x, n * D * M5_F}, {&f->mtp_tmp, n * D * M5_F}, {&f->mtp_h, n * D * M5_F}};
+    if (S >= 3u)
+      f->mtp_x = f->R, f->mtp_tmp = f->R + n * D, f->mtp_h = f->R + 2 * n * D;
+    if ((S < 3u && !gpu_bufs_alloc(&f->bufs, f->ledger, mtp_work, sizeof mtp_work / sizeof *mtp_work)) ||
+        !gpu_bufs_alloc(&f->bufs, f->ledger, mtp_small, sizeof mtp_small / sizeof *mtp_small) ||
         !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->mtp_id_host, &f->mtp_id_dev, M5_MAX_RUNS * 4) ||
         !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->mtp_p_host, &f->mtp_p_dev, M5_MAX_RUNS * M5_F))
       return fail_alloc(f, err, "m5: GPU memory refused (MTP working buffers)");
@@ -272,6 +292,6 @@ bool m5_stream_bufs_make(M5Forward *f, char *err)
                   (f->h_run = malloc((size_t)g->n_experts * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
                   (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) &&
                   m5_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && m5_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
-                  m5_pinned(&f->bufs, &f->pin_w, nk * M5_F);
+                  m5_pinned(&f->bufs, &f->pin_gidx, nk * 4) && m5_pinned(&f->bufs, &f->pin_w, nk * M5_F);
   return ok || fail_alloc(f, err, "out of memory (streamed MoE staging)");
 }

@@ -97,6 +97,8 @@ typedef struct ExpertsSetup
   const void ***exp_tab;    /* out: device table when whole */
   const void ***h_tab;      /* out: host table when whole */
   const void *(**h_ex)[3];  /* out: [n_experts][3] scratch */
+  const uint64_t *picks;    /* optional [n_moe_layers * n_experts] pick counts (NULL: default interleave) */
+  bool picks_per_layer;     /* false: global rank across layers; true: per-layer interleaved */
 } ExpertsSetup;
 
 bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR]);

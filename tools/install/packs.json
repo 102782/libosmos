@@ -495,7 +495,43 @@
                          "sha256": "55ab2fe14a50bb9efc18ecbca05eaf3a27af48300517553a209398701d49ba2d"},
     "m5-nano-mmproj-bf16": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
                             "path": "mmproj-m5-nano-bf16.gguf", "bytes": 3341926400,
-                            "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"}
+                            "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"},
+    "m5-flash-1": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00001-of-00008.gguf", "bytes": 34111193088,
+                   "sha256": "798b857bac673993ba6fb66fd51d358d83743c56a41bb9a6ffd0250a445464b2"},
+    "m5-flash-2": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00002-of-00008.gguf", "bytes": 33248395264,
+                   "sha256": "683e434427c3b52ab855d8aa6cc28beb662d76cf6fb0be31a30fbe3eb620c846"},
+    "m5-flash-3": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00003-of-00008.gguf", "bytes": 33248395264,
+                   "sha256": "30a4a8ce693ea0867c0d03ac494a89b393beb47f7b4806d609e2313769df8480"},
+    "m5-flash-4": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00004-of-00008.gguf", "bytes": 33421889536,
+                   "sha256": "9802ab1f13eb860d4a89b181c197b936bd7e051e9ba95dcef1533976e70f6ece"},
+    "m5-flash-5": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00005-of-00008.gguf", "bytes": 32871460864,
+                   "sha256": "dcf6a27b6c3b676b36227b4daf06f11c8553488f1024ac907187b2f90a17f743"},
+    "m5-flash-6": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00006-of-00008.gguf", "bytes": 33421889536,
+                   "sha256": "645a343b1054dd8c85a2ad3879ee242fac4cc95c8ee9b327984634a2264d01e4"},
+    "m5-flash-7": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00007-of-00008.gguf", "bytes": 32871460864,
+                   "sha256": "b301d71cf99d9e25718c40bd78fd4ceb5f02c4cbac31b6a519178aef3fb7ccab"},
+    "m5-flash-8": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                   "path": "m5-flash-00008-of-00008.gguf", "bytes": 21677293568,
+                   "sha256": "bdd89a32063c437aedc98bc62888958d5a496cdbc56f72f665cd079592fd6bdb"},
+    "m5-flash-dense-q5k": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                           "path": "m5-flash-dense-q5k.gguf", "bytes": 10293817344,
+                           "sha256": "6f95c64734bc64ad352acfafbbe9c610e1e0215bbc1baa6cf536c336ca53180f"},
+    "m5-flash-dense-q8": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                          "path": "m5-flash-dense-q8.gguf", "bytes": 15887609856,
+                          "sha256": "b191500f0c72092e3f57da696284da33c2c1c5ed8c10d3728dc2808ad5141f0f"},
+    "m5-flash-mmproj-bf16": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                             "path": "mmproj-m5-flash-bf16.gguf", "bytes": 3396984832,
+                             "sha256": "6ed7c1825f68bbe2d6e50895eac90935727ef437640edc8a3b34a3a06abeeb04"},
+    "picks-m5-flash": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+                       "path": "osmos-picks.bin", "bytes": 151552,
+                       "sha256": "323fb36af65772daebe2b43978ae8422407944aa97883dd18f8776f8c4c58c65"}
   },
   "recur": {
     "r5a": {
@@ -781,12 +817,21 @@
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     },
     "nemochonk-nano": {
-      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q8-dense Q8_0 overlay & --vision Pixtral 30L), all-resident 1M native context",
+      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q8-dense overlay & --vision Pixtral 30L), all-resident 1M native context",
       "shards": ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], "gpu_gib": 22,
       "table": null, "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q8": "m5-nano-dense-q8",
       "mmproj": "m5-nano-mmproj-bf16",
       "rig": {"id": "nemochonk-nano", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high",
               "aliases": ["nemochonk", "m5-nano", "mistral5-nano"]},
+      "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+    },
+    "nemochonk-flash": {
+      "title": "Mistral 5 NemoChonk-Flash-422B-A24B-Preview (lossless MXFP4 experts + BF16 attention/shared/GDP/dense/head, inline MoE MTP drafter, osmos-picks.bin; opt-in --q5k-dense Q5_KR & --q8-dense overlays, --vision Pixtral 30L), streamed 1M native context",
+      "shards": ["m5-flash-1", "m5-flash-2", "m5-flash-3", "m5-flash-4", "m5-flash-5", "m5-flash-6", "m5-flash-7", "m5-flash-8"], "gpu_gib": 59,
+      "table": null, "picks": "picks-m5-flash", "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q5k": "m5-flash-dense-q5k", "dense_q8": "m5-flash-dense-q8",
+      "mmproj": "m5-flash-mmproj-bf16",
+      "rig": {"id": "nemochonk-flash", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high",
+              "aliases": ["m5-flash", "mistral5-flash", "flash-422b"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     }
   }

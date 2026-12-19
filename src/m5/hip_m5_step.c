@@ -156,11 +156,12 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   }
 
   /* 1. Embed + vision spans + Wide Residual init + block 0 pre-read */
-  bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n);
+  bool on_x = false;
+  bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
 
-  /* 2. Run all 40 decoder blocks (block 39's fused write_next produces final post-norm f->h_out!) */
+  /* 2. Run all decoder blocks (last block's fused write_next produces final post-norm f->h_out!) */
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = m5_layer(f, n_seqs, n, max_pos, l, read);
+    ok = m5_layer(f, n_seqs, n, max_pos, l, read, &on_x);
 
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);

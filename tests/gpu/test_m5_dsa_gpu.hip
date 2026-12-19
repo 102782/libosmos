@@ -171,8 +171,8 @@ static std::vector<float> cpu_mqa_ref(const float* q, const std::vector<float>& 
   return out;
 }
 
-static void test_dsa_dense_and_sparse(bool fp8_kv) {
-  const uint32_t HQ = 16, HD = 256, IX_H = 4, IX_D = 128, TOPK = 2048;
+static void test_dsa_dense_and_sparse(bool fp8_kv, uint32_t HQ, uint32_t IX_H) {
+  const uint32_t HD = 256, IX_D = 128, TOPK = 2048;
   const uint32_t PAGE_SHIFT = 9, PAGE_TOKS = 1u << PAGE_SHIFT;  // 512 tokens/page
   const uint32_t N_CTX = 4100;                                  // > 2048 -> exercises 9 shuffled pages!
   const uint32_t N_PAGES = (N_CTX + PAGE_TOKS - 1) / PAGE_TOKS;
@@ -273,7 +273,7 @@ static void test_dsa_dense_and_sparse(bool fp8_kv) {
   M5DsaBatch b_q = {1, NT, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dqseq, dqpos, dptrs};
   CHECK(m5_dsa_ix_q_prep(diq_raw, diw_raw, NT, IX_H, IX_D, diq_deq, diw_sc, nullptr));
   CHECK(m5_dsa_ix_select(&b_q, diq_deq, diw_sc, IX_H, IX_D, TOPK, N_CTX, false, dsel, dnpick, dix_scr, nullptr));
-  CHECK(m5_dsa_attn(&b_q, dQ, dsel, dnpick, HQ, HD, TOPK, fp8_kv, dout, nullptr, datt_scr, nullptr));
+  CHECK(m5_dsa_attn(&b_q, dQ, dsel, dnpick, HQ, HD, TOPK, fp8_kv, false, dout, nullptr, datt_scr, nullptr));
   HIP_CHECK(hipDeviceSynchronize());
 
   auto npick = d_dn(dnpick, NT);
@@ -355,7 +355,7 @@ static void test_dsa_dense_and_sparse(bool fp8_kv) {
   M5DsaBatch b1 = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq1, dpos1, dptrs};
   CHECK(m5_dsa_ix_q_prep(diq1, diw1, 1, IX_H, IX_D, diqd1, diws1, nullptr));
   CHECK(m5_dsa_ix_select(&b1, diqd1, diws1, IX_H, IX_D, TOPK, N_CTX, false, dsel1, dnp1, dix_scr, nullptr));
-  CHECK(m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, TOPK, fp8_kv, dout1, nullptr, datt_scr, nullptr));
+  CHECK(m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, TOPK, fp8_kv, false, dout1, nullptr, datt_scr, nullptr));
   HIP_CHECK(hipDeviceSynchronize());
   auto sel1 = d_dn(dsel1, TOPK);
   for (uint32_t i = 0; i < TOPK; i++) CHECK(sel1[i] == sel[3 * TOPK + i]);
@@ -384,6 +384,62 @@ static void test_dsa_dense_and_sparse(bool fp8_kv) {
   for (uint32_t j = 0; j < N_CTX; j++)
     if (!picked_r[j]) max_ur = fmaxf(max_ur, cpu_sc[j]);
   CHECK(min_pr >= max_ur - 1e-4f);
+  // Also verify read=true WMMA Flash-Attention matches CPU FP64 reference AND is 0-ULP batch-invariant (n=4 vs n=1)!
+  float *dout_w = d_alloc<float>(NT * HQ * HD), *dout_w1 = d_alloc<float>(HQ * HD);
+  CHECK(m5_dsa_attn(&b_q, dQ, dsel, dnpick, HQ, HD, TOPK, fp8_kv, true, dout_w, nullptr, nullptr, nullptr));
+  CHECK(m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, TOPK, fp8_kv, true, dout_w1, nullptr, nullptr, nullptr));
+  HIP_CHECK(hipDeviceSynchronize());
+  auto out_w = d_dn(dout_w, NT * HQ * HD);
+  float worst_w = 0.0f;
+  for (uint32_t t = 0; t < NT; t++) {
+    std::vector<int32_t> keys;
+    if (npick[t] == 0) {
+      keys.resize(q_pos[t] + 1);
+      for (uint32_t i = 0; i <= q_pos[t]; i++) keys[i] = (int32_t) i;
+    } else {
+      keys.assign(sel.begin() + t * TOPK, sel.begin() + (t + 1) * TOPK);
+    }
+    auto ref = cpu_mqa_ref(&Q[t * HQ * HD], K_deq, V_deq, keys, HQ, HD);
+    std::vector<float> got(out_w.begin() + t * HQ * HD, out_w.begin() + (t + 1) * HQ * HD);
+    worst_w = fmaxf(worst_w, max_abs(got, ref));
+  }
+  CHECK(worst_w < 2e-3f);
+  check_bit_exact(d_dn(dout_w1, HQ * HD), std::vector<float>(out_w.begin() + 3 * HQ * HD, out_w.end()),
+                  fp8_kv ? "dsa wmma fp8 solo==batch" : "dsa wmma bf16 solo==batch");
+
+  // Dense tokens: the paired BT=2 kernel (aligned same-seq dense pairs, HQ=16) == the BT=1 kernel (solo, odd tail),
+  // bit for bit, whichever partner a token is paired with -- a prompt's split into steps must not change its bits.
+  {
+    auto run_dense = [&](const std::vector<uint32_t>& tok) {  // tok: indices into q_pos / Q, all dense
+      const uint32_t n = (uint32_t) tok.size();
+      std::vector<uint32_t> ps(n);
+      std::vector<float> qs(n * HQ * HD);
+      for (uint32_t i = 0; i < n; i++) {
+        ps[i] = q_pos[tok[i]];
+        memcpy(&qs[i * HQ * HD], &Q[tok[i] * HQ * HD], HQ * HD * sizeof(float));
+      }
+      uint32_t *dsq = d_up(std::vector<uint32_t>(n, 0u)), *dps = d_up(ps);
+      int32_t* dnp = d_up(std::vector<int32_t>(n, 0));
+      float *dq = d_up(qs), *dov = d_alloc<float>(n * HQ * HD);
+      M5DsaBatch bd = {1, n, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dsq, dps, dptrs};
+      CHECK(m5_dsa_attn(&bd, dq, dsel, dnp, HQ, HD, TOPK, fp8_kv, true, dov, nullptr, nullptr, nullptr));
+      HIP_CHECK(hipDeviceSynchronize());
+      auto o = d_dn(dov, n * HQ * HD);
+      d_free(dsq); d_free(dps); d_free(dnp); d_free(dq); d_free(dov);
+      return o;
+    };
+    auto row = [&](const std::vector<float>& o, uint32_t i) {
+      return std::vector<float>(o.begin() + i * HQ * HD, o.begin() + (i + 1) * HQ * HD);
+    };
+    const auto trio = run_dense({0, 1, 2}), pair = run_dense({1, 2});  // (0,1)+tail 2, then (1,2)
+    for (uint32_t t = 0; t < 3; t++) {
+      const auto solo = run_dense({t});
+      check_bit_exact(solo, row(trio, t), "dsa wmma dense solo==trio");
+      check_bit_exact(solo, row(out_w, t), "dsa wmma dense solo==batch");
+      if (t) check_bit_exact(solo, row(pair, t - 1), "dsa wmma dense solo==pair");
+    }
+  }
+  d_free(dout_w); d_free(dout_w1);
   d_free(dsel_r); d_free(dnp_r); d_free(dsel_r1); d_free(dnp_r1);
 
   // Exact tie-storm test on ALL-ZERO indexer K (every single one of 4100 keys has exact score 0.0!)
@@ -400,8 +456,8 @@ static void test_dsa_dense_and_sparse(bool fp8_kv) {
 
   // Refusals
   CHECK(!m5_dsa_kv_store(&b1, dK, dV, 128, fp8_kv, nullptr));
-  CHECK(!m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, 0, fp8_kv, dout1, nullptr, datt_scr, nullptr));
-  CHECK(!m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, 4096, fp8_kv, dout1, nullptr, datt_scr, nullptr));
+  CHECK(!m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, 0, fp8_kv, false, dout1, nullptr, datt_scr, nullptr));
+  CHECK(!m5_dsa_attn(&b1, dQ1, dsel1, dnp1, HQ, HD, 4096, fp8_kv, false, dout1, nullptr, datt_scr, nullptr));
 
   (void) h_ptrs;
   d_free(dkv); d_free(dix); d_free(dpg); d_free(dptrs); d_free(dseq_all); d_free(dpos_all);
@@ -410,7 +466,8 @@ static void test_dsa_dense_and_sparse(bool fp8_kv) {
   d_free(diq_deq); d_free(diw_sc); d_free(dsel); d_free(dnpick); d_free(dix_scr); d_free(datt_scr); d_free(dout);
   d_free(dseq1); d_free(dpos1); d_free(dQ1); d_free(diq1); d_free(diw1);
   d_free(diqd1); d_free(diws1); d_free(dout1); d_free(dsel1); d_free(dnp1);
-  printf("PASS dsa_%s (max_abs=%.2e, 0-ULP solo==batch, exact tie-storm 0..2047)\n", fp8_kv ? "fp8" : "bf16", worst);
+  printf("PASS dsa_%s (HQ=%u, IX_H=%u, max_abs=%.2e, 0-ULP solo==batch, exact tie-storm 0..2047)\n",
+         fp8_kv ? "fp8" : "bf16", HQ, IX_H, worst);
 }
 
 // Verify multi-seq mixed-tile WMMA split invariance (n=73 non-multiple-of-64 across 2 sequences vs solo)
@@ -585,8 +642,10 @@ static void test_dsa_wmma_multiseq_and_512k() {
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
-  test_dsa_dense_and_sparse(true);
-  test_dsa_dense_and_sparse(false);
+  test_dsa_dense_and_sparse(true, 16, 4);
+  test_dsa_dense_and_sparse(false, 16, 4);
+  test_dsa_dense_and_sparse(true, 32, 8);   // Flash-422B trunk (HQ=32, IX_H=8, FP8 KV)
+  test_dsa_dense_and_sparse(false, 32, 8);  // Flash-422B MTP (HQ=32, IX_H=8, BF16 KV)
   test_dsa_wmma_multiseq_and_512k();
   printf("ALL m5_dsa GPU TESTS PASSED\n");
   return 0;

@@ -91,7 +91,7 @@ static bool claim_dsa(Claim *c, const char *pfx, M5DsaTensors *d)
          (d->ix_w = c2(c, pfx, "idx_w.weight", D, IXH, MAT_PATH, 0));
 }
 
-static bool claim_moe(Claim *c, const char *pfx, M5MoeTensors *m)
+static bool claim_moe(Claim *c, const char *pfx, M5MoeTensors *m, bool has_shortcut)
 {
   const M5Geometry *g = c->geo;
   const uint64_t D = (uint64_t)g->n_embd;
@@ -99,7 +99,7 @@ static bool claim_moe(Claim *c, const char *pfx, M5MoeTensors *m)
   const uint64_t EL = (uint64_t)g->latent_dim;
   const uint64_t EFF = (uint64_t)g->ff_exp;
   const uint64_t SHFF = (uint64_t)g->n_shared * EFF;
-  return (m->sc_norm = c1(c, pfx, "sc_moe_norm.weight", D, NORM_TY)) &&
+  return (!has_shortcut || (m->sc_norm = c1(c, pfx, "sc_moe_norm.weight", D, NORM_TY))) &&
          (m->router = c2(c, pfx, "ffn_gate_inp.weight", D, E, MAT_PATH, 0)) &&
          (m->router_bias = c1(c, pfx, "exp_probs_b.bias", E, F32_TY)) &&
          (m->lat_down = c2(c, pfx, "ffn_lat_down.weight", D, EL, MAT_PATH, 0)) &&
@@ -162,7 +162,7 @@ static bool claim_layer(Claim *c, int i, M5Layer *L)
     }
     else
     {
-      if (!(L->sc_res_read = c1(c, pfx, "sc_moe_res_read", S, F32_TY)) || !claim_moe(c, pfx, &L->moe))
+      if (!(L->sc_res_read = c1(c, pfx, "sc_moe_res_read", S, F32_TY)) || !claim_moe(c, pfx, &L->moe, true))
         return false;
     }
   }
@@ -179,7 +179,7 @@ static bool claim_mtp(Claim *c, M5MtpLayer *m)
          (m->attn_norm = c1(c, "mtp.blk.0.", "attn_norm.weight", D, NORM_TY)) &&
          claim_dsa(c, "mtp.blk.0.", &m->dsa) &&
          (m->ffn_norm = c1(c, "mtp.blk.0.", "ffn_norm.weight", D, NORM_TY)) &&
-         claim_moe(c, "mtp.blk.0.", &m->moe);
+         claim_moe(c, "mtp.blk.0.", &m->moe, c->geo->mtp_shortcut_moe);
 }
 
 M5Weights *m5_weights_create_with(const Gguf *model, const Gguf *overlay, char err[OSMOS_ERR])

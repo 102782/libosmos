@@ -282,6 +282,7 @@ typedef struct Q4xExpertTiles
   uint32_t max_live;                   /* optional (0: n_exp): upper bound on active experts (pruned keep builds) */
   const float *wtok;                   /* optional (NULL: off): pick weights [n], scattered into wsel[where[i]] */
   float *wsel;                         /* optional (NULL: off): scattered pick weights [n], paired with wtok */
+  uint32_t *run_live;                  /* optional (NULL: off): live entry count per tile run [Q4X_TILE_RUNS] */
 } Q4xExpertTiles;
 
 #define Q4X_TILE_RUNS 4 /* an expert part's tiles: 1, 2, 4 or 8 (16 to 128 tokens) - a launch each */

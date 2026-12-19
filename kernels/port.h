@@ -96,6 +96,7 @@ __device__ inline uint32_t osmos_xor1_u32(uint32_t v) {
   return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x161, 0xf, 0xf, false);
 }
 __device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor(v, mask, 32); }
+__device__ inline uint32_t osmos_shfl_xor_u32(uint32_t v, int mask) { return (uint32_t) __shfl_xor((int) v, mask, 32); }
 __device__ inline float osmos_shfl_f(float v, int lane) { return __shfl(v, lane, 32); }
 // Q8_0 packed-f16 dequant: 4 int8 codes (u32) x f16 scale (bits in u16) -> 2 packed f16 pairs (lo, hi).
 // Hardware-verified 0-ULP exact with (_Float16)((float)scale * (float)(int8_t)q) across all 2^24 (f16, int8) pairs on gfx1151.
@@ -253,6 +254,7 @@ __device__ inline float osmos_row_sum(float v) {
 }
 __device__ inline uint32_t osmos_xor1_u32(uint32_t v) { return __shfl_xor_sync(0xFFFFFFFFu, v, 1); }
 __device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor_sync(0xFFFFFFFFu, v, mask); }
+__device__ inline uint32_t osmos_shfl_xor_u32(uint32_t v, int mask) { return __shfl_xor_sync(0xFFFFFFFFu, v, mask); }
 __device__ inline float osmos_shfl_f(float v, int lane) { return __shfl_sync(0xFFFFFFFFu, v, lane); }
 __device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
   return (uint32_t) scale_bits | ((uint32_t) scale_bits << 16);

@@ -25,6 +25,7 @@ typedef struct Eng
   uint32_t round_tokens;
   uint32_t seed_window;
   M5Forward *f;
+  uint64_t *picks; /* or NULL: held while the forward is */
 } Eng;
 
 static void m_close(void *p)
@@ -65,6 +66,7 @@ static void e_destroy(void *p)
   if (!e)
     return;
   m5_forward_destroy(e->f);
+  free(e->picks);
   free(e);
 }
 
@@ -82,6 +84,11 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return osmos_fail(err, "drafter %s: mistral5 uses its inline MTP layer (--drafter inline)", o->drafter),
            e_destroy(e), NULL;
 
+  const size_t n_moe_all = (size_t)geo->n_moe + (geo->mtp_layers > 0 ? 1u : 0u);
+  const size_t n_picks = n_moe_all * (size_t)geo->n_experts;
+  if (o->picks && (!n_picks || !(e->picks = osmos_read_picks(o->picks, n_picks, err))))
+    return e_destroy(e), NULL;
+
   const uint32_t step = osmos_step_tokens(o, M5_STEP_TOKENS);
   const M5Options mo = {
       .max_ctx = o->max_ctx,
@@ -95,6 +102,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .no_draft_depth = o->no_draft_depth,
       .vision = o->vision,
       .logit_rows = OSMOS_LOGIT_ROWS,
+      .picks = e->picks,
   };
   if (!(e->f = m5_forward_create_with(m->w, &mo, err)))
     return e_destroy(e), NULL;
@@ -113,6 +121,8 @@ static void e_stats(const void *p, OsmosStats *s)
   const Eng *e = p;
   const M5Forward *f = e->f;
   s->budget = m5_forward_bytes(f);
+  m5_forward_streamed(f, &s->streamed, &s->guessed, &s->guess_read);
+  m5_forward_waits(f, s->waits, s->wait_ns);
   s->draft_passes = e->draft_passes;
   s->kv_bytes = m5_forward_kv_bytes(f);
   s->kv_pages = m5_forward_kv_pages(f);
@@ -181,7 +191,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_m5 = {
     "mistral5",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION,
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION,
     OSMOS_FILES_OVERLAY,
     m_open,
     m_close,

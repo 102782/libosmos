@@ -7,6 +7,7 @@
 #include <type_traits>
 
 #include "block.h"
+#include "m5_act.h"
 #include "port.h"
 #include "quant_f16.h"
 #include "x16.h"
@@ -505,6 +506,34 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
+  if constexpr (!osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R)) {
+    constexpr int kEpiStride = kTile + 1;
+    static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
+    __syncthreads();
+    float (*epi)[kEpiStride] = (float (*)[kEpiStride]) ((uint8_t*) lds2 + wave * kTile * kEpiStride * sizeof(float));
+    const int lane = threadIdx.x & 31, half_w = lane >> 4, dr = lane & 15;
+    for (int j = 0; j < RN; j++) {
+      const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
+      if (t_tile >= n) continue;
+      for (int i = 0; i < RM; i++) {
+        const uint32_t r = row0 + (wr * RM + i) * kTile;
+        if (r >= rows) continue;
+#pragma unroll
+        for (int e = 0; e < 8; e++)
+          epi[osmos_acc_col(e)][osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
+        osmos_wave_barrier();
+        if (r + (uint32_t) dr < rows) {
+#pragma unroll
+          for (int tk = 0; tk < kTile; tk += 2) {
+            const uint32_t t = t_tile + (uint32_t) (tk + half_w);
+            if (t < n) y[(uint64_t) t * ys + r + (uint32_t) dr] = epi[tk + half_w][dr];
+          }
+        }
+        osmos_wave_barrier();
+      }
+    }
+    return;
+  }
   for (int j = 0; j < RN; j++)
     for (int i = 0; i < RM; i++) {
       const uint32_t r = row0 + (wr * RM + i) * kTile;
@@ -514,6 +543,97 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
         if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
       }
     }
+}
+
+// Fused dense up + clamped_relu2 -> tiled f16 xe16 prompt GEMM (Mistral 5 dense FFN & shared expert):
+// runs gemm_body's exact K-partition sums (0-ULP identical to gemm_kernel + m5_clamped_relu2) and writes coalesced
+// 512-byte bursts directly into xe16, eliminating the F32 intermediate write+read and activation launch.
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool PipeB = false>
+__global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
+                                                          const _Float16* __restrict__ x16, uint32_t n,
+                                                          float clamp_scale, float inv_clamp,
+                                                          _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
+  static_assert(WR * WC * kWave == 256, "8 waves");
+  constexpr int SL = S::kSlab, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC, RL = SL + kPad;
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][gemm_stage_slabs<T, S>() * BM * RL];
+  uint32_t bx = blockIdx.x, bz = blockIdx.z;
+  if (gridDim.z > 1u && gridDim.x > 8u) {
+    constexpr uint32_t kGM = 8u;
+    const uint32_t lin = bz * gridDim.x + bx;
+    const uint32_t group_sz = kGM * gridDim.z;
+    const uint32_t grp = lin / group_sz;
+    const uint32_t r0 = grp * kGM;
+    const uint32_t gm = gridDim.x - r0 < kGM ? gridDim.x - r0 : kGM;
+    const uint32_t rem = lin - grp * group_sz;
+    bx = r0 + rem % gm;
+    bz = rem / gm;
+  }
+  const uint32_t row0 = bx * BM, c0 = bz * BN;
+  if (row0 >= rows) return;
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31, col = lane & 15;
+  const int wr = wave / WC, wc = wave % WC;
+  const _Float16* xb[RN];
+  bool live[RN];
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t0 = c0 + (wc * RN + j) * kTile;
+    live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
+  }
+  f8 run[RM][RN];
+  gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
+  const uint32_t slabs = cols / SL;
+  const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
+  constexpr int kHStride = kTile + 2;
+  static_assert(8 * kTile * kHStride * sizeof(_Float16) <= sizeof(lds2), "lds2 fits per-wave 16x18 f16 tile");
+  const bool fast_store = !osmos_cuda && (((uintptr_t) xe16 & 15u) == 0u);
+  if (fast_store) __syncthreads();
+  _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) ((uint8_t*) lds2 + wave * kTile * kHStride * sizeof(_Float16));
+  bool over = false;
+#pragma unroll
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
+    if (t_tile >= n16) continue;
+#pragma unroll
+    for (int i = 0; i < RM; i++) {
+      const uint32_t r0 = row0 + (wr * RM + i) * kTile;
+      if (r0 >= rows) continue;
+      if (fast_store) {
+        const uint32_t t = t_tile + (uint32_t) col;
+        if (t < n) {
+#pragma unroll
+          for (int e = 0; e < 8; e++) {
+            const float uv = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
+            float val = m5act::clamped_relu2(uv, clamp_scale, inv_clamp);
+            over |= !(fabsf(val) <= kF16Max);
+            osmos_keep(val);
+            hepi[col][osmos_acc_row(e)] = (_Float16) val;
+          }
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; e++) hepi[col][osmos_acc_row(e)] = (_Float16) 0.0f;
+        }
+        osmos_wave_barrier();
+        const int tk = lane >> 1, c_off = (lane & 1) * 8;
+        const uint32_t* p4 = (const uint32_t*) &hepi[tk][c_off];
+        *(uint4*) (xe16 + x16_at(t_tile, r0, rows) + (uint64_t) lane * 8u) = uint4{p4[0], p4[1], p4[2], p4[3]};
+        osmos_wave_barrier();
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+          const uint32_t t = t_tile + (uint32_t) osmos_acc_col(e);
+          const uint32_t r = r0 + (uint32_t) osmos_acc_row(e);
+          float val = 0.0f;
+          if (t < n) {
+            const float uv = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
+            val = m5act::clamped_relu2(uv, clamp_scale, inv_clamp);
+            over |= !(fabsf(val) <= kF16Max);
+            osmos_keep(val);
+          }
+          if (t < n16) xe16[x16_at(t, r, rows)] = (_Float16) val;
+        }
+      }
+    }
+  }
+  if (over) atomicOr(overflow, 1);
 }
 
 // Fused dense gate + up + SwiGLU prompt GEMM (BM = 64, BN = 128): holds both gate and up slabs in XOR-swizzled

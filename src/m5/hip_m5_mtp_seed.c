@@ -70,13 +70,12 @@ static bool mtp_seed_kv(M5Forward *f, M5Seq *const *seqs, const int32_t *pstart,
   const uint32_t D = (uint32_t)g->n_embd, HD = (uint32_t)g->head_dim, ID = (uint32_t)g->ix_dim;
 
   f->x16 = f->x16_mtp;
-  const bool lin_side =
-      read && total_kv <= f->x16_tokens && m5_mm_known(M->linear->type) && mm_fits(M->linear->type, D, 2u * D);
+  const uint32_t lint = m5_type(f, M->linear), dkt = m5_type(f, M->dsa.k);
+  const bool lin_side = read && total_kv <= f->x16_tokens && m5_mm_known(lint) && mm_fits(lint, D, 2u * D);
   const Q4xX16 s_cat = {f->x16_mtp, f->overflow, 2u * D, 0};
   bool cat_ready = lin_side;
 
-  const bool dsa_side =
-      read && total_kv <= f->x16_tokens && m5_mm_known(M->dsa.k->type) && mm_fits(M->dsa.k->type, HD, D);
+  const bool dsa_side = read && total_kv <= f->x16_tokens && m5_mm_known(dkt) && mm_fits(dkt, HD, D);
   bool dsa_ready = dsa_side;
   const M5DsaBatch db = {n_seqs_kv, total_kv, KV_PAGE_SHIFT, f->mtp_kv_page_stride, f->ix_page_stride,
                          f->mtp_kv_pool, f->mtp_ix_pool, f->seq_of, f->pos_of, f->d_pages};
