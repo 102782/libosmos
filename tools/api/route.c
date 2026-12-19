@@ -1,5 +1,6 @@
 /* HTTP policy enforcement (Host, Origin/CORS, constant-time Bearer auth) and pre-body route/method dispatch */
 #define _GNU_SOURCE
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

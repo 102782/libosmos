@@ -1195,7 +1195,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     for (uint32_t pv = 0u; pv < (split_v ? 4u : 2u); pv++) {
       const uint32_t vh = pv & 1u;
       const uint32_t vlim = (split_v && pv < 2u) ? short_nk - k0 : kWmAttnBK;
-      const bool mine = !split_v || ((pv < 2u) == (wm == short_wm));
+      const bool my_pass = !split_v || ((pv < 2u) == (wm == short_wm));
       if (pv > 0u) __syncthreads();
 #pragma unroll 1
       for (uint32_t kb = 0u; kb < kWmAttnBK; kb += kKeysPerStep) {
@@ -1243,7 +1243,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
       __syncthreads();
 
-      if (mine && k0 < my_nkeys) {
+      if (my_pass && k0 < my_nkeys) {
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < 4u; kt++) {
           const osmos_fa pa = osmos_load_a(sh_p + (wm * 16u) * kWmAttnPRow + kt * 16u, kWmAttnPRow);
