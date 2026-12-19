@@ -14,6 +14,7 @@
 #include "osmos/mem/hip_slots.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/fit.h"
 
 #define FWD_REPACK_STAGE (64u << 20)
 #define FWD_FETCH_THREADS 12
@@ -284,6 +285,8 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   uint32_t *order = experts_order((uint32_t)f->n_layers, E, picks, true);
   ExpertsPlan plan = {0};
   uint64_t fixed = built(f);
+  if (budget == FIT_BUDGET_NOW)
+    budget = experts_fit_now(f->ledger, fixed);
   const uint64_t guess_b = fwd_guess_router_bytes(f);
   bool ok = (order || osmos_fail(err, "out of memory (the experts' order)")) &&
             (!keep || fwd_keep(f, keep, picks, err));

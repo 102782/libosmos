@@ -1033,19 +1033,6 @@ __global__ __launch_bounds__(256) void w4a4_gate_up_swiglu_wmma(
 
 }  // namespace
 
-namespace {
-
-// every W4H32 sub-tile and act row is read as uint4: 16-byte aligned bases (hipMalloc's are; a carved one may not be)
-bool a16(const void* p) { return ((uintptr_t) p & 15u) == 0u; }
-
-// [a, a + an) and [b, b + bn) share no byte (an act written by the kernel that reads another: no race between CTAs)
-bool apart(const void* a, uint64_t an, const void* b, uint64_t bn) {
-  const uintptr_t x = (uintptr_t) a, y = (uintptr_t) b;
-  return x + an <= y || y + bn <= x;
-}
-
-}  // namespace
-
 extern "C" {
 
 bool w4a4_takes(uint32_t src_type, uint32_t rows, uint32_t cols) {

@@ -339,39 +339,35 @@ bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, u
 
   /* Quick shape check before opening files. */
   bool eligible = true;
-  uint32_t l = 0;
+  uint32_t l = 0, bad_p = 0;
   for (; l < layers && eligible; l++)
   {
     const ExpertTensors *x = &tensors[l];
     info[l].no_gate = x->no_gate;
-    if (x->no_gate)
+    const uint32_t np = x->no_gate ? 2u : 3u;
+    const GgufTensor *parts[3] = {
+        x->no_gate ? x->up : x->gate,
+        x->no_gate ? x->down : (x->fused ? x->gate : x->up),
+        x->no_gate ? NULL : x->down,
+    };
+    const bool fused[3] = {!x->no_gate && x->fused, !x->no_gate && x->fused, false};
+    for (uint32_t p = 0; p < np; p++)
     {
-      info[l].type[0] = x->up ? x->up->type : 0;
-      info[l].type[1] = x->down ? x->down->type : 0;
-      eligible = expert_part_shape(x->up, experts, false, &info[l].rows[0], &info[l].cols[0]) &&
-                 expert_part_shape(x->down, experts, false, &info[l].rows[1], &info[l].cols[1]) &&
-                 w4a4_takes(info[l].type[0], info[l].rows[0], info[l].cols[0]) &&
-                 w4a4_takes(info[l].type[1], info[l].rows[1], info[l].cols[1]);
-    }
-    else
-    {
-      const GgufTensor *g = x->gate, *u = x->fused ? x->gate : x->up, *d = x->down;
-      info[l].type[0] = g ? g->type : 0;
-      info[l].type[1] = u ? u->type : 0;
-      info[l].type[2] = d ? d->type : 0;
-      eligible = expert_part_shape(g, experts, x->fused, &info[l].rows[0], &info[l].cols[0]) &&
-                 expert_part_shape(u, experts, x->fused, &info[l].rows[1], &info[l].cols[1]) &&
-                 expert_part_shape(d, experts, false, &info[l].rows[2], &info[l].cols[2]) &&
-                 w4a4_takes(info[l].type[0], info[l].rows[0], info[l].cols[0]) &&
-                 w4a4_takes(info[l].type[1], info[l].rows[1], info[l].cols[1]) &&
-                 w4a4_takes(info[l].type[2], info[l].rows[2], info[l].cols[2]);
+      info[l].type[p] = parts[p] ? parts[p]->type : 0;
+      if (!expert_part_shape(parts[p], experts, fused[p], &info[l].rows[p], &info[l].cols[p]) ||
+          !w4a4_takes(info[l].type[p], info[l].rows[p], info[l].cols[p]))
+      {
+        eligible = false;
+        bad_p = p;
+        break;
+      }
     }
   }
   if (!eligible)
   {
     const W4a4ExpertLayer bad = info[l - 1u];
     free(info), free(units), free(fds);
-    return refuse_part(err, l - 1u, bad.type[0], bad.rows[0], bad.cols[0]);
+    return refuse_part(err, l - 1u, bad.type[bad_p], bad.rows[bad_p], bad.cols[bad_p]);
   }
 
   for (int i = 0; ok && i < model->n_files; i++)

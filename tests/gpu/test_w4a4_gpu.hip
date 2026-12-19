@@ -935,9 +935,30 @@ static void test_moe_group_gate_up_swiglu(uint32_t R, uint32_t C, float lim, boo
   CHECK(hipMemcpy(d_wg, h_wg.data(), E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
   CHECK(hipMemcpy(d_wu, h_wu.data(), E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
 
-  // Alias refusal & invalid args
+  // Alias refusal, alignment (a16), overlap (apart), & invalid args
   W4a4Act alias_act = {daq, dasx, R, kMaxPairs};
   CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &in_act, lim, nullptr, &alias_act,
+                                   nullptr));
+  W4a4Act ov_q_act = {daq + 16, dosx_fused, R, kMaxPairs};
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &in_act, lim, nullptr, &ov_q_act,
+                                   nullptr));
+  W4a4Act ov_sx_act = {doq_fused, dasx + 1, R, kMaxPairs};
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &in_act, lim, nullptr, &ov_sx_act,
+                                   nullptr));
+  W4a4Act unal_in = {daq + 8, dasx, C, n_tok};
+  W4a4Act valid_out = {doq_fused, dosx_fused, R, kMaxPairs};
+  W4a4Act unal_out = {doq_fused + 8, dosx_fused, R, kMaxPairs};
+  W4a4Act zero_cap_in = {daq, dasx, C, 0};
+  W4a4Act zero_cap = {doq_fused, dosx_fused, R, 0};
+  CHECK(!w4a4_group(d_wg, d_cnt, d_xrow, d_xin, E, 1, R, C, &unal_in, dga, R, nullptr));
+  CHECK(!w4a4_group(d_wg, d_cnt, d_xrow, d_xin, E, 1, R, C, &zero_cap_in, dga, R, nullptr));
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &unal_in, lim, nullptr, &valid_out,
+                                   nullptr));
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &zero_cap_in, lim, nullptr, &valid_out,
+                                   nullptr));
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &in_act, lim, nullptr, &unal_out,
+                                   nullptr));
+  CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, R, C, &in_act, lim, nullptr, &zero_cap,
                                    nullptr));
   W4a4Act bad_rows_act = {doq_fused, dosx_fused, 16, kMaxPairs};
   CHECK(!w4a4_group_gate_up_swiglu(d_wg, d_wu, d_cnt, d_xrow, d_xin, E, 1, 16, C, &in_act, lim, nullptr, &bad_rows_act,

@@ -82,8 +82,11 @@ static void sized_unbuild(void *ctx)
 
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR])
 {
-  if (o.budget || !osmos_facts(m).streams)
+  const bool streams = osmos_facts(m).streams;
+  if (o.budget || !streams || (o.int4 && !o.int4_dense))
   {
+    if (!o.budget && streams)
+      o.budget = FIT_BUDGET_NOW;
     if (!build_once(sv, conv, lanes, m, &o, err))
       return false;
     cache_kv_geometry(sv);

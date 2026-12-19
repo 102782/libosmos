@@ -1026,7 +1026,8 @@ bool w4a4_group(const void* const* w, const int32_t* cnt, const int32_t* xrow, c
                 uint32_t max_cnt, uint32_t rows, uint32_t cols, const W4a4Act* act, float* y, uint32_t ys,
                 void* stream) {
   if (!w || !cnt || !xrow || !n_mat || n_mat > 65535u || !max_cnt || !rows || (rows % kTile) || !cols ||
-      (cols % kGroup) || !act || !act->q || !act->sx || cols != act->cols || !y || ys < rows)
+      (cols % kGroup) || !act || !act->q || !act->sx || !a16(act->q) || !act->cap_rows || cols != act->cols || !y ||
+      ys < rows)
     return false;
   const uint32_t n_tiles = rows / kTile, ng = cols / kGroup;
   if (max_cnt == 1u) {
@@ -1054,8 +1055,13 @@ bool w4a4_group_gate_up_swiglu(const void* const* wg, const void* const* wu, con
                                const W4a4Act* in_act, float lim, const float* scale, const W4a4Act* out_act,
                                void* stream) {
   if (!wg || !wu || !cnt || !xrow || !n_mat || n_mat > 65535u || !max_cnt || !rows || (rows % kGroup) || !cols ||
-      (cols % kGroup) || !in_act || !in_act->q || !in_act->sx || in_act->cols != cols || !out_act || !out_act->q ||
-      !out_act->sx || out_act->cols != rows || in_act->q == out_act->q || in_act->sx == out_act->sx)
+      (cols % kGroup) || !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) || !in_act->cap_rows ||
+      in_act->cols != cols || !out_act || !out_act->q || !out_act->sx || !a16(out_act->q) || !out_act->cap_rows ||
+      out_act->cols != rows ||
+      !apart(in_act->q, w4a4_act_q_bytes(in_act->cap_rows, cols), out_act->q,
+             w4a4_act_q_bytes(out_act->cap_rows, rows)) ||
+      !apart(in_act->sx, w4a4_act_sx_bytes(in_act->cap_rows, cols), out_act->sx,
+             w4a4_act_sx_bytes(out_act->cap_rows, rows)))
     return false;
   const uint32_t in_ng = cols / kGroup, out_ng = rows / kGroup;
   const uint32_t gx = (out_ng + 3u) / 4u;

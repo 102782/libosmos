@@ -22,6 +22,7 @@
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/run/engine.h"
+#include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 /* ---- Mock GPU / Osmos / OsmosSeq engine for pure-host multi.c + round.c testing ---- */
@@ -34,6 +35,8 @@ struct Osmos
   uint32_t kv_page_tokens;
   uint32_t kv_used;
   bool kv_full;
+  uint64_t budget;
+  uint64_t room;
   /* fault/scenario injection */
   bool fail_draft_kv_full;
   bool fail_batch_kv_full_if_drafted;
@@ -86,8 +89,66 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
 {
   memset(s, 0, sizeof *s);
   if (e)
-    s->kv_pages = e->kv_pages, s->kv_used = e->kv_used, s->kv_page_tokens = e->kv_page_tokens;
+    s->budget = e->budget, s->kv_pages = e->kv_pages, s->kv_used = e->kv_used, s->kv_page_tokens = e->kv_page_tokens;
 }
+
+struct OsmosModel
+{
+  OsmosFacts facts;
+};
+
+static struct
+{
+  uint32_t calls;
+  uint64_t budgets[16];
+  bool refuse_zero_int4;
+  uint64_t dense_bytes;
+  uint64_t total_room;
+} g_build_mock;
+
+OsmosFacts osmos_facts(const OsmosModel *m)
+{
+  const OsmosFacts none = {0};
+  return m ? m->facts : none;
+}
+
+bool osmos_machine_room(uint64_t ram_kept, uint64_t *bytes)
+{
+  (void)ram_kept;
+  if (bytes)
+    *bytes = g_build_mock.total_room;
+  return true;
+}
+
+bool osmos_room(const Osmos *e, uint64_t *bytes)
+{
+  if (bytes)
+    *bytes = e ? e->room : 0;
+  return e != NULL;
+}
+
+Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_ERR])
+{
+  if (g_build_mock.calls < 16)
+    g_build_mock.budgets[g_build_mock.calls] = o->budget;
+  g_build_mock.calls++;
+  if (m->facts.streams && o->int4 && !o->int4_dense && g_build_mock.refuse_zero_int4 && o->budget == 0)
+    return osmos_fail(err, "--int4: budget leaves 0.00 GiB"), NULL;
+  if (!m->facts.streams && o->budget != 0)
+    return osmos_fail(err, "an option it does not take: budget"), NULL;
+  Osmos *e = calloc(1, sizeof *e);
+  if (!e)
+    return osmos_fail(err, "out of memory"), NULL;
+  e->kv_pages = 8, e->kv_page_tokens = 512;
+  const uint64_t built = o->budget > g_build_mock.dense_bytes && o->budget != FIT_BUDGET_NOW
+                             ? o->budget
+                             : g_build_mock.dense_bytes;
+  e->budget = built;
+  e->room = g_build_mock.total_room > built ? g_build_mock.total_room - built : 0;
+  return e;
+}
+
+void osmos_destroy(Osmos *e) { free(e); }
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {
@@ -1169,10 +1230,74 @@ static void test_cut_mid_round(void)
   free(drv.out_buf), conv_destroy(&conv), images_destroy(&sv.img);
 }
 
+static void test_serve_build_int4(void)
+{
+  const uint64_t GiB = 1ull << 30;
+  OsmosModel moe = {.facts = {.streams = true}};
+  OsmosModel dense = {.facts = {.streams = false}};
+  char err[OSMOS_ERR] = "";
+
+  /* 1. MoE + --int4 + --budget auto (0): never probes budget=0; builds once with FIT_BUDGET_NOW */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == FIT_BUDGET_NOW);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 2. MoE + --int4 + explicit --budget: passes explicit budget once */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 24 * GiB, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == 24 * GiB);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 3. Dense model + --int4 + --budget auto (0): keeps budget=0 (dense families refuse non-zero budget) */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &dense, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == 0);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 4. MoE + --int4-dense + --budget auto (0): runs auto-sizing starting from budget=0 */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = true};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls >= 2 && g_build_mock.budgets[0] == 0);
+    serve_unbuild(&sv, &conv, 1);
+  }
+  printf("  serve_build --int4/--int4-dense auto-budget (MoE FIT_BUDGET_NOW, dense 0, --int4-dense sized) ok\n");
+}
+
 int main(void)
 {
   printf("[test_serve_safety] start\n");
   test_cut_mid_round();
+  test_serve_build_int4();
   test_cli();
   test_fit_hint();
   test_images_rows();

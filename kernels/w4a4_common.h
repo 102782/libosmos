@@ -130,4 +130,13 @@ __device__ inline void swizzle_cta(uint32_t& bx, uint32_t& by) {
   }
 }
 
+// every W4H32 sub-tile and act row is read as uint4: 16-byte aligned bases (hipMalloc's are; a carved one may not be)
+inline bool a16(const void* p) { return ((uintptr_t) p & 15u) == 0u; }
+
+// [a, a + an) and [b, b + bn) share no byte (an act written by the kernel that reads another: no race between CTAs)
+inline bool apart(const void* a, uint64_t an, const void* b, uint64_t bn) {
+  const uintptr_t x = (uintptr_t) a, y = (uintptr_t) b;
+  return x <= y ? an <= (uint64_t) (y - x) : bn <= (uint64_t) (x - y);
+}
+
 }  // namespace w4a4
