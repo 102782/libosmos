@@ -14,7 +14,7 @@ static bool render_content(JsonBuf *out, const Json *content, const Json *bconte
     return true;
   if (content->type == JSON_STRING)
   {
-    muse_esc(out, content->s, content->len);
+    muse_esc_g(out, content->s, content->len, muse_guide(content, bcontent), content->len);
     return !out->oom || osmos_fail(err, "out of memory");
   }
   if (content->type != JSON_ARRAY)
@@ -29,12 +29,12 @@ static bool render_content(JsonBuf *out, const Json *content, const Json *bconte
     if (is_jstr(ty, "image") || is_jstr(ty, "input_image") || is_jstr(ty, "image_url"))
       json_puts(out, MUSECHAT_IMAGE);
     else if (is_jstr(ty, "video") || is_jstr(ty, "input_video") || is_jstr(ty, "video_url"))
-      json_puts(out, MUSECHAT_VIDEO_PAD);
+      return osmos_fail(err, "a video: osmos reads text only (no vision placeholder rendered)");
     else if (is_jstr(ty, "text") || is_jstr(ty, "input_text") || is_jstr(ty, "output_text"))
     {
       const Json *tx = json_get(p, "text");
       if (tx && tx->type == JSON_STRING)
-        muse_esc(out, tx->s, tx->len);
+        muse_esc_g(out, tx->s, tx->len, muse_guide(tx, json_get(bp, "text")), tx->len);
     }
   }
   return !out->oom || osmos_fail(err, "out of memory");
@@ -145,7 +145,7 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
   if (has_r)
   {
     json_puts(out, MUSECHAT_START "assistant to=self" MUSECHAT_MSG);
-    muse_esc(out, r->s, r->len);
+    muse_esc_g(out, r->s, r->len, muse_guide(r, br), r->len);
     json_puts(out, MUSECHAT_EOM);
   }
   JsonBuf body = {0};
@@ -170,10 +170,11 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
         const Json *nm = fn && fn->type == JSON_OBJECT ? json_get(fn, "name") : NULL;
         if (!nm || nm->type != JSON_STRING || !nm->len)
           return free(body.p), osmos_fail(err, "tool call missing function name");
+        const Json *bf = json_get(btcs->item[i], "function");
         json_puts(out, MUSECHAT_START "assistant to=");
-        muse_esc_header(out, nm->s, nm->len);
+        muse_esc_header_g(out, nm->s, nm->len, muse_guide(nm, json_get(bf, "name")), nm->len);
         json_puts(out, MUSECHAT_MSG);
-        if (!muse_render_atem(out, tcs->item[i], err))
+        if (!muse_render_atem(out, tcs->item[i], btcs->item[i], err))
           return free(body.p), false;
         json_puts(out, i + 1 == tcs->n ? end_tok : MUSECHAT_EOM);
       }
@@ -207,8 +208,8 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
   return !out->oom || osmos_fail(err, "out of memory");
 }
 
-bool musechat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *response_format,
-                          const char *effort, JsonBuf *out, char err[OSMOS_ERR])
+bool musechat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *btools,
+                          const Json *response_format, const char *effort, JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if (!out)
@@ -251,7 +252,7 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
   if (tools && tools->type == JSON_ARRAY && tools->n)
   {
     json_puts(out, "\n\n");
-    if (!muse_render_tool_defs(out, tools, err))
+    if (!muse_render_tool_defs(out, tools, btools, err))
       return free(inst.p), false;
   }
   const Json *sc = rf_schema_of(response_format);
@@ -269,7 +270,7 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
     json_puts(out, "\n\nReasoning strength: "), json_puts(out, strength), json_puts(out, ".");
   free(inst.p);
   json_puts(out, "\n\n");
-  if (!muse_render_recipients(out, tools, err))
+  if (!muse_render_recipients(out, tools, btools, err))
     return false;
   json_puts(out, MUSECHAT_EOT);
 
@@ -297,7 +298,8 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
       json_puts(out, MUSECHAT_START "user" MUSECHAT_MSG);
       const Json *rt = json_get(bm, "render_timestamp"), *ts = json_get(m, "timestamp");
       if (rt && rt->type == JSON_TRUE && ts && ts->type == JSON_STRING && ts->len)
-        json_puts(out, "["), muse_esc_header(out, ts->s, ts->len), json_puts(out, "] ");
+        json_puts(out, "["), muse_esc_header_g(out, ts->s, ts->len, muse_guide(ts, json_get(bm, "timestamp")), ts->len),
+            json_puts(out, "] ");
       if (!render_content(out, json_get(m, "content"), json_get(bm, "content"), err))
         return false;
       json_puts(out, MUSECHAT_EOT);
@@ -331,5 +333,5 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
 bool musechat_render(const Json *messages, const Json *tools, const Json *response_format, const char *effort,
                      JsonBuf *out, char err[OSMOS_ERR])
 {
-  return musechat_render_with(messages, messages, tools, response_format, effort, out, err);
+  return musechat_render_with(messages, messages, tools, tools, response_format, effort, out, err);
 }

@@ -302,8 +302,9 @@ static void test_fq4_w4a8_invariance() {
     CHECK(hipFree(dy_big) == hipSuccess);
   }
 
-  // Test fq4_gate_up_swiglu (BOTH 2-pass part==NULL and 1-pass split-wave part!=NULL at M=17 RN=2 and M=64 RN=4)
-  // == 0-ULP vs (fq4_mat(wg) + fq4_mat(wu) + fq4_swiglu_quant)
+  // Test fq4_gate_up_swiglu (BOTH 2-pass part==NULL and 1-pass split-wave part!=NULL at M=17 RN=2 and M=64 RN=4,
+  // and the decode M=1 sudot4 / verify M=2..16 wmma kernels) == 0-ULP vs (fq4_mat(wg) + fq4_mat(wu) +
+  // fq4_swiglu_quant), and every M's rows == the M=64 launch's first rows (plain decode == drafted verify == prompt)
   {
     constexpr uint32_t RF = 512, M_MAX = 64, NBF = RF / 256, NSF = RF / 32;
     std::vector<uint8_t> hwg(RF * NB * 144), hwu(RF * NB * 144);
@@ -328,7 +329,9 @@ static void test_fq4_w4a8_invariance() {
     CHECK(hipMemcpy(dqg, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(hipMemcpy(dqu, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(fq4_repack_q4k(dqg, RF, C, dfg, nullptr) && fq4_repack_q4k(dqu, RF, C, dfu, nullptr));
-    const uint32_t gu_ms[] = {17, 64};
+    const uint32_t gu_ms[] = {M_MAX, 1, 2, 7, 16, 17};
+    std::vector<int8_t> big_q(M_MAX * RF);
+    std::vector<float> big_sx(M_MAX * NSF), big_xs(M_MAX * NBF);
     for (uint32_t m : gu_ms) {
       Fq4Act out1 = {dq1, dsx1, dxsum1, RF, m, nullptr};
       CHECK(fq4_mat(dfg, RF, C, &act, m, dga, RF, nullptr));
@@ -353,6 +356,13 @@ static void test_fq4_w4a8_invariance() {
         CHECK(std::memcmp(hq1.data(), hq2.data(), hq1.size()) == 0);
         CHECK(std::memcmp(hsx1.data(), hsx2.data(), hsx1.size() * 4) == 0);
         CHECK(std::memcmp(hxs1.data(), hxs2.data(), hxs1.size() * 4) == 0);
+        if (m == M_MAX) {
+          big_q = hq2, big_sx = hsx2, big_xs = hxs2;
+        } else {
+          CHECK(std::memcmp(big_q.data(), hq2.data(), hq2.size()) == 0);
+          CHECK(std::memcmp(big_sx.data(), hsx2.data(), hsx2.size() * 4) == 0);
+          CHECK(std::memcmp(big_xs.data(), hxs2.data(), hxs2.size() * 4) == 0);
+        }
       }
     }
     CHECK(hipFree(dqg) == hipSuccess && hipFree(dqu) == hipSuccess && hipFree(dfg) == hipSuccess &&
@@ -393,6 +403,28 @@ static void test_fq4_w4a8_invariance() {
     CHECK(hipMemcpy(gxn.data(), dxn, MT * D * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(hipMemcpy(gtap.data(), dtap, MT * D * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(std::memcmp(gh.data(), gtap.data(), MT * D * 4) == 0);
+    // the fused act quant == fq4_quant_x of its own xn (the int8 act every next matmul reads), bit for bit
+    {
+      int8_t* rq = nullptr;
+      float *rsx = nullptr, *rxs = nullptr;
+      CHECK(hipMalloc(&rq, MT * D) == hipSuccess && hipMalloc(&rsx, MT * NSD * 4) == hipSuccess &&
+            hipMalloc(&rxs, MT * NBD * 4) == hipSuccess);
+      const Fq4Act a_r = {rq, rsx, rxs, D, MT, nullptr};
+      CHECK(fq4_quant_x(dxn, D, MT, D, &a_r, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<int8_t> fq(MT * D), qq(MT * D);
+      std::vector<float> fsx(MT * NSD), qsx(MT * NSD), fxs(MT * NBD), qxs(MT * NBD);
+      CHECK(hipMemcpy(fq.data(), dq_o, fq.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(qq.data(), rq, qq.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(fsx.data(), dsx_o, fsx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(qsx.data(), rsx, qsx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(fxs.data(), dxs_o, fxs.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(qxs.data(), rxs, qxs.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(std::memcmp(fq.data(), qq.data(), fq.size()) == 0);
+      CHECK(std::memcmp(fsx.data(), qsx.data(), fsx.size() * 4) == 0);
+      CHECK(std::memcmp(fxs.data(), qxs.data(), fxs.size() * 4) == 0);
+      CHECK(hipFree(rq) == hipSuccess && hipFree(rsx) == hipSuccess && hipFree(rxs) == hipSuccess);
+    }
     for (uint32_t t = 0; t < MT; t++) {
       double ss1 = 0.0, ss2 = 0.0;
       for (uint32_t i = 0; i < D; i++) ss1 += (double) hy_in[t * D + i] * hy_in[t * D + i];

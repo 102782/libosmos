@@ -53,14 +53,26 @@ static void rope_norm_cpu(float* v, int pos, float base, int hd) {
   }
 }
 
-static void test_mode(bool is_swa, AttnRows fmt, uint32_t total_len, uint32_t window) {
-  constexpr uint32_t H = 32, HKV = 2, HD = 128, PAGE = 128, MAX_STEP = 64;
+// the CPU reference is O(len^2): past this length only sampled tokens are checked against it (every token still
+// checked 0-ULP between the M=1 and chunked paths)
+static constexpr uint32_t kRefAllMax = 1024;
+
+static bool ref_token(uint32_t t, uint32_t total_len) {
+  if (total_len <= kRefAllMax) return true;
+  // both sides of the 128 -> 512 key-chunk switch (attn_core_mg16.h kSmallEnd = 4096), the last token, a stride
+  constexpr uint32_t kSwitch = 4096, kStride = 509;
+  return (t + 2u >= kSwitch && t <= kSwitch + 2u) || t + 1u == total_len || t % kStride == 0;
+}
+
+static void test_mode(bool is_swa, AttnRows fmt, uint32_t total_len, uint32_t window, uint32_t max_step = 64) {
+  constexpr uint32_t H = 32, HKV = 2, HD = 128, PAGE = 128;
+  const uint32_t MAX_STEP = max_step;
   const uint32_t ring_slots = is_swa ? (window + MAX_STEP) : 0u;
   const uint32_t n_pages = is_swa ? 0u : ((total_len + PAGE - 1u) / PAGE);
   const float eps = 1e-5f, base = 500000.0f, scale = 1.0f / std::sqrt((float) HD);
 
-  std::printf("  testing %s fmt=%u len=%u window=%u...\n", is_swa ? "SWA-F16-ring" : "Global-paged", (uint32_t) fmt,
-              total_len, window);
+  std::printf("  testing %s fmt=%u len=%u window=%u step=%u...\n", is_swa ? "SWA-F16-ring" : "Global-paged",
+              (uint32_t) fmt, total_len, window, max_step);
 
   std::vector<float> hq(total_len * H * HD), hk(total_len * HKV * HD), hv(total_len * HKV * HD),
       hg(total_len * H * HD), hwq(HD, 3.87f), hwk(HD, 1.0f);
@@ -105,6 +117,7 @@ static void test_mode(bool is_swa, AttnRows fmt, uint32_t total_len, uint32_t wi
   }
   std::vector<float> cpu_out(total_len * H * HD, 0.0f);
   for (uint32_t t = 0; t < total_len; t++) {
+    if (!ref_token(t, total_len)) continue;
     const uint32_t lo = (is_swa && t + 1u > window) ? (t + 1u - window) : 0u;
     for (uint32_t h = 0; h < H; h++) {
       const uint32_t kvh = h / (H / HKV);
@@ -190,6 +203,7 @@ static void test_mode(bool is_swa, AttnRows fmt, uint32_t total_len, uint32_t wi
   // Accuracy check vs FP32 unquantized CPU reference
   double max_err = 0.0, num = 0.0, d1 = 0.0, d2 = 0.0;
   for (size_t i = 0; i < got1.size(); i++) {
+    if (!ref_token((uint32_t) (i / (H * HD)), total_len)) continue;
     const double e = std::fabs((double) got1[i] - (double) cpu_out[i]);
     if (e > max_err) max_err = e;
     num += (double) got1[i] * (double) cpu_out[i];
@@ -267,6 +281,12 @@ int main() {
   test_mode(false, ATTN_ROWS_Q4_1, 320, 0);
   // Global paged F16 test
   test_mode(false, ATTN_ROWS_F16, 260, 0);
+  // Global paged Q4_1 past 4096 keys: the 128 -> 512 key-chunk switch, a chunk straddling it, 512-key chunk merges
+  // (the 1M context's whole range past 4K; the chunks' sum puts one step across 4096)
+  test_mode(false, ATTN_ROWS_Q4_1, 4096 + 1000, 0);
+  // SWA with a step longer than the window (production: 4096-token steps over the 2048 window): the ring's
+  // window + step slots keep every key a query of the step reads, wrapping many times
+  test_mode(true, ATTN_ROWS_F16, 700, 96, 160);
   std::printf("[test_mg_attn_gpu] ok\n");
   return 0;
 }

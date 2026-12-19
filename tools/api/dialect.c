@@ -148,7 +148,8 @@ static long m5_header(const char *p, size_t n, DialectField *field)
 static bool muse_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
   (void)d;
-  return musechat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->response_format,
+  return musechat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools,
+                              r->branch_tools ? r->branch_tools : r->tools, r->response_format,
                               r->level[0] ? r->level : NULL, out, err);
 }
 

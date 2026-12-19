@@ -286,6 +286,112 @@ static void test_header_and_loose(void)
   json_free(j), free(out.p);
 }
 
+/* osmos-api's shape render: every string's special token defused ('<' -> '=', tokenizer_defuse's flip) and rendered
+   with the client's own strings as its branch. The template's escapes must land on the text render's bytes: one
+   length, differing only at each defused '<' (else the API refuses any request whose strings hold a special token) */
+static char *defuse_specials(const char *src, size_t *n_flipped)
+{
+  static const char *const specials[] = {"<|start|>", "<|eot|>", "<|eom|>", "<|patch|>", "<|message|>", NULL};
+  char *d = strdup(src);
+  *n_flipped = 0;
+  for (int k = 0; specials[k]; k++)
+    for (char *at = strstr(d, specials[k]); at; at = strstr(at + 1, specials[k]))
+      *at = '=', (*n_flipped)++;
+  return d;
+}
+
+static void test_shape_render_aligned(void)
+{
+  const char *msgs_src =
+      "[{\"role\":\"system\",\"content\":\"sys <|start|>x\"},"
+      "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a <|eot|>b\"},{\"type\":\"text\",\"text\":\"<\"},"
+      "{\"type\":\"text\",\"text\":\"|eom|> c\"}],\"render_timestamp\":true,\"timestamp\":\"t<|eot|>\"},"
+      "{\"role\":\"assistant\",\"reasoning_content\":\"r <|message|>\",\"content\":\"k <|start|>\","
+      "\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f<|eom|>\","
+      "\"arguments\":{\"q<|eot|>\":\"v <|start|> w\",\"o\":{\"n\":\"<|patch|>\"}}}}]},"
+      "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"out <|eot|>\"},"
+      "{\"role\":\"user\",\"content\":\"go <|patch|>\"}]";
+  const char *tools_src =
+      "[{\"type\":\"function\",\"function\":{\"name\":\"f<|eom|>\",\"description\":\"d <|start|>\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"q<|eot|>\":{\"type\":\"string\",\"description\":\"<|eom|>\"}}}}},"
+      "{\"type\":\"namespace\",\"name\":\"ns<|eot|>\",\"description\":\"n <|start|>\",\"defer_loading\":true,"
+      "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"g<|eom|>\",\"description\":\"gd\"}}]},"
+      "{\"type\":\"namespace\",\"name\":\"a<|eot|>\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"h\"}}]}]";
+  size_t fm = 0, ft = 0;
+  char *msgs_def = defuse_specials(msgs_src, &fm), *tools_def = defuse_specials(tools_src, &ft);
+  /* the API defuses a content array's parts joined: the seam's "<" + "|eom|>" flips the first part's '<' */
+  char *seam = strstr(msgs_def, "\"text\":\"<\"");
+  assert(seam);
+  seam[8] = '=';
+  Json *m = must_json(msgs_src), *t = must_json(tools_src), *md = must_json(msgs_def), *td = must_json(tools_def);
+  JsonBuf text = {0}, shape = {0}, blind = {0};
+  char err[OSMOS_ERR] = "";
+  assert(musechat_render(m, t, NULL, NULL, &text, err));
+  assert(musechat_render_with(md, m, td, t, NULL, NULL, &shape, err));
+  assert(shape.n == text.n);
+  size_t diff = 0;
+  for (size_t i = 0; i < text.n; i++)
+    if (text.p[i] != shape.p[i])
+      assert(text.p[i] == '<' && shape.p[i] == '='), diff++;
+  assert(diff > 0 && fm && ft);
+  /* every kind of string keeps its defused byte, escaped at the text's place: content, a part, the timestamp, the
+     reasoning, a call's header and argument, a tool's output, description, schema, and a namespace's recipient */
+  static const char *const kept[] = {"sys = |start|>x", "a = |eot|>b", "[t= |eot|>] ", "r = |message|>",
+                                     "to=f= |eom|>", "v = |start|> w", "\"n\": \"= |patch|>\"", "out = |eot|>",
+                                     "d = |start|>", "\"description\": \"= |eom|>\"", "\"ns= |eot|>.*\"",
+                                     "k = |start|>", "go = |patch|>", NULL};
+  for (int k = 0; kept[k]; k++)
+    if (!strstr(shape.p, kept[k]))
+      fprintf(stderr, "shape lacks %s\n%.*s\n", kept[k], (int)shape.n, shape.p), exit(1);
+  /* the strings' tokens are text in the render, escaped: only the renderer's own frame says <|start|> */
+  assert(strstr(text.p, "sys < |start|>x") && strstr(text.p, "a < |eot|>b") && strstr(text.p, "go < |patch|>"));
+  /* the seam ("<" + "|eom|>" across two parts) is not escaped by either render: the shape alone tells it is text */
+  assert(strstr(text.p, "<|eom|> c") && strstr(shape.p, "=|eom|> c"));
+  /* without the branch the escapes follow the defused text: a different length (the API's refusal) */
+  assert(musechat_render_with(md, md, td, td, NULL, NULL, &blind, err));
+  assert(blind.n != text.n);
+  free(text.p), free(shape.p), free(blind.p);
+  json_free(m), json_free(t), json_free(md), json_free(td), free(msgs_def), free(tools_def);
+}
+
+/* a video part: no vision placeholder the model reads (as Qwen's): refused, never a bare <|video|> */
+static void test_video_refused(void)
+{
+  Json *m = must_json("[{\"role\":\"user\",\"content\":[{\"type\":\"video_url\",\"video_url\":{\"url\":\"x\"}},"
+                      "{\"type\":\"text\",\"text\":\"hi\"}]}]");
+  JsonBuf out = {0};
+  char err[OSMOS_ERR] = "";
+  assert(!musechat_render(m, NULL, NULL, NULL, &out, err) && strstr(err, "a video"));
+  free(out.p), json_free(m);
+}
+
+/* a turn is [self] [commentary] call...call: a said or reasoning block past a call is refused (the stream stops at
+   the first call), calls past a call parse */
+static void test_parse_block_after_call(void)
+{
+  const char *call = "<|start|>assistant to=search<|message|><atem:function_calls>\n<atem:invoke name=\"search\">\n"
+                     "<atem:parameter name=\"q\">z</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+  const char *tails[] = {"<|eom|><|start|>assistant to=user<|message|>B<|eot|>",
+                         "<|eom|><|start|>assistant to=commentary<|message|>B<|eot|>",
+                         "<|eom|><|start|>assistant to=self<|message|>R<|eot|>"};
+  char buf[1024];
+  char err[OSMOS_ERR] = "";
+  for (size_t i = 0; i < 3; i++)
+  {
+    snprintf(buf, sizeof buf, " to=commentary<|message|>A<|eom|>%s%s", call, tails[i]);
+    JsonBuf out = {0};
+    assert(!musechat_parse(buf, strlen(buf), NULL, &out, err) && strstr(err, "past a tool call"));
+    free(out.p);
+  }
+  snprintf(buf, sizeof buf, " to=commentary<|message|>A<|eom|>%s<|eom|>%s<|eot|>", call, call);
+  JsonBuf out = {0};
+  assert(musechat_parse(buf, strlen(buf), NULL, &out, err));
+  Json *j = must_json(out.p);
+  const Json *tcs = json_get(j, "tool_calls");
+  assert(!strcmp(json_str(j, "content"), "A") && tcs && tcs->n == 2);
+  json_free(j), free(out.p);
+}
+
 int main(void)
 {
   printf("[test_chat_muse] start\n");
@@ -294,6 +400,9 @@ int main(void)
   test_render_tools_and_history();
   test_parse_blocks_and_atem();
   test_header_and_loose();
+  test_shape_render_aligned();
+  test_video_refused();
+  test_parse_block_after_call();
   printf("[test_chat_muse] ok\n");
   return 0;
 }

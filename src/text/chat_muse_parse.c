@@ -239,7 +239,7 @@ bool musechat_parse_shaped(const char *text, const char *shape, size_t len, cons
   Span s = {shape, end};
   JsonBuf reason = {0}, content = {0}, calls = {0};
   size_t n_calls = 0;
-  bool ok = true, first = true;
+  bool ok = true, first = true, called = false;
   while (ok && s.n)
   {
     const char *hdr = first ? MUSE_HDR_FIRST : MUSE_HDR_NEXT;
@@ -266,13 +266,22 @@ bool musechat_parse_shaped(const char *text, const char *shape, size_t len, cons
       break;
     }
     const Span body_tx = cspan_on(body_sh, shape, text);
-    if (rec_tx.n == 4 && !memcmp(rec_tx.p, "self", 4))
+    const bool self = rec_tx.n == 4 && !memcmp(rec_tx.p, "self", 4);
+    const bool said = (rec_tx.n == 4 && !memcmp(rec_tx.p, "user", 4)) ||
+                      (rec_tx.n == 10 && !memcmp(rec_tx.p, "commentary", 10));
+    /* the template's turn is [self] [commentary] call...call: the stream stops at the first call (its header's DONE),
+       so a self/commentary/user block past a call is refused here rather than said only in the whole answer */
+    if (called && (self || said))
+    {
+      ok = osmos_fail(err, "a block past a tool call other than another call");
+      break;
+    }
+    if (self)
       json_put(&reason, body_tx.p, body_tx.n);
-    else if ((rec_tx.n == 4 && !memcmp(rec_tx.p, "user", 4)) ||
-             (rec_tx.n == 10 && !memcmp(rec_tx.p, "commentary", 10)))
+    else if (said)
       json_put(&content, body_tx.p, body_tx.n);
     else
-      ok = parse_atem_body(body_tx, rec_tx.p, rec_tx.n, tools, &calls, &n_calls, err);
+      ok = parse_atem_body(body_tx, rec_tx.p, rec_tx.n, tools, &calls, &n_calls, err), called = true;
   }
   if (ok)
   {
