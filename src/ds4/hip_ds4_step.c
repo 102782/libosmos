@@ -39,7 +39,8 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
   fwd_probe(f, "h_in", l, p, b->h, n * hc * D, false);
   const bool done = f->hcp_next;
   f->hcp_next = false;
-  const bool attn_x16 = !f->probe && (fwd_mm_takes(fwd_type(f, L->q_a), g->q_lora, D) ||
+  /* (--int4's: the x16 only for a matrix that reads it; without it every step's, as before) */
+  const bool attn_x16 = !f->probe && (!f->int4 || fwd_mm_takes(fwd_type(f, L->q_a), g->q_lora, D) ||
                                       fwd_mm_takes(fwd_type(f, L->kv), g->head_dim, D) ||
                                       (g->compress[l] && g->kv_source[l] &&
                                        (fwd_mm_takes(fwd_type(f, L->comp_kv), g->head_dim, D) ||

@@ -19,6 +19,9 @@ class DrafterOverride(unittest.TestCase):
     def test_int4_forwarded(self):
         self.assertIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": True}))
         self.assertNotIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": False}))
+        dense = pack_serve_args({"model": "/m.gguf", "int4": "dense"})
+        self.assertIn("--int4-dense", dense)
+        self.assertNotIn("--int4", dense)
 
     def test_with_drafter_drops_the_feature(self):
         cfg = with_drafter(PACK, "inline")

@@ -56,6 +56,8 @@ typedef struct ForwardOptions
   RecurOptions recur;    /* a recurrent-depth adapter (osmos/recur/recur.h): its path and passes - {0}: none */
   bool no_draft_depth;   /* DSpark drafts under the floors alone, without margin-calibrated cost-table gating */
   bool int4;             /* opt-in W4A4 (--int4): RHT32 + gs=32 symmetric signed INT4 resident dense & routed experts */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);

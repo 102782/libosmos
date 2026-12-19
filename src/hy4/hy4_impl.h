@@ -56,7 +56,7 @@ struct Hy4Forward
   uint32_t max_tokens, max_ctx, logit_rows, ring, kring;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
-  bool kv8, skip_output, whole, q8, kv_full, int4, w4a4_experts;
+  bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
   uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if f->dev[i] is repacked in-place to W4H32 */
   int64_t w4_dense_delta;
   uint8_t *w4_x_q;       /* persistent dense W4A4 activation nibbles */

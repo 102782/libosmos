@@ -286,12 +286,12 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   const size_t n = q4x_weights_experts(w, NULL, NULL, 0);
   if (!n)
     return true;
-  if (f->int4)
+  if (f->int4 && !f->int4_dense)
   {
     ExpertTensors et[Q4X_MAX_LAYERS];
     for (uint32_t l = 0; l < L; l++)
       et[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
-    if (!experts_try_w4a4_tensors(m, et, L, E, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, NULL, &f->w4_ex,
+    if (!experts_try_w4a4_tensors(m, et, L, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, NULL, &f->w4_ex,
                                   &f->exp_tab, NULL, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)

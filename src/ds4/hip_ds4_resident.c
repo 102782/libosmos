@@ -287,8 +287,10 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   const uint64_t guess_b = fwd_guess_router_bytes(f);
   bool ok = (order || osmos_fail(err, "out of memory (the experts' order)")) &&
             (!keep || fwd_keep(f, keep, picks, err));
-  if (ok && f->int4 && !f->cpu && !huge_pages && E <= W4A4_ROUTE_MAX_EXPERTS &&
-      (uint32_t)f->g->n_used <= W4A4_ROUTE_MAX_K)
+  if (ok && f->int4 && !f->int4_dense && (f->cpu || huge_pages))
+    return free(order), osmos_fail(err, "--int4: the routed experts as W4H32 take neither the CPU lane nor the NPU's "
+                                        "huge pages; --int4-dense keeps the routed experts in source precision");
+  if (ok && f->int4 && !f->int4_dense)
   {
     const uint32_t D = (uint32_t)f->g->n_embd, FF = (uint32_t)f->g->expert_ff;
     W4a4ExpertLayer linfo[WEIGHTS_MAX_LAYERS];
@@ -302,7 +304,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
     }
     const size_t n_u = (size_t)f->n_layers * E;
     const uint64_t w4_post = (uint64_t)n_u * sizeof *f->picks_d + GPU_BUFS_PAD;
-    if (!experts_try_w4a4(f->units, linfo, f->live, (uint32_t)f->n_layers, E, 0, budget, fixed, w4_post, f->ledger,
+    if (!experts_try_w4a4(f->units, linfo, f->live, (uint32_t)f->n_layers, E, (uint32_t)f->g->n_used, 0, budget, fixed, w4_post, f->ledger,
                           &f->bufs, NULL, &f->w4_ex, &f->exp_tab, NULL, &f->w4a4_experts, err))
       return free(order), false;
     if (f->w4a4_experts)

@@ -225,7 +225,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false, false};
   return forward_create_with(w, &o, err);
 }
 
@@ -318,6 +318,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->pf.on = getenv("DS4_PROFILE") != NULL;
   f->no_int8 = o && o->no_int8;
   f->int4 = o && o->int4;
+  f->int4_dense = o && o->int4_dense;
   f->draft_depth = !(o && o->no_draft_depth);
   for (int i = 0; i < FWD_MAX_FILES; i++)
     f->fds[i] = f->dfds[i] = -1;

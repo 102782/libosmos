@@ -194,6 +194,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->pf.on = pv > 3 ? 3 : pv > 0 ? pv : 0;
   f->q8 = !o->no_int8;
   f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     f->dfly_slot[l] = -1;
   int hmax = 0;

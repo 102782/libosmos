@@ -285,7 +285,7 @@ bool fwd_attention(Forward *f, int l, char *err)
                                fwd_dev(f, L->comp_gate), HD, b->scg, HD, D, b->x, D, n, x_ready);
   if (ok && ix_src && !ix_skip)
     ok = fwd_mat_ready(f, L->ix_proj, fwd_dev(f, L->ix_proj), nh, D, b->x, D, n, b->wix, nh, x_ready);
-  const bool qa_x16 = fwd_mm_takes(fwd_type(f, L->q_b), H * HD, QL) ||
+  const bool qa_x16 = !f->int4 || fwd_mm_takes(fwd_type(f, L->q_b), H * HD, QL) ||
                       (ix_src && !ix_skip && fwd_mm_takes(fwd_type(f, L->ix_q_b), nh * ih, QL));
   ok = ok && (qa_x16 ? ops_rms_x16(b->qa, QL, QL, fwd_f32(f, L->q_a_norm), g->rms_eps, n, b->qa, QL, b->x16,
                                    f->ovf_dev, NULL)

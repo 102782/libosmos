@@ -274,7 +274,7 @@ struct Forward
   bool reading; /* forward_reading: a prompt's read - its steps the large steps' math whatever their size */
   int lane_threads;
   bool no_int8; /* the experts' int8 decode off (ForwardOptions'; the lane's CPU half its own: lane_q8_types) */
-  bool int4, w4a4_experts;
+  bool int4, int4_dense, w4a4_experts;
   W4a4Experts w4_ex;
   uint8_t *w4_x_q, *w4_s2_q, *w4_moe_q;
   float *w4_x_sx, *w4_s2_sx, *w4_moe_sx;

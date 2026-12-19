@@ -97,7 +97,8 @@ bool q4x_buffers(Q4xForward *f, char *err)
   wide = max_u64(wide, in);
   wide = max_u64(wide, q);
   wide = max_u64(wide, sff);
-  wide = max_u64(wide, (uint64_t)g->hc_rank);
+  if (f->int4) /* (a mixer's up's W4A4 input: --int4's alone, the default build's bytes as they were) */
+    wide = max_u64(wide, (uint64_t)g->hc_rank);
   if (f->mtp)
     wide = max_u64(wide, 2 * D);
   if (f->df)

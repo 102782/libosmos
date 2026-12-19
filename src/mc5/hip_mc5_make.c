@@ -59,17 +59,15 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
 {
   const Mc5Weights *w = f->w;
   const uint32_t E = (uint32_t)w->geo.n_experts, D0 = (uint32_t)w->geo.n_dense, ML = (uint32_t)w->geo.n_layers - D0;
-  if (!ML)
-    return f->whole = true, true;
   ExpertTensors t[MC5_MAX_LAYERS];
   for (uint32_t l = 0; l < ML; l++)
   {
     const Mc5Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
-  if (f->int4)
+  if (ML && f->int4 && !f->int4_dense)
   {
-    if (!experts_try_w4a4_tensors(w->model, t, ML, E, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
+    if (!experts_try_w4a4_tensors(w->model, t, ML, E, (uint32_t)w->geo.n_used, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
                                   &f->ex.w4, &f->exp_tab, &f->h_tab, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)
@@ -187,7 +185,8 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   Mc5Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
-  f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8, f->int4 = o->int4;
+  f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8, f->int4 = o->int4,
+  f->int4_dense = o->int4_dense;
   f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0;
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;

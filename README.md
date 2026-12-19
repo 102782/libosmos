@@ -62,7 +62,7 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 > **Mistral 5 (`nemochonk-nano` 95B-A7B & `nemochonk-flash` 422B-A24B):** SHA-256-pinned packs on Hugging Face (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF` & `mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF`, lossless `MXFP4` routed experts + `BF16` GDP/dense/latent/`lm_head` (attention/shared: `MXFP8` on Nano, `BF16` on Flash) + inline MoE MTP drafter + Tekken v15, plus standalone converter `tools/convert/m5_gguf.py`). **Nano-95B** fits all-resident at **1M context** in **`59.8 GiB`** (`--q8-dense`, `KLD 0.0033`) / **`62.4 GiB`** (lossless) at **64.8 tok/s** (`35.6` plain, `20.4 s` wall) coding session, **2,018 tok/s** 4K / **1,093 tok/s** 512K / **707 tok/s** 1M prefill, **130.0 tok/s** `S=8` drafted decode, and **97.6% HumanEval-164** / **97.0% GSM8K-100**. **Flash-422B** (`237.4 GiB` lossless, 512 experts × 10 active) streams over NVMe with `osmos-picks.bin` + prefill router read-ahead at **1M context** (`40.9–58.9 GiB` min RAM; opt-in **`--q5k-dense`** repacks to coalesced `Q5_KR` on GPU at **`KLD 0.0160`**, freeing `18.3 GiB` VRAM for `42.4%` resident = `86.7%` hit rate @ 108 GiB), reaching **11.7 tok/s** (`10.0` plain, `171.2 s` wall) coding session, **188.1 tok/s** 5,980-tok plain TTFT, and **12.7 tok/s** `S=4` plain (`11.6` drafted). Both packs support **`--q8-dense`** (`KLD 0.0033` / `0.0041`) and **`--vision`** (`BF16` Pixtral 30L).
 
 <details>
-<summary>All 29 packs &amp; installer flags (<code>--int4</code>, <code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
+<summary>All 29 packs &amp; installer flags (<code>--int4</code>, <code>--int4-dense</code>, <code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
 
 | Pack | Size | Context | Notes |
 | --- | --- | ---: | --- |
@@ -88,12 +88,20 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `gsq-rco-coder` | 72.1 GB + 203 GB Engram (shared) | 1M | 192-expert all-resident DeepSeek coder (`-uncensored` variant available) |
 
 Installer flags:
-- `--int4`: opt-in **whole-engine W4A4** (`W4H32`: deterministic `RHT32` Walsh-Hadamard rotation + `gs=32` symmetric signed INT4 at `4.50 bpw`, native `gfx1151` `v_wmma_i32_16x16x16_iu4_w32` / CUDA `port.h` parity). Works across **all 8 model families** (`lfm3`, `mg`, `q4x`, `m5`, `mc5`, `ink2`, `hy4`, `ds4`), repacking eligible resident dense projections and resident routed MoE experts in-place on GPU at load while keeping embeddings, `lm_head`, routers, norms, convs, vision encoders, drafters, and SSD-streamed experts in high precision. Strict 0-ULP invariance across decode/verify/prefill/multi-stream/rollback/state. Trade-off: slight quantization shift (`−0.6` to `−1.8 pp` HumanEval-164, `−2.0` to `+1.0 pp` GSM8K-100) in exchange for major decode/prefill gains and up to **1.78×–2.01× VRAM savings**:
+- `--int4`: opt-in **whole-engine W4A4** (`W4H32`: deterministic `RHT32` Walsh-Hadamard rotation + `gs=32` symmetric signed INT4 at `4.50 bpw`, native `gfx1151` `v_wmma_i32_16x16x16_iu4_w32`; CUDA `port.h` matches the integer WMMA exactly). Works across **all 8 model families** (`lfm3`, `mg`, `q4x`, `m5`, `mc5`, `ink2`, `hy4`, `ds4`), repacking eligible resident dense projections and resident routed MoE experts in-place on GPU at load while keeping embeddings, `lm_head`, routers, norms, convs, vision encoders, drafters, and SSD-streamed experts in high precision. Strict 0-ULP invariance across decode/verify/prefill/multi-stream/rollback/state. Trade-off: slight quantization shift (`−0.6` to `−1.8 pp` HumanEval-164, `−2.0` to `+1.0 pp` GSM8K-100) in exchange for major decode/prefill gains and up to **1.78×–2.01× VRAM savings**:
   - `qwen4-35b-a3b-fp8`: `37.8 → 21.3 GiB` (`−16.6 GiB`), **`50.0 / 211.1`** plain & **`87.2 / 342.3 tok/s`** drafted (`S=1/8`, **`+36–67%`**), **`121.3 tok/s`** session (`11.2 s` vs `13.9 s`), **`91.5%` HE / `97.0%` GSM8K** (`238–252 tok/s` agg)
   - `minicpm5`: `16.3 → 9.5 GiB`, **`97.1 / 312.8`** plain & **`199.5 / 435.8 tok/s`** drafted (`S=1/8`, **`+41–104%`**), **`95.7 tok/s`** session (`11.5 s` vs `14.0 s`)
   - `nemochonk-nano`: **`37.3 / 135.4`** plain & **`57.4 / 156.0 tok/s`** drafted (`S=1/8`, **`+29–52%`** vs lossless & **`+17–20%`** drafted vs `--q8-dense`), **`19.5 s`** session wall, **`95.1%` HE / `98.0%` GSM8K**
   - `muse-glimmer-1.5`: **`+34–37.5%`** prefill (`2K` TTFT `3.26 → 2.44 s`), **`94.2 tok/s`** session (**`35.5 s`** wall vs `38.5 s` W4A8), **`91.5%` HE / `98.0%` GSM8K** (exact GSM8K tie); plain `S=1..8` parity (`13.3..98.1`), drafted `S=1..8` `45.8..118.6` (`−8–16%` vs W4A8)
-  Incompatible with `--npu` and `--no-int8`.
+  On a MoE, `--int4` takes every routed expert to `W4H32` or refuses the pack when they do not fit (the error names
+  the bytes): the results never depend on the machine's free memory. Incompatible with `--npu` and `--no-int8`.
+  `muse-glimmer-1.5` already runs a native 4-bit `W4A8` path: `--int4` there costs `+0.8 GiB` VRAM and `8–16%` drafted
+  speed for its prefill gain, so its `W4A8` default is the recommendation. `minicpm5`'s activations take 4 bits
+  badly (mean KL `1.39` against its Q8_0, `54%` top-1 over 128 prompt positions; the others `0.05–0.23`) and it has no
+  quality eval yet: its speed numbers above are not a recommendation.
+- `--int4-dense`: `--int4` with the routed experts kept in source precision (streamed or resident as the budget gives;
+  `osmos.json`'s `"int4": "dense"`): the same results on any machine, for a MoE whose `W4H32` experts do not fit
+  (DeepSeek-V4.1-Flash, or a small GPU).
 - `--q5k-dense`: apply an opt-in `Q5_K` dense overlay (repacked in-place to tiled `Q5_KR` on GPU) without modifying base shards: on **Mistral 5 Flash** (`nemochonk-flash` 10.3 GB: **KLD 0.0160** vs BF16, `−18.3 GiB` VRAM -> `+1,675` resident experts, **11.7 tok/s** session / **+45% to +72%** over lossless); on **DeepSeek-V4.1-Flash-1214** (4.25 GB: `−0.8 GiB` VRAM, best on `osmos-evo-1214-s`, `ud-q2_k_xl-1214`, and greedy/multi-stream `ud-iq1_m-1214`).
 - `--q8-dense`: apply an opt-in `Q8_0` dense overlay on **Mistral 5** (`nemochonk-nano` 3.1 GB / `nemochonk-flash` 15.9 GB: GDP, latent MoE, and `lm_head` tensors; **KLD 0.0033 / 0.0041** vs BF16, `−2.5 / −13.1 GiB` VRAM, lossless `token_embd`, routers, DSA indexers, convs, and norms).
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
@@ -150,7 +158,7 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
 - **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`, `min_p`
 - **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
-- **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `int4`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
+- **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
 </details>
 

@@ -18,6 +18,29 @@
 #include "osmos/model/qtype.h"
 
 #define W4A4_EXPERT_STAGE (64ull << 20)
+#define W4A4_DENSE_HINT "; --int4-dense keeps the routed experts in source precision"
+
+/* the part's type's name, for a refusal */
+static const char *type_name(uint32_t type)
+{
+  const QTypeInfo *qi = qtype_info(type);
+  return qi && qi->name ? qi->name : "unknown";
+}
+
+/* --int4's routed experts: every one W4H32 or the build refused (never a budget-dependent mix of maths) */
+static bool refuse_part(char *err, uint32_t layer, uint32_t type, uint32_t rows, uint32_t cols)
+{
+  return osmos_fail(err, "--int4: layer %u's routed experts (%s, %u x %u) not W4H32-eligible" W4A4_DENSE_HINT, layer,
+                    type_name(type), rows, cols);
+}
+
+static bool route_takes(uint32_t experts, uint32_t k, char *err)
+{
+  if (experts <= W4A4_ROUTE_MAX_EXPERTS && k && k <= W4A4_ROUTE_MAX_K)
+    return true;
+  return osmos_fail(err, "--int4: %u routed experts, top-%u: past W4A4 routing's %u, top-%u" W4A4_DENSE_HINT, experts, k,
+                    W4A4_ROUTE_MAX_EXPERTS, W4A4_ROUTE_MAX_K);
+}
 
 void w4a4_experts_destroy(W4a4Experts *we)
 {
@@ -92,7 +115,7 @@ static bool expert_part_shape(const GgufTensor *t, uint32_t experts, bool fused_
 }
 
 bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, const bool *live, uint32_t layers,
-                      uint32_t experts, uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
+                      uint32_t experts, uint32_t k, uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
                       OsmosLedger *ledger, GpuBufs *bufs, void *stream, W4a4Experts *out_w4,
                       const void ***exp_tab_dev, const void ***h_tab_out, bool *used_w4a4, char err[OSMOS_ERR])
 {
@@ -102,6 +125,8 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
     return osmos_fail(err, "w4a4 experts: invalid arguments"), false;
   if ((uint64_t)layers > UINT32_MAX / experts)
     return osmos_fail(err, "w4a4 experts: layer * expert count overflow"), false;
+  if (!route_takes(experts, k, err))
+    return false;
 
   /* 1. Validate every layer/part against w4a4_takes() and compute exact W4H32 slab sizes. */
   uint64_t *layer_bytes = calloc(layers, sizeof *layer_bytes);
@@ -119,22 +144,20 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
         n_live_l++;
     for (uint32_t p = 0; p < n_parts; p++)
     {
-      if (!w4a4_takes(li->type[p], li->rows[p], li->cols[p]))
-        return free(layer_bytes), true; /* ineligible type/shape -> fall back cleanly */
       const QTypeInfo *qi = qtype_info(li->type[p]);
-      if (!qi || !qi->values || (li->cols[p] % qi->values))
-        return free(layer_bytes), true;
+      if (!w4a4_takes(li->type[p], li->rows[p], li->cols[p]) || !qi || !qi->values || (li->cols[p] % qi->values))
+        return free(layer_bytes), refuse_part(err, l, li->type[p], li->rows[p], li->cols[p]), false;
       const uint64_t raw_slice = (uint64_t)li->rows[p] * (li->cols[p] / qi->values) * qi->bytes;
       const uint64_t w4_slice = w4a4_mat_bytes(li->rows[p], li->cols[p]);
       if (!raw_slice || !w4_slice)
-        return free(layer_bytes), true;
+        return free(layer_bytes), refuse_part(err, l, li->type[p], li->rows[p], li->cols[p]), false;
       for (uint32_t e = 0; e < experts; e++)
       {
         const size_t u = (size_t)l * experts + e;
         if (live && !live[u])
           continue;
         if (units[u].n_parts < (int)n_parts || units[u].part[p].fd < 0 || units[u].part[p].bytes != raw_slice)
-          return free(layer_bytes), true;
+          return free(layer_bytes), refuse_part(err, l, li->type[p], li->rows[p], li->cols[p]), false;
       }
       if (raw_slice > max_raw_slice)
         max_raw_slice = raw_slice;
@@ -149,20 +172,25 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
   }
   const uint64_t tab_bytes = (uint64_t)layers * 3u * (uint64_t)experts * sizeof(void *);
   if (!total_w4)
-    return free(layer_bytes), true;
-
-  /* 2. Budget fit check (respects --budget / FIT_BUDGET_NOW and explicit streaming room == 0). */
-  const uint64_t total_need = total_w4 + tab_bytes + GPU_BUFS_PAD;
-  const bool fits = budget ? (fixed_bytes <= budget && post_bytes <= budget - fixed_bytes &&
-                              total_need <= budget - fixed_bytes - post_bytes)
-                           : (room >= total_w4);
-  if (!fits)
-    return free(layer_bytes), true; /* exceeds budget -> fall back cleanly to streaming membrane */
-
-  /* 3. Allocate temporary staging buffers (<= 64 MiB) + per-layer W4H32 GPU slabs + pointer table. */
+    return free(layer_bytes), osmos_fail(err, "--int4: no live routed experts"), false;
   const uint64_t stage_cap = max_raw_slice > W4A4_EXPERT_STAGE ? max_raw_slice
                              : max_part_raw < W4A4_EXPERT_STAGE ? max_part_raw
                                                                 : W4A4_EXPERT_STAGE;
+
+  /* 2. Budget fit check (--budget / FIT_BUDGET_NOW; budget 0: the room). The slabs and their address table stay; the
+     staging buffer is held beside them while they fill, freed before post_bytes are made: the peak is the larger. */
+  const uint64_t kept = total_w4 + tab_bytes + GPU_BUFS_PAD;
+  const uint64_t after = stage_cap > post_bytes ? stage_cap : post_bytes;
+  const uint64_t have = budget ? (fixed_bytes <= budget ? budget - fixed_bytes : 0) : room;
+  if (kept > have || after > have - kept)
+    return free(layer_bytes),
+           osmos_fail(err,
+                      "--int4: the routed experts as W4H32 need %.2f GiB (%.2f GiB with staging), the budget leaves "
+                      "%.2f GiB" W4A4_DENSE_HINT,
+                      (double)total_w4 / (1u << 30), (double)(kept + after) / (1u << 30), (double)have / (1u << 30)),
+           false;
+
+  /* 3. Allocate temporary staging buffers (<= 64 MiB) + per-layer W4H32 GPU slabs + pointer table. */
   uint8_t *h_stage = malloc((size_t)stage_cap);
   void *d_stage = NULL;
   const void **h_tab = calloc((size_t)layers * 3u * experts, sizeof *h_tab);
@@ -283,7 +311,7 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
 }
 
 bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, uint32_t layers, uint32_t experts,
-                              uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
+                              uint32_t k, uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
                               OsmosLedger *ledger, GpuBufs *bufs, void *stream, W4a4Experts *out_w4,
                               const void ***exp_tab_dev, const void ***h_tab_out, bool *used_w4a4, char err[OSMOS_ERR])
 {
@@ -293,6 +321,8 @@ bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, u
     return osmos_fail(err, "w4a4 experts: invalid tensor arguments"), false;
   if ((uint64_t)layers > UINT32_MAX / experts)
     return osmos_fail(err, "w4a4 experts: layer * expert count overflow"), false;
+  if (!route_takes(experts, k, err))
+    return false;
 
   const size_t n = (size_t)layers * experts;
   W4a4ExpertLayer *info = calloc(layers, sizeof *info);
@@ -309,7 +339,8 @@ bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, u
 
   /* Quick shape check before opening files. */
   bool eligible = true;
-  for (uint32_t l = 0; l < layers && eligible; l++)
+  uint32_t l = 0;
+  for (; l < layers && eligible; l++)
   {
     const ExpertTensors *x = &tensors[l];
     info[l].no_gate = x->no_gate;
@@ -338,8 +369,9 @@ bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, u
   }
   if (!eligible)
   {
+    const W4a4ExpertLayer bad = info[l - 1u];
     free(info), free(units), free(fds);
-    return true; /* ineligible -> caller falls back cleanly */
+    return refuse_part(err, l - 1u, bad.type[0], bad.rows[0], bad.cols[0]);
   }
 
   for (int i = 0; ok && i < model->n_files; i++)
@@ -349,7 +381,7 @@ bool experts_try_w4a4_tensors(const Gguf *model, const ExpertTensors *tensors, u
   ok = ok && (expert_units(tensors, layers, experts, fds, units, n) == n ||
               osmos_fail(err, "w4a4 experts: expert tensors not n_experts equal slices"));
   if (ok)
-    ok = experts_try_w4a4(units, info, NULL, layers, experts, room, budget, fixed_bytes, post_bytes, ledger, bufs,
+    ok = experts_try_w4a4(units, info, NULL, layers, experts, k, room, budget, fixed_bytes, post_bytes, ledger, bufs,
                           stream, out_w4, exp_tab_dev, h_tab_out, used_w4a4, err);
   for (int i = 0; i < model->n_files; i++)
     if (fds[i] >= 0)

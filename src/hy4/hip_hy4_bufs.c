@@ -134,10 +134,11 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {&f->logits, lr * (uint64_t)g->n_vocab * F},
       {&f->ids, lr * 4},
       {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
-      {&f->w4_x_q, f->int4 ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_dcols) : 0},
-      {&f->w4_x_sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_dcols) : 0},
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
+      (f->int4 && /* (--int4's alone: the default build's bytes as they were) */
+       (!gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_dcols)) ||
+        !gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_dcols)))) ||
       !hy4_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
 

@@ -2954,6 +2954,16 @@ class Int4(unittest.TestCase):
             # Without int4, key is absent
             cfg_path2 = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4=False)
             self.assertNotIn("int4", layout.read_config(cfg_path2))
+            cfg_path3 = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4="dense")
+            self.assertEqual(layout.read_config(cfg_path3).get("int4"), "dense")
+
+    def test_dense_flag(self):
+        self.assertTrue(osmos_install.parser().parse_args(["muse-glimmer-1.5", "--int4-dense"]).int4_dense)
+        with mock.patch.object(sys, "argv", ["osmos_install.py", "osmos1.7b-q8", "--int4", "--int4-dense",
+                                             "--dry-run"]):
+            with self.assertRaises(SystemExit) as cm:
+                osmos_install.run()
+        self.assertIn("--int4 --int4-dense", str(cm.exception))
 
     def test_strips_int8_false_for_int4(self):
         # Packs like inkling-2-mini ship "int8": False in pack settings; --int4 strips it so osmos-serve accepts it

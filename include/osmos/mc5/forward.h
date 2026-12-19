@@ -41,6 +41,8 @@ typedef struct Mc5Options
                                       at load): half their reads; a draft's precision moves its acceptance, never the
                                       tokens */
   bool int4;                       /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
 } Mc5Options;
 
 /* the weights to the GPU, a step's buffers; NULL and err for a model refused, memory the GPU refuses */

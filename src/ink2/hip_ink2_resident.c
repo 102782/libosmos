@@ -350,7 +350,7 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   const Ink2Weights *w = f->w;
   const Gguf *m = w->model;
   const uint32_t E = (uint32_t)w->geo.n_experts, L = (uint32_t)w->geo.n_layers, K = (uint32_t)w->geo.n_used;
-  if (f->int4 && E <= W4A4_ROUTE_MAX_EXPERTS && K <= W4A4_ROUTE_MAX_K)
+  if (f->int4 && !f->int4_dense)
   {
     ExpertTensors et[INK2_MAX_LAYERS];
     for (uint32_t l = 0; l < L; l++)
@@ -359,7 +359,7 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
       et[l] = (ExpertTensors){Ly->exp_gate, Ly->exp_up, Ly->exp_down, Ly->exp_fused, false};
     }
     const uint64_t w4_post = (uint64_t)L * 4 * E * 4 + 2 * GPU_BUFS_PAD;
-    if (!experts_try_w4a4_tensors(m, et, L, E, room, budget, f->fixed_bytes, w4_post, f->ledger, &f->bufs, f->st,
+    if (!experts_try_w4a4_tensors(m, et, L, E, K, room, budget, f->fixed_bytes, w4_post, f->ledger, &f->bufs, f->st,
                                   &f->w4_ex, &f->exp_tab, NULL, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)

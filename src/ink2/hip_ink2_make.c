@@ -58,6 +58,7 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
   f->pf.on = o->profile;
   f->no_int8 = o->no_int8;
   f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->bf16_mm = w->layer[0].q && ink2_type(w->layer[0].q) == QTYPE_BF16;
   f->w = w;
   f->v8 = o->values_q8;

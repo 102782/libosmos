@@ -151,7 +151,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .vision = o->vision,
                          .df_vocab = e->df ? Q4X_DF_VOCAB : 0,
                          .logit_rows = OSMOS_LOGIT_ROWS,
-                         .int4 = o->int4};
+                         .int4 = o->int4,
+                         .int4_dense = o->int4_dense};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;

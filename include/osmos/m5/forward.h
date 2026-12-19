@@ -41,6 +41,8 @@ typedef struct M5Options
   uint32_t logit_rows;        /* kept logits rows on device (0: max_tokens) */
   const uint64_t *picks;      /* optional [(n_moe + has_mtp) * n_experts] hot-expert ranking counts (NULL: default) */
   bool int4;                  /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */

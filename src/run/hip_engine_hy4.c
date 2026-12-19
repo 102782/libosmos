@@ -99,6 +99,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .dfly_q8 = true,
                          .no_int8 = o->no_int8,
                          .int4 = o->int4,
+                         .int4_dense = o->int4_dense,
                          .kv_tokens = kv_tokens};
   if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
     return e_destroy(e), NULL;

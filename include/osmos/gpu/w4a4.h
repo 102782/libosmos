@@ -2,7 +2,8 @@
 #define OSMOS_GPU_W4A4_H
 
 /* Whole-engine opt-in W4A4 (--int4) via deterministic 32-element Randomized Hadamard Transform (RHT32) +
-   gs=32 symmetric signed INT4 (W4H32) and native gfx1151 v_wmma_i32_16x16x16_iu4_w32 / CUDA port.h parity.
+   gs=32 symmetric signed INT4 (W4H32) and native gfx1151 v_wmma_i32_16x16x16_iu4_w32 (CUDA port.h: the integer
+   WMMA's lanes exact).
 
    Canonical W4H32 weight layout (16-row x 32-col sub-tiles, 288 B/sub-tile = 18 B/row = 4.50 bits/weight):
      Eligible shapes: rows % 16 == 0, cols % 32 == 0, any QTYPE_DECODE source type.
@@ -27,11 +28,15 @@
 
    Activation quantization (W4a4Act, gs=32 symmetric signed INT4 in [-7, +7]):
      For each 32-element rotated group g of token t:
-       amax = max_k |x'[t, 32g + k]|,  sx[t, g] = amax / 7.0f,  qa = clamp(rintf(x' / sx), -7, +7).
+       amax = max_k |x'[t, 32g + k]|,  sx[t, g] = amax / 7.0f,  qa = clamp(rintf(x' * (1.0f / sx)), -7, +7).
+     (A weight's scale is held as f16, clamped to [2^-24, 65504]: a group past f16's range saturates at +/-7 rather
+      than a NaN row or a silently zero group.)
      Packed identically to weights (16 B = uint4 per 32-col group).
      Dot product (identical ascending g = 0 .. ng-1 FMA order across M=1 decode, M=2..16 verify, M>16 prefill):
        y[t, r] = sum_{g=0}^{ng-1} fmaf(d[r, g], (float)int32_dot(qw[r, g], qa[t, g]) * sx[t, g], acc).
-     Guarantees strict 0-ULP invariance across M = 1..4096, concurrent streams, rollback, marks, and slots. */
+     Guarantees strict 0-ULP invariance across M = 1..4096, concurrent streams, rollback, marks, and slots, on one
+     backend. CUDA's port.h reproduces the integer iu4 WMMA lane for lane; the float steps (silu's expf, the RMS norm's
+     1 / sqrt) are each backend's own math library's, so HIP and CUDA bits may differ there. */
 
 #include <stdbool.h>
 #include <stdint.h>

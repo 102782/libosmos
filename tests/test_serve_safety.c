@@ -388,6 +388,8 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok3 / sizeof *ok3), ok3, &a, err) && !strcmp(a.drafter_feature, "mean"));
   char *ok4[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4"};
   assert(serve_cli_parse((int)(sizeof ok4 / sizeof *ok4), ok4, &a, err) && a.int4 && !a.no_int8);
+  char *ok5[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense"};
+  assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -412,6 +414,8 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "stream_mean", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature=", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--no-int8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -462,6 +466,12 @@ static void test_fit_hint(void)
   o_i4.int4 = true;
   assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-A|gfx1151|128G", &f1, &o_i4, 2, NULL, 0));
   assert(strcmp(p1, p3) != 0);
+  /* --int4-dense (source-precision experts: other bytes) its own key apart from --int4's */
+  char p_dense[PATH_MAX];
+  OsmosOptions o_i4d = o_i4;
+  o_i4d.int4_dense = true;
+  assert(serve_fit_hint_path(p_dense, sizeof p_dense, cache, "GPU-A|gfx1151|128G", &f1, &o_i4d, 2, NULL, 0));
+  assert(strcmp(p3, p_dense) != 0 && strcmp(p1, p_dense) != 0);
 
   /* R5-A core/ subdir content change produces distinct key */
   f = fopen(r5a_w, "wb");

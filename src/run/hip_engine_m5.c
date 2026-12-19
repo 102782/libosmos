@@ -104,6 +104,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .logit_rows = OSMOS_LOGIT_ROWS,
       .picks = e->picks,
       .int4 = o->int4,
+      .int4_dense = o->int4_dense,
   };
   if (!(e->f = m5_forward_create_with(m->w, &mo, err)))
     return e_destroy(e), NULL;

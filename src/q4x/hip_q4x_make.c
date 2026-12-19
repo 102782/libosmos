@@ -116,6 +116,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->logit_rows = o->logit_rows && o->logit_rows < max_tokens ? o->logit_rows : max_tokens;
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
   f->vision = o->vision;

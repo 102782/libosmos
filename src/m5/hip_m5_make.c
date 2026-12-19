@@ -49,10 +49,10 @@ static bool setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks, 
       t[k++] = (ExpertTensors){NULL, w->layer[l].moe.exp_up, w->layer[l].moe.exp_down, false, true};
   if (f->has_mtp)
     t[k++] = (ExpertTensors){NULL, w->mtp.moe.exp_up, w->mtp.moe.exp_down, false, true};
-  if (f->int4)
+  if (f->int4 && !f->int4_dense)
   {
     const uint64_t picks_b = (uint64_t)ml * (uint64_t)E * 4u + GPU_BUFS_PAD;
-    if (!experts_try_w4a4_tensors(w->model, t, ml, E, 0, budget, f->fixed_bytes, picks_b, f->ledger, &f->bufs, f->st,
+    if (!experts_try_w4a4_tensors(w->model, t, ml, E, (uint32_t)g->n_used, 0, budget, f->fixed_bytes, picks_b, f->ledger, &f->bufs, f->st,
                                   &f->ex.w4, &f->exp_tab, &f->h_tab, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)
@@ -155,6 +155,7 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
   f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->q8 = !o->no_int8 && q8_enabled();
   f->vision = o->vision;
   f->has_mtp = !o->no_mtp && g->mtp_layers > 0 && g->mtp_depth > 0;

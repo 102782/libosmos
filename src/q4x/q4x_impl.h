@@ -176,6 +176,7 @@ struct Q4xForward
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
   bool int4;         /* opt-in W4A4 (--int4) enabled */
+  bool int4_dense;   /* --int4-dense: the routed experts in source precision */
   bool w4a4_experts; /* true when routed MoE experts were stream-repacked to resident W4H32 GPU slabs */
   uint8_t *w4_m, *w4_ov; /* 1 per dense tensor repacked in place to W4H32 */
   int64_t w4_dense_delta; /* net byte delta from replacing raw dense tensors with W4H32 */

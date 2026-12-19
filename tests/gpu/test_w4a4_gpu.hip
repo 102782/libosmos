@@ -96,7 +96,7 @@ static void quant_group32_cpu(const float in[32], uint32_t col_base, int8_t q_ou
   float amax = 0.0f;
   for (int k = 0; k < 32; k++) amax = std::fmax(amax, std::fabs(v[k]));
   float sc = amax > 0.0f ? amax / 7.0f : 0.0f;
-  if (f16_scale) sc = (float) (_Float16) sc;
+  if (f16_scale && amax > 0.0f) sc = std::fmin(std::fmax((float) (_Float16) sc, 5.9604644775390625e-8f), 65504.0f);
   const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
   for (int k = 0; k < 32; k++) {
     int qi = (int) std::rintf(v[k] * inv);
@@ -150,6 +150,22 @@ static void test_eligibility_and_refusals() {
   CHECK(!w4a4_mat(buf, 16, 64, &act, 5, (float*) buf, 16, nullptr));  // n > cap_rows
   CHECK(!w4a4_mat(buf, 16, 32, &act, 1, (float*) buf, 16, nullptr));  // cols mismatch
   CHECK(!w4a4_mat(buf, 16, 64, &act, 1, (float*) buf, 8, nullptr));   // ys < rows
+  // uint4 reads: a weight or act base off 16 bytes refused (the CUDA port would fault; AMD reads it slowly)
+  CHECK(!w4a4_mat((uint8_t*) buf + 8, 16, 64, &act, 1, (float*) buf, 16, nullptr));
+  W4a4Act act_off = {(uint8_t*) buf + 8, (float*) ((uint8_t*) buf + 1024), 64, 4};
+  CHECK(!w4a4_mat(buf, 16, 64, &act_off, 1, (float*) buf, 16, nullptr));
+  CHECK(!w4a4_repack(QTYPE_BF16, buf, 16, 32, (uint8_t*) buf + 2056, nullptr));
+  // fused gate+up: its output act overlapping its input act refused (CTAs write one while others read the other)
+  W4a4Act in_a = {(uint8_t*) buf, (float*) ((uint8_t*) buf + 2048), 64, 4};
+  W4a4Act out_same = {(uint8_t*) buf, (float*) ((uint8_t*) buf + 3072), 64, 4};
+  W4a4Act out_sx = {(uint8_t*) buf + 512, (float*) ((uint8_t*) buf + 2048 + 4), 64, 4};  // scales overlap
+  CHECK(!w4a4_gate_up_swiglu(buf, buf, 64, 64, &in_a, 1, &out_same, nullptr));
+  CHECK(!w4a4_gate_up_swiglu(buf, buf, 64, 64, &in_a, 1, &out_sx, nullptr));
+  // the next norm's outputs (act, xn, x16) asked without the next norm: refused, never a silently stale act
+  CHECK(!w4a4_post_add_pre((float*) buf, (float*) buf, nullptr, 1e-6f, nullptr, 1e-6f, 1, 64, nullptr, &in_a,
+                           nullptr, nullptr, nullptr, 0, nullptr));
+  CHECK(!w4a4_post_add_pre((float*) buf, (float*) buf, nullptr, 1e-6f, nullptr, 1e-6f, 1, 64, (float*) buf, nullptr,
+                           nullptr, nullptr, nullptr, 0, nullptr));
   CHECK(hipFree(buf) == hipSuccess);
 }
 
@@ -330,6 +346,66 @@ static void test_repack_and_cpu_parity() {
   CHECK(hipFree(daq) == hipSuccess);
   CHECK(hipFree(dasx) == hipSuccess);
   CHECK(hipFree(dw4) == hipSuccess);
+}
+
+// A weight group's f16 scale past f16's range: row 0's group 0 one huge value (its rotated amax / 7 past 65504: an
+// unclamped scale is inf, inf * 0 = NaN in every dot of the row); row 1 one tiny value (its scale under f16's least
+// subnormal: unclamped it rounds to 0 and the row reads 0). Held finite and non-zero, the rows stay finite and read.
+static void test_scale_extremes() {
+  std::printf("  testing W4H32 weight scales past f16's range (saturated, never NaN or zero)...\n");
+  constexpr uint32_t R = 16, C = 64;
+  constexpr float kHuge = 4.0e6f;  // rotated: +/- kHuge / sqrt(32) ~ 7.1e5, / 7 ~ 1.0e5 > 65504
+  constexpr float kTiny = 8.0e-7f; // rotated: +/- kTiny / sqrt(32) ~ 1.4e-7, / 7 ~ 2.0e-8 < 2^-25 (rounds to 0)
+  std::vector<float> wf(R * C);
+  for (auto& v : wf) v = randf();
+  for (uint32_t c = 0; c < C; c++) wf[1 * C + c] = 0.0f;
+  wf[0 * C + 3] = kHuge;
+  wf[1 * C + 5] = kTiny;
+  std::vector<uint16_t> raw(R * C);
+  for (uint32_t i = 0; i < R * C; i++) raw[i] = f32_to_bf16(wf[i]);
+  std::vector<float> hx(C);
+  for (auto& v : hx) v = randf();
+
+  uint16_t* dsrc = nullptr;
+  uint8_t *dw = nullptr, *daq = nullptr;
+  float *dx = nullptr, *dasx = nullptr, *dy = nullptr;
+  CHECK(hipMalloc(&dsrc, raw.size() * 2) == hipSuccess);
+  CHECK(hipMalloc(&dw, w4a4_mat_bytes(R, C)) == hipSuccess);
+  CHECK(hipMalloc(&dx, C * sizeof(float)) == hipSuccess);
+  CHECK(hipMalloc(&daq, w4a4_act_q_bytes(1, C)) == hipSuccess);
+  CHECK(hipMalloc(&dasx, w4a4_act_sx_bytes(1, C)) == hipSuccess);
+  CHECK(hipMalloc(&dy, R * sizeof(float)) == hipSuccess);
+  CHECK(hipMemcpy(dsrc, raw.data(), raw.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(dx, hx.data(), C * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(w4a4_repack(QTYPE_BF16, dsrc, R, C, dw, nullptr));
+  W4a4Act act = {daq, dasx, C, 1};
+  CHECK(w4a4_quant_x(dx, C, 1, C, &act, nullptr));
+  CHECK(w4a4_mat(dw, R, C, &act, 1, dy, R, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> y(R);
+  CHECK(hipMemcpy(y.data(), dy, R * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint32_t r = 0; r < R; r++) CHECK(std::isfinite(y[r]));
+  CHECK(y[1] != 0.0f);
+
+  // the CPU reference's scales (the same clamps) are the ones stored
+  std::vector<uint8_t> sub(w4a4_mat_bytes(R, C));
+  CHECK(hipMemcpy(sub.data(), dw, sub.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  std::vector<float> wb(R * C);
+  for (uint32_t i = 0; i < R * C; i++) wb[i] = bf16_to_f32(raw[i]);
+  for (uint32_t r : {0u, 1u}) {
+    int8_t q[32];
+    float sc = 0.0f;
+    quant_group32_cpu(&wb[r * C], 0u, q, &sc, true);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &sub[256u + ((r & 1u) * 8u + (r >> 1)) * 2u], 2);
+    CHECK(f16_bits_to_f32(bits) == sc && sc > 0.0f && std::isfinite(sc));
+  }
+  CHECK(hipFree(dsrc) == hipSuccess);
+  CHECK(hipFree(dw) == hipSuccess);
+  CHECK(hipFree(dx) == hipSuccess);
+  CHECK(hipFree(daq) == hipSuccess);
+  CHECK(hipFree(dasx) == hipSuccess);
+  CHECK(hipFree(dy) == hipSuccess);
 }
 
 // Strict 0-ULP invariance across M = 1..2048 on BOTH 256-aligned (C=512) and non-256-aligned (C=352) matrices,
@@ -952,6 +1028,8 @@ int main() {
   test_repack_and_cpu_parity();
   test_0ulp_invariance(64, 512);
   test_0ulp_invariance(48, 352);  // non-256-aligned cols!
+  test_0ulp_invariance(512, 352); // fused gate+up over 4 CTAs of 8 waves, in_ng 11: a 3-group tail past CH = 8
+  test_scale_extremes();
   test_fused_norms();
   test_moe_group(64, 352);
   test_moe_group(128, 1408);

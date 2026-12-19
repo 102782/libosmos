@@ -1033,6 +1033,19 @@ __global__ __launch_bounds__(256) void w4a4_gate_up_swiglu_wmma(
 
 }  // namespace
 
+namespace {
+
+// every W4H32 sub-tile and act row is read as uint4: 16-byte aligned bases (hipMalloc's are; a carved one may not be)
+bool a16(const void* p) { return ((uintptr_t) p & 15u) == 0u; }
+
+// [a, a + an) and [b, b + bn) share no byte (an act written by the kernel that reads another: no race between CTAs)
+bool apart(const void* a, uint64_t an, const void* b, uint64_t bn) {
+  const uintptr_t x = (uintptr_t) a, y = (uintptr_t) b;
+  return x + an <= y || y + bn <= x;
+}
+
+}  // namespace
+
 extern "C" {
 
 bool w4a4_takes(uint32_t src_type, uint32_t rows, uint32_t cols) {
@@ -1042,7 +1055,7 @@ bool w4a4_takes(uint32_t src_type, uint32_t rows, uint32_t cols) {
 }
 
 bool w4a4_repack(uint32_t src_type, const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
-  if (!src || !dst || src == dst || !w4a4_takes(src_type, rows, cols)) return false;
+  if (!src || !dst || src == dst || !a16(dst) || !w4a4_takes(src_type, rows, cols)) return false;
   switch (src_type) {
     case QTYPE_BF16:    return launch_repack<quant::kBF16>(src, rows, cols, dst, stream);
     case QTYPE_Q8_0:    return launch_repack<quant::kQ8_0>(src, rows, cols, dst, stream);
@@ -1074,8 +1087,8 @@ bool w4a4_repack(uint32_t src_type, const void* src, uint32_t rows, uint32_t col
 }
 
 bool w4a4_quant_x(const float* x, uint32_t xs, uint32_t n, uint32_t cols, const W4a4Act* act, void* stream) {
-  if (!x || !act || !act->q || !act->sx || !n || n > act->cap_rows || !cols || cols != act->cols || (cols % kGroup) ||
-      xs < cols)
+  if (!x || !act || !act->q || !act->sx || !a16(act->q) || !n || n > act->cap_rows || !cols || cols != act->cols ||
+      (cols % kGroup) || xs < cols)
     return false;
   const uint32_t ng = cols / kGroup;
   quant_x_kernel<<<dim3((ng + 7u) / 8u, n), dim3(256), 0, st(stream)>>>(x, xs, ng, act->q, act->sx);
@@ -1086,7 +1099,7 @@ bool w4a4_rms_quant(const float* x, uint32_t xs, const float* w, float eps, uint
                     uint32_t ys, const W4a4Act* act, void* stream) {
   if (!x || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM || xs < cols) return false;
   if (y && ys < cols) return false;
-  if (act && (!act->q || !act->sx || n > act->cap_rows || cols != act->cols)) return false;
+  if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
   rms_quant_kernel<<<dim3(n), dim3(256), 0, st(stream)>>>(x, xs, w, eps, cols / kGroup, y, ys, act ? act->q : nullptr,
                                                           act ? act->sx : nullptr);
   return ok();
@@ -1096,8 +1109,10 @@ bool w4a4_post_add_pre(float* h, float* y, const float* w_post, float post_eps, 
                        uint32_t n, uint32_t cols, float* xn, const W4a4Act* act, void* x16, int32_t* overflow,
                        float* tap_dst, uint32_t tap_stride, void* stream) {
   if (!h || !y || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM) return false;
-  if (act && (!act->q || !act->sx || n > act->cap_rows || cols != act->cols)) return false;
+  if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
   if (x16 && !overflow) return false;
+  if (!w_next && (xn || act || x16)) return false; /* (the next norm's outputs without the next norm: refused, never a
+                                                      silent stale act) */
   if (tap_dst && tap_stride < cols) return false;
   const uint32_t n_blk = (w_next && x16) ? ((n + 15u) & ~15u) : n;
   post_add_pre_kernel<<<dim3(n_blk), dim3(256), 0, st(stream)>>>(
@@ -1109,7 +1124,7 @@ bool w4a4_post_add_pre(float* h, float* y, const float* w_post, float post_eps, 
 bool w4a4_swiglu_quant(const float* gate, const float* up, uint32_t n, uint32_t cols, float* out, const W4a4Act* act,
                        void* stream) {
   if (!gate || !up || !n || !cols || (cols % kGroup)) return false;
-  if (act && (!act->q || !act->sx || n > act->cap_rows || cols != act->cols)) return false;
+  if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
   const uint32_t ng = cols / kGroup;
   swiglu_quant_kernel<<<dim3((ng + 7u) / 8u, n), dim3(256), 0, st(stream)>>>(
       gate, up, ng, out, act ? act->q : nullptr, act ? act->sx : nullptr);
@@ -1117,14 +1132,16 @@ bool w4a4_swiglu_quant(const float* gate, const float* up, uint32_t n, uint32_t 
 }
 
 bool w4a4_mat_multi(const W4a4Out* outs, uint32_t n_out, uint32_t cols, const W4a4Act* act, uint32_t n, void* stream) {
-  if (!outs || !n_out || n_out > W4A4_JOINT_MAX || !act || !act->q || !act->sx || !n || n > act->cap_rows || !cols ||
-      cols != act->cols || (cols % kGroup))
+  if (!outs || !n_out || n_out > W4A4_JOINT_MAX || !act || !act->q || !act->sx || !a16(act->q) || !n ||
+      n > act->cap_rows || !cols || cols != act->cols || (cols % kGroup))
     return false;
   MultiSpec ms = {};
   ms.n_out = n_out;
   uint32_t total_tiles = 0u;
   for (uint32_t i = 0u; i < n_out; i++) {
-    if (!outs[i].w || !outs[i].y || !outs[i].rows || (outs[i].rows % kTile) || outs[i].ys < outs[i].rows) return false;
+    if (!outs[i].w || !a16(outs[i].w) || !outs[i].y || !outs[i].rows || (outs[i].rows % kTile) ||
+        outs[i].ys < outs[i].rows)
+      return false;
     ms.w[i] = (const uint8_t*) outs[i].w;
     ms.y[i] = outs[i].y;
     ms.ys[i] = outs[i].ys;
@@ -1161,7 +1178,9 @@ bool w4a4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows, uint32_t
                          uint32_t n, const W4a4Act* out_act, void* stream) {
   if (!wg || !wu || !in_act || !in_act->q || !in_act->sx || !out_act || !out_act->q || !out_act->sx || !n ||
       n > in_act->cap_rows || n > out_act->cap_rows || !rows || (rows % kGroup) || rows != out_act->cols || !cols ||
-      (cols % kGroup) || cols != in_act->cols)
+      (cols % kGroup) || cols != in_act->cols || !a16(wg) || !a16(wu) || !a16(in_act->q) || !a16(out_act->q) ||
+      !apart(in_act->q, w4a4_act_q_bytes(n, cols), out_act->q, w4a4_act_q_bytes(n, rows)) ||
+      !apart(in_act->sx, w4a4_act_sx_bytes(n, cols), out_act->sx, w4a4_act_sx_bytes(n, rows)))
     return false;
   const uint32_t in_ng = cols / kGroup, out_ng = rows / kGroup;
   const uint32_t gx = (out_ng + 3u) / 4u;

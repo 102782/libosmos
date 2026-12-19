@@ -257,7 +257,9 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
                 (sw_x16
                      ? mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
                                      f->x16, n, f->s2)
-                     : mc5_mat_ready_on(f, L->sh_down, D, sh, f->act_sh, n, f->sh, false, f->s2)))) &&
+                 : mc5_is_w4a4(f, L->sh_down)
+                     ? mc5_mat_ready_on(f, L->sh_down, D, sh, f->act_sh, n, f->sh, false, f->s2)
+                     : mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D, f->s2)))) &&
         hipEventRecord(f->e_sh_out, (hipStream_t)f->s2) == hipSuccess &&
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,

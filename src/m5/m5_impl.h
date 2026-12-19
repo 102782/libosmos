@@ -55,7 +55,7 @@ struct M5Forward
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
   bool whole, q8, kv_full, has_mtp, draft_depth, vision;
-  bool int4, w4a4_experts;
+  bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
   int64_t w4_dense_delta;
   uint8_t *w4_q, *w4_hq;

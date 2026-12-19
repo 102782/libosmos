@@ -1,5 +1,6 @@
 // Shared device primitives for whole-engine W4A4 (W4H32: RHT32 + gs=32 symmetric signed i4, 288 B / 16x32 sub-tile).
-// Guarantees 0-ULP bit-identical results across M=1 decode, M=2..16 verify, M>16 prefill, fused gate+up, and MoE group.
+// Guarantees 0-ULP bit-identical results across M=1 decode, M=2..16 verify, M>16 prefill, fused gate+up, and MoE group,
+// on one backend (CUDA's port.h matches the integer WMMA exactly; expf and 1/sqrtf are each backend's own library's).
 #pragma once
 #include <hip/hip_fp16.h>
 
@@ -19,6 +20,9 @@ constexpr uint32_t kGroup = W4A4_GROUP;             // 32 cols per RHT32 / scale
 constexpr uint32_t kSubTileBytes = W4A4_SUBTILE_BYTES;  // 288 B = 256 B nibbles + 32 B f16 scales
 
 static_assert(kTile == 16u && kGroup == 32u && kSubTileBytes == 288u, "W4H32 sub-tile geometry");
+
+constexpr float kF16Max = 65504.0f;                // f16's largest finite
+constexpr float kF16MinSub = 5.9604644775390625e-8f;  // f16's least subnormal, 2^-24
 
 // Deterministic column-only +/-1 sign for RHT32 (zero RNG state, zero VRAM, identical for W and X).
 __device__ inline float rht_sign(uint32_t col_idx) {
@@ -54,7 +58,9 @@ __device__ inline void quant_pack_wave_i4(float v, uint32_t lane, bool f16_scale
                                           float& scale_out) {
   const float amax = wave_max32(fabsf(v));
   float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
-  if (f16_scale) sc = (float) (_Float16) sc;
+  // a weight's f16 scale held finite and non-zero: past f16's largest the group saturates at +/-7 (never inf * 0 =
+  // NaN in every dot of its row); below its least subnormal the group keeps its sign and order (never silently zero)
+  if (f16_scale) sc = amax > 0.0f ? fminf(fmaxf((float) (_Float16) sc, kF16MinSub), kF16Max) : 0.0f;
   const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
   int qi = sc > 0.0f ? (int) rintf(__fmul_rn(v, inv)) : 0;
   if (qi < -7) qi = -7;
@@ -87,7 +93,8 @@ __device__ inline int32_t dot16_i4(uint2 w, uint2 x) {
 }
 
 // Shared exact FP32 gs=32 accumulation order used by ALL W4A4 kernels (M=1 decode, M=2..16 verify, M>16 prefill,
-// fused gate_up_swiglu, and MoE w4a4_group) -> 0-ULP bit-identical across every batch size & backend.
+// fused gate_up_swiglu, and MoE w4a4_group) -> 0-ULP bit-identical across every batch size (the integer dot exact on
+// every backend).
 __device__ inline float sub_accum(float acc, float dw, float sx, int32_t idot) {
   return fmaf(dw, __fmul_rn((float) idot, sx), acc);
 }

@@ -154,7 +154,7 @@ struct Ink2Forward
   float *embed_norm, *out_res_q, *out_norm;
   uint64_t pinned_bytes, fixed_bytes;
   uint64_t *picks;
-  bool v8, bf16_mm, router16, whole, no_int8, reading, int4, w4a4_experts;
+  bool v8, bf16_mm, router16, whole, no_int8, reading, int4, int4_dense, w4a4_experts;
   bool q8_ok[INK2_MAX_LAYERS], q8_any, step_q8;
   uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if dense_dev[i] is repacked in-place to W4H32 */
   W4a4Experts w4_ex;     /* resident GPU W4H32 slabs for routed experts when w4a4_experts is true */

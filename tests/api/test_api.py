@@ -1540,10 +1540,44 @@ class Int4(Served, unittest.TestCase):
             self.assertIn("int4", r.stderr)
 
     def test_2_refused_with_no_int8(self):
-        with tempfile.TemporaryDirectory(prefix="osmos_int4_i8_") as d:
+        for int4 in (True, "dense"):
+            with tempfile.TemporaryDirectory(prefix="osmos_int4_i8_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": int4, "int8": False}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("int4", r.stderr)
+
+    def test_3_refused_with_npu(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_int4_npu_") as d:
             cfg = os.path.join(d, "osmos.json")
             with open(cfg, "w") as f:
-                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": True, "int8": False}, f)
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": True, "npu": d}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("int4", r.stderr)
+
+
+class Int4Dense(Served, unittest.TestCase):
+    """osmos.json's int4: "dense" - osmos-serve's --int4-dense (W4A4 with the routed experts in source precision: the
+    same bits on any budget); no other string taken"""
+    settings = {"int4": "dense"}
+
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+    def test_0_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertIn("--int4-dense", args)
+        self.assertNotIn("--int4", args)
+
+    def test_1_refused_other_string(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_int4d_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": "denser"}, f)
             r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
                                capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r.returncode, 0)

@@ -73,7 +73,7 @@ struct Mc5Forward
      table [MoE layer][gate, up, down][expert] (route_tok's) and its host copy; else the membrane's per step */
   Experts ex;
   int *xfds;
-  bool whole, q8, int4, w4a4_experts;
+  bool whole, q8, int4, int4_dense, w4a4_experts;
   uint8_t *w4_m;
   int64_t w4_dense_delta;
   uint8_t *w4_q, *w4_hq, *w4_sq, *w4_shq;

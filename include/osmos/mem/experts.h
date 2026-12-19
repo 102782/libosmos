@@ -124,22 +124,22 @@ typedef struct W4a4ExpertLayer
   bool no_gate;
 } W4a4ExpertLayer;
 
-/* Attempt to stream-repack all live routed experts from disk directly into resident GPU W4H32 slabs
-   (zero raw-expert RAM spike; temporary <= 64 MiB staging buffer freed before return).
-   - Returns true with *used_w4a4 = true when every part passes w4a4_takes() and fits within budget (or room when
-     budget == 0). Populates out_w4, *exp_tab_dev (device [layers][3][experts] table), and optional *h_tab_out.
-   - Returns true with *used_w4a4 = false when any part is ineligible or total W4H32 bytes exceed budget/room
-     (caller falls back to standard experts_setup_tensors / streaming membrane).
-   - Returns false with err on I/O, OOM, or GPU failure (nothing leaked). */
+/* --int4's routed experts: stream-repack every live routed expert from disk directly into resident GPU W4H32 slabs
+   (zero raw-expert RAM spike; temporary <= 64 MiB staging buffer freed before return). All of them or none: a model's
+   maths never depend on the budget (--int4-dense, the caller's, keeps every expert in source precision instead).
+   - Returns true with *used_w4a4 = true when every part passes w4a4_takes(), experts and k (top-k) are within
+     w4a4_route's limits, and the slabs, their table and the staging fit the budget (or room when budget == 0).
+     Populates out_w4, *exp_tab_dev (device [layers][3][experts] table), and optional *h_tab_out.
+   - Returns false with err naming why otherwise, or on I/O, OOM, or GPU failure (nothing leaked). */
 bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, const bool *live, uint32_t layers,
-                      uint32_t experts, uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
+                      uint32_t experts, uint32_t k, uint64_t room, uint64_t budget, uint64_t fixed_bytes, uint64_t post_bytes,
                       OsmosLedger *ledger, struct GpuBufs *bufs, void *stream, W4a4Experts *out_w4,
                       const void ***exp_tab_dev, const void ***h_tab_out, bool *used_w4a4, char err[OSMOS_ERR]);
 
 /* Convenience wrapper over ExpertTensors[layers]: opens regular O_RDONLY fds, derives shapes & units, calls
    experts_try_w4a4(), and closes temporary fds before returning. */
 bool experts_try_w4a4_tensors(const struct Gguf *model, const struct ExpertTensors *tensors, uint32_t layers,
-                              uint32_t experts, uint64_t room, uint64_t budget, uint64_t fixed_bytes,
+                              uint32_t experts, uint32_t k, uint64_t room, uint64_t budget, uint64_t fixed_bytes,
                               uint64_t post_bytes, OsmosLedger *ledger, struct GpuBufs *bufs, void *stream,
                               W4a4Experts *out_w4, const void ***exp_tab_dev, const void ***h_tab_out,
                               bool *used_w4a4, char err[OSMOS_ERR]);

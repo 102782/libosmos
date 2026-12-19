@@ -93,7 +93,8 @@ static bool shared_on(Forward *f, int l, void *stream)
       f->xf_x16 = true;
     return ok;
   }
-  const bool fits = n <= MM_MAX_TOKENS && fwd_mm_takes(shd_ty, D, FF); /* the swiglu writes the down's x16 */
+  /* the swiglu writes the down's x16 (--int4's: only for a down that reads it) */
+  const bool fits = n <= MM_MAX_TOKENS && (!f->int4 || fwd_mm_takes(shd_ty, D, FF));
   const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && fwd_mm_takes(shd_ty, D, FF);
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf). a looped visit's adapter (fwd_lora_at: nothing on a stock one) onto w1's and w3's before

@@ -261,7 +261,9 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
     checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors).
     vision: its projector (mmproj) linked beside the shards and osmos.json's vision naming it - image input, osmos-serve's
     native encoder (--vision). dflash2: its DFlash2 drafter (one GGUF) linked and osmos.json's drafter naming it, in
-    place of the pack's own (--dflash2), and its dflash2_feature (if any) as osmos.json's drafter_feature"""
+    place of the pack's own (--dflash2), and its dflash2_feature (if any) as osmos.json's drafter_feature. int4: True
+    (--int4: osmos.json's "int4": true, a MoE's routed experts W4H32 too) or "dense" (--int4-dense: "int4": "dense",
+    the routed experts in source precision)"""
     if int4 and npu:
         raise LayoutError(f"pack {pid}: --int4 cannot be combined with --npu")
     pack = m["packs"][pid]
@@ -371,7 +373,7 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         cfg["vision"] = {"mmproj": mm}
     cfg.update(pack["settings"])
     if int4:
-        cfg["int4"] = True
+        cfg["int4"] = "dense" if int4 == "dense" else True
         if cfg.get("int8") is False:
             cfg.pop("int8", None)
     if ctx:

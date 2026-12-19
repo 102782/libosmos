@@ -142,6 +142,8 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "both kv_tokens and kv_bytes given"), NULL;
   if (o->int4 && o->no_int8)
     return osmos_fail(err, "both int4 and no_int8 given"), NULL;
+  if (o->int4_dense && !o->int4)
+    return osmos_fail(err, "int4_dense without int4"), NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;

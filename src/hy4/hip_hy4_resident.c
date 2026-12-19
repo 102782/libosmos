@@ -77,9 +77,9 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const Hy4Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
-  if (f->int4 && E <= W4A4_ROUTE_MAX_EXPERTS && K <= W4A4_ROUTE_MAX_K)
+  if (f->int4 && !f->int4_dense)
   {
-    if (!experts_try_w4a4_tensors(w->model, t, ML, E, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
+    if (!experts_try_w4a4_tensors(w->model, t, ML, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
                                   &f->ex.w4, &f->exp_tab, NULL, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)

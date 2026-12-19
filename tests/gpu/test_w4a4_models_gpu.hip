@@ -7,7 +7,7 @@
 //   - Optional DFlash-2 drafted decode parity (0-ULP vs plain --int4) & speed
 //   - Real 2048-token prefill & 32-token decode throughput comparison (baseline vs --int4)
 //
-// Usage:
+// Usage (OSMOS_TEST_W4A4_BUDGET_MODEL=<a MoE> [OSMOS_TEST_W4A4_BUDGET_GIB=tight]: the budget modes alone):
 //   ./bin/gpu/test_w4a4_models_gpu                                      (runs default Wave 1 checkpoints if present)
 //   OSMOS_TEST_W4A4_MODEL=/path/to/model.gguf ./bin/gpu/test_w4a4_models_gpu
 //   OSMOS_TEST_W4A4_DRAFTER=/path/to/drafter.gguf OSMOS_TEST_W4A4_MODEL=... ./bin/gpu/test_w4a4_models_gpu
@@ -103,11 +103,19 @@ static std::vector<int32_t> tokenize_prompt(const char* model_path, uint32_t voc
       "Explain Walsh-Hadamard rotation in 4-bit quantization and write a compact C++ function for an in-place "
       "fast Walsh-Hadamard transform of length N = 128. Because every row is orthogonal and unit-norm, "
       "multiplying weights and activations by H preserves inner products exactly while spreading outlier energy:\n"
-      "void fwht(float* x, int n) { for (int len = 1; len < n; len <<= 1) { for (int i = 0; i < n; i += len << 1) {";
+      "void fwht(float* x, int n) { for (int len = 1; len < n; len <<= 1) { for (int i = 0; i < n; i += len << 1) {"
+      " for (int j = i; j < i + len; j++) { float a = x[j], b = x[j + len]; x[j] = a + b; x[j + len] = a - b; } } }"
+      " const float s = 1.0f / sqrtf((float) n); for (int i = 0; i < n; i++) x[i] *= s; }\n"
+      "Now the quantizer: each group of 32 rotated values takes one scale, the group's largest magnitude over 7, and "
+      "every value rounds to the nearest integer in [-7, 7]. Show why the rotation lowers the expected squared error "
+      "for a heavy-tailed group, then give the activation side: per token, per group, the same rotation, the same "
+      "rounding, and an integer dot product of 32 products accumulated exactly in 32 bits before one fused multiply-add "
+      "of the two scales. Finally, list three ways such a kernel can lose determinism across batch sizes, and how a "
+      "fixed accumulation order avoids each one.\nAnswer:";
   std::vector<int32_t> ids;
   if (tok) {
-    int32_t buf[256];
-    const int n = tokenizer_encode(tok, text, std::strlen(text), true, buf, 256);
+    int32_t buf[512];
+    const int n = tokenizer_encode(tok, text, std::strlen(text), true, buf, 512);
     if (n >= 16) ids.assign(buf, buf + n);
   }
   if (ids.size() < 24) {
@@ -115,6 +123,54 @@ static std::vector<int32_t> tokenize_prompt(const char* model_path, uint32_t voc
     for (int i = 0; i < 48; i++) ids.push_back((i * 131 + 17) % (int) vocab);
   }
   return ids;
+}
+
+// the KL windows: kKlWindow positions ending at each of kKlWindows evenly spaced prompt ends (the kept logits rows
+// are few - a family's max draft block's - so each window its own read); kKlWindows * kKlWindow positions in all
+constexpr uint32_t kKlWindow = 32u;
+constexpr uint32_t kKlWindows = 4u;
+
+static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, uint32_t V, uint32_t* n_rows) {
+  char err[OSMOS_ERR] = "";
+  const uint32_t P = (uint32_t) prompt.size();
+  std::vector<float> all;
+  *n_rows = 0;
+  for (uint32_t w = 1; w <= kKlWindows; w++) {
+    const uint32_t end = P * w / kKlWindows;
+    if (end < kKlWindow) continue;
+    OsmosSeq* s = oseq_create(e, err);
+    CHECK(s != nullptr);
+    std::vector<OsmosSeq*> seqs(end, s);
+    CHECK(oseq_prompt(s, end - kKlWindow + 1u));
+    CHECK(osmos_read(e, seqs.data(), prompt.data(), end, err));
+    for (uint32_t t = end - kKlWindow; t < end; t++) {
+      std::vector<float> row;
+      copy_row(e, t, V, row);
+      all.insert(all.end(), row.begin(), row.end());
+      (*n_rows)++;
+    }
+    oseq_destroy(s);
+  }
+  return all;
+}
+
+// each family's bar on the mean KL(base || int4) over the windows, about 1.5x what these windows measured on this
+// machine's packs (2026-12-19: osmos1.7b BF16 0.211 / Q8_0 0.197, Muse-Glimmer 0.072, MiniCPM5 Q8_0 1.392 - its own
+// line in CHANGELOG 0.34.0 - NemoChonk-Nano 0.147, Inkling-2-Mini 0.051, Qwen4-35B-A3B-FP8 0.225 with its Engram as
+// OSMOS_TEST_W4A4_TABLE) - a regression in the W4A4 maths or a family's wiring shows. DeepSeek-V4.1 and Hy4: not
+// measured over these windows yet (their files elsewhere), the old single bar until they are. No family unlisted.
+static double kl_bar(const char* family) {
+  static const struct {
+    const char* family;
+    double bar;
+  } bars[] = {
+      {"lfm3", 0.32},     {"muse-glimmer", 0.11}, {"minicpm5_moe", 2.1}, {"mistral5", 0.23},
+      {"inkling2", 0.08}, {"qwen4exp", 0.34},     {"deepseek41", 0.45},  {"hy_v4_flash", 0.45},
+  };
+  for (const auto& b : bars)
+    if (!std::strcmp(b.family, family)) return b.bar;
+  std::fprintf(stderr, "  no KL bar for the family %s\n", family);
+  std::exit(1);
 }
 
 static void verify_model(const char* label, const char* model_path, const char* drafter_path, const char* table_path,
@@ -206,11 +262,15 @@ static void verify_model(const char* label, const char* model_path, const char* 
     }
     oseq_destroy(s);
   }
+
+  uint32_t kl_n_base = 0;
+  const std::vector<float> base_kl = kl_rows(eb, prompt, V, &kl_n_base);
   osmos_destroy(eb);
 
-  // 2. --int4 (W4A4) build
+  // 2. --int4 (W4A4) build (OSMOS_TEST_W4A4_DENSE: --int4-dense, the routed experts in source precision)
   OsmosOptions o4 = ob;
   o4.int4 = true;
+  o4.int4_dense = std::getenv("OSMOS_TEST_W4A4_DENSE") != nullptr;
   Osmos* e4 = osmos_create(m, &o4, err);
   if (!e4) {
     std::fprintf(stderr, "  int4 osmos_create failed: %s\n", err);
@@ -258,20 +318,33 @@ static void verify_model(const char* label, const char* model_path, const char* 
     oseq_destroy(s);
   }
 
+  uint32_t kl_n = 0;
+  const std::vector<float> int4_kl = kl_rows(e4, prompt, V, &kl_n);
+  CHECK(kl_n == kl_n_base && kl_n > 0u);
   double kld_sum = 0.0, kld_max = 0.0;
   uint32_t top1_ok = 0;
-  for (uint32_t t = 0; t < kld_n; t++) {
-    const float* bp = base_all.data() + (size_t) t * V;
-    const float* qp = int4_all.data() + (size_t) t * V;
+  for (uint32_t t = 0; t < kl_n; t++) {
+    const float* bp = base_kl.data() + (size_t) t * V;
+    const float* qp = int4_kl.data() + (size_t) t * V;
     const double k = kl_div(bp, qp, V);
     kld_sum += k;
     if (k > kld_max) kld_max = k;
     if (argmax_f(bp, V) == argmax_f(qp, V)) top1_ok++;
   }
-  const double kld_mean = kld_sum / (double) kld_n;
-  std::printf("  %u-tok KLD(base || int4): mean=%.5f  max=%.5f  top1=%u/%u (%.1f%%)\n", kld_n, kld_mean, kld_max,
-              top1_ok, kld_n, 100.0 * (double) top1_ok / (double) kld_n);
-  CHECK(std::isfinite(kld_mean) && kld_mean < 0.45);
+  for (uint32_t w = 0; w * kKlWindow < kl_n; w++) {  // each window's own (a regression at one prompt length shows)
+    double ws = 0.0;
+    uint32_t wt = 0;
+    for (uint32_t t = w * kKlWindow; t < (w + 1u) * kKlWindow; t++) {
+      ws += kl_div(base_kl.data() + (size_t) t * V, int4_kl.data() + (size_t) t * V, V);
+      wt += argmax_f(base_kl.data() + (size_t) t * V, V) == argmax_f(int4_kl.data() + (size_t) t * V, V);
+    }
+    std::printf("    window %u: KLD mean=%.5f  top1=%u/%u\n", w, ws / kKlWindow, wt, kKlWindow);
+  }
+  const double kld_mean = kld_sum / (double) kl_n;
+  const double bar = kl_bar(facts.family);
+  std::printf("  %u-tok KLD(base || int4) over %u windows: mean=%.5f (bar %.3f)  max=%.5f  top1=%u/%u (%.1f%%)\n",
+              kl_n, kKlWindows, kld_mean, bar, kld_max, top1_ok, kl_n, 100.0 * (double) top1_ok / (double) kl_n);
+  CHECK(std::isfinite(kld_mean) && kld_mean < bar);
 
   if (tok) {
     std::string sb_txt, s4_txt;
@@ -557,6 +630,77 @@ static void verify_ds4_resident_2l(const char* model_path, const char* table_pat
   std::printf("  ds4 2L resident W4A4 (1-tok==read, chunked, 0-byte ledger leak): PASS\n");
 }
 
+// a MoE's --int4 modes never depend on the budget: --int4 under a budget its W4H32 experts do not fit refused (never
+// a silent fall back to source-precision experts), --int4-dense's logits the same bits at a tight budget (experts
+// streamed) as at the machine's (experts resident)
+static std::vector<float> last_logits(OsmosModel* m, const OsmosOptions& o, const std::vector<int32_t>& prompt,
+                                      uint32_t V) {
+  char err[OSMOS_ERR] = "";
+  Osmos* e = osmos_create(m, &o, err);
+  if (!e) {
+    std::fprintf(stderr, "  osmos_create failed: %s\n", err);
+    std::exit(1);
+  }
+  const uint32_t P = (uint32_t) prompt.size();
+  OsmosSeq* s = oseq_create(e, err);
+  CHECK(s != nullptr);
+  std::vector<OsmosSeq*> seqs(P, s);
+  CHECK(oseq_prompt(s, P));
+  CHECK(osmos_read(e, seqs.data(), prompt.data(), P, err));
+  std::vector<float> row;
+  copy_row(e, P - 1u, V, row);
+  int32_t cur = argmax_f(row.data(), V);
+  for (int i = 0; i < 8; i++) {  // a few decode steps too (the streamed experts' decode path)
+    CHECK(osmos_batch(e, &s, &cur, 1, err));
+    CHECK(osmos_greedy(e, 0, 1, &cur, err));
+  }
+  std::vector<float> dec;
+  copy_row(e, 0, V, dec);
+  row.insert(row.end(), dec.begin(), dec.end());
+  oseq_destroy(s);
+  osmos_destroy(e);
+  return row;
+}
+
+static void verify_budget_modes(const char* model_path, uint64_t tight) {
+  std::printf("\n=== [int4 budget modes] %s (tight budget %.1f GiB) ===\n", model_path,
+              (double) tight / (1024.0 * 1024.0 * 1024.0));
+  char err[OSMOS_ERR] = "";
+  OsmosFiles files{};
+  files.model = model_path;
+  OsmosModel* m = osmos_open(&files, err);
+  CHECK(m != nullptr);
+  const OsmosFacts facts = osmos_facts(m);
+  CHECK(facts.experts > 0);
+  Tokenizer* tok = nullptr;
+  const std::vector<int32_t> prompt = tokenize_prompt(model_path, facts.vocab, &tok);
+  OsmosOptions o{};
+  o.max_ctx = 4096;
+  o.max_tokens = 512;
+  o.kv_tokens = 4096;
+  o.int4 = true;
+
+  o.budget = tight;
+  Osmos* e = osmos_create(m, &o, err);
+  if (e) {
+    std::fprintf(stderr, "  --int4 under a budget its experts do not fit: built (whole=%d), not refused\n",
+                 osmos_whole(e) ? 1 : 0);
+    std::exit(1);
+  }
+  std::printf("  --int4 at the tight budget refused: %s\n", err);
+  CHECK(std::strstr(err, "--int4-dense") != nullptr);
+
+  o.int4_dense = true;
+  const std::vector<float> tight_l = last_logits(m, o, prompt, facts.vocab);
+  o.budget = FIT_BUDGET_NOW;
+  const std::vector<float> roomy_l = last_logits(m, o, prompt, facts.vocab);
+  CHECK(tight_l.size() == roomy_l.size());
+  CHECK(std::memcmp(tight_l.data(), roomy_l.data(), tight_l.size() * sizeof(float)) == 0);
+  std::printf("  --int4-dense: tight == machine budget, prompt + decode logits 0-ULP: PASS\n");
+  if (tok) tokenizer_destroy(tok);
+  osmos_close(m);
+}
+
 int main() {
   int devs = 0;
   if (hipGetDeviceCount(&devs) != hipSuccess || devs == 0) {
@@ -571,6 +715,16 @@ int main() {
   const char* bud_s = std::getenv("OSMOS_TEST_W4A4_BUDGET_GIB");
   const uint64_t budget = (bud_s && *bud_s) ? (uint64_t) (std::atof(bud_s) * (1024.0 * 1024.0 * 1024.0)) : FIT_BUDGET_NOW;
   const bool bench = !std::getenv("OSMOS_TEST_W4A4_NOBENCH");
+  const char* budget_only = std::getenv("OSMOS_TEST_W4A4_BUDGET_MODEL");  // a MoE: the budget modes alone
+  if (budget_only && *budget_only) {
+    if (!file_exists(budget_only)) {
+      std::printf("[test_w4a4_models_gpu] skipped: %s not found\n", budget_only);
+      return 77;
+    }
+    verify_budget_modes(budget_only, (bud_s && *bud_s) ? budget : (6ull << 30));
+    std::printf("\n[test_w4a4_models_gpu] PASS\n");
+    return 0;
+  }
   if (single && *single) {
     if (!file_exists(single)) {
       std::printf("[test_w4a4_models_gpu] skipped: %s not found\n", single);
@@ -595,6 +749,12 @@ int main() {
   std::string mg_df = std::string(home) + "/Models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
 
   int ran = 0;
+  // MiniCPM5's Q8_0 (the smallest MoE here): its W4H32 experts ~7 GiB, a budget of 6 GiB leaves them no room
+  std::string mc5_m = std::string(home) + "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-Q8_0.gguf";
+  if (file_exists(mc5_m.c_str())) {
+    verify_budget_modes(mc5_m.c_str(), 6ull << 30);
+    ran++;
+  }
   if (file_exists(lfm_bf16.c_str())) {
     verify_model("lfm3-BF16", lfm_bf16.c_str(), nullptr, nullptr, nullptr, false, FIT_BUDGET_NOW, bench);
     ran++;
