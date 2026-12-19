@@ -826,7 +826,7 @@
       "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
     },
     "nemochonk-flash": {
-      "title": "Mistral 5 NemoChonk-Flash-422B-A24B-Preview (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter, osmos-picks.bin; opt-in --q5k-dense Q5_KR & --q8-dense overlays, --vision Pixtral 30L), streamed 1M native context",
+      "title": "Mistral 5 NemoChonk-Flash-422B-A24B-Preview (lossless MXFP4 experts + BF16 attention/shared/GDP/dense/head, inline MoE MTP drafter, osmos-picks.bin; opt-in --q5k-dense Q5_KR & --q8-dense overlays, --vision Pixtral 30L), streamed 1M native context",
       "shards": ["m5-flash-1", "m5-flash-2", "m5-flash-3", "m5-flash-4", "m5-flash-5", "m5-flash-6", "m5-flash-7", "m5-flash-8"], "gpu_gib": 59,
       "table": null, "picks": "picks-m5-flash", "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q5k": "m5-flash-dense-q5k", "dense_q8": "m5-flash-dense-q8",
       "mmproj": "m5-flash-mmproj-bf16",
