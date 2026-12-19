@@ -40,6 +40,7 @@ typedef struct Mc5Options
   bool dspark_q8;                  /* its matrices and markov rows held Q8_0 (ggml's rounding of the file's BF16, made
                                       at load): half their reads; a draft's precision moves its acceptance, never the
                                       tokens */
+  bool int4;                       /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
 } Mc5Options;
 
 /* the weights to the GPU, a step's buffers; NULL and err for a model refused, memory the GPU refuses */

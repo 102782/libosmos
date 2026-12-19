@@ -16,6 +16,10 @@ class DrafterOverride(unittest.TestCase):
         self.assertEqual(pack_serve_args(PACK), ["--model", "/m.gguf", "--dspark", "/df2.gguf",
                                                  "--drafter-feature", "hc_mixed"])
 
+    def test_int4_forwarded(self):
+        self.assertIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": True}))
+        self.assertNotIn("--int4", pack_serve_args({"model": "/m.gguf", "int4": False}))
+
     def test_with_drafter_drops_the_feature(self):
         cfg = with_drafter(PACK, "inline")
         self.assertEqual(pack_serve_args(cfg), ["--model", "/m.gguf", "--dspark", "inline"])

@@ -55,6 +55,7 @@ typedef struct ForwardOptions
                             every expert */
   RecurOptions recur;    /* a recurrent-depth adapter (osmos/recur/recur.h): its path and passes - {0}: none */
   bool no_draft_depth;   /* DSpark drafts under the floors alone, without margin-calibrated cost-table gating */
+  bool int4;             /* opt-in W4A4 (--int4): RHT32 + gs=32 symmetric signed INT4 resident dense & routed experts */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -104,6 +105,7 @@ bool forward_greedy(Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char
 const uint64_t *forward_picks(const Forward *f);
 uint64_t forward_budget(const Forward *f);
 bool forward_whole(const Forward *f);
+bool forward_apart(const Forward *f);
 float forward_resident_frac(const Forward *f);
 uint32_t forward_keep(const Forward *f);
 bool forward_room(const Forward *f, uint64_t *bytes);

@@ -18,6 +18,7 @@
 #include "cli.h"
 #include "fit_hint.h"
 #include "multi.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/run/engine.h"
@@ -385,6 +386,12 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok2 / sizeof *ok2), ok2, &a, err) && !strcmp(a.drafter_feature, "hc_mixed"));
   char *ok3[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "mean"};
   assert(serve_cli_parse((int)(sizeof ok3 / sizeof *ok3), ok3, &a, err) && !strcmp(a.drafter_feature, "mean"));
+  char *ok4[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4"};
+  assert(serve_cli_parse((int)(sizeof ok4 / sizeof *ok4), ok4, &a, err) && a.int4 && !a.no_int8);
+  assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
+  assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
+  assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
+  assert(w4a4_act_q_bytes(4, 48) == 0 && w4a4_act_sx_bytes(0, 32) == 0);
 
   /* empty string, float narrowing, hex/whitespace, cross-flag violations */
   char *bad_cases[][8] = {
@@ -404,6 +411,7 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--kv-gb", "1e-12", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "stream_mean", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature=", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--no-int8", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -447,6 +455,12 @@ static void test_fit_hint(void)
 
   /* GPU identity change produces distinct key */
   assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-B|gfx1100|24G", &f1, &o, 2, NULL, 0));
+  assert(strcmp(p1, p3) != 0);
+
+  /* --int4 toggle produces distinct fit-hint key */
+  OsmosOptions o_i4 = o;
+  o_i4.int4 = true;
+  assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-A|gfx1151|128G", &f1, &o_i4, 2, NULL, 0));
   assert(strcmp(p1, p3) != 0);
 
   /* R5-A core/ subdir content change produces distinct key */

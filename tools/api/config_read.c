@@ -157,6 +157,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return bool_field(v, &c->kv_q8, false, k, err);
   if (!strcmp(k, "int8"))
     return bool_field(v, &c->no_int8, true, k, err);
+  if (!strcmp(k, "int4"))
+    return bool_field(v, &c->int4, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
   if (!strcmp(k, "stats"))
@@ -288,5 +290,7 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return config_fail(err, "cannot both be set with kv_gb", "kv_tokens");
+  if (ok && c->int4 && c->no_int8)
+    return config_fail(err, "cannot be true when int8 is false", "int4");
   return ok;
 }

@@ -178,6 +178,7 @@ int main(int argc, char **argv)
                           .profile = a.profile,
                           .rope_stages = a.rope_stages,
                           .no_int8 = a.no_int8,
+                          .int4 = a.int4,
                           .kv_tokens = a.kv_bytes ? 0u : (a.kv_tokens ? a.kv_tokens : auto_kv),
                           .kv_bytes = a.kv_bytes,
                           .keep = a.keep == fx.experts ? 0u : a.keep,

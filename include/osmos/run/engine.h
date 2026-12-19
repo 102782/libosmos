@@ -68,6 +68,9 @@ typedef struct OsmosOptions
                               refuse it; NULL the model's) */
   bool no_int8; /* the routed experts' int8 decode off (osmos-serve's --no-int8: a pack's "int8": false, where it
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
+  bool int4;    /* opt-in whole-engine W4A4 execution (osmos-serve's --int4, osmos.json's "int4": true; mutually
+                   exclusive with no_int8): resident linear projections repacked on GPU via deterministic RHT32 to
+                   W4H32 (4.50 bpw) with 0-ULP M=1..4096 invariance via native iu4 WMMA */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx; osmos-serve's auto: max(max_ctx, lanes * KV_PAGE_TOKENS)) */
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
   uint32_t keep;      /* a pruned build (below: "keep"): each layer's keep most-picked experts, the router's alone and
