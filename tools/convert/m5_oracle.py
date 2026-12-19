@@ -143,6 +143,11 @@ class M5Oracle:
         self.EL = int(self.p["moe"]["expert_latent_dim"])
         self.EFF = int(self.p["moe"]["expert_hidden_dim"])
         self.routed_scale = float(self.p["moe"]["routed_scale"])
+        self.router_logit_bias = (str(self.p["moe"].get("router_bias_space", "score")) == "logit")
+        decay_cfg = self.p["gdp"].get("decay")
+        self.gdp_decay_min = (float(decay_cfg["lower_bound"])
+                              if isinstance(decay_cfg, dict) and decay_cfg.get("lower_bound") is not None else None)
+        self.mtp_shortcut_moe = self.st.has("mtp_layers.0.shortcut_moe_pre_norm.weight")
 
         # Per-block recurrent / KV caches
         self.gdp_conv: dict[int, np.ndarray] = {}  # [d_conv, CK-1]
@@ -165,11 +170,12 @@ class M5Oracle:
 
     def load_scaled(self, prefix: str) -> np.ndarray:
         wk = f"{prefix}.weight"
+        sk = f"{prefix}.qscale_weight"
         _, shape = self.st.shape_dtype(wk)
-        if not self.mxfp8_dense:
+        if not self.mxfp8_dense or not self.st.has(sk):
             return bf16_to_f32(self.st.read(wk)).reshape(shape)
         rows, cols = shape
-        m8 = quantize_mxfp8(self.st.read(wk), self.st.read(f"{prefix}.qscale_weight"), rows, cols)
+        m8 = quantize_mxfp8(self.st.read(wk), self.st.read(sk), rows, cols)
         arr = np.frombuffer(m8, np.uint8).reshape(rows, cols // 32, 33)
         sc = (arr[:, :, 0].astype(np.uint32) << np.uint32(23)).view(np.float32)
         return (e4m3fn_to_f32(arr[:, :, 1:]) * sc[:, :, None]).reshape(rows, cols)
@@ -252,8 +258,10 @@ class M5Oracle:
         b_raw = (x @ self.load_bf16(f"{spfx}.attention.w_beta.weight").T).reshape(T, self.GV_H, self.PH)
         a_log = self.load_bf16(f"{spfx}.attention.decay.A_log")
         dt_bias = self.load_bf16(f"{spfx}.attention.decay.dt_bias")
-        g = -np.exp(a_log)[None, :] * softplus(a_raw + dt_bias[None, :])  # [T, 24]
-        beta = sigmoid(b_raw)  # [T, 24, 3]
+        g = -np.exp(a_log)[None, :] * softplus(a_raw + dt_bias[None, :])
+        if self.gdp_decay_min is not None:
+            g = np.maximum(g, np.float32(self.gdp_decay_min))
+        beta = sigmoid(b_raw)
 
         S = self.gdp_ssm[bi]  # [24, 64, 128]
         out = np.empty((T, self.GV_H, self.GV_D), dtype=np.float32)
@@ -366,10 +374,10 @@ class M5Oracle:
         sh_out = sh_h @ self.load_scaled(f"{spfx}.shared_experts.w2").T
 
         # 2. Router on x_sc
-        logits = x_sc @ self.load_bf16(f"{spfx}.gate.weight").T  # [T, 512]
+        logits = x_sc @ self.load_bf16(f"{spfx}.gate.weight").T  # [T, E]
         scores = sigmoid(logits)
         bias = self.load_f32(f"{spfx}.router_biases")
-        keys = scores + bias[None, :]
+        keys = (logits + bias[None, :]) if self.router_logit_bias else (scores + bias[None, :])
         # Exact top-K (tie-break lowest expert index, matching moe.py)
         topk_ids = np.empty((T, self.K), dtype=np.int32)
         topk_w = np.empty((T, self.K), dtype=np.float32)
@@ -486,7 +494,8 @@ class M5Oracle:
         attn_out = self.run_dsa("mtp.0", "mtp_layers.0", x_attn, fp8_kv=False)
         res = res + attn_out
         x_ffn = rms_norm(res, self.load_bf16("mtp_layers.0.ffn_norm.weight"), self.eps)
-        x_sc = rms_norm(x, self.load_bf16("mtp_layers.0.shortcut_moe_pre_norm.weight"), self.eps)
+        x_sc = (rms_norm(x, self.load_bf16("mtp_layers.0.shortcut_moe_pre_norm.weight"), self.eps)
+                if self.mtp_shortcut_moe else x_ffn)
         ffn_out = self.run_moe("mtp_layers.0", x_ffn, x_sc)
         res = res + ffn_out
         return rms_norm(res, self.load_bf16("mtp_norm.weight"), self.eps)
@@ -655,7 +664,12 @@ def main() -> None:
             prompt_ids = [1] + [find_tok_id(args.src, b) for b in pieces]
             print(f"Prompt ids ({len(prompt_ids)}): {prompt_ids} -> {''.join(id2str[i] for i in prompt_ids)!r}", flush=True)
             t1 = time.time()
-            record = {0, 2, 3, 4, 39}  # M-, M, *E, ME, final M-
+            record = {0, len(oracle.blocks) - 1}
+            for want in (("M", "."), ("*", "E"), ("M", "E")):
+                for b in oracle.blocks:
+                    if (b["mixer"], b["ffn"]) == want:
+                        record.add(b["idx"])
+                        break
             prefill_h, ckpts = oracle.forward_trunk(prompt_ids, record_blocks=record)
             prefill_logits = oracle.lm_head(prefill_h[-1:])
             next_id = int(np.argmax(prefill_logits[0]))
