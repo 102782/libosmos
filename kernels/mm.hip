@@ -343,7 +343,7 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
     if constexpr (GroupPlan<T>::kGemmMid) {
       if (gemm && max_cnt > 2 * mm::kTile)
         return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      if (gemm && max_cnt > mm::kTile)
+      if (gemm && (max_cnt > mm::kTile || (!mm::kOneTile<T> && n_mat >= 16u)))
         return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
     }
   }
@@ -964,6 +964,7 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
 #define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
   F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
   F(kIQ2_S) F(kIQ1_M)
+#define MM_GROUP_CRELU2_TYPES(F) F(kMXFP4) F(kMXFP8) F(kQ8_0)
 
 template <quant::Type T, class S>
 bool group_swiglu_shape_ok(uint32_t rows, uint32_t cols) {
@@ -1036,11 +1037,74 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
                                                                   gidx, scale, su_scale, yoff, lim, ucap, xe16,
                                                                   overflow, s);
 }
+
+template <quant::Type T, class S>
+bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt,
+                               uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff, const int32_t* gidx,
+                               const float* scale, const uint32_t* yoff, float clamp_scale, void* xe16,
+                               int32_t* overflow, hipStream_t s) {
+  const float inv_clamp = 1.0f / clamp_scale;
+  if (max_cnt > 4 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 2 * 4;
+    mm::group_gemm_crelu2_kernel<T, S, 2, 2, 2, 4, false>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+            inv_clamp, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  if (max_cnt > 2 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 1 * 4;
+    mm::group_gemm_crelu2_kernel<T, S, 2, 1, 2, 4, false>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+            inv_clamp, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  if (max_cnt > mm::kTile || n_mat >= 16u) {
+    constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
+    mm::group_gemm_crelu2_kernel<T, S, 1, 1, 4, 2, false>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+            inv_clamp, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  const uint32_t z = (max_cnt + mm::kTile - 1) / mm::kTile;
+  mm::group_crelu2_kernel<T, S, 1><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+      (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+      inv_clamp, (_Float16*) xe16, overflow);
+  return hipGetLastError() == hipSuccess;
+}
 #endif
 
 #define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
+#define MM_DENSE_CRELU2_TYPES(F) F(kMXFP8) F(kQ8_0) F(kQ5_KR) F(kQ5_K) F(kBF16) F(kBF16R)
 
 constexpr int kSwiRm = 2, kSwiRn = 2, kSwiWr = 2, kSwiWc = 4;  // BM = 64, BN = 128
+
+template <quant::Type T>
+bool dense_crelu2_ok(uint32_t rows, uint32_t cols) {
+  if (!rows || (rows % mm::kTile) || !cols || (cols % quant::Block<T>::values)) return false;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    using S = typename decltype(tag)::S;
+    return decltype(allow_gemm)::value && cols % S::kSlab == 0;
+  });
+}
+
+template <quant::Type T>
+bool dense_crelu2_launch(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float clamp_scale,
+                         void* xe16, int32_t* overflow, hipStream_t s) {
+  using P = GemmPlan<T>;
+  constexpr uint32_t BM = mm::kTile * P::Rm * P::Wr, BN = mm::kTile * P::Rn * P::Wc;
+  const uint32_t gx = (rows + BM - 1) / BM, gz = (n + BN - 1) / BN;
+  const float inv_clamp = 1.0f / clamp_scale;
+  return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
+    using S = typename decltype(tag)::S;
+    if (!decltype(allow_gemm)::value || cols % S::kSlab) return false;
+    mm::gemm_crelu2_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, false><<<dim3(gx, 1, gz), 256, 0, s>>>(
+        (const uint8_t*) w, rows, cols, (const _Float16*) x16, n, clamp_scale, inv_clamp, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  });
+}
 
 template <quant::Type T>
 bool dense_swiglu_ok(uint32_t rows, uint32_t cols) {
@@ -1177,6 +1241,72 @@ extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const
 #else
   (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
   (void) x16; (void) xoff; (void) gidx; (void) sg; (void) su; (void) yoff; (void) gcap; (void) ucap; (void) xe16;
+  (void) overflow; (void) stream;
+  return false;
+#endif
+}
+
+extern "C" bool mm_clamped_relu2_x16_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+  switch (type) {
+#define DCROK(t) case quant::t: return dense_crelu2_ok<quant::t>(rows, cols);
+    MM_DENSE_CRELU2_TYPES(DCROK)
+#undef DCROK
+    default: return false;
+  }
+}
+
+extern "C" bool mm_tokens_clamped_relu2_x16(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const void* x16,
+                                            uint32_t n, float clamp_scale, void* xe16, int32_t* overflow,
+                                            void* stream) {
+  if (!w || !x16 || !xe16 || x16 == xe16 || !overflow || !n || n > MM_X16_ROWS_MAX || !std::isfinite(clamp_scale) ||
+      !(clamp_scale > 0.0f) || !mm_clamped_relu2_x16_ok(type, rows, cols))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+#define DCRRUN(t) case quant::t: return dense_crelu2_launch<quant::t>(w, rows, cols, x16, n, clamp_scale, xe16, overflow, s);
+    MM_DENSE_CRELU2_TYPES(DCRRUN)
+#undef DCRRUN
+    default: return false;
+  }
+}
+
+extern "C" bool mm_group_clamped_relu2_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+#if defined(__HIP__)
+  switch (type) {
+#define CROK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
+    MM_GROUP_CRELU2_TYPES(CROK)
+#undef CROK
+    default: return false;
+  }
+#else
+  (void) type; (void) rows; (void) cols;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                                       uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                       const uint32_t* xoff, const int32_t* gidx, const float* scale,
+                                       const uint32_t* yoff, float clamp_scale, void* xe16, int32_t* overflow,
+                                       void* stream) {
+#if defined(__HIP__)
+  if (!wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
+      !gidx || !yoff || !xe16 || !overflow || !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f))
+    return false;
+  const hipStream_t s = (hipStream_t) stream;
+  switch (type) {
+#define CRRUN(t)                                                                                                      \
+  case quant::t:                                                                                                      \
+    return group_swiglu_type_ok<quant::t>(rows, cols) &&                                                              \
+           group_crelu2_launch_shape<quant::t, typename Tuned<quant::t>::S>(                                          \
+               wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, clamp_scale, xe16, overflow, s);
+    MM_GROUP_CRELU2_TYPES(CRRUN)
+#undef CRRUN
+    default: return false;
+  }
+#else
+  (void) type; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
+  (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) clamp_scale; (void) xe16;
   (void) overflow; (void) stream;
   return false;
 #endif

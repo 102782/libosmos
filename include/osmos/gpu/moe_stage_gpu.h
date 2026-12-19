@@ -58,7 +58,12 @@ static inline uint64_t moe_read_slots(uint64_t n, uint32_t n_used, uint32_t n_ex
   return (raw + MM_TILE - 1u) / MM_TILE * MM_TILE;
 }
 
-/* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole, else membrane visit/score/hold/wait */
+/* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole, else membrane visit/score/hold/wait;
+   split begin/finish variants allow starting cold NVMe reads before independent GPU work (e.g. M5 Shortcut MoE) */
+bool moe_experts_begin(Membrane *mem, bool whole, uint32_t ml, uint32_t E, const MoeRoute *rt, uint32_t picks,
+                       char err[OSMOS_ERR]);
+bool moe_experts_finish(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                        const MoeRoute *rt, const void *(*h_ex)[3], char err[OSMOS_ERR]);
 bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
                            const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR]);
 
@@ -69,14 +74,20 @@ bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, 
 bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32_t K, uint32_t E, MoeHostScratch *sc,
                      void *stream, void *wait_ev, bool drain, MoeRoute *rt, char err[OSMOS_ERR]);
 
-/* acquire experts and pack prefill mm_group tables into one compact async H2D copy */
+/* acquire experts and pack prefill mm_group tables into one compact async H2D copy (_held: begin already called) */
 bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
                     uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
                     uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR]);
+bool moe_stage_read_held(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                         uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                         uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR]);
 
-/* acquire experts and pack decode q8/mv_group_tok tables into one compact async H2D copy */
+/* acquire experts and pack decode q8/mv_group_tok tables into one compact async H2D copy (_held: begin already called) */
 bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
                       uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out,
                       char err[OSMOS_ERR]);
+bool moe_stage_decode_held(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                           uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                           MoeDecTab *out, char err[OSMOS_ERR]);
 
 #endif

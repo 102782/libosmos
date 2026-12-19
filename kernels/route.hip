@@ -205,12 +205,71 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
              fault, picks);
 }
 
+// Fast single-token (n == 1) single-wave scored router + parallel Q8 rounding (0-ULP identical to route_scored_kernel:
+// k <= OPS_MAX_TOPK <= 32 unique picks sorted ascending in one 32-thread wave, ~140 B LDS vs 26 KB, zero prefix scan)
+template <int Score, int R>
+__global__ __launch_bounds__(32) void route_scored_one_kernel(
+    const float* logits, const float* bias, uint32_t k, uint32_t E, float scale, const void* const* tab, int32_t* idx,
+    float* wtok, int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow, const void** wptr,
+    int32_t* fault, uint32_t* picks, const float* x, int8_t* xq, float* xqd) {
+  static_assert(OPS_MAX_TOPK <= 32, "one-token router fits in one wave");
+  const uint32_t lane = threadIdx.x;
+  if (blockIdx.x > 0) {
+    const uint32_t s = blockIdx.x - 1u;
+    const float v = x[(uint64_t) s * LANE_Q8_VALUES + lane];
+    q8r::wave_round(v, (int) lane, xq + (uint64_t) s * LANE_Q8_VALUES, xqd + s);
+    return;
+  }
+  __shared__ int32_t idx_s[OPS_MAX_TOPK], bad_s;
+  __shared__ float wtok_s[OPS_MAX_TOPK];
+  if (lane == 0) bad_s = 0;
+  router::token_wave<Score, R>(logits, bias, E, k, scale, 0u, idx, wtok, idx_s, wtok_s);
+  __syncthreads();
+  int32_t e = -1;
+  if (lane < k) {
+    e = idx_s[lane];
+    bool b = e < 0 || (uint32_t) e >= E || !tab[e] || !tab[(uint64_t) E + e] || !tab[(uint64_t) 2 * E + e];
+    for (uint32_t s = 0; !b && s < lane; s++) b = idx_s[s] == e;
+    if (b) bad_s = 1;
+  }
+  __syncthreads();
+  if (bad_s) {
+    if (lane < k) cnt[lane] = 0, gidx[lane] = 0, sidx[lane] = 0, xrow[lane] = 0, wsel[lane] = 0.0f;
+    if (lane == 0) *fault = 1;
+    return;
+  }
+  if (lane < k) {
+    uint32_t r = 0;
+    for (uint32_t s = 0; s < k; s++)
+      if (idx_s[s] < e) r++;
+    gidx[r] = 0, sidx[lane] = (int32_t) r, wsel[r] = wtok_s[lane], cnt[r] = 1, xrow[r] = (int32_t) r;
+    for (int q = 0; q < 3; q++) wptr[(uint64_t) q * k + r] = tab[(uint64_t) q * E + (uint32_t) e];
+    if (picks) picks[e] += 1u;
+  }
+}
+
 template <int Score>
 bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
                          float scale, uint32_t chunk, const void* const* tab, int32_t* idx, float* wtok, int32_t* gidx,
                          int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault,
                          uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq, float* xqd, uint32_t gx,
                          hipStream_t s) {
+  if (n_tok == 1u) {
+    const uint32_t gx1 = 1u + (x ? x_cols / LANE_Q8_VALUES : 0u);
+    if (n_exp <= 128u)
+      route_scored_one_kernel<Score, 4><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,
+                                                           wsel, cnt, xrow, wptr, fault, picks, x, xq, xqd);
+    else if (n_exp <= 256u)
+      route_scored_one_kernel<Score, 8><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,
+                                                           wsel, cnt, xrow, wptr, fault, picks, x, xq, xqd);
+    else if (n_exp <= 512u)
+      route_scored_one_kernel<Score, 16><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,
+                                                            wsel, cnt, xrow, wptr, fault, picks, x, xq, xqd);
+    else
+      route_scored_one_kernel<Score, 32><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,
+                                                            wsel, cnt, xrow, wptr, fault, picks, x, xq, xqd);
+    return ok();
+  }
   if (n_exp <= 128u)
     route_scored_kernel<Score, 4><<<gx, kRouteThreads, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
                                                                wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault, picks, x,
@@ -286,6 +345,10 @@ extern "C" bool route_tok_scored_q8(const float* logits, const float* bias, uint
     return launch_route_scored<OPS_SCORE_SIGMOID>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx, wtok, gidx,
                                                   sidx, wsel, cnt, xrow, wptr, fault, picks, x, x_cols, xq, xqd, gx,
                                                   st(stream));
+  if (score == OPS_SCORE_SIGMOID_LOGIT_BIAS)
+    return launch_route_scored<OPS_SCORE_SIGMOID_LOGIT_BIAS>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
+                                                             wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault, picks, x,
+                                                             x_cols, xq, xqd, gx, st(stream));
   if (score == OPS_SCORE_SQRT_SOFTPLUS)
     return launch_route_scored<OPS_SCORE_SQRT_SOFTPLUS>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx, wtok,
                                                         gidx, sidx, wsel, cnt, xrow, wptr, fault, picks, x, x_cols, xq,

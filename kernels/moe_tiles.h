@@ -55,6 +55,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
       if (t.wsel) t.wsel[i] = 0.0f;
     }
     if (threadIdx.x == 0 && t.fault) *t.fault = 1;
+    if (t.run_live && threadIdx.x < Q4X_TILE_RUNS) t.run_live[threadIdx.x] = 0u;
   };
   if (bad) {
     fail_zero();
@@ -149,6 +150,7 @@ __device__ inline bool tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   for (int r = 0; r < Q4X_TILE_RUNS; r++)
     for (uint32_t i = (uint32_t) live[2 + r] + threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
   for (uint32_t s = (uint32_t) live[1] + threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
+  if (t.run_live && threadIdx.x < Q4X_TILE_RUNS) t.run_live[threadIdx.x] = (uint32_t) live[2 + threadIdx.x];
   return true;
 }
 }  // namespace moe_tiles

@@ -1,4 +1,6 @@
 /* Mistral 5 Shortcut Latent MoE (2-part MXFP4 routed experts + clamped squared-ReLU + shared expert) */
+#include <hip/hip_runtime_api.h>
+
 #include "m5_impl.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -15,63 +17,150 @@ static MoeHostScratch host_scratch(M5Forward *f)
                           f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
 }
 
-static bool stage_decode(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t chunk, MoeDecTab *out)
+static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
 {
-  const M5Geometry *g = &f->w->geo;
-  const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
-  MoeHostScratch sc = host_scratch(f);
-  MoeRoute rt;
-  return moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL) &&
-         moe_stage_decode(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, K, chunk, &rt, &sc, f->st, out, NULL);
+  if (!f->picks_all || moe_slot >= f->n_moe_slots)
+    return;
+  uint64_t *dst = f->picks_all + (size_t)moe_slot * E;
+  for (uint32_t i = 0; i < nk; i++)
+    if ((uint32_t)f->pin_idx[i] < E)
+      dst[(uint32_t)f->pin_idx[i]]++;
 }
 
-static bool stage_read(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t *entries, uint32_t *slots, MoeReadTab *out)
+static bool stage_decode(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t chunk, const M5MoePrefetch *pf,
+                         MoeDecTab *out)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   MoeHostScratch sc = host_scratch(f);
+  if (pf && pf->active)
+    return moe_stage_decode_held(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, K, chunk, &pf->rt, &sc, f->st, out, NULL);
   MoeRoute rt;
-  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL) ||
-      !moe_stage_read(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, (uint32_t)g->latent_dim, (uint32_t)g->ff_exp,
-                      &rt, &sc, f->st, entries, out, NULL))
+  if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, false, &rt, NULL))
     return false;
-  *slots = rt.slots;
-  return true;
+  count_host_picks(f, moe_slot, nk, E);
+  return moe_stage_decode(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, K, chunk, &rt, &sc, f->st, out, NULL);
 }
 
-static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, uint32_t n,
-                       bool read, const float *logit, const float *rin, const int32_t **sidx_out)
+static bool stage_read(M5Forward *f, uint32_t moe_slot, uint32_t n, const M5MoePrefetch *pf, uint32_t *entries,
+                       uint32_t *slots, MoeReadTab *out)
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
+  MoeHostScratch sc = host_scratch(f);
+  MoeRoute rt;
+  const MoeRoute *rp = (pf && pf->active) ? &pf->rt : &rt;
+  if (!(pf && pf->active))
+  {
+    if (!moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, true, &rt, NULL))
+      return false;
+    count_host_picks(f, moe_slot, nk, E);
+  }
+  const bool ok = (pf && pf->active)
+                      ? moe_stage_read_held(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, (uint32_t)g->latent_dim,
+                                            (uint32_t)g->ff_exp, rp, &sc, f->st, entries, out, NULL)
+                      : moe_stage_read(f->ex.mem, f->whole, f->h_tab, moe_slot, E, nk, (uint32_t)g->latent_dim,
+                                       (uint32_t)g->ff_exp, rp, &sc, f->st, entries, out, NULL);
+  if (ok)
+    *slots = rp->slots;
+  return ok;
+}
+
+bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
+                     uint32_t n, bool read, const float *x_sc, M5MoePrefetch *pf)
+{
+  pf->active = false, pf->guess_k = 0;
+  if (f->whole)
+    return true;
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used, nk = n * K;
+  const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
+  bool r_ready = layer_id >= 0 && m5_sc_side_ok(f, layer_id, n, read);
+  f->x16 = r_ready ? (void *)x_sc : f->x16_moe;
+  MoeHostScratch sc = host_scratch(f);
+  if (!m5_mat_on(f, mt->router, E, f->logit_r, x_sc, D, n, read, &r_ready) ||
+      !ops_router_scored(f->logit_r, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) ||
+      (read && !m5_ahead_queue(f, layer_id, n, &pf->guess_k)) ||
+      !moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, read, &pf->rt, NULL))
+    return false;
+  count_host_picks(f, moe_slot, nk, E);
+  if (!moe_experts_begin(f->ex.mem, false, moe_slot, E, &pf->rt, nk, NULL))
+    return false;
+  return (pf->active = true);
+}
+
+static bool carve_whole_tiles(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E, uint32_t *run_live,
+                              Q4xExpertBounds *bd, Q4xExpertTiles *et)
+{
+  q4x_expert_bounds(nk, E, bd);
+  *et = (Q4xExpertTiles){.where = f->sidx, .fault = f->fault, .wtok = f->wtok, .wsel = f->wsel, .run_live = run_live};
+  for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
+    et->tab[j] = f->exp_tab + ((uint64_t)moe_slot * 3u + (uint64_t)j) * E;
+  MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};
+  return moe_stage_carve_tiles(&st, bd, E, et);
+}
+
+static bool whole_exp_mm(M5Forward *f, const M5MoeTensors *mt, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
+                         const uint32_t *counts, uint32_t nk, const float *rin, bool fused_up)
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp;
+  return (fused_up ? mm_group_tile_runs_clamped_relu2(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts,
+                                                      Q4X_TILE_RUNS, nk, ffe, lat, f->x16_moe, et->xg, et->gidx,
+                                                      f->wsel, et->yg, g->clamp_scale, f->xe16, f->overflow, f->st)
+                   : (mm_x16_rows(rin, lat, et->gidx, bd->slots, lat, f->xe16, f->overflow, f->st) &&
+                      mm_group_tile_runs(mt->exp_up->type, et->ptr[0], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk,
+                                         ffe, lat, f->xe16, et->xg, f->eg_u, et->yg, f->st) &&
+                      m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, f->wsel, et->hidx, bd->slots, f->xe16,
+                                                f->overflow, f->st))) &&
+         mm_group_tile_runs(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk, lat, ffe,
+                            f->xe16, et->xd, f->eg_y, et->yd, f->st);
+}
+
+static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
+                       uint32_t n, bool read, const float *logit, const float *rin, const M5MoePrefetch *pf,
+                       const int32_t **sidx_out)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp;
+  const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
+  const bool pre = pf && pf->active;
 
   /* 2-part (no_gate) expert pointers: slot 0 (wg/ptr[0]) = exp_up, slot 1 (wu/ptr[1]) = exp_down */
   if (!read)
   {
-    const bool use_q8 = f->q8 && q8_enabled() && !(lat % 32u) && !(ffe % 32u) && q8_takes(mt->exp_up->type) &&
+    const bool use_q8 = f->q8 && !(lat % 32u) && !(ffe % 32u) && q8_takes(mt->exp_up->type) &&
                         q8_takes(mt->exp_down->type);
     const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
     const void *const *tab = f->exp_tab + (uint64_t)moe_slot * 3u * E;
     MoeDecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,
                     f->gidx, f->sidx, f->cnt, f->xrow, f->wsel, nk};
     const bool fused_route = f->whole && !f->probe;
-    bool ok = fused_route
-                  ? route_tok_scored_q8(logit, router_bias, n, K, E, g->routed_scale, OPS_SCORE_SIGMOID, chunk, tab,
-                                        nk > ROUTE_MAX_EXPERTS ? f->idx : NULL, nk > ROUTE_MAX_EXPERTS ? f->wtok : NULL,
-                                        f->gidx, f->sidx, f->wsel, f->cnt, f->xrow, dt.wg, f->fault, NULL,
-                                        use_q8 ? rin : NULL, lat, f->xq, f->xqd, f->st)
-                  : (ops_router_scored(logit, router_bias, E, K, g->routed_scale, OPS_SCORE_SIGMOID, n, f->idx, f->wtok,
-                                       f->st) &&
-                     (f->whole ? route_tok(f->idx, f->wtok, n, K, E, chunk, tab, f->gidx, f->sidx, f->wsel, f->cnt,
-                                           f->xrow, dt.wg, f->fault, f->st)
-                               : stage_decode(f, moe_slot, n, chunk, &dt)));
+    uint32_t *picks_slot = f->picks_d && moe_slot < f->n_moe_slots ? f->picks_d + (uint64_t)moe_slot * E : NULL;
+    bool ok = true;
+    if (pre)
+    {
+      /* Launch q8_round on GPU before blocking on membrane_wait so rounding overlaps any remaining NVMe tail */
+      ok = (!use_q8 || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
+           stage_decode(f, moe_slot, n, chunk, pf, &dt);
+    }
+    else
+      ok = fused_route
+               ? route_tok_scored_q8(logit, router_bias, n, K, E, g->routed_scale, rscore, chunk, tab,
+                                     nk > ROUTE_MAX_EXPERTS ? f->idx : NULL, nk > ROUTE_MAX_EXPERTS ? f->wtok : NULL,
+                                     f->gidx, f->sidx, f->wsel, f->cnt, f->xrow, dt.wg, f->fault, picks_slot,
+                                     use_q8 ? rin : NULL, lat, f->xq, f->xqd, f->st)
+               : (ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
+                  (f->whole ? route_tok(f->idx, f->wtok, n, K, E, chunk, tab, f->gidx, f->sidx, f->wsel, f->cnt,
+                                        f->xrow, dt.wg, f->fault, f->st)
+                            : stage_decode(f, moe_slot, n, chunk, NULL, &dt)));
     *sidx_out = dt.sidx;
     if (use_q8)
     {
       const uint32_t max_e = f->whole ? route_tok_max_entries(nk, E, chunk) : 0u;
       const int32_t *h_cnt = f->whole ? NULL : f->h_rcnt;
-      return ok && (fused_route || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
+      return ok && (fused_route || pre || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
              q8_group_by_count(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e, f->whole,
                                ffe, lat, f->xq, f->xqd, f->eg_u, ffe, f->st) &&
              m5_clamped_relu2_q8(f->eg_u, nk, ffe, ffe, g->clamp_scale, dt.wsel, f->hq, f->hqd, f->st) &&
@@ -79,91 +168,130 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
                                lat, ffe, f->hq, f->hqd, f->eg_y, lat, f->st);
     }
     return ok && ops_gather_rows(f->xg, rin, dt.gidx, nk, lat, f->st) &&
-           mv_group_tok(mt->exp_up->type, dt.wg, dt.cnt, dt.xrow, dt.ne, chunk, ffe, lat, f->xg, lat, f->eg_u, ffe,
-                        f->st) &&
+           mv_group_tok(mt->exp_up->type, dt.wg, dt.cnt, dt.xrow, dt.ne, chunk, ffe, lat, f->xg, lat, f->eg_u, ffe, f->st) &&
            m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, dt.wsel, f->eg_h, NULL, f->st) &&
-           mv_group_tok(mt->exp_down->type, dt.wu, dt.cnt, dt.xrow, dt.ne, chunk, lat, ffe, f->eg_h, ffe, f->eg_y, lat,
-                        f->st);
+           mv_group_tok(mt->exp_down->type, dt.wu, dt.cnt, dt.xrow, dt.ne, chunk, lat, ffe, f->eg_h, ffe, f->eg_y, lat, f->st);
   }
 
-  /* Prefill (WMMA mm_group) */
-  bool ok = ops_router_scored(logit, router_bias, E, K, g->routed_scale, OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st);
-  if (!ok)
+  /* Prefill (WMMA mm_group; fused exp_up + clamped_relu2 * wsel -> xe16 skips eg_u DRAM round-trip & mm_x16_rows) */
+  if (!pre && !ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st))
     return false;
+  const bool fused_up = n <= f->x16_tokens && !(lat % MM_TILE) && mm_group_clamped_relu2_ok(mt->exp_up->type, ffe, lat);
   if (f->whole)
   {
     Q4xExpertBounds bd;
-    q4x_expert_bounds(nk, E, &bd);
-    Q4xExpertTiles et = {.where = f->sidx, .fault = f->fault};
-    for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
-      et.tab[j] = f->exp_tab + ((uint64_t)moe_slot * 3u + (uint64_t)j) * E;
-    MoeStage st = {NULL, f->moe_dev, 0, f->moe_dev_cap};
-    if (!moe_stage_carve_tiles(&st, &bd, E, &et))
+    Q4xExpertTiles et;
+    if (!carve_whole_tiles(f, moe_slot, nk, E, NULL, &bd, &et))
       return false;
     *sidx_out = f->sidx;
     return q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
-           m5_scatter_f32(f->wsel, f->wtok, f->sidx, nk, f->st) &&
-           mm_x16_rows(rin, lat, et.gidx, bd.slots, lat, f->xe16, f->overflow, f->st) &&
-           mm_group_tile_runs(mt->exp_up->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, ffe, lat,
-                              f->xe16, et.xg, f->eg_u, et.yg, f->st) &&
-           m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, f->wsel, et.hidx, bd.slots, f->xe16, f->overflow,
-                                     f->st) &&
-           mm_group_tile_runs(mt->exp_down->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, nk, lat, ffe,
-                              f->xe16, et.xd, f->eg_y, et.yd, f->st);
+           (!fused_up || mm_x16_whole(rin, lat, n, lat, f->x16_moe, f->overflow, f->st)) &&
+           whole_exp_mm(f, mt, &bd, &et, bd.count, nk, rin, fused_up);
   }
   uint32_t entries = 0, slots = 0;
   MoeReadTab rt = {0};
-  if (!stage_read(f, moe_slot, n, &entries, &slots, &rt))
+  if (!stage_read(f, moe_slot, n, pf, &entries, &slots, &rt))
     return false;
   *sidx_out = rt.sidx;
-  return mm_x16_rows(rin, lat, rt.rgidx, slots, lat, f->xe16, f->overflow, f->st) &&
-         mm_group_runs(mt->exp_up->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u, rt.ry,
-                       ffe, f->st) &&
-         m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, rt.wsel, rt.rhidx, slots, f->xe16, f->overflow,
-                                   f->st) &&
-         mm_group_runs(mt->exp_down->type, rt.wu, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
-                       rt.ryd, lat, f->st);
+  const bool rok =
+      (fused_up ? (mm_x16_whole(rin, lat, n, lat, f->x16_moe, f->overflow, f->st) &&
+                   mm_group_runs_clamped_relu2(mt->exp_up->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat,
+                                               f->x16_moe, rt.rx, rt.rgidx, rt.wsel, rt.ry, g->clamp_scale, f->xe16,
+                                               f->overflow, f->st))
+                : (mm_x16_rows(rin, lat, rt.rgidx, slots, lat, f->xe16, f->overflow, f->st) &&
+                   mm_group_runs(mt->exp_up->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx,
+                                 f->eg_u, rt.ry, ffe, f->st) &&
+                   m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, rt.wsel, rt.rhidx, slots, f->xe16,
+                                             f->overflow, f->st))) &&
+      mm_group_runs(mt->exp_down->type, rt.wu, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y, rt.ryd,
+                    lat, f->st);
+  if (rok && pf && pf->guess_k)
+    m5_ahead_issue(f, layer_id, n, pf->guess_k);
+  return rok;
+}
+
+static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool read, const float *x_ffn, bool on_ffn,
+                       float *out_sh)
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, sh = (uint32_t)(g->ff_exp * g->n_shared);
+  const uint32_t sut = m5_type(f, mt->sh_up), sdt = m5_type(f, mt->sh_down);
+  const bool sh_dn_side = read && n <= f->x16_tokens && m5_mm_known(sdt) && mm_fits(sdt, D, sh);
+  const bool sh_fused = on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
+  if (sh_fused)
+    return mm_tokens_clamped_relu2_x16(sut, m5_dev(f, mt->sh_up), sh, D, f->h_out, n, g->clamp_scale, f->sh_u,
+                                       f->overflow, f->st) &&
+           mm_tokens_x16(sdt, m5_dev(f, mt->sh_down), D, out_sh, D, NULL, 0, NULL, 0, sh, f->sh_u, n, f->st);
+  const Q4xX16 s_sha = {f->x16_moe, f->overflow, sh, 0};
+  bool ffn_ready = on_ffn, sha_ready = sh_dn_side;
+  f->x16 = on_ffn ? (void *)f->h_out : f->x16_moe;
+  const bool up_ok = m5_mat_on(f, mt->sh_up, sh, f->sh_u, x_ffn, D, n, read, &ffn_ready);
+  f->x16 = f->x16_moe;
+  return up_ok &&
+         m5_clamped_relu2(f->sh_u, n, sh, g->clamp_scale, NULL, sh_dn_side ? NULL : f->sh_a,
+                          sh_dn_side ? &s_sha : NULL, f->st) &&
+         m5_mat_on(f, mt->sh_down, D, out_sh, f->sh_a, sh, n, read, &sha_ready);
 }
 
 bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
                 uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
-                float *out_sh, int layer_id)
+                float *out_sh, int layer_id, const M5MoePrefetch *pf)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
-  const uint32_t lat = (uint32_t)g->latent_dim, sh = (uint32_t)(g->ff_exp * g->n_shared);
-  f->x16 = f->x16_moe;
-
-  /* 1. Shared expert on post-mixer x_ffn */
-  bool ffn_ready = on_ffn;
-  const bool sh_dn_side =
-      read && n <= f->x16_tokens && m5_mm_known(mt->sh_down->type) && mm_fits(mt->sh_down->type, D, sh);
-  const Q4xX16 s_sha = {f->x16_moe, f->overflow, sh, 0};
-  bool sha_ready = sh_dn_side;
-  bool ok = m5_mat_on(f, mt->sh_up, sh, f->sh_u, x_ffn, D, n, read, &ffn_ready) &&
-            m5_clamped_relu2(f->sh_u, n, sh, g->clamp_scale, NULL, f->sh_a, sh_dn_side ? &s_sha : NULL, f->st) &&
-            m5_mat_on(f, mt->sh_down, D, out_sh, f->sh_a, sh, n, read, &sha_ready);
-
-  /* 2. Routed Shortcut Latent MoE on pre-mixer x_sc */
-  bool sc_ready = on_sc;
+  const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp, nk = n * K;
+  M5MoePrefetch local_pf = {0};
+  const M5MoePrefetch *apf = pf;
+  if (!f->whole && (!apf || !apf->active) &&
+      !m5_moe_prefetch(f, mt, router_bias, moe_slot, layer_id, n, read, x_sc, (M5MoePrefetch *)(apf = &local_pf)))
+    return false;
+  const uint32_t lut = m5_type(f, mt->lat_up);
+  const bool up_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && m5_mm_known(lut) && mm_fits(lut, D, lat);
+  const bool fused_up = read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_group_clamped_relu2_ok(mt->exp_up->type, ffe, lat);
+  const uint64_t sc_x16_b = (uint64_t)((n + MM_TILE - 1u) & ~(MM_TILE - 1u)) * D * 2u;
   const int32_t *sidx = f->sidx;
-  const void *j_moe = layer_id >= 0 ? f->j_moe[g->moe_idx[layer_id]] : f->j_mtp_moe;
-  const bool up_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && m5_mm_known(mt->lat_up->type) &&
-                     mm_fits(mt->lat_up->type, D, lat);
-  if (ok && !read && j_moe)
+  bool ok = true;
+  if (f->whole && fused_up && n > MM_BATCH_TOKENS && !f->probe && (on_sc || sc_x16_b <= (uint64_t)nk * ffe * M5_F))
   {
-    const MvOut outs[2] = {{f->logit_r, E, E}, {f->rin, lat, lat}};
-    ok = mv_joint(mt->router->type, j_moe, D, x_sc, D, n, outs, 2u, f->st);
+    Q4xExpertBounds bd;
+    Q4xExpertTiles et;
+    if (!carve_whole_tiles(f, moe_slot, nk, E, f->run_live_d, &bd, &et))
+      return false;
+    const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
+    bool sc_ready = on_sc;
+    f->x16 = on_sc ? (void *)x_sc : (void *)f->eg_u;
+    ok = m5_mat_pair(f, mt->router, E, f->logit_r, mt->lat_down, lat, f->rin, x_sc, D, n, read, &sc_ready) &&
+         ops_router_scored(f->logit_r, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
+         q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
+         hipEventRecord((hipEvent_t)f->wait_ev, (hipStream_t)f->st) == hipSuccess;
+    f->x16 = f->x16_moe;
+    ok = ok && shared_run(f, mt, n, read, x_ffn, on_ffn, out_sh) &&
+         mm_x16_whole(f->rin, lat, n, lat, f->x16_moe, f->overflow, f->st) && gpu_event_wait(f->wait_ev, true);
+    uint32_t live[Q4X_TILE_RUNS];
+    const volatile uint32_t *rl = f->run_live_h;
+    for (uint32_t r = 0; ok && r < Q4X_TILE_RUNS; r++)
+      live[r] = rl[r] < bd.count[r] ? rl[r] : bd.count[r];
+    ok = ok && whole_exp_mm(f, mt, &bd, &et, live, nk, f->rin, true);
   }
   else
-    ok = ok && m5_mat_pair(f, mt->router, E, f->logit_r, mt->lat_down, lat, f->rin, x_sc, D, n, read, &sc_ready);
-  ok = ok && routed_run(f, mt, router_bias, moe_slot, n, read, f->logit_r, f->rin, &sidx) &&
-       ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st) &&
-       (up_mm ? ops_rms_x16(f->rsum, lat, lat, lat_norm, g->rms_eps, n, f->rnorm, lat, f->x16_moe, f->overflow, f->st)
-              : ops_rms(f->rsum, lat, lat, lat_norm, g->rms_eps, n, f->rnorm, lat, f->st)) &&
-       (up_mm ? mm_tokens_x16(mt->lat_up->type, m5_dev(f, mt->lat_up), D, out_moe, D, NULL, 0, NULL, 0, lat, f->x16_moe,
-                              n, f->st)
-              : m5_mat(f, mt->lat_up, D, lat, f->rnorm, n, out_moe, read)) &&
-       m5_seen(f, "moe_out", layer_id, out_moe, (uint64_t)n * D, false);
-  return ok;
+  {
+    ok = shared_run(f, mt, n, read, x_ffn, on_ffn, out_sh);
+    bool sc_ready = on_sc;
+    f->x16 = on_sc ? (void *)x_sc : f->x16_moe;
+    const void *j_moe = layer_id >= 0 ? f->j_moe[g->moe_idx[layer_id]] : f->j_mtp_moe;
+    const MvOut outs[2] = {{f->logit_r, E, E}, {f->rin, lat, lat}};
+    ok = ok && (apf && apf->active ? m5_mat_on(f, mt->lat_down, lat, f->rin, x_sc, D, n, read, &sc_ready)
+                : !read && j_moe   ? mv_joint(mt->router->type, j_moe, D, x_sc, D, n, outs, 2u, f->st)
+                                   : m5_mat_pair(f, mt->router, E, f->logit_r, mt->lat_down, lat, f->rin, x_sc, D, n,
+                                                 read, &sc_ready));
+    f->x16 = f->x16_moe;
+    ok = ok && routed_run(f, mt, router_bias, moe_slot, layer_id, n, read, f->logit_r, f->rin, apf, &sidx);
+  }
+  const Q4xX16 s_rn = {f->x16_moe, f->overflow, lat, 0};
+  return ok &&
+         m5_gather_sum_rms(f->eg_y, sidx, K, n, lat, lat_norm, g->rms_eps, up_mm ? NULL : f->rnorm,
+                           up_mm ? &s_rn : NULL, f->st) &&
+         (up_mm ? mm_tokens_x16(lut, m5_dev(f, mt->lat_up), D, out_moe, D, NULL, 0, NULL, 0, lat, f->x16_moe, n, f->st)
+                : m5_mat(f, mt->lat_up, D, lat, f->rnorm, n, out_moe, read)) &&
+         m5_seen(f, "moe_out", layer_id, out_moe, (uint64_t)n * D, false);
 }

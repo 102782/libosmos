@@ -39,6 +39,7 @@ typedef struct M5Options
   bool no_draft_depth;        /* draft up to M5_MTP_BLOCK under floors alone (skip the M5_MTP_ROW_* / M5_MTP_STEP* cost table) */
   bool vision;                /* enable vision embedding spans in steps */
   uint32_t logit_rows;        /* kept logits rows on device (0: max_tokens) */
+  const uint64_t *picks;      /* optional [(n_moe + has_mtp) * n_experts] hot-expert ranking counts (NULL: default) */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
@@ -103,5 +104,10 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
                       char err[OSMOS_ERR]);
 /* device pointer to last step's trunk post-norm hidden states [n_tokens, n_embd] F32 (for parity tests) */
 const float *m5_step_hidden(const M5Forward *f);
+/* cumulative routed-expert pick counts [(n_moe + has_mtp) * n_experts] across steps/drafts (NULL when no MoE) */
+const uint64_t *m5_forward_picks(const M5Forward *f);
+/* streamed-mode membrane wait and miss counters (zeros when whole) */
+void m5_forward_waits(const M5Forward *f, uint64_t waits[2], uint64_t wait_ns[2]);
+void m5_forward_streamed(const M5Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *guess_read);
 
 #endif

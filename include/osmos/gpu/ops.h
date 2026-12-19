@@ -217,8 +217,9 @@ bool ops_router(const float *logits, const float *bias, uint32_t n_exp, uint32_t
                 int32_t *idx, float *w, void *stream);
 typedef enum OpsScore
 {
-  OPS_SCORE_SQRT_SOFTPLUS, /* DeepSeek-V4.1's */
-  OPS_SCORE_SIGMOID,       /* Inkling-2's */
+  OPS_SCORE_SQRT_SOFTPLUS,      /* DeepSeek-V4.1's */
+  OPS_SCORE_SIGMOID,            /* Inkling-2 & Mistral-5 Nano's (keys = sigmoid(l) + bias) */
+  OPS_SCORE_SIGMOID_LOGIT_BIAS, /* Mistral-5 Flash's (keys = l + bias; weights = unbiased sigmoid(l)) */
 } OpsScore;
 bool ops_router_scored(const float *logits, const float *bias, uint32_t n_exp, uint32_t k, float scale, OpsScore score,
                        uint32_t n_tok, int32_t *idx, float *w, void *stream);

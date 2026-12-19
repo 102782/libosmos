@@ -1185,14 +1185,33 @@ extern "C" bool ops_router_scored(const float* logits, const float* bias, uint32
     else if (n_exp <= 256u)
       router_wave_kernel<OPS_SCORE_SIGMOID, 8><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
           logits, bias, n_exp, k, scale, n_tok, idx, w);
+    else if (n_exp <= 512u)
+      router_wave_kernel<OPS_SCORE_SIGMOID, 16><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
+          logits, bias, n_exp, k, scale, n_tok, idx, w);
     else
       router_kernel<OPS_SCORE_SIGMOID><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);
+  } else if (score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
+    if (n_exp <= 128u)
+      router_wave_kernel<OPS_SCORE_SIGMOID_LOGIT_BIAS, 4><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
+          logits, bias, n_exp, k, scale, n_tok, idx, w);
+    else if (n_exp <= 256u)
+      router_wave_kernel<OPS_SCORE_SIGMOID_LOGIT_BIAS, 8><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
+          logits, bias, n_exp, k, scale, n_tok, idx, w);
+    else if (n_exp <= 512u)
+      router_wave_kernel<OPS_SCORE_SIGMOID_LOGIT_BIAS, 16><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
+          logits, bias, n_exp, k, scale, n_tok, idx, w);
+    else
+      router_kernel<OPS_SCORE_SIGMOID_LOGIT_BIAS><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale,
+                                                                                     idx, w);
   } else if (score == OPS_SCORE_SQRT_SOFTPLUS) {
     if (n_exp <= 128u)
       router_wave_kernel<OPS_SCORE_SQRT_SOFTPLUS, 4><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
           logits, bias, n_exp, k, scale, n_tok, idx, w);
     else if (n_exp <= 256u)
       router_wave_kernel<OPS_SCORE_SQRT_SOFTPLUS, 8><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
+          logits, bias, n_exp, k, scale, n_tok, idx, w);
+    else if (n_exp <= 512u)
+      router_wave_kernel<OPS_SCORE_SQRT_SOFTPLUS, 16><<<(uint32_t) wblocks, kThreads, 0, st(stream)>>>(
           logits, bias, n_exp, k, scale, n_tok, idx, w);
     else
       router_kernel<OPS_SCORE_SQRT_SOFTPLUS><<<n_tok, kThreads, 0, st(stream)>>>(logits, bias, n_exp, k, scale, idx, w);

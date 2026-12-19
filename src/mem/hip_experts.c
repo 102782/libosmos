@@ -58,7 +58,7 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
     return true;
   const size_t n = (size_t)ML * E;
   PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *order = experts_order(ML, E, NULL, false);
+  uint32_t *order = experts_order(ML, E, s->picks, s->picks_per_layer);
   bool ok = units && order && (*s->xfds = malloc((size_t)m->n_files * sizeof **s->xfds));
   for (int i = 0; ok && i < m->n_files; i++)
     (*s->xfds)[i] = -1;

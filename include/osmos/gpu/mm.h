@@ -31,6 +31,9 @@ bool mm_tokens_x16(uint32_t type, const void *w0, uint32_t rows0, float *y0, uin
 bool mm_swiglu_x16_ok(uint32_t type, uint32_t rows, uint32_t cols);
 bool mm_tokens_swiglu_x16(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const void *x16,
                           uint32_t n, float lim, void *xe16, int32_t *overflow, void *stream);
+bool mm_clamped_relu2_x16_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_tokens_clamped_relu2_x16(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const void *x16,
+                                 uint32_t n, float clamp_scale, void *xe16, int32_t *overflow, void *stream);
 /* x's n rows (any n, to MM_X16_ROWS_MAX) to x16 whole - mm_x16 MM_MAX_TOKENS rows at a time into its slices, the same
    bytes: then any matrices on x by mm_tokens_x16, x converted once (each mm_tokens converts its own) */
 bool mm_x16_whole(const float *x, uint32_t xs, uint32_t n, uint32_t cols, void *x16, int32_t *overflow, void *stream);
@@ -82,6 +85,11 @@ bool mm_group_swiglu_ink2(uint32_t type, const void *const *wg, const void *cons
                           uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16,
                           const uint32_t *xoff, const int32_t *gidx, const float *sg, const float *su,
                           const uint32_t *yoff, float gcap, float ucap, void *xe16, int32_t *overflow, void *stream);
+bool mm_group_clamped_relu2_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_group_clamped_relu2(uint32_t type, const void *const *wu, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt,
+                            uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, const int32_t *gidx,
+                            const float *scale, const uint32_t *yoff, float clamp_scale, void *xe16, int32_t *overflow,
+                            void *stream);
 /* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
 static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
                                  uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
@@ -201,6 +209,43 @@ static inline bool mm_group_runs_swiglu_ink2(uint32_t type, const void *const *w
       z++;
     ok = mm_group_swiglu_ink2(type, wg + a, wu + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a,
                               gidx, sg, su, yo + a, gcap, ucap, xe16, overflow, stream);
+  }
+  return ok;
+}
+
+/* Mistral 5 fused exp_up + clamped_relu2 * scale over fixed tile runs (whole-build FP16 MoE) */
+static inline bool mm_group_tile_runs_clamped_relu2(uint32_t type, const void *const *pu, const int32_t *cnt,
+                                                    const uint32_t *first, const uint32_t *count, uint32_t n_runs,
+                                                    uint32_t limit, uint32_t rows, uint32_t cols, const void *x16,
+                                                    const uint32_t *xo, const int32_t *gidx, const float *scale,
+                                                    const uint32_t *yo, float clamp_scale, void *xe16,
+                                                    int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_clamped_relu2(type, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo + at,
+                                  gidx, scale, yo + at, clamp_scale, xe16, overflow, stream);
+    }
+  return ok;
+}
+/* Mistral 5 fused exp_up + clamped_relu2 * scale over sorted h_cnt runs (streamed FP16 MoE) */
+static inline bool mm_group_runs_clamped_relu2(uint32_t type, const void *const *wu, const int32_t *h_cnt,
+                                               const int32_t *cnt, uint32_t ne, uint32_t rows, uint32_t cols,
+                                               const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                               const float *scale, const uint32_t *yo, float clamp_scale, void *xe16,
+                                               int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t a = 0, z = 0; ok && a < ne; a = z)
+  {
+    const uint32_t ct = mm_col_tiles(type, (uint32_t)h_cnt[a]);
+    for (z = a + 1; z < ne && mm_col_tiles(type, (uint32_t)h_cnt[z]) == ct;)
+      z++;
+    ok = mm_group_clamped_relu2(type, wu + a, cnt + a, z - a, (uint32_t)h_cnt[z - 1], rows, cols, x16, xo + a, gidx,
+                                scale, yo + a, clamp_scale, xe16, overflow, stream);
   }
   return ok;
 }

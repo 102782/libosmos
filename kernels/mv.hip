@@ -121,23 +121,33 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   constexpr Tune k = tune(T, NT);
   if constexpr (T == quant::kF32)
     if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r) return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
-  // osmos1.7b v-r15's BF16 2,048-column rows, one token: 8 chunks in flight a lane - the row's whole share at once
-  // (16.3 -> 15.0 ms a token's matrices, DESIGN.md "0.17.1"); by its columns alone (Mini's BF16 none of them). the
-  // same bits (a lane's chunks summed in the same order)
-  if constexpr (T == quant::kBF16 && NT == 1)
-    if (cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
-  // a large Q8_0 matrix, one token: 8 chunks in flight on wide rows (cols >= 4096, rows < cols: attn_out, ffn_down ->
-  // 162 -> 210 GB/s on gfx1151) and on 2048-col rows (whole row in flight at once), else 4 chunks in flight. same bits
+  // BF16 on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=8 for >= 2048-col large matrices (and 2048-col rows);
+  // NT=3..4 large tall matrices: U=4 for cols <= 4096 (-20.8% on 19616x3072 NT=4), R=2 U=1 for cols > 4096 (-3.5% on 36864x5632).
+  if constexpr (T == quant::kBF16) {
+    if constexpr (NT == 1) {
+      if (cols == 2048 || (cols >= 2048 && (uint64_t) rows * cols >= kQ8Wide))
+        return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT == 3 || NT == 4) {
+      if ((uint64_t) rows * cols >= (16u << 20)) {
+        if (cols <= 4096) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+        if (rows >= cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+      }
+    }
+  }
+  // a large Q8_0 matrix, one token: 8 chunks in flight on >= 2048-col rows (-2% to -7% across Nano/Flash shapes,
+  // 232-235 GB/s on gfx1151), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
-      if ((cols >= 4096 && rows < cols) || cols == 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      if (cols >= 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     }
-  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for >= 8M, rows <= 16384),
-  // tune's {2, 1} past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
+  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (cols > 4096 at NT=4 uses {2,1},
+  // -8% on 36864x5632), and at NT=8 for >= 8M, rows <= 16384; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6.
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
+        if constexpr (NT == 4)
+          if (cols > 4096) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
         if constexpr (NT <= 4) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
         if constexpr (NT == 8)
           if ((uint64_t) rows * cols >= (8u << 20) && rows <= 16384) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
@@ -164,10 +174,11 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
-  // MXFP8 matrices on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=2 (+22% on 4096x3072 / 3072x4096, +4-5% on
-  // 12288); tall NT=8 U=2 (+18% on 4096x3072 / 12288x3072). Same lane fmaf order.
+  // MXFP8 matrices on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=2 (+22%), NT=2 U=4 (+12%), NT=3 U=2 (+8%),
+  // NT=4 U=1, NT=5..7 U=2 (+15-30%), tall NT=8 U=2 (+18%). Same lane fmaf order.
   if constexpr (T == quant::kMXFP8) {
-    if constexpr (NT == 1) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    if constexpr (NT == 1 || NT == 3 || (NT >= 5 && NT <= 7)) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+    if constexpr (NT == 2) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     if constexpr (NT == 8)
       if (rows >= cols) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
   }

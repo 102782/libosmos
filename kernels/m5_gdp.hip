@@ -22,6 +22,7 @@ using launches::ok;
 using launches::st;
 
 constexpr uint32_t kConvThreads = 256;
+constexpr uint32_t kConvChunk = 32;
 constexpr uint32_t kMaxConv = 8;
 constexpr uint32_t kMaxHH = 8;
 
@@ -47,7 +48,6 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
   float w[kMaxConv];
   for (uint32_t j = 0; j < k_conv; j++) w[j] = conv_w[(uint64_t) c * k_conv + j];
 
-  // Load initial pre-conv window into registers
   float win[kMaxConv];
   if (pos0 >= 0) {
     const uint32_t slot0 = (uint32_t) pos0 % n_slots;
@@ -57,7 +57,6 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
     for (uint32_t j = 0; j < km1; j++) win[j] = 0.0f;
   }
 
-  // Only persist ring checkpoints for the last min(len, n_slots) tokens (sufficient for rollback up to n_slots - 1)
   const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
   for (uint32_t t = 0; t < len; t++) {
     const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
@@ -65,7 +64,6 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
     float acc = 0.0f;
     for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
     qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
-    // Shift window left by 1
     for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
     if (t >= save_from) {
       const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
@@ -76,39 +74,445 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_kernel(const uint3
   }
 }
 
-// ---- Register-resident GDP Householder-P recurrence ----
-// Specialized for k_dim = 128, v_dim = 64 (NemoChonk Nano exact geometry):
-//   blockDim = 256 = 64 V-rows x 4 threads per V-row (sub-warp of 4 consecutive lanes!)
-//   Each thread owns 32 FP32 state elements S[v, tk + 4*j] in registers (zero global state traffic inside token loop!).
-//   Exact 2-step __shfl_xor reduction across the 4 threads per V-row -> 0-ULP identical prefill == token-by-token decode!
-template <uint32_t KDIM, uint32_t VDIM>
-__global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
-                                                            const int32_t* pos0_arr, uint32_t n_slots,
-                                                            float* const* ssm_states, const float* qkv,
-                                                            const float* decay_raw, const float* beta_raw,
-                                                            const float* a_log, const float* dt_bias, uint32_t H,
-                                                            uint32_t P, float* out) {
-  static_assert(KDIM == 128u && VDIM == 64u, "register specialization expects K=128, V=64");
-  constexpr uint32_t kSub = 4u;
-  constexpr uint32_t kPer = KDIM / kSub;  // 32 registers per thread
+// Prefill token-chunked parallel depthwise conv1d + SiLU (kConvChunk=32 tokens/block, 0-ULP identical to serial).
+// Specialized for K_CONST=4 (Nano & Flash exact conv width) so w[4]/win[4] stay 100% in VGPRs with zero scratch spills!
+template <uint32_t K_CONST>
+__global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_chunk_kernel(
+    const uint32_t* tok_off, const uint32_t* tok_len, const int32_t* pos0_arr, uint32_t n_slots,
+    float* const* conv_states, const float* qkv_in, const float* conv_w, uint32_t d_conv, uint32_t k_conv_arg,
+    float* qkv_out) {
+  constexpr uint32_t kArr = K_CONST ? K_CONST : kMaxConv;
+  const uint32_t k_conv = K_CONST ? K_CONST : k_conv_arg;
+  const uint32_t s = blockIdx.z;
+  const uint32_t c = blockIdx.x * kConvThreads + threadIdx.x;
+  if (c >= d_conv) return;
 
-  const uint32_t s = blockIdx.y;
+  const uint32_t len = tok_len[s];
+  const uint32_t t0 = blockIdx.y * kConvChunk;
+  if (t0 >= len) return;
+  const uint32_t t1 = t0 + kConvChunk < len ? t0 + kConvChunk : len;
+  const uint32_t off = tok_off[s];
+  const int32_t pos0 = pos0_arr[s];
+  const uint32_t km1 = k_conv - 1u;
+  float* st_base = conv_states[s];
+
+  float w[kArr];
+#pragma unroll
+  for (uint32_t j = 0; j < kArr; j++) {
+    if (!K_CONST && j >= k_conv) break;
+    w[j] = conv_w[(uint64_t) c * k_conv + j];
+  }
+
+  const float* prev =
+      (t0 < km1 && pos0 >= 0) ? st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c) * km1 : nullptr;
+  float win[kArr];
+#pragma unroll
+  for (uint32_t j = 0; j < kArr - 1u; j++) {
+    if (!K_CONST && j >= km1) break;
+    const int32_t src_t = (int32_t) t0 - (int32_t) (km1 - j);
+    if (src_t >= 0)
+      win[j] = qkv_in[(uint64_t) (off + (uint32_t) src_t) * d_conv + c];
+    else
+      win[j] = prev ? prev[(uint32_t) ((int32_t) km1 + src_t)] : 0.0f;
+  }
+
+  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  const uint32_t hot_end = t1 < save_from ? t1 : (t0 < save_from ? save_from : t0);
+  for (uint32_t t = t0; t < hot_end; t++) {
+    const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
+    if constexpr (K_CONST == 4u) {
+      const float acc = fmaf(cur, w[3], fmaf(win[2], w[2], fmaf(win[1], w[1], fmaf(win[0], w[0], 0.0f))));
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      win[0] = win[1], win[1] = win[2], win[2] = cur;
+    } else {
+      win[km1] = cur;
+      float acc = 0.0f;
+      for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
+    }
+  }
+  for (uint32_t t = hot_end; t < t1; t++) {
+    const float cur = qkv_in[(uint64_t) (off + t) * d_conv + c];
+    if constexpr (K_CONST == 4u) {
+      const float acc = fmaf(cur, w[3], fmaf(win[2], w[2], fmaf(win[1], w[1], fmaf(win[0], w[0], 0.0f))));
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      win[0] = win[1], win[1] = win[2], win[2] = cur;
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c) * 3u;
+      dst[0] = win[0], dst[1] = win[1], dst[2] = win[2];
+    } else {
+      win[km1] = cur;
+      float acc = 0.0f;
+      for (uint32_t j = 0; j < k_conv; j++) acc = fmaf(win[j], w[j], acc);
+      qkv_out[(uint64_t) (off + t) * d_conv + c] = silu(acc);
+      for (uint32_t j = 0; j < km1; j++) win[j] = win[j + 1u];
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c) * km1;
+      for (uint32_t j = 0; j < km1; j++) dst[j] = win[j];
+    }
+  }
+}
+
+// Fused single-wave depthwise conv1d (k=4) + SiLU + Q/K L2-norm (32 lanes x 4 channels = 128 channels/block):
+// ZERO __syncthreads(), 100% coalesced float4 loads/stores, 0-ULP identical to conv_silu + inline norm4!
+__global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
+                                                              const int32_t* pos0_arr, uint32_t n_slots,
+                                                              float* const* conv_states, const float* qkv_in,
+                                                              const float* conv_w, uint32_t d_conv, uint32_t H,
+                                                              float* qkv_out) {
+  const uint32_t blk = blockIdx.x;  // 0..H-1: Q, H..4H-1: K[0..2], 4H..: V[0..2]
+  const uint32_t s = blockIdx.z;
+  const uint32_t lane = threadIdx.x;
+  const uint32_t c0 = blk * 128u + lane * 4u;
+  if (c0 >= d_conv) return;
+
+  const uint32_t len = tok_len[s];
+  const uint32_t t0 = blockIdx.y * kConvChunk;
+  if (t0 >= len) return;
+  const uint32_t t1 = t0 + kConvChunk < len ? t0 + kConvChunk : len;
+  const uint32_t off = tok_off[s];
+  const int32_t pos0 = pos0_arr[s];
+  float* st_base = conv_states[s];
+  const bool do_norm = blk < 4u * H;
+  const float extra_scale = blk < H ? rsqrtf(128.0f) : 1.0f;
+
+  // Load 4 channels x 4 taps of conv_w
+  float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
+  float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
+  float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
+  float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
+
+  const float* prev_base =
+      (t0 < 3u && pos0 >= 0) ? st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c0) * 3u : nullptr;
+  float4 win[3];
+#pragma unroll
+  for (uint32_t j = 0; j < 3u; j++) {
+    const int32_t src_t = (int32_t) t0 - (int32_t) (3u - j);
+    if (src_t >= 0) {
+      win[j] = *(const float4*) (qkv_in + (uint64_t) (off + (uint32_t) src_t) * d_conv + c0);
+    } else if (prev_base) {
+      const uint32_t pi = (uint32_t) (3 + src_t);
+      win[j] = make_float4(prev_base[0u * 3u + pi], prev_base[1u * 3u + pi], prev_base[2u * 3u + pi],
+                           prev_base[3u * 3u + pi]);
+    } else {
+      win[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  }
+
+  auto emit_tok = [&](uint32_t t, bool save_ring) {
+    const float4 cur = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
+    const float a0 = fmaf(cur.x, w0.w, fmaf(win[2].x, w0.z, fmaf(win[1].x, w0.y, fmaf(win[0].x, w0.x, 0.0f))));
+    const float a1 = fmaf(cur.y, w1.w, fmaf(win[2].y, w1.z, fmaf(win[1].y, w1.y, fmaf(win[0].y, w1.x, 0.0f))));
+    const float a2 = fmaf(cur.z, w2.w, fmaf(win[2].z, w2.z, fmaf(win[1].z, w2.y, fmaf(win[0].z, w2.x, 0.0f))));
+    const float a3 = fmaf(cur.w, w3.w, fmaf(win[2].w, w3.z, fmaf(win[1].w, w3.y, fmaf(win[0].w, w3.x, 0.0f))));
+    float4 cv = make_float4(silu(a0), silu(a1), silu(a2), silu(a3));
+    if (do_norm) {
+      float ss = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
+      ss += osmos_shfl_xor_f(ss, 16);
+      ss += osmos_shfl_xor_f(ss, 8);
+      ss += osmos_shfl_xor_f(ss, 4);
+      ss += osmos_shfl_xor_f(ss, 2);
+      ss += osmos_shfl_xor_f(ss, 1);
+      const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+      cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
+    }
+    *(float4*) (qkv_out + (uint64_t) (off + t) * d_conv + c0) = cv;
+    win[0] = win[1], win[1] = win[2], win[2] = cur;
+    if (save_ring) {
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u;
+      dst[0] = win[0].x, dst[1] = win[1].x, dst[2] = win[2].x;
+      dst[3] = win[0].y, dst[4] = win[1].y, dst[5] = win[2].y;
+      dst[6] = win[0].z, dst[7] = win[1].z, dst[8] = win[2].z;
+      dst[9] = win[0].w, dst[10] = win[1].w, dst[11] = win[2].w;
+    }
+  };
+
+  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  const uint32_t hot_end = t1 < save_from ? t1 : (t0 < save_from ? save_from : t0);
+  for (uint32_t t = t0; t < hot_end; t++) emit_tok(t, false);
+  for (uint32_t t = hot_end; t < t1; t++) emit_tok(t, true);
+}
+
+// Parallel decay & beta gate preparation (from packed [n][H + H*P] or in-place; 0-ULP identical to inline path)
+__global__ __launch_bounds__(256) void gdp_gates_inplace_kernel(const float* db_packed, float* decay_out,
+                                                                float* beta_out, const float* a_log,
+                                                                const float* dt_bias, float decay_min, uint32_t H,
+                                                                uint32_t P, uint32_t total_tokens) {
+  const uint64_t i = (uint64_t) blockIdx.x * 256u + threadIdx.x;
+  const uint64_t n_dec = (uint64_t) total_tokens * H;
+  const uint64_t n_beta = n_dec * P;
+  const uint32_t hp = H * P, stride = H + hp;
+  if (i < n_dec) {
+    const uint32_t tok = (uint32_t) (i / H), h = (uint32_t) (i % H);
+    const float raw = db_packed ? db_packed[(uint64_t) tok * stride + h] : decay_out[i];
+    float g = -expf(a_log[h]) * softplus(raw + dt_bias[h]);
+    if (g < decay_min) g = decay_min;
+    decay_out[i] = expf(g);
+  }
+  if (i < n_beta) {
+    const float raw =
+        db_packed ? db_packed[(uint64_t) (i / hp) * stride + H + (uint32_t) (i % hp)] : beta_out[i];
+    beta_out[i] = sigmoid(raw);
+  }
+}
+
+// ---- Single-wave SPLIT Register-Resident GDP Householder-3 Recurrence (K=128, V=64, P=3) ----
+// 32 threads = 1 wave/block, ZERO __syncthreads(), 2 KB LDS, software-prefetched next-token loads, fused decay+p0 /
+// p0+p1 / p1+p2 / p2+readout passes with RDNA3 VOPD dual-issue, split hot/keep loops -> 0-ULP prefill == decode!
+template <uint32_t SPLIT, bool PRENORM>
+__global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
+                                                                const int32_t* pos0_arr, uint32_t n_slots,
+                                                                float* const* ssm_states, const float* qkv,
+                                                                const float* decay_in, const float* beta_in,
+                                                                const float* a_log, const float* dt_bias,
+                                                                float decay_min, uint32_t H, float* out) {
+  static_assert(SPLIT == 8u || SPLIT == 16u, "SPLIT=8 or 16");
+  constexpr uint32_t KDIM = 128u, VDIM = 64u, P = 3u;
+  constexpr uint32_t kSub = SPLIT == 16u ? 8u : 4u;
+  constexpr uint32_t kVecs = KDIM / (kSub * 4u);  // 4 or 8 float4s/lane
+  __shared__ float4 sh_q[KDIM / 4u];
+  __shared__ float4 sh_k[P][KDIM / 4u];
+
   const uint32_t h = blockIdx.x;
-  const uint32_t tid = threadIdx.x;
-  const uint32_t v_row = tid >> 2;   // 0..63
-  const uint32_t tk = tid & 3u;      // 0..3 (within 4-lane group of same wave!)
+  const uint32_t vb = blockIdx.y;
+  const uint32_t s = blockIdx.z;
+  const uint32_t lane = threadIdx.x;
+  const uint32_t v_row = vb * (VDIM / SPLIT) + (lane / kSub);  // 0..63
+  const uint32_t tk = lane & (kSub - 1u);
 
   const uint32_t off = tok_off[s];
   const uint32_t len = tok_len[s];
   if (!len) return;
   const int32_t pos0 = pos0_arr[s];
 
-  // Shared buffers for current token's normalized q, k[P], v[P], decay & beta (~2.2 KB total LDS)
-  __shared__ float sh_q[KDIM];
-  __shared__ float sh_k[kMaxHH][KDIM];
-  __shared__ float sh_v[kMaxHH][VDIM];
-  __shared__ float sh_beta[kMaxHH];
-  __shared__ float sh_decay;
+  const uint32_t q_off = 0u;
+  const uint32_t k_off = H * KDIM;
+  const uint32_t v_off = H * KDIM + H * P * KDIM;
+  const uint32_t d_conv = v_off + H * P * VDIM;
+  const float a_exp = PRENORM ? 0.0f : -expf(a_log[h]);
+  const float dt_b = PRENORM ? 0.0f : dt_bias[h];
+  const float q_scale = rsqrtf((float) KDIM);
+
+  float4 Sreg[kVecs];
+  float* st_base = ssm_states[s];
+  const uint64_t head_elems = (uint64_t) VDIM * KDIM;
+  const uint64_t slot_elems = (uint64_t) H * head_elems;
+  if (pos0 >= 0) {
+    const uint32_t slot0 = (uint32_t) pos0 % n_slots;
+    const float4* src4 =
+        (const float4*) (st_base + (uint64_t) slot0 * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) Sreg[j] = src4[j * kSub + tk];
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) Sreg[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  struct TokRaw {
+    float4 q, k0, k1, k2;
+    float v0, v1, v2, dec, b0, b1, b2;
+  };
+  auto fetch_raw = [&](uint32_t tok) {
+    const float* row = qkv + (uint64_t) tok * d_conv;
+    TokRaw r;
+    r.q = *(const float4*) (row + q_off + h * KDIM + lane * 4u);
+    r.k0 = *(const float4*) (row + k_off + (h * 3u + 0u) * KDIM + lane * 4u);
+    r.k1 = *(const float4*) (row + k_off + (h * 3u + 1u) * KDIM + lane * 4u);
+    r.k2 = *(const float4*) (row + k_off + (h * 3u + 2u) * KDIM + lane * 4u);
+    r.v0 = row[v_off + (h * 3u + 0u) * VDIM + v_row];
+    r.v1 = row[v_off + (h * 3u + 1u) * VDIM + v_row];
+    r.v2 = row[v_off + (h * 3u + 2u) * VDIM + v_row];
+    if constexpr (PRENORM) {
+      r.dec = decay_in[(uint64_t) tok * H + h];
+      const float* bp = beta_in + (uint64_t) tok * (H * 3u) + h * 3u;
+      r.b0 = bp[0], r.b1 = bp[1], r.b2 = bp[2];
+    } else {
+      r.dec = (lane == 0u) ? decay_in[(uint64_t) tok * H + h] : 0.0f;
+      r.b0 = (lane < 3u) ? beta_in[(uint64_t) tok * (H * 3u) + h * 3u + lane] : 0.0f;
+      r.b1 = 0.0f, r.b2 = 0.0f;
+    }
+    return r;
+  };
+  auto norm4 = [](float4 v, float extra_scale) {
+    float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+    ss += osmos_shfl_xor_f(ss, 16);
+    ss += osmos_shfl_xor_f(ss, 8);
+    ss += osmos_shfl_xor_f(ss, 4);
+    ss += osmos_shfl_xor_f(ss, 2);
+    ss += osmos_shfl_xor_f(ss, 1);
+    const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+    return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+  };
+
+  TokRaw cur = fetch_raw(off);
+  auto step = [&](uint32_t t, auto do_store) {
+    const uint32_t tok = off + t;
+    const TokRaw r = cur;
+    if (t + 1u < len) cur = fetch_raw(tok + 1u);
+
+    float dec, b0, b1, b2;
+    if constexpr (PRENORM) {
+      sh_q[lane] = r.q;
+      sh_k[0][lane] = r.k0;
+      sh_k[1][lane] = r.k1;
+      sh_k[2][lane] = r.k2;
+      dec = r.dec, b0 = r.b0, b1 = r.b1, b2 = r.b2;
+    } else {
+      sh_q[lane] = norm4(r.q, q_scale);
+      sh_k[0][lane] = norm4(r.k0, 1.0f);
+      sh_k[1][lane] = norm4(r.k1, 1.0f);
+      sh_k[2][lane] = norm4(r.k2, 1.0f);
+      float dec_l0 = 0.0f;
+      if (lane == 0u) {
+        float g = a_exp * softplus(r.dec + dt_b);
+        if (g < decay_min) g = decay_min;
+        dec_l0 = expf(g);
+      }
+      dec = osmos_shfl_f(dec_l0, 0);
+      const float b_my = (lane < 3u) ? sigmoid(r.b0) : 0.0f;
+      b0 = osmos_shfl_f(b_my, 0);
+      b1 = osmos_shfl_f(b_my, 1);
+      b2 = osmos_shfl_f(b_my, 2);
+    }
+    osmos_wave_barrier();
+
+    // Pass 1: Fused decay + p=0 projection (SGPR/VGPR decay pair for VOPD dual-issue)
+    const float dec_s = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, dec)));
+    float dec_v = dec;
+    osmos_keep(dec_v);
+    float4 kv[kVecs];
+    float proj0 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) {
+      kv[j] = sh_k[0][j * kSub + tk];
+      const float sx = Sreg[j].x * dec_s, sy = Sreg[j].y * dec_v;
+      const float sz = Sreg[j].z * dec_s, sw = Sreg[j].w * dec_v;
+      Sreg[j] = make_float4(sx, sy, sz, sw);
+      proj0 = fmaf(sx, kv[j].x, proj0);
+      proj0 = fmaf(sy, kv[j].y, proj0);
+      proj0 = fmaf(sz, kv[j].z, proj0);
+      proj0 = fmaf(sw, kv[j].w, proj0);
+    }
+    proj0 += osmos_shfl_xor_f(proj0, 1);
+    proj0 += osmos_shfl_xor_f(proj0, 2);
+    if constexpr (kSub >= 8u) proj0 += osmos_shfl_xor_f(proj0, 4);
+    const float d0_a = (r.v0 - proj0) * b0;
+    float d0_b = d0_a;
+    osmos_keep(d0_b);
+
+    // Pass 2: Fused p=0 rank-1 update + p=1 projection
+    float proj1 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) {
+      const float4 k1v = sh_k[1][j * kSub + tk];
+      const float sx = fmaf(d0_a, kv[j].x, Sreg[j].x), sy = fmaf(d0_b, kv[j].y, Sreg[j].y);
+      const float sz = fmaf(d0_a, kv[j].z, Sreg[j].z), sw = fmaf(d0_b, kv[j].w, Sreg[j].w);
+      Sreg[j] = make_float4(sx, sy, sz, sw);
+      kv[j] = k1v;
+      proj1 = fmaf(sx, k1v.x, proj1);
+      proj1 = fmaf(sy, k1v.y, proj1);
+      proj1 = fmaf(sz, k1v.z, proj1);
+      proj1 = fmaf(sw, k1v.w, proj1);
+    }
+    proj1 += osmos_shfl_xor_f(proj1, 1);
+    proj1 += osmos_shfl_xor_f(proj1, 2);
+    if constexpr (kSub >= 8u) proj1 += osmos_shfl_xor_f(proj1, 4);
+    const float d1_a = (r.v1 - proj1) * b1;
+    float d1_b = d1_a;
+    osmos_keep(d1_b);
+
+    // Pass 3: Fused p=1 rank-1 update + p=2 projection
+    float proj2 = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) {
+      const float4 k2v = sh_k[2][j * kSub + tk];
+      const float sx = fmaf(d1_a, kv[j].x, Sreg[j].x), sy = fmaf(d1_b, kv[j].y, Sreg[j].y);
+      const float sz = fmaf(d1_a, kv[j].z, Sreg[j].z), sw = fmaf(d1_b, kv[j].w, Sreg[j].w);
+      Sreg[j] = make_float4(sx, sy, sz, sw);
+      kv[j] = k2v;
+      proj2 = fmaf(sx, k2v.x, proj2);
+      proj2 = fmaf(sy, k2v.y, proj2);
+      proj2 = fmaf(sz, k2v.z, proj2);
+      proj2 = fmaf(sw, k2v.w, proj2);
+    }
+    proj2 += osmos_shfl_xor_f(proj2, 1);
+    proj2 += osmos_shfl_xor_f(proj2, 2);
+    if constexpr (kSub >= 8u) proj2 += osmos_shfl_xor_f(proj2, 4);
+    const float d2_a = (r.v2 - proj2) * b2;
+    float d2_b = d2_a;
+    osmos_keep(d2_b);
+
+    // Pass 4: Fused p=2 rank-1 update + readout
+    float o = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) {
+      const float4 qv = sh_q[j * kSub + tk];
+      const float sx = fmaf(d2_a, kv[j].x, Sreg[j].x), sy = fmaf(d2_b, kv[j].y, Sreg[j].y);
+      const float sz = fmaf(d2_a, kv[j].z, Sreg[j].z), sw = fmaf(d2_b, kv[j].w, Sreg[j].w);
+      Sreg[j] = make_float4(sx, sy, sz, sw);
+      o = fmaf(sx, qv.x, o);
+      o = fmaf(sy, qv.y, o);
+      o = fmaf(sz, qv.z, o);
+      o = fmaf(sw, qv.w, o);
+    }
+    o += osmos_shfl_xor_f(o, 1);
+    o += osmos_shfl_xor_f(o, 2);
+    if constexpr (kSub >= 8u) o += osmos_shfl_xor_f(o, 4);
+    if (tk == 0u) out[(uint64_t) tok * (H * VDIM) + h * VDIM + v_row] = o;
+    osmos_wave_barrier();
+
+    if constexpr (decltype(do_store)::value) {
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      const uint32_t slot = pos % n_slots;
+      float4* dst4 =
+          (float4*) (st_base + (uint64_t) slot * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
+#pragma unroll
+      for (uint32_t j = 0; j < kVecs; j++) dst4[j * kSub + tk] = Sreg[j];
+    }
+  };
+
+  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  for (uint32_t t = 0; t < save_from; t++) step(t, std::false_type{});
+  for (uint32_t t = save_from; t < len; t++) step(t, std::true_type{});
+}
+
+// ---- Register-resident GDP Householder-P recurrence ----
+// Specialized for k_dim = 128, v_dim = 64 (Nano & Flash exact geometry):
+//   blockDim = 256 = 64 V-rows x 4 threads per V-row; each thread owns 8 contiguous float4 state vectors
+//   S[v, j*16 + tk*4 + 0..3] in registers -> 8x fewer LDS reads (ds_read_b128 cached across proj + rank-1 update),
+//   coalesced 128-bit state load/store, ping-pong double-buffered LDS (1 barrier/tok), 0-ULP prefill == decode!
+template <uint32_t KDIM, uint32_t VDIM, uint32_t P_CONST>
+__global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
+                                                            const int32_t* pos0_arr, uint32_t n_slots,
+                                                            float* const* ssm_states, const float* qkv,
+                                                            const float* decay_raw, const float* beta_raw,
+                                                            const float* a_log, const float* dt_bias, float decay_min,
+                                                            uint32_t H, uint32_t P_arg, float* out) {
+  static_assert(KDIM == 128u && VDIM == 64u, "register specialization expects K=128, V=64");
+  constexpr uint32_t kSub = 4u;
+  constexpr uint32_t kVecs = KDIM / (kSub * 4u);  // 8 float4s = 32 floats/thread
+  constexpr uint32_t kPMax = P_CONST ? P_CONST : kMaxHH;
+  const uint32_t P = P_CONST ? P_CONST : P_arg;
+
+  const uint32_t s = blockIdx.y;
+  const uint32_t h = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t v_row = tid >> 2;  // 0..63
+  const uint32_t tk = tid & 3u;     // 0..3 (within 4-lane group of same wave!)
+
+  const uint32_t off = tok_off[s];
+  const uint32_t len = tok_len[s];
+  if (!len) return;
+  const int32_t pos0 = pos0_arr[s];
+
+  // Ping-pong double-buffered LDS (5.7 KB for P=3): cuts barriers from 2/tok -> 1/tok
+  __shared__ float4 sh_q[2][KDIM / 4u];
+  __shared__ float4 sh_k[2][kPMax][KDIM / 4u];
+  __shared__ float sh_v[2][kPMax][VDIM];
+  __shared__ float sh_beta[2][kPMax];
+  __shared__ float sh_decay[2];
 
   const uint32_t q_off = 0u;
   const uint32_t k_off = H * KDIM;
@@ -117,111 +521,147 @@ __global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_
   const float a_exp = -expf(a_log[h]);
   const float dt_b = dt_bias[h];
   const float q_scale = rsqrtf((float) KDIM);
-
-  // Load initial S[h, 64, 128] into 32 registers per thread
-  float Sreg[kPer];
-  float* st_base = ssm_states[s];
-  const uint64_t head_elems = (uint64_t) VDIM * KDIM;
-  const uint64_t slot_elems = (uint64_t) H * head_elems;
-  if (pos0 >= 0) {
-    const uint32_t slot0 = (uint32_t) pos0 % n_slots;
-    const float* src = st_base + (uint64_t) slot0 * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM;
-#pragma unroll
-    for (uint32_t j = 0; j < kPer; j++) Sreg[j] = src[j * kSub + tk];
-  } else {
-#pragma unroll
-    for (uint32_t j = 0; j < kPer; j++) Sreg[j] = 0.0f;
-  }
-
   const uint32_t warp = tid >> 5;
   const uint32_t lane = tid & 31u;
-  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
-  for (uint32_t t = 0; t < len; t++) {
-    const uint32_t tok = off + t;
-    const float* row = qkv + (uint64_t) tok * d_conv;
 
-    // 1. Warp-parallel L2-norm of q (warp 0) and k[0..P-1] (warps 1..3) + v[0..P-1]/decay/beta (warps 4..7):
-    //    ZERO barriers during L2 norms (cuts 37 __syncthreads()/tok -> 2 __syncthreads()/tok, 0-ULP deterministic!).
+  auto load_tok = [&](uint32_t tok, uint32_t dst_buf) {
+    const float* row = qkv + (uint64_t) tok * d_conv;
     if (warp == 0u) {
-      const float* qp = row + q_off + h * KDIM + lane * 4u;
-      const float q0 = qp[0], q1 = qp[1], q2 = qp[2], q3 = qp[3];
-      float ss = fmaf(q0, q0, fmaf(q1, q1, fmaf(q2, q2, q3 * q3)));
+      const float4 qv = *(const float4*) (row + q_off + h * KDIM + lane * 4u);
+      float ss = fmaf(qv.x, qv.x, fmaf(qv.y, qv.y, fmaf(qv.z, qv.z, qv.w * qv.w)));
       ss += osmos_shfl_xor_f(ss, 16);
       ss += osmos_shfl_xor_f(ss, 8);
       ss += osmos_shfl_xor_f(ss, 4);
       ss += osmos_shfl_xor_f(ss, 2);
       ss += osmos_shfl_xor_f(ss, 1);
       const float inv = rsqrtf(ss + 1e-6f) * q_scale;
-      sh_q[lane * 4u + 0u] = q0 * inv;
-      sh_q[lane * 4u + 1u] = q1 * inv;
-      sh_q[lane * 4u + 2u] = q2 * inv;
-      sh_q[lane * 4u + 3u] = q3 * inv;
+      sh_q[dst_buf][lane] = make_float4(qv.x * inv, qv.y * inv, qv.z * inv, qv.w * inv);
     } else if (warp <= 3u) {
-      for (uint32_t p = warp - 1u; p < P; p += 3u) {
-        const float* kp = row + k_off + (h * P + p) * KDIM + lane * 4u;
-        const float k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
-        float ss = fmaf(k0, k0, fmaf(k1, k1, fmaf(k2, k2, k3 * k3)));
+      if constexpr (P_CONST == 3u) {
+        const uint32_t p = warp - 1u;
+        const float4 kv = *(const float4*) (row + k_off + (h * 3u + p) * KDIM + lane * 4u);
+        float ss = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
         ss += osmos_shfl_xor_f(ss, 16);
         ss += osmos_shfl_xor_f(ss, 8);
         ss += osmos_shfl_xor_f(ss, 4);
         ss += osmos_shfl_xor_f(ss, 2);
         ss += osmos_shfl_xor_f(ss, 1);
         const float inv = rsqrtf(ss + 1e-6f);
-        sh_k[p][lane * 4u + 0u] = k0 * inv;
-        sh_k[p][lane * 4u + 1u] = k1 * inv;
-        sh_k[p][lane * 4u + 2u] = k2 * inv;
-        sh_k[p][lane * 4u + 3u] = k3 * inv;
+        sh_k[dst_buf][p][lane] = make_float4(kv.x * inv, kv.y * inv, kv.z * inv, kv.w * inv);
+      } else {
+        for (uint32_t p = warp - 1u; p < P; p += 3u) {
+          const float4 kv = *(const float4*) (row + k_off + (h * P + p) * KDIM + lane * 4u);
+          float ss = fmaf(kv.x, kv.x, fmaf(kv.y, kv.y, fmaf(kv.z, kv.z, kv.w * kv.w)));
+          ss += osmos_shfl_xor_f(ss, 16);
+          ss += osmos_shfl_xor_f(ss, 8);
+          ss += osmos_shfl_xor_f(ss, 4);
+          ss += osmos_shfl_xor_f(ss, 2);
+          ss += osmos_shfl_xor_f(ss, 1);
+          const float inv = rsqrtf(ss + 1e-6f);
+          sh_k[dst_buf][p][lane] = make_float4(kv.x * inv, kv.y * inv, kv.z * inv, kv.w * inv);
+        }
       }
     } else {
       const uint32_t lt = tid - 128u;
       for (uint32_t i = lt; i < P * VDIM; i += 128u) {
         const uint32_t p = i / VDIM, vr = i % VDIM;
-        sh_v[p][vr] = row[v_off + (h * P + p) * VDIM + vr];
+        sh_v[dst_buf][p][vr] = row[v_off + (h * P + p) * VDIM + vr];
       }
       if (lt == 0u) {
-        const float g = a_exp * softplus(decay_raw[(uint64_t) tok * H + h] + dt_b);
-        sh_decay = expf(g);
+        float g = a_exp * softplus(decay_raw[(uint64_t) tok * H + h] + dt_b);
+        if (g < decay_min) g = decay_min;
+        sh_decay[dst_buf] = expf(g);
       }
-      if (lt < P) {
-        sh_beta[lt] = sigmoid(beta_raw[(uint64_t) tok * (H * P) + h * P + lt]);
-      }
+      if (lt < P) sh_beta[dst_buf][lt] = sigmoid(beta_raw[(uint64_t) tok * (H * P) + h * P + lt]);
     }
-    __syncthreads();
+  };
 
-    // 2. Apply decay ONCE per token before p=0
-    const float dec = sh_decay;
+  // Load initial S[h, 64, 128] into 8 float4 registers per thread (coalesced 128-bit loads)
+  float4 Sreg[kVecs];
+  float* st_base = ssm_states[s];
+  const uint64_t head_elems = (uint64_t) VDIM * KDIM;
+  const uint64_t slot_elems = (uint64_t) H * head_elems;
+  if (pos0 >= 0) {
+    const uint32_t slot0 = (uint32_t) pos0 % n_slots;
+    const float4* src4 =
+        (const float4*) (st_base + (uint64_t) slot0 * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
 #pragma unroll
-    for (uint32_t j = 0; j < kPer; j++) Sreg[j] *= dec;
+    for (uint32_t j = 0; j < kVecs; j++) Sreg[j] = src4[j * kSub + tk];
+  } else {
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) Sreg[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
 
-    // 3. Sequential Householder updates p = 0..P-1 (4-lane XOR shuffle within same wave, zero __syncthreads!)
-    for (uint32_t p = 0; p < P; p++) {
+  load_tok(off, 0u);
+  __syncthreads();
+
+  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  for (uint32_t t = 0; t < len; t++) {
+    const uint32_t tok = off + t;
+    const uint32_t buf = t & 1u;
+
+    // 1. Apply decay ONCE per token before p=0
+    const float dec = sh_decay[buf];
+#pragma unroll
+    for (uint32_t j = 0; j < kVecs; j++) {
+      Sreg[j].x *= dec, Sreg[j].y *= dec, Sreg[j].z *= dec, Sreg[j].w *= dec;
+    }
+
+    // 2. Sequential Householder updates p = 0..P-1 (single ds_read_b128 per float4 reused for proj & update!)
+#pragma unroll
+    for (uint32_t p = 0; p < (P_CONST ? P_CONST : kMaxHH); p++) {
+      if (!P_CONST && p >= P) break;
+      float4 kv[kVecs];
       float proj = 0.0f;
 #pragma unroll
-      for (uint32_t j = 0; j < kPer; j++) proj = fmaf(Sreg[j], sh_k[p][j * kSub + tk], proj);
+      for (uint32_t j = 0; j < kVecs; j++) {
+        kv[j] = sh_k[buf][p][j * kSub + tk];
+        proj = fmaf(Sreg[j].x, kv[j].x, proj);
+        proj = fmaf(Sreg[j].y, kv[j].y, proj);
+        proj = fmaf(Sreg[j].z, kv[j].z, proj);
+        proj = fmaf(Sreg[j].w, kv[j].w, proj);
+      }
       proj += osmos_shfl_xor_f(proj, 1);
       proj += osmos_shfl_xor_f(proj, 2);
-      const float delta = (sh_v[p][v_row] - proj) * sh_beta[p];
+      const float delta = (sh_v[buf][p][v_row] - proj) * sh_beta[buf][p];
 #pragma unroll
-      for (uint32_t j = 0; j < kPer; j++) Sreg[j] = fmaf(delta, sh_k[p][j * kSub + tk], Sreg[j]);
+      for (uint32_t j = 0; j < kVecs; j++) {
+        Sreg[j].x = fmaf(delta, kv[j].x, Sreg[j].x);
+        Sreg[j].y = fmaf(delta, kv[j].y, Sreg[j].y);
+        Sreg[j].z = fmaf(delta, kv[j].z, Sreg[j].z);
+        Sreg[j].w = fmaf(delta, kv[j].w, Sreg[j].w);
+      }
     }
 
-    // 4. Readout ONCE per token after p=P-1
+    // 3. Readout ONCE per token after p=P-1
     float o = 0.0f;
 #pragma unroll
-    for (uint32_t j = 0; j < kPer; j++) o = fmaf(Sreg[j], sh_q[j * kSub + tk], o);
+    for (uint32_t j = 0; j < kVecs; j++) {
+      const float4 qv = sh_q[buf][j * kSub + tk];
+      o = fmaf(Sreg[j].x, qv.x, o);
+      o = fmaf(Sreg[j].y, qv.y, o);
+      o = fmaf(Sreg[j].z, qv.z, o);
+      o = fmaf(Sreg[j].w, qv.w, o);
+    }
     o += osmos_shfl_xor_f(o, 1);
     o += osmos_shfl_xor_f(o, 2);
     if (tk == 0u) out[(uint64_t) tok * (H * VDIM) + h * VDIM + v_row] = o;
 
-    // 5. Persist ring checkpoint if within rollback window
+    // 4. Persist ring checkpoint if within rollback window (coalesced 128-bit stores)
     if (t >= save_from) {
       const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
       const uint32_t slot = pos % n_slots;
-      float* dst = st_base + (uint64_t) slot * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM;
+      float4* dst4 =
+          (float4*) (st_base + (uint64_t) slot * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
 #pragma unroll
-      for (uint32_t j = 0; j < kPer; j++) dst[j * kSub + tk] = Sreg[j];
+      for (uint32_t j = 0; j < kVecs; j++) dst4[j * kSub + tk] = Sreg[j];
     }
-    if (t + 1u < len) __syncthreads();
+
+    // 5. Load next token into alternate ping-pong slot (single barrier per token!)
+    if (t + 1u < len) {
+      load_tok(tok + 1u, buf ^ 1u);
+      __syncthreads();
+    }
   }
 }
 
@@ -256,23 +696,70 @@ extern "C" bool m5_gdp_conv_silu(const M5GdpBatch* b, const float* qkv_in, const
   if (!b || !b->n_seqs || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->conv_states || !qkv_in ||
       !conv_w || !qkv_out || !d_conv || k_conv < 2u || k_conv > kMaxConv)
     return false;
-  const dim3 grid((d_conv + kConvThreads - 1u) / kConvThreads, b->n_seqs);
-  gdp_conv_silu_kernel<<<grid, kConvThreads, 0, st(stream)>>>(b->tok_off, b->tok_len, b->pos0, b->n_slots,
-                                                              b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+  const uint32_t gx = (d_conv + kConvThreads - 1u) / kConvThreads;
+  if (b->max_len > kConvChunk && b->n_seqs <= 65535u) {
+    const uint32_t gy = (b->max_len + kConvChunk - 1u) / kConvChunk;
+    if (gy <= 65535u) {
+      if (k_conv == 4u)
+        gdp_conv_silu_chunk_kernel<4u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+      else
+        gdp_conv_silu_chunk_kernel<0u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+      return ok();
+    }
+  }
+  gdp_conv_silu_kernel<<<dim3(gx, b->n_seqs), kConvThreads, 0, st(stream)>>>(
+      b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+  return ok();
+}
+
+extern "C" bool m5_gdp_conv_norm_gates(const M5GdpBatch* b, const float* qkv_in, const float* conv_w, uint32_t d_conv,
+                                       uint32_t k_conv, float* qkv_out, const float* db_packed, float* decay_out,
+                                       float* beta_out, const float* a_log, const float* dt_bias, float decay_min,
+                                       uint32_t n_heads, uint32_t k_dim, uint32_t v_dim, uint32_t n_hh,
+                                       uint32_t total_tokens, void* stream) {
+  if (!b || !b->n_seqs || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->conv_states || !qkv_in ||
+      !conv_w || !qkv_out || !decay_out || !beta_out || !a_log || !dt_bias || !n_heads || !total_tokens ||
+      k_conv != 4u || k_dim != 128u || v_dim != 64u || n_hh != 3u || std::isnan(decay_min) ||
+      d_conv != n_heads * (128u + 3u * 128u + 3u * 64u) || (d_conv & 127u) != 0u || b->n_seqs > 65535u)
+    return false;
+  const uint32_t gx = d_conv / 128u;
+  const uint32_t mlen = b->max_len ? b->max_len : total_tokens;
+  const uint32_t gy = (mlen + kConvChunk - 1u) / kConvChunk;
+  if (gy > 65535u) return false;
+  gdp_conv_norm_p3_kernel<<<dim3(gx, gy, b->n_seqs), 32, 0, st(stream)>>>(
+      b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, n_heads, qkv_out);
+  if (!ok()) return false;
+  const uint64_t n_beta = (uint64_t) total_tokens * n_heads * n_hh;
+  gdp_gates_inplace_kernel<<<(uint32_t) ((n_beta + 255ull) / 256ull), 256, 0, st(stream)>>>(
+      db_packed, decay_out, beta_out, a_log, dt_bias, decay_min, n_heads, n_hh, total_tokens);
   return ok();
 }
 
 extern "C" bool m5_gdp_recur(const M5GdpBatch* b, const float* qkv, const float* decay_raw, const float* beta_raw,
-                             const float* a_log, const float* dt_bias, uint32_t n_heads, uint32_t k_dim, uint32_t v_dim,
-                             uint32_t n_hh, float* out, void* stream) {
+                             const float* a_log, const float* dt_bias, float decay_min, uint32_t n_heads,
+                             uint32_t k_dim, uint32_t v_dim, uint32_t n_hh, bool prenorm, float* out, void* stream) {
   if (!b || !b->n_seqs || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->ssm_states || !qkv ||
-      !decay_raw || !beta_raw || !a_log || !dt_bias || !out || !n_heads || !n_hh || n_hh > kMaxHH)
+      !decay_raw || !beta_raw || (!prenorm && (!a_log || !dt_bias || std::isnan(decay_min))) || !out || !n_heads ||
+      !n_hh || n_hh > kMaxHH)
     return false;
   if (k_dim != 128u || v_dim != 64u) return false;
-  const dim3 grid(n_heads, b->n_seqs);
-  gdp_recur_reg_kernel<128u, 64u><<<grid, 256, 0, st(stream)>>>(b->tok_off, b->tok_len, b->pos0, b->n_slots,
-                                                                b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
-                                                                n_heads, n_hh, out);
+  if (n_hh == 3u) {
+    if (prenorm)
+      gdp_recur_split_p3_kernel<8u, true><<<dim3(n_heads, 8u, b->n_seqs), 32, 0, st(stream)>>>(
+          b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+          decay_min, n_heads, out);
+    else
+      gdp_recur_split_p3_kernel<8u, false><<<dim3(n_heads, 8u, b->n_seqs), 32, 0, st(stream)>>>(
+          b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+          decay_min, n_heads, out);
+  } else {
+    if (prenorm) return false;
+    gdp_recur_reg_kernel<128u, 64u, 0u><<<dim3(n_heads, b->n_seqs), 256, 0, st(stream)>>>(
+        b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+        decay_min, n_heads, n_hh, out);
+  }
   return ok();
 }
 

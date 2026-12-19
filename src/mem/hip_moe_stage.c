@@ -7,16 +7,11 @@
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/run/gpu.h"
 
-bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
-                           const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR])
+bool moe_experts_begin(Membrane *mem, bool whole, uint32_t ml, uint32_t E, const MoeRoute *rt, uint32_t picks,
+                       char err[OSMOS_ERR])
 {
   if (whole)
-  {
-    for (uint32_t j = 0; j < rt->runs; j++)
-      for (int k = 0; k < 3; k++)
-        h_ex[j][k] = h_tab[((uint64_t)ml * 3 + (uint64_t)k) * E + rt->expert[j]];
     return true;
-  }
   char local[OSMOS_ERR] = "";
   char *merr = err ? err : local;
   if (!membrane_visit(mem, ml, picks >= E, merr))
@@ -27,10 +22,32 @@ bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, 
   for (uint32_t j = 0; j < rt->runs; j++) /* hold every distinct pick first so cold reads overlap */
     if (!membrane_hold(mem, ml * E + rt->expert[j], merr))
       return false;
+  return true;
+}
+
+bool moe_experts_finish(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                        const MoeRoute *rt, const void *(*h_ex)[3], char err[OSMOS_ERR])
+{
+  if (whole)
+  {
+    for (uint32_t j = 0; j < rt->runs; j++)
+      for (int k = 0; k < 3; k++)
+        h_ex[j][k] = h_tab[((uint64_t)ml * 3 + (uint64_t)k) * E + rt->expert[j]];
+    return true;
+  }
+  char local[OSMOS_ERR] = "";
+  char *merr = err ? err : local;
   for (uint32_t j = 0; j < rt->runs; j++)
     if (!membrane_wait(mem, ml * E + rt->expert[j], h_ex[j], merr))
       return false;
   return true;
+}
+
+bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                           const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR])
+{
+  return moe_experts_begin(mem, whole, ml, E, rt, picks, err) &&
+         moe_experts_finish(mem, whole, h_tab, ml, E, rt, h_ex, err);
 }
 
 bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, Q4xExpertTiles *et)
@@ -65,14 +82,15 @@ bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32
   return moe_route(sc->pin_idx, nk, K, E, MM_TILE, rt) || osmos_fail(err, "moe stage: invalid router picks");
 }
 
-bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
-                    uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
-                    uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
+static bool stage_read_impl(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                            uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                            bool held, uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
 {
   uint32_t e_n = 0;
   if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n))
     return osmos_fail(err, "moe stage: failed to plan read entries");
-  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err))
+  if (!(held ? moe_experts_finish(mem, whole, h_tab, ml, E, rt, sc->h_ex, err)
+             : moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err)))
     return false;
   MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
   int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
@@ -108,11 +126,26 @@ bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_
          osmos_fail(err, "moe stage: read table H2D upload failed");
 }
 
-bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
-                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out,
-                      char err[OSMOS_ERR])
+bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                    uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                    uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
 {
-  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err))
+  return stage_read_impl(mem, whole, h_tab, ml, E, nk, d_in, d_ff, rt, sc, stream, false, entries, out, err);
+}
+
+bool moe_stage_read_held(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                         uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                         uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
+{
+  return stage_read_impl(mem, whole, h_tab, ml, E, nk, d_in, d_ff, rt, sc, stream, true, entries, out, err);
+}
+
+static bool stage_decode_impl(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                              uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                              bool held, MoeDecTab *out, char err[OSMOS_ERR])
+{
+  if (!(held ? moe_experts_finish(mem, whole, h_tab, ml, E, rt, sc->h_ex, err)
+             : moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err)))
     return false;
   const uint32_t ne = moe_q8_entries(rt, chunk, NULL, false, sc->h_ent);
   MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
@@ -139,4 +172,18 @@ bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint3
   memcpy(sc->moe_pin, sc->moe_build, st.used);
   return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess ||
          osmos_fail(err, "moe stage: decode table H2D upload failed");
+}
+
+bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out,
+                      char err[OSMOS_ERR])
+{
+  return stage_decode_impl(mem, whole, h_tab, ml, E, nk, K, chunk, rt, sc, stream, false, out, err);
+}
+
+bool moe_stage_decode_held(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                           uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                           MoeDecTab *out, char err[OSMOS_ERR])
+{
+  return stage_decode_impl(mem, whole, h_tab, ml, E, nk, K, chunk, rt, sc, stream, true, out, err);
 }

@@ -109,6 +109,35 @@ bool m5_geo_read(const Gguf *model, M5Geometry *g, char err[OSMOS_ERR])
       !read_bool(&m, ARCH ".mtp.dsa.fp8_kv_cache", &g->mtp_fp8_kv))
     return false;
 
+  /* Optional backward-compatible Mistral 5.1 / Flash metadata (defaults preserve v0.32.0 Nano GGUFs) */
+  g->gdp_decay_min = -INFINITY;
+  if (meta_present(&m, ARCH ".gdp.decay_lower_bound"))
+  {
+    const GgufKv *kv = gguf_kv(model, ARCH ".gdp.decay_lower_bound");
+    if (!kv || (kv->type != GGUF_FLOAT32 && kv->type != GGUF_FLOAT64))
+      return meta_fail(&m, ARCH ".gdp.decay_lower_bound", "expected float");
+    const float v = (float)kv->v.f;
+    if (!isfinite(v))
+      return meta_fail(&m, ARCH ".gdp.decay_lower_bound", "must be finite");
+    g->gdp_decay_min = v;
+  }
+  g->router_logit_bias = false;
+  if (meta_present(&m, ARCH ".moe.router_bias_space"))
+  {
+    const GgufKv *kv = meta_find(&m, ARCH ".moe.router_bias_space", GGUF_STRING);
+    if (!kv)
+      return false;
+    if (strcmp(kv->v.s, "score") == 0)
+      g->router_logit_bias = false;
+    else if (strcmp(kv->v.s, "logit") == 0)
+      g->router_logit_bias = true;
+    else
+      return meta_fail(&m, ARCH ".moe.router_bias_space", "expected \"score\" or \"logit\"");
+  }
+  g->mtp_shortcut_moe = true;
+  if (meta_present(&m, ARCH ".mtp.shortcut_moe") && !read_bool(&m, ARCH ".mtp.shortcut_moe", &g->mtp_shortcut_moe))
+    return false;
+
   g->native_ctx = (uint32_t)ctx;
   if (g->n_embd % 32 || g->latent_dim % 32 || g->ff_exp % 32 || g->n_ff % 32)
     return osmos_fail(err, ARCH ": embedding, latent, and FFN widths must be multiples of 32");
@@ -133,9 +162,9 @@ bool m5_geo_kernels_ok(const M5Geometry *g, char err[OSMOS_ERR])
 {
   if (!g)
     return osmos_fail(err, "m5: no geometry");
-  if (g->n_heads != M5_KERNEL_HEADS || g->head_dim != M5_KERNEL_HEAD_DIM)
-    return osmos_fail(err, ARCH ".attention: %d heads of %d (the kernels run %d of %d)", g->n_heads, g->head_dim,
-                      M5_KERNEL_HEADS, M5_KERNEL_HEAD_DIM);
+  if ((g->n_heads != M5_KERNEL_HEADS && g->n_heads != M5_KERNEL_HEADS_MAX) || g->head_dim != M5_KERNEL_HEAD_DIM)
+    return osmos_fail(err, ARCH ".attention: %d heads of %d (the kernels run %d or %d of %d)", g->n_heads,
+                      g->head_dim, M5_KERNEL_HEADS, M5_KERNEL_HEADS_MAX, M5_KERNEL_HEAD_DIM);
   if (g->ix_dim != M5_KERNEL_IX_DIM || g->ix_heads > M5_KERNEL_IX_HEADS)
     return osmos_fail(err, ARCH ".dsa: %d heads of %d (the kernels run at most %d of %d)", g->ix_heads, g->ix_dim,
                       M5_KERNEL_IX_HEADS, M5_KERNEL_IX_DIM);

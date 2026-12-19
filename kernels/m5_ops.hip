@@ -8,6 +8,7 @@
 #include "block.h"
 #include "lane.h"
 #include "launch.h"
+#include "m5_act.h"
 #include "port.h"
 #include "round.h"
 #include "x16side.h"
@@ -23,7 +24,8 @@ using launches::st;
 
 constexpr uint32_t kThreads = 256;
 constexpr uint32_t kMaxStreams = 8;
-constexpr uint32_t kRegCols = 16;  // caches up to 16 * 256 = 4096 dims in registers (avoids 2nd DRAM pass over R!)
+constexpr uint32_t kRegColsSmall = 16;  // caches up to 16 * 256 = 4096 dims in registers (Nano D=3072)
+constexpr uint32_t kRegColsWide = 24;   // caches up to 24 * 256 = 6144 dims in registers (Flash D=5632)
 
 // ---- Wide Residual ----
 
@@ -37,6 +39,7 @@ __global__ __launch_bounds__(kThreads) void wide_init_kernel(const float* x, flo
   R[i] = x[(uint64_t) t * D + d];
 }
 
+template <uint32_t RegCols>
 __global__ __launch_bounds__(kThreads) void wide_read_norm_kernel(const float* R, const float* r1, const float* g1,
                                                                   const float* r2, const float* g2, float eps,
                                                                   uint32_t S, uint32_t D, float* out1, Q4xX16 side1,
@@ -51,8 +54,8 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_kernel(const float* R
   __syncthreads();
 
   const float* Rt = R + (uint64_t) t * S * D;
-  float reg1[kRegCols], reg2[kRegCols];
-  const bool cached = D <= kRegCols * kThreads;
+  float reg1[RegCols], reg2[RegCols];
+  const bool cached = D <= RegCols * kThreads;
   float ss1 = 0.0f, ss2 = 0.0f;
   for (uint32_t j = 0, d = tid; d < D; j++, d += kThreads) {
     float m1 = 0.0f, m2 = 0.0f;
@@ -93,6 +96,7 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_kernel(const float* R
   }
 }
 
+template <uint32_t RegCols>
 __global__ __launch_bounds__(kThreads) void wide_write_read_norm_kernel(
     float* R, const float* u, const float* extra_u, const float* wl, const float* rl, float max_forget, const float* r1,
     const float* g1, const float* r2, const float* g2, float eps, uint32_t S, uint32_t D, float* out1, Q4xX16 side1,
@@ -110,8 +114,8 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_kernel(
 
   float* Rt = R + (uint64_t) t * S * D;
   const uint64_t ubase = (uint64_t) t * D;
-  float reg1[kRegCols], reg2[kRegCols];
-  const bool cached = D <= kRegCols * kThreads;
+  float reg1[RegCols], reg2[RegCols];
+  const bool cached = D <= RegCols * kThreads;
   float ss1 = 0.0f, ss2 = 0.0f;
   for (uint32_t j = 0, d = tid; d < D; j++, d += kThreads) {
     const float upd = extra_u ? (u[ubase + d] + extra_u[ubase + d]) : u[ubase + d];
@@ -155,6 +159,272 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_kernel(
   }
 }
 
+template <uint32_t RegVecs, uint32_t FixedS, bool HasR2>
+__global__ __launch_bounds__(kThreads) void wide_read_norm_f4_kernel(const float* R, const float* r1, const float* g1,
+                                                                     const float* r2, const float* g2, float eps,
+                                                                     uint32_t S_arg, uint32_t D, float* out1,
+                                                                     Q4xX16 side1, float* out2, Q4xX16 side2) {
+  __shared__ float lds[kThreads];
+  __shared__ float a1[kMaxStreams], a2[kMaxStreams];
+  const uint32_t S = FixedS ? FixedS : S_arg;
+  const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
+  if (tid < S) {
+    a1[tid] = sigmoid(r1[tid]);
+    if constexpr (HasR2) a2[tid] = sigmoid(r2[tid]);
+  }
+  __syncthreads();
+
+  const float4* Rt = (const float4*) (R + (uint64_t) t * S * D);
+  const float4* g1v = (const float4*) g1;
+  const float4* g2v = (const float4*) g2;
+  float4* o1v = (float4*) (out1 ? out1 + (uint64_t) t * D : nullptr);
+  float4* o2v = (float4*) (out2 ? out2 + (uint64_t) t * D : nullptr);
+  const bool cached = D4 <= RegVecs * kThreads;
+  float ss1 = 0.0f, ss2 = 0.0f;
+  if (cached) {
+    float4 reg1[RegVecs];
+    float4 reg2[HasR2 ? RegVecs : 1];
+#pragma unroll
+    for (uint32_t j = 0; j < RegVecs; j++) {
+      const uint32_t d4 = tid + j * kThreads;
+      if (d4 < D4) {
+        float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t s = 0; s < (FixedS ? FixedS : kMaxStreams); s++) {
+          if (!FixedS && s >= S) break;
+          const float4 v = Rt[(uint64_t) s * D4 + d4];
+          const float c1 = a1[s];
+          m1.x = fmaf(c1, v.x, m1.x), m1.y = fmaf(c1, v.y, m1.y);
+          m1.z = fmaf(c1, v.z, m1.z), m1.w = fmaf(c1, v.w, m1.w);
+          if constexpr (HasR2) {
+            const float c2 = a2[s];
+            m2.x = fmaf(c2, v.x, m2.x), m2.y = fmaf(c2, v.y, m2.y);
+            m2.z = fmaf(c2, v.z, m2.z), m2.w = fmaf(c2, v.w, m2.w);
+          }
+        }
+        reg1[j] = m1;
+        ss1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, ss1))));
+        if constexpr (HasR2) {
+          reg2[j] = m2;
+          ss2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, ss2))));
+        }
+      }
+    }
+    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < RegVecs; j++) {
+      const uint32_t d4 = tid + j * kThreads;
+      if (d4 < D4) {
+        const float4 m1 = reg1[j];
+        const float4 gg1 = g1v[d4];
+        const float4 y1 =
+            make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
+        if (o1v) o1v[d4] = y1;
+        if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
+        if constexpr (HasR2) {
+          const float4 m2 = reg2[j];
+          const float4 gg2 = g2v[d4];
+          const float4 y2 =
+              make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
+          if (o2v) o2v[d4] = y2;
+          if (side2.x16) mm::x16_put4((_Float16*) side2.x16, side2.row0 + t, d4 * 4u, side2.cols, y2, side2.overflow);
+        }
+      }
+    }
+    return;
+  }
+  for (uint32_t d4 = tid; d4 < D4; d4 += kThreads) {
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0; s < S; s++) {
+      const float4 v = Rt[(uint64_t) s * D4 + d4];
+      const float c1 = a1[s];
+      m1.x = fmaf(c1, v.x, m1.x), m1.y = fmaf(c1, v.y, m1.y);
+      m1.z = fmaf(c1, v.z, m1.z), m1.w = fmaf(c1, v.w, m1.w);
+      if constexpr (HasR2) {
+        const float c2 = a2[s];
+        m2.x = fmaf(c2, v.x, m2.x), m2.y = fmaf(c2, v.y, m2.y);
+        m2.z = fmaf(c2, v.z, m2.z), m2.w = fmaf(c2, v.w, m2.w);
+      }
+    }
+    ss1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, ss1))));
+    if constexpr (HasR2) ss2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, ss2))));
+  }
+  const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+  const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+  for (uint32_t d4 = tid; d4 < D4; d4 += kThreads) {
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0; s < S; s++) {
+      const float4 v = Rt[(uint64_t) s * D4 + d4];
+      const float c1 = a1[s];
+      m1.x = fmaf(c1, v.x, m1.x), m1.y = fmaf(c1, v.y, m1.y);
+      m1.z = fmaf(c1, v.z, m1.z), m1.w = fmaf(c1, v.w, m1.w);
+      if constexpr (HasR2) {
+        const float c2 = a2[s];
+        m2.x = fmaf(c2, v.x, m2.x), m2.y = fmaf(c2, v.y, m2.y);
+        m2.z = fmaf(c2, v.z, m2.z), m2.w = fmaf(c2, v.w, m2.w);
+      }
+    }
+    const float4 gg1 = g1v[d4];
+    const float4 y1 = make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
+    if (o1v) o1v[d4] = y1;
+    if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
+    if constexpr (HasR2) {
+      const float4 gg2 = g2v[d4];
+      const float4 y2 = make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
+      if (o2v) o2v[d4] = y2;
+      if (side2.x16) mm::x16_put4((_Float16*) side2.x16, side2.row0 + t, d4 * 4u, side2.cols, y2, side2.overflow);
+    }
+  }
+}
+
+template <uint32_t RegVecs, uint32_t FixedS, bool HasR2>
+__global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
+    float* R, const float* u, const float* extra_u, const float* wl, const float* rl, float max_forget, const float* r1,
+    const float* g1, const float* r2, const float* g2, float eps, uint32_t S_arg, uint32_t D, float* out1, Q4xX16 side1,
+    float* out2, Q4xX16 side2) {
+  __shared__ float lds[kThreads];
+  __shared__ float ws[kMaxStreams], rhos[kMaxStreams], a1[kMaxStreams], a2[kMaxStreams];
+  const uint32_t S = FixedS ? FixedS : S_arg;
+  const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
+  if (tid < S) {
+    ws[tid] = 2.0f * sigmoid(wl[tid]);
+    rhos[tid] = 1.0f - max_forget * sigmoid(-rl[tid]);
+    a1[tid] = sigmoid(r1[tid]);
+    if constexpr (HasR2) a2[tid] = sigmoid(r2[tid]);
+  }
+  __syncthreads();
+
+  float4* Rt = (float4*) (R + (uint64_t) t * S * D);
+  const float4* uv = (const float4*) (u + (uint64_t) t * D);
+  const float4* ev = extra_u ? (const float4*) (extra_u + (uint64_t) t * D) : nullptr;
+  const float4* g1v = (const float4*) g1;
+  const float4* g2v = (const float4*) g2;
+  float4* o1v = (float4*) (out1 ? out1 + (uint64_t) t * D : nullptr);
+  float4* o2v = (float4*) (out2 ? out2 + (uint64_t) t * D : nullptr);
+  const bool cached = D4 <= RegVecs * kThreads;
+  float ss1 = 0.0f, ss2 = 0.0f;
+  if (cached) {
+    float4 reg1[RegVecs];
+    float4 reg2[HasR2 ? RegVecs : 1];
+#pragma unroll
+    for (uint32_t j = 0; j < RegVecs; j++) {
+      const uint32_t d4 = tid + j * kThreads;
+      if (d4 < D4) {
+        float4 upd = uv[d4];
+        if (ev) {
+          const float4 e = ev[d4];
+          upd.x += e.x, upd.y += e.y, upd.z += e.z, upd.w += e.w;
+        }
+        float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+        for (uint32_t s = 0; s < (FixedS ? FixedS : kMaxStreams); s++) {
+          if (!FixedS && s >= S) break;
+          const uint64_t off = (uint64_t) s * D4 + d4;
+          const float4 prev = Rt[off];
+          const float w = ws[s], rh = rhos[s], c1 = a1[s];
+          const float4 rn = make_float4(fmaf(upd.x, w, prev.x * rh), fmaf(upd.y, w, prev.y * rh),
+                                        fmaf(upd.z, w, prev.z * rh), fmaf(upd.w, w, prev.w * rh));
+          Rt[off] = rn;
+          m1.x = fmaf(c1, rn.x, m1.x), m1.y = fmaf(c1, rn.y, m1.y);
+          m1.z = fmaf(c1, rn.z, m1.z), m1.w = fmaf(c1, rn.w, m1.w);
+          if constexpr (HasR2) {
+            const float c2 = a2[s];
+            m2.x = fmaf(c2, rn.x, m2.x), m2.y = fmaf(c2, rn.y, m2.y);
+            m2.z = fmaf(c2, rn.z, m2.z), m2.w = fmaf(c2, rn.w, m2.w);
+          }
+        }
+        reg1[j] = m1;
+        ss1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, ss1))));
+        if constexpr (HasR2) {
+          reg2[j] = m2;
+          ss2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, ss2))));
+        }
+      }
+    }
+    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < RegVecs; j++) {
+      const uint32_t d4 = tid + j * kThreads;
+      if (d4 < D4) {
+        const float4 m1 = reg1[j];
+        const float4 gg1 = g1v[d4];
+        const float4 y1 =
+            make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
+        if (o1v) o1v[d4] = y1;
+        if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
+        if constexpr (HasR2) {
+          const float4 m2 = reg2[j];
+          const float4 gg2 = g2v[d4];
+          const float4 y2 =
+              make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
+          if (o2v) o2v[d4] = y2;
+          if (side2.x16) mm::x16_put4((_Float16*) side2.x16, side2.row0 + t, d4 * 4u, side2.cols, y2, side2.overflow);
+        }
+      }
+    }
+    return;
+  }
+  for (uint32_t d4 = tid; d4 < D4; d4 += kThreads) {
+    float4 upd = uv[d4];
+    if (ev) {
+      const float4 e = ev[d4];
+      upd.x += e.x, upd.y += e.y, upd.z += e.z, upd.w += e.w;
+    }
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0; s < S; s++) {
+      const uint64_t off = (uint64_t) s * D4 + d4;
+      const float4 prev = Rt[off];
+      const float w = ws[s], rh = rhos[s], c1 = a1[s];
+      const float4 rn = make_float4(fmaf(upd.x, w, prev.x * rh), fmaf(upd.y, w, prev.y * rh),
+                                    fmaf(upd.z, w, prev.z * rh), fmaf(upd.w, w, prev.w * rh));
+      Rt[off] = rn;
+      m1.x = fmaf(c1, rn.x, m1.x), m1.y = fmaf(c1, rn.y, m1.y);
+      m1.z = fmaf(c1, rn.z, m1.z), m1.w = fmaf(c1, rn.w, m1.w);
+      if constexpr (HasR2) {
+        const float c2 = a2[s];
+        m2.x = fmaf(c2, rn.x, m2.x), m2.y = fmaf(c2, rn.y, m2.y);
+        m2.z = fmaf(c2, rn.z, m2.z), m2.w = fmaf(c2, rn.w, m2.w);
+      }
+    }
+    ss1 = fmaf(m1.x, m1.x, fmaf(m1.y, m1.y, fmaf(m1.z, m1.z, fmaf(m1.w, m1.w, ss1))));
+    if constexpr (HasR2) ss2 = fmaf(m2.x, m2.x, fmaf(m2.y, m2.y, fmaf(m2.z, m2.z, fmaf(m2.w, m2.w, ss2))));
+  }
+  const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+  const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+  for (uint32_t d4 = tid; d4 < D4; d4 += kThreads) {
+    float4 m1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 m2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t s = 0; s < S; s++) {
+      const float4 rn = Rt[(uint64_t) s * D4 + d4];
+      const float c1 = a1[s];
+      m1.x = fmaf(c1, rn.x, m1.x), m1.y = fmaf(c1, rn.y, m1.y);
+      m1.z = fmaf(c1, rn.z, m1.z), m1.w = fmaf(c1, rn.w, m1.w);
+      if constexpr (HasR2) {
+        const float c2 = a2[s];
+        m2.x = fmaf(c2, rn.x, m2.x), m2.y = fmaf(c2, rn.y, m2.y);
+        m2.z = fmaf(c2, rn.z, m2.z), m2.w = fmaf(c2, rn.w, m2.w);
+      }
+    }
+    const float4 gg1 = g1v[d4];
+    const float4 y1 = make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
+    if (o1v) o1v[d4] = y1;
+    if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
+    if constexpr (HasR2) {
+      const float4 gg2 = g2v[d4];
+      const float4 y2 = make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
+      if (o2v) o2v[d4] = y2;
+      if (side2.x16) mm::x16_put4((_Float16*) side2.x16, side2.row0 + t, d4 * 4u, side2.cols, y2, side2.overflow);
+    }
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void wide_write_kernel(float* R, const float* u, const float* extra_u,
                                                               const float* wl, const float* rl, float max_forget,
                                                               uint32_t n, uint32_t S, uint32_t D) {
@@ -177,12 +447,9 @@ __global__ __launch_bounds__(kThreads) void wide_write_kernel(float* R, const fl
   }
 }
 
-// ---- Clamped Squared-ReLU ----
-
+// ---- Clamped Squared-ReLU (shared m5act::clamped_relu2 for 0-ULP parity with fused mm_group) ----
 __device__ inline float clamped_relu2_val(float x, float clamp_scale, float inv_clamp) {
-  const float c = clamp_scale * tanhf(x * inv_clamp);
-  const float r = c > 0.0f ? c : 0.0f;
-  return r * r;
+  return m5act::clamped_relu2(x, clamp_scale, inv_clamp);
 }
 
 __global__ __launch_bounds__(kThreads) void clamped_relu2_kernel(const float* x, uint32_t n, uint32_t cols,
@@ -196,6 +463,29 @@ __global__ __launch_bounds__(kThreads) void clamped_relu2_kernel(const float* x,
   if (scale) v *= scale[r];
   if (y) y[idx] = v;
   if (side.x16) x16_side_rc(side, r, (uint32_t) (idx % cols), v);
+}
+
+__global__ __launch_bounds__(kThreads) void clamped_relu2_f4_kernel(const float* __restrict__ x, uint32_t n,
+                                                                    uint32_t cols, float clamp_scale, float inv_clamp,
+                                                                    const float* __restrict__ scale,
+                                                                    float* __restrict__ y, Q4xX16 side) {
+  const uint32_t C4 = cols >> 2;
+  const uint64_t idx4 = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
+  const uint64_t total4 = (uint64_t) n * C4;
+  if (idx4 >= total4) return;
+  const uint32_t r = (uint32_t) (idx4 / C4);
+  const uint32_t c4 = (uint32_t) (idx4 % C4);
+  const float4 vx = ((const float4*) x)[idx4];
+  float4 vy = make_float4(clamped_relu2_val(vx.x, clamp_scale, inv_clamp),
+                          clamped_relu2_val(vx.y, clamp_scale, inv_clamp),
+                          clamped_relu2_val(vx.z, clamp_scale, inv_clamp),
+                          clamped_relu2_val(vx.w, clamp_scale, inv_clamp));
+  if (scale) {
+    const float sc = scale[r];
+    vy.x *= sc, vy.y *= sc, vy.z *= sc, vy.w *= sc;
+  }
+  if (y) ((float4*) y)[idx4] = vy;
+  if (side.x16) mm::x16_put4((_Float16*) side.x16, side.row0 + r, c4 * 4u, side.cols, vy, side.overflow);
 }
 
 // Fused clamped_relu2 + Q8_0 block quantization (32 values per block = 1 warp = 32 lanes)
@@ -218,29 +508,48 @@ __global__ __launch_bounds__(kThreads) void clamped_relu2_q8_kernel(const float*
   if (lane == 0u) d[(uint64_t) r * nb + b] = sc;
 }
 
-// Fused clamped_relu2 * scale gathered by idx[0..slots) directly into tiled f16 x16 (prefill MXFP4 MoE)
+// Fused clamped_relu2 * scale gathered by idx[0..slots) directly into tiled f16 x16 (prefill MXFP4 MoE):
+// Each wave writes one full contiguous 16x16 WMMA fragment (512 B) via 16-byte uint4 stores (2 lanes/row x 8 halves),
+// 8 waves/block = 8 contiguous fragments (128 cols), blockIdx.x varies along cols for streaming DRAM writes.
 __global__ __launch_bounds__(kThreads) void clamped_relu2_x16_rows_kernel(const float* __restrict__ u, uint32_t cols,
                                                                           float clamp_scale, float inv_clamp,
                                                                           const float* __restrict__ scale,
                                                                           const int32_t* __restrict__ idx,
                                                                           uint32_t slots, _Float16* __restrict__ x16,
                                                                           int32_t* overflow) {
-  const uint64_t o = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  const uint64_t tile = (uint64_t) mm::kTile * cols;
-  const uint32_t in = (uint32_t) (o % tile), frag = in % mm::kFrag;
-  const uint32_t t = (uint32_t) (o / tile) * mm::kTile + frag / mm::kTile;
-  const uint32_t pad = (slots + mm::kTile - 1u) / mm::kTile * mm::kTile;
-  if (t >= pad) return;
-  const uint32_t c = in / mm::kFrag * mm::kTile + frag % mm::kTile;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t cb = blockIdx.x * (kThreads / 32u) + wave;
+  const uint32_t c0 = cb * mm::kTile;
+  if (c0 >= cols) return;
+  const uint32_t tb = blockIdx.y;
+  const uint32_t rt = lane >> 1;
+  const uint32_t half = lane & 1u;
+  const uint32_t t = tb * mm::kTile + rt;
   const int32_t r = t < slots ? idx[t] : -1;
-  float val = 0.0f;
+
+  __attribute__((aligned(16))) _Float16 h[8];
+  bool over = false;
   if (r >= 0) {
-    val = clamped_relu2_val(u[(uint64_t) r * cols + c], clamp_scale, inv_clamp);
-    if (scale) val *= scale[r];
+    const float4* up = (const float4*) (u + (uint64_t) r * cols + c0 + half * 8u);
+    const float4 a = up[0], b = up[1];
+    const float raw[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    const float sc = scale ? scale[r] : 1.0f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      float v = clamped_relu2_val(raw[j], clamp_scale, inv_clamp);
+      if (scale) v *= sc;
+      over |= !(fabsf(v) <= mm::kF16Max);
+      osmos_keep(v);
+      h[j] = (_Float16) v;
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 8; j++) h[j] = (_Float16) 0.0f;
   }
-  if (!(fabsf(val) <= mm::kF16Max)) atomicOr(overflow, 1);
-  osmos_keep(val);
-  x16[o] = (_Float16) val;
+  if (over) atomicOr(overflow, 1);
+  const uint64_t frag_off = (uint64_t) tb * mm::kTile * cols + (uint64_t) cb * mm::kFrag + (uint64_t) lane * 8u;
+  *(uint4*) (x16 + frag_off) = *(const uint4*) h;
 }
 
 // ---- LayerNorm ----
@@ -324,6 +633,51 @@ __global__ __launch_bounds__(kThreads) void scatter_f32_kernel(float* dst, const
   if (i < n) dst[idx[i]] = src[i];
 }
 
+// Fused gather-sum over K expert rows + RMSNorm (+ optional tiled f16 side output) for M5 Latent MoE:
+// eliminates f->rsum DRAM round-trip and 28/36 kernel launches per step (dim % 4 == 0, dim <= 4096 cached in regs).
+template <uint32_t RegVecs>
+__global__ __launch_bounds__(kThreads) void gather_sum_rms_f4_kernel(const float* __restrict__ src,
+                                                                     const int32_t* __restrict__ sidx, uint32_t K,
+                                                                     uint32_t dim, const float* __restrict__ gamma,
+                                                                     float eps, float* __restrict__ out, Q4xX16 side) {
+  __shared__ float lds[kThreads];
+  __shared__ int32_t sh_idx[64];
+  const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = dim >> 2;
+  if (tid < K) sh_idx[tid] = sidx[(uint64_t) t * K + tid];
+  __syncthreads();
+
+  const float4* src4 = (const float4*) src;
+  const float4* gv = (const float4*) gamma;
+  float4* ov = out ? (float4*) (out + (uint64_t) t * dim) : nullptr;
+  float4 acc[RegVecs];
+  float ss = 0.0f;
+#pragma unroll
+  for (uint32_t j = 0; j < RegVecs; j++) {
+    const uint32_t d4 = tid + j * kThreads;
+    if (d4 < D4) {
+      float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      for (uint32_t k = 0; k < K; k++) {
+        const float4 v = src4[(uint64_t) (uint32_t) sh_idx[k] * D4 + d4];
+        s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+      }
+      acc[j] = s;
+      ss = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, ss))));
+    }
+  }
+  const float inv = rsqrtf(block_sum<kThreads>(ss, lds) / (float) dim + eps);
+#pragma unroll
+  for (uint32_t j = 0; j < RegVecs; j++) {
+    const uint32_t d4 = tid + j * kThreads;
+    if (d4 < D4) {
+      const float4 gg = gv[d4];
+      const float4 y = make_float4(acc[j].x * inv * gg.x, acc[j].y * inv * gg.y, acc[j].z * inv * gg.z,
+                                   acc[j].w * inv * gg.w);
+      if (ov) ov[d4] = y;
+      if (side.x16) mm::x16_put4((_Float16*) side.x16, side.row0 + t, d4 * 4u, side.cols, y, side.overflow);
+    }
+  }
+}
+
 __global__ __launch_bounds__(kThreads) void embed_overwrite_kernel(float* x, uint32_t t0, const float* rows,
                                                                    uint32_t n_rows, uint32_t D) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
@@ -353,13 +707,61 @@ extern "C" bool m5_wide_init(const float* x, float* R, uint32_t n, uint32_t stre
   return ok();
 }
 
+static inline bool aligned16(const void* p) { return !p || ((uintptr_t) p & 15u) == 0u; }
+
+template <uint32_t RegVecs, bool HasR2>
+static inline void launch_wide_read_f4(const float* R, const float* r1, const float* g1, const float* r2,
+                                       const float* g2, float eps, uint32_t n, uint32_t streams, uint32_t dim,
+                                       float* out1, Q4xX16 side1, float* out2, Q4xX16 side2, hipStream_t s) {
+  if (streams == 3u)
+    wide_read_norm_f4_kernel<RegVecs, 3u, HasR2><<<n, kThreads, 0, s>>>(R, r1, g1, r2, g2, eps, streams, dim, out1,
+                                                                        side1, out2, side2);
+  else
+    wide_read_norm_f4_kernel<RegVecs, 0u, HasR2><<<n, kThreads, 0, s>>>(R, r1, g1, r2, g2, eps, streams, dim, out1,
+                                                                        side1, out2, side2);
+}
+
+template <uint32_t RegVecs, bool HasR2>
+static inline void launch_wide_write_read_f4(float* R, const float* u, const float* extra_u, const float* wl,
+                                             const float* rl, float max_forget, const float* r1, const float* g1,
+                                             const float* r2, const float* g2, float eps, uint32_t n, uint32_t streams,
+                                             uint32_t dim, float* out1, Q4xX16 side1, float* out2, Q4xX16 side2,
+                                             hipStream_t s) {
+  if (streams == 3u)
+    wide_write_read_norm_f4_kernel<RegVecs, 3u, HasR2><<<n, kThreads, 0, s>>>(R, u, extra_u, wl, rl, max_forget, r1, g1,
+                                                                              r2, g2, eps, streams, dim, out1, side1,
+                                                                              out2, side2);
+  else
+    wide_write_read_norm_f4_kernel<RegVecs, 0u, HasR2><<<n, kThreads, 0, s>>>(R, u, extra_u, wl, rl, max_forget, r1, g1,
+                                                                              r2, g2, eps, streams, dim, out1, side1,
+                                                                              out2, side2);
+}
+
 extern "C" bool m5_wide_read_norm(const float* R, const float* read_logit, const float* gamma, float eps, uint32_t n,
                                   uint32_t streams, uint32_t dim, float* out, const Q4xX16* side, void* stream) {
   if (!R || !read_logit || !gamma || !n || !streams || streams > kMaxStreams || !dim ||
       (!out && (!side || !side->x16)) || !side_ok(side))
     return false;
-  wide_read_norm_kernel<<<n, kThreads, 0, st(stream)>>>(R, read_logit, gamma, nullptr, nullptr, eps, streams, dim, out,
-                                                        side_of(side), nullptr, side_of(nullptr));
+  if ((dim & 3u) == 0u && aligned16(R) && aligned16(gamma) && aligned16(out)) {
+    if (dim <= 3u * 4u * kThreads)
+      launch_wide_read_f4<3u, false>(R, read_logit, gamma, nullptr, nullptr, eps, n, streams, dim, out, side_of(side),
+                                     nullptr, side_of(nullptr), st(stream));
+    else if (dim <= 4u * 4u * kThreads)
+      launch_wide_read_f4<4u, false>(R, read_logit, gamma, nullptr, nullptr, eps, n, streams, dim, out, side_of(side),
+                                     nullptr, side_of(nullptr), st(stream));
+    else
+      launch_wide_read_f4<6u, false>(R, read_logit, gamma, nullptr, nullptr, eps, n, streams, dim, out, side_of(side),
+                                     nullptr, side_of(nullptr), st(stream));
+    return ok();
+  }
+  if (dim <= kRegColsSmall * kThreads)
+    wide_read_norm_kernel<kRegColsSmall><<<n, kThreads, 0, st(stream)>>>(R, read_logit, gamma, nullptr, nullptr, eps,
+                                                                         streams, dim, out, side_of(side), nullptr,
+                                                                         side_of(nullptr));
+  else
+    wide_read_norm_kernel<kRegColsWide><<<n, kThreads, 0, st(stream)>>>(R, read_logit, gamma, nullptr, nullptr, eps,
+                                                                        streams, dim, out, side_of(side), nullptr,
+                                                                        side_of(nullptr));
   return ok();
 }
 
@@ -369,8 +771,24 @@ extern "C" bool m5_wide_read_norm2(const float* R, const float* r1, const float*
   if (!R || !r1 || !g1 || !r2 || !g2 || !n || !streams || streams > kMaxStreams || !dim ||
       (!out1 && (!side1 || !side1->x16)) || (!out2 && (!side2 || !side2->x16)) || !side_ok(side1) || !side_ok(side2))
     return false;
-  wide_read_norm_kernel<<<n, kThreads, 0, st(stream)>>>(R, r1, g1, r2, g2, eps, streams, dim, out1, side_of(side1),
-                                                        out2, side_of(side2));
+  if ((dim & 3u) == 0u && aligned16(R) && aligned16(g1) && aligned16(g2) && aligned16(out1) && aligned16(out2)) {
+    if (dim <= 3u * 4u * kThreads)
+      launch_wide_read_f4<3u, true>(R, r1, g1, r2, g2, eps, n, streams, dim, out1, side_of(side1), out2, side_of(side2),
+                                    st(stream));
+    else if (dim <= 4u * 4u * kThreads)
+      launch_wide_read_f4<4u, true>(R, r1, g1, r2, g2, eps, n, streams, dim, out1, side_of(side1), out2, side_of(side2),
+                                    st(stream));
+    else
+      launch_wide_read_f4<6u, true>(R, r1, g1, r2, g2, eps, n, streams, dim, out1, side_of(side1), out2, side_of(side2),
+                                    st(stream));
+    return ok();
+  }
+  if (dim <= kRegColsSmall * kThreads)
+    wide_read_norm_kernel<kRegColsSmall><<<n, kThreads, 0, st(stream)>>>(R, r1, g1, r2, g2, eps, streams, dim, out1,
+                                                                         side_of(side1), out2, side_of(side2));
+  else
+    wide_read_norm_kernel<kRegColsWide><<<n, kThreads, 0, st(stream)>>>(R, r1, g1, r2, g2, eps, streams, dim, out1,
+                                                                        side_of(side1), out2, side_of(side2));
   return ok();
 }
 
@@ -393,15 +811,54 @@ extern "C" bool m5_wide_write_read_norm(float* R, const float* u, const float* e
       (!out1 && (!side1 || !side1->x16)) || !side_ok(side1) || !side_ok(side2))
     return false;
   if (r2 && (!g2 || (!out2 && (!side2 || !side2->x16)))) return false;
-  wide_write_read_norm_kernel<<<n, kThreads, 0, st(stream)>>>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1,
-                                                              r2, g2, eps, streams, dim, out1, side_of(side1), out2,
-                                                              side_of(side2));
+  if ((dim & 3u) == 0u && aligned16(R) && aligned16(u) && aligned16(extra_u) && aligned16(g1) && aligned16(g2) &&
+      aligned16(out1) && aligned16(out2)) {
+    if (r2) {
+      if (dim <= 3u * 4u * kThreads)
+        launch_wide_write_read_f4<3u, true>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, r2, g2, eps, n,
+                                            streams, dim, out1, side_of(side1), out2, side_of(side2), st(stream));
+      else if (dim <= 4u * 4u * kThreads)
+        launch_wide_write_read_f4<4u, true>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, r2, g2, eps, n,
+                                            streams, dim, out1, side_of(side1), out2, side_of(side2), st(stream));
+      else
+        launch_wide_write_read_f4<6u, true>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, r2, g2, eps, n,
+                                            streams, dim, out1, side_of(side1), out2, side_of(side2), st(stream));
+    } else {
+      if (dim <= 3u * 4u * kThreads)
+        launch_wide_write_read_f4<3u, false>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, nullptr,
+                                             nullptr, eps, n, streams, dim, out1, side_of(side1), nullptr,
+                                             side_of(nullptr), st(stream));
+      else if (dim <= 4u * 4u * kThreads)
+        launch_wide_write_read_f4<4u, false>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, nullptr,
+                                             nullptr, eps, n, streams, dim, out1, side_of(side1), nullptr,
+                                             side_of(nullptr), st(stream));
+      else
+        launch_wide_write_read_f4<6u, false>(R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, nullptr,
+                                             nullptr, eps, n, streams, dim, out1, side_of(side1), nullptr,
+                                             side_of(nullptr), st(stream));
+    }
+    return ok();
+  }
+  if (dim <= kRegColsSmall * kThreads)
+    wide_write_read_norm_kernel<kRegColsSmall><<<n, kThreads, 0, st(stream)>>>(
+        R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, r2, g2, eps, streams, dim, out1, side_of(side1),
+        out2, side_of(side2));
+  else
+    wide_write_read_norm_kernel<kRegColsWide><<<n, kThreads, 0, st(stream)>>>(
+        R, u, extra_u, write_logit, ret_logit, max_forget, r1, g1, r2, g2, eps, streams, dim, out1, side_of(side1),
+        out2, side_of(side2));
   return ok();
 }
 
 extern "C" bool m5_clamped_relu2(const float* x, uint32_t n, uint32_t cols, float clamp_scale, const float* scale,
                                  float* y, const Q4xX16* side, void* stream) {
   if (!x || !n || !cols || !(clamp_scale > 0.0f) || (!y && (!side || !side->x16)) || !side_ok(side)) return false;
+  if ((cols & 3u) == 0u && aligned16(x) && aligned16(y)) {
+    const uint64_t total4 = (uint64_t) n * (cols >> 2);
+    clamped_relu2_f4_kernel<<<(uint32_t) ((total4 + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
+        x, n, cols, clamp_scale, 1.0f / clamp_scale, scale, y, side_of(side));
+    return ok();
+  }
   const uint64_t total = (uint64_t) n * cols;
   clamped_relu2_kernel<<<(uint32_t) ((total + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
       x, n, cols, clamp_scale, 1.0f / clamp_scale, scale, y, side_of(side));
@@ -424,10 +881,10 @@ extern "C" bool m5_clamped_relu2_x16_rows(const float* u, uint32_t cols, float c
                                           void* stream) {
   if (!u || !idx || !x16 || !overflow || !slots || !cols || (cols % mm::kTile) != 0 || !(clamp_scale > 0.0f))
     return false;
-  const uint64_t pad = ((uint64_t) slots + mm::kTile - 1u) / mm::kTile * mm::kTile;
-  const uint64_t total = pad * cols;
-  if (!launches::grid_ok(total)) return false;
-  clamped_relu2_x16_rows_kernel<<<(uint32_t) ((total + kThreads - 1u) / kThreads), kThreads, 0, st(stream)>>>(
+  const uint32_t n_tb = (slots + mm::kTile - 1u) / mm::kTile;
+  const uint32_t n_cb = ((cols / mm::kTile) + (kThreads / 32u) - 1u) / (kThreads / 32u);
+  if (n_tb > 65535u) return false;
+  clamped_relu2_x16_rows_kernel<<<dim3(n_cb, n_tb), kThreads, 0, st(stream)>>>(
       u, cols, clamp_scale, 1.0f / clamp_scale, scale, idx, slots, (_Float16*) x16, overflow);
   return ok();
 }
@@ -451,6 +908,20 @@ extern "C" bool m5_route_sigmoid(const float* logits, const float* bias, uint32_
 extern "C" bool m5_scatter_f32(float* dst, const float* src, const int32_t* idx, uint32_t n, void* stream) {
   if (!dst || !src || !idx || !n) return false;
   scatter_f32_kernel<<<(n + kThreads - 1u) / kThreads, kThreads, 0, st(stream)>>>(dst, src, idx, n);
+  return ok();
+}
+
+extern "C" bool m5_gather_sum_rms(const float* src, const int32_t* sidx, uint32_t K, uint32_t n, uint32_t dim,
+                                  const float* gamma, float eps, float* out, const Q4xX16* side, void* stream) {
+  if (!src || !sidx || !gamma || !K || K > 64u || !n || !dim || (dim & 3u) != 0u || dim > 4u * 4u * kThreads ||
+      !aligned16(src) || !aligned16(gamma) || !aligned16(out) || (!out && (!side || !side->x16)) || !side_ok(side))
+    return false;
+  if (dim <= 1u * 4u * kThreads)
+    gather_sum_rms_f4_kernel<1u><<<n, kThreads, 0, st(stream)>>>(src, sidx, K, dim, gamma, eps, out, side_of(side));
+  else if (dim <= 2u * 4u * kThreads)
+    gather_sum_rms_f4_kernel<2u><<<n, kThreads, 0, st(stream)>>>(src, sidx, K, dim, gamma, eps, out, side_of(side));
+  else
+    gather_sum_rms_f4_kernel<4u><<<n, kThreads, 0, st(stream)>>>(src, sidx, K, dim, gamma, eps, out, side_of(side));
   return ok();
 }
 
