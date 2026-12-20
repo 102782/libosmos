@@ -61,7 +61,7 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 >
 > **Mistral 5 (`nemochonk-nano` 95B-A7B & `nemochonk-flash` 422B-A24B):** SHA-256-pinned packs on Hugging Face (`mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF` & `mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF`, lossless `MXFP4` routed experts + `BF16` GDP/dense/latent/`lm_head` (attention/shared: `MXFP8` on Nano, `BF16` on Flash) + inline MoE MTP drafter + Tekken v15, plus standalone converter `tools/convert/m5_gguf.py`). **Nano-95B** fits all-resident at **1M context** in **`59.8 GiB`** (`--q8-dense`, `KLD 0.0033`) / **`62.4 GiB`** (lossless) at **64.8 tok/s** (`35.6` plain, `20.4 s` wall) coding session, **2,018 tok/s** 4K / **1,093 tok/s** 512K / **707 tok/s** 1M prefill, **130.0 tok/s** `S=8` drafted decode, and **97.6% HumanEval-164** / **97.0% GSM8K-100**. **Flash-422B** (`237.4 GiB` lossless, 512 experts × 10 active) streams over NVMe with `osmos-picks.bin` + prefill router read-ahead at **1M context** (`40.9–58.9 GiB` min RAM; opt-in **`--q5k-dense`** repacks to coalesced `Q5_KR` on GPU at **`KLD 0.0160`**, freeing `18.3 GiB` VRAM for `42.4%` resident = `86.7%` hit rate @ 108 GiB), reaching **11.7 tok/s** (`10.0` plain, `171.2 s` wall) coding session, **188.1 tok/s** 5,980-tok plain TTFT, and **12.7 tok/s** `S=4` plain (`11.6` drafted). Both packs support **`--q8-dense`** (`KLD 0.0033` / `0.0041`) and **`--vision`** (`BF16` Pixtral 30L).
 >
-> **Whole-engine opt-in W4A4 (`--int4` / `--int4-dense`):** pass `--int4` to any pack (all 8 families) to repack eligible dense projections and routed MoE experts in-place on GPU to `W4H32` (`RHT32` Walsh-Hadamard rotation + `gs=32` signed INT4, native `gfx1151` `iu4` WMMA, 0-ULP bit-exact across `S=1..16` and drafted/plain) — cutting VRAM up to **1.78×–2.01×** and lifting decode **+36–67%** (`qwen4-35b-a3b-fp8 --int4`: `37.8 → 21.3 GiB`, **`87.2 / 342.3 tok/s`** drafted `S=1/8`, `121.3 tok/s` session, **`91.5%` HE / `97.0%` GSM8K**; `nemochonk-nano --int4`: **`57.4 / 156.0 tok/s`** drafted `S=1/8`, **`95.1%` HE / `98.0%` GSM8K**; trade-off: `−0.6` to `−1.8 pp` HE). On oversized MoEs whose W4H32 experts don't fit in RAM, `--int4` refuses cleanly with exact byte counts; pass **`--int4-dense`** to keep routed experts in source precision.
+> **Whole-engine opt-in W4A4 (`--int4` / `--int4-dense`):** pass `--int4` to any pack (all 8 families) to repack eligible dense projections and routed MoE experts in-place on GPU to `W4H32` (`RHT32` Walsh-Hadamard rotation + `gs=32` signed INT4, native `gfx1151` `iu4` WMMA, 0-ULP bit-exact across `S=1..16` and drafted/plain) while keeping state-boundary projections (`K/V`, post-mixer outputs, and residual/indexer/control gates) in source precision — cutting VRAM up to **1.70×–1.83×**, lifting decode **+28–72%**, and lifting long-context prefill up to **+28%** (`qwen4-35b-a3b-fp8 --int4`: `37.8 → 22.2 GiB`, **`87.1 / 324.3 tok/s`** drafted `S=1/8`, **`2,901 / 2,576 tok/s`** 4K/128K prefill, `KLD 0.151`; `minicpm5 --int4`: `16.3 → 9.6 GiB`, **`131.5 / 410.5 tok/s`** drafted `S=1/8`, **`4,997 tok/s`** 4K prefill, `KLD 0.200`, **`97.0%` GSM8K / `78.7%` HE** [`97.0%` of finished]; `nemochonk-nano --int4`: **`53.4 / 141.3 tok/s`** drafted `S=1/8`, `KLD 0.117`). On oversized MoEs whose W4H32 experts don't fit in RAM, `--int4` refuses cleanly with exact byte counts; pass **`--int4-dense`** to keep routed experts in source precision.
 
 <details>
 <summary>All 29 packs &amp; installer flags (<code>--int4</code>, <code>--int4-dense</code>, <code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
@@ -90,17 +90,13 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `gsq-rco-coder` | 72.1 GB + 203 GB Engram (shared) | 1M | 192-expert all-resident DeepSeek coder (`-uncensored` variant available) |
 
 Installer flags:
-- `--int4`: opt-in **whole-engine W4A4** (`W4H32`: deterministic `RHT32` Walsh-Hadamard rotation + `gs=32` symmetric signed INT4 at `4.50 bpw`, native `gfx1151` `v_wmma_i32_16x16x16_iu4_w32`; CUDA `port.h` matches the integer WMMA exactly). Works across **all 8 model families** (`lfm3`, `mg`, `q4x`, `m5`, `mc5`, `ink2`, `hy4`, `ds4`), repacking eligible resident dense projections and routed MoE experts in-place on GPU at load while keeping embeddings, `lm_head`, routers, norms, convs, vision encoders, and drafters in high precision. Strict 0-ULP invariance across decode/verify/prefill/multi-stream/rollback/state. Trade-off: slight quantization shift (`−0.6` to `−1.8 pp` HumanEval-164, `−2.0` to `+1.0 pp` GSM8K-100) in exchange for major decode/prefill gains and up to **1.78×–2.01× VRAM savings**:
-  - `qwen4-35b-a3b-fp8`: `37.8 → 21.3 GiB` (`−16.6 GiB`), **`50.0 / 211.1`** plain & **`87.2 / 342.3 tok/s`** drafted (`S=1/8`, **`+36–67%`**), **`121.3 tok/s`** session (`11.2 s` vs `13.9 s`), **`91.5%` HE / `97.0%` GSM8K** (`238–252 tok/s` agg)
-  - `minicpm5`: `16.3 → 9.5 GiB`, **`97.1 / 312.8`** plain & **`199.5 / 435.8 tok/s`** drafted (`S=1/8`, **`+41–104%`**), **`95.7 tok/s`** session (`11.5 s` vs `14.0 s`)
-  - `nemochonk-nano`: **`37.3 / 135.4`** plain & **`57.4 / 156.0 tok/s`** drafted (`S=1/8`, **`+29–52%`** vs lossless & **`+17–20%`** drafted vs `--q8-dense`), **`19.5 s`** session wall, **`95.1%` HE / `98.0%` GSM8K**
-  - `muse-glimmer-1.5`: **`+34–37.5%`** prefill (`2K` TTFT `3.26 → 2.44 s`), **`94.2 tok/s`** session (**`35.5 s`** wall vs `38.5 s` W4A8), **`91.5%` HE / `98.0%` GSM8K** (exact GSM8K tie); plain `S=1..8` parity (`13.3..98.1`), drafted `S=1..8` `45.8..118.6` (`−8–16%` vs W4A8)
+- `--int4`: opt-in **whole-engine W4A4** (`W4H32`: deterministic `RHT32` Walsh-Hadamard rotation + `gs=32` symmetric signed INT4 at `4.50 bpw`, native `gfx1151` `v_wmma_i32_16x16x16_iu4_w32`; CUDA `port.h` matches the integer WMMA exactly). Works across **all 8 model families** (`lfm3`, `mg`, `q4x`, `m5`, `mc5`, `ink2`, `hy4`, `ds4`), repacking big mixer input projections (`q`/`q_a`/`q_b`/`gate`/`qkv`/`in_proj`), dense FFN, and routed MoE experts in-place on GPU at load while keeping **state-boundary projections** (KV/cache writers `K`/`V`/`kv_a`, post-mixer output projections `attn_output`/`ssm_out`/`gdp_out`/`conv out_proj`, and tiny residual/indexer/control gates `hc_*`/`ple_*`/`ix_*`/`ctrl_*`) as well as embeddings, `lm_head`, routers, norms, convs, vision encoders, and drafters in source precision (or lossless `FQ4` `W4A8` on uniform-`Q4_K` `mg`). Strict 0-ULP invariance across decode/verify/prefill/multi-stream/rollback/state, `128`-tok KLD **`0.048–0.200`** across all tested families, up to **1.70×–1.83× VRAM savings**:
+  - `qwen4-35b-a3b-fp8`: `37.8 → 22.2 GiB` (`−15.6 GiB`, `KLD 0.151`), **`43.9 / 202.2`** plain & **`87.1 / 324.3 tok/s`** drafted (`S=1/8`, `307.4` clean, **`+36–52%`** vs FP8), **`2,901 / 2,770 / 2,576 tok/s`** 4K/32K/128K prefill (**`+12–15%`** vs FP8 `2,518 / 2,458 / 2,292`)
+  - `minicpm5`: `16.3 → 9.6 GiB` (`−6.7 GiB`, `KLD 0.200`), **`90.9 / 301.4`** plain & **`131.5 / 410.5 tok/s`** drafted (`S=1/8`, `355.1` clean, **`+32–63%`** vs Q8_0), **`4,997 / 2,696 tok/s`** 4K/32K prefill (**`+6.5–8.2%`**), **`97.0%` GSM8K / `78.7%` HE** (`129/133 = 97.0%` finished, `446–453 tok/s` agg vs Q8_0 `86.6%` / `96.0%` @ `288–326 tok/s`)
+  - `nemochonk-nano`: `54.3 → 53.8 GiB` (`KLD 0.117`, `88.3%` top-1), **`35.8 / 129.5`** plain & **`53.4 / 141.3 tok/s`** drafted (`S=1/8`, `135.3` clean, **`+24–46%`** vs lossless & **`+9–12%`** drafted vs `--q8-dense`), `1,891 / 1,909 / 1,700 tok/s` 4K/32K/128K prefill
+  - `muse-glimmer-1.5` *(hybrid `W4A4 + FQ4`, `KLD 0.048`, `90.6%` top-1)*: **`772 / 634 / 422 tok/s`** 4K/32K/128K prefill (**`+28.4% / +24.6% / +16.3%`** vs W4A8's `602 / 509 / 363`, saving `51 s` at 128K); plain `S=1/8` `12.8 / 94.0` vs `13.7 / 99.3`, drafted `S=8` `130.7` (`113.3` clean = tie with W4A8's `113.5` clean); native `W4A8` remains the default recommendation for single-stream decode (`+0.7 GiB` VRAM under `--int4`)
   On a MoE, `--int4` takes every routed expert to `W4H32` or refuses the pack when they do not fit (the error names
   the bytes): the results never depend on the machine's free memory. Incompatible with `--npu` and `--no-int8`.
-  `muse-glimmer-1.5` already runs a native 4-bit `W4A8` path: `--int4` there costs `+0.8 GiB` VRAM and `8–16%` drafted
-  speed for its prefill gain, so its `W4A8` default is the recommendation. `minicpm5`'s activations take 4 bits
-  badly (mean KL `1.39` against its Q8_0, `54%` top-1 over 128 prompt positions; the others `0.05–0.23`) and it has no
-  quality eval yet: its speed numbers above are not a recommendation.
 - `--int4-dense`: `--int4` with the routed experts kept in source precision (streamed or resident as the budget gives;
   `osmos.json`'s `"int4": "dense"`): the same results on any machine, for a MoE whose `W4H32` experts do not fit
   (DeepSeek-V4.1-Flash, or a small GPU).
@@ -187,13 +183,14 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | --- | ---: | ---: | ---: |
 | `osmos1.7b-q4` | 32K | 161.8 / 302.9 / 560.0 / **750.7 tok/s** | 169.4 / 307.6 / 480.4 / **553.4 tok/s** |
 | `osmos1.7b-q8` | 32K | 106.9 / 205.9 / 374.5 / **617.0 tok/s** | 129.0 / 242.3 / 374.8 / **540.3 tok/s** |
+| `minicpm5 --int4` *(opt-in W4A4)* | 32K | 90.9 / 138.8 / 210.1 / **301.4 tok/s** | 131.5 / 226.3 / 322.0 / **410.5 tok/s** *(355.1 clean)* |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 32K | 55.6 / 97.9 / 162.7 / **237.4 tok/s** | 145.5 / 174.9 / 272.8 / **355.3 tok/s** |
-| `qwen4-35b-a3b-fp8 --int4` *(opt-in W4A4)* | 32K | 50.0 / 80.8 / 134.2 / **211.1 tok/s** | 87.2 / 150.6 / 227.1 / **342.3 tok/s** *(330.5 clean)* |
 | `osmos35b` | 32K | 51.4 / 92.4 / 149.6 / **227.7 tok/s** | 100.2 / 166.5 / 246.0 / **328.9 tok/s** |
+| `qwen4-35b-a3b-fp8 --int4` *(opt-in W4A4)* | 32K | 43.9 / 75.8 / 126.2 / **202.2 tok/s** | 87.1 / 136.9 / 226.1 / **324.3 tok/s** *(307.4 clean)* |
 | `qwen4-35b-a3b-q4` | 32K | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
 | `minicpm5` | 32K | 69.0 / 102.7 / 147.9 / **197.5 tok/s** | 97.6 / 131.4 / 193.8 / **252.2 tok/s** |
 | `qwen4-35b-a3b-fp8` | 32K | 30.0 / 52.2 / 86.3 / **136.1 tok/s** | 63.9 / 99.9 / 159.9 / **213.0 tok/s** |
-| `nemochonk-nano --int4` *(95B W4A4)* | 32K | 37.3 / 59.2 / 93.2 / **135.4 tok/s** | 57.4 / 90.4 / 119.3 / **156.0 tok/s** *(149.1 clean)* |
+| `nemochonk-nano --int4` *(95B W4A4)* | 32K | 35.8 / 57.0 / 90.0 / **129.5 tok/s** | 53.4 / 84.2 / 111.2 / **141.3 tok/s** *(135.3 clean)* |
 | `muse-glimmer-1.5` *(30B dense)* | 32K | 13.7 / 26.1 / 51.4 / **99.3 tok/s** *(97.5 clean)* | 49.6 / 76.3 / 112.3 / **137.0 tok/s** *(113.5 clean)* |
 | `nemochonk-nano --q8-dense` *(95B)* | 32K | 34.4 / 58.2 / 91.3 / **121.4 tok/s** | 48.1 / 77.0 / 99.1 / **130.0 tok/s** *(122.5 clean)* |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 30.9 / 52.2 / 67.7 (**79.8**) / **100.5 tok/s** | 48.0 / 75.3 / 92.5 (**101.8**) / **124.6 tok/s** |
@@ -298,7 +295,9 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `osmos1.7b-q8` | **8,658** | **7,429** | **7,003** | **6,551** | **6,154** | **5,767** @ 256K · **5,319** @ 508K |
 | `osmos1.7b-q4` | **8,624** | **7,433** | **7,065** | **6,571** | **6,080** | **5,640** @ 256K · **5,239** @ 508K |
+| `minicpm5 --int4` *(opt-in W4A4)* | **4,997** | — | **2,696** | — | — | — |
 | `minicpm5` | **4,440** | **3,358** | **2,523** | **1,668** | **974** | **533** @ 256K |
+| `qwen4-35b-a3b-fp8 --int4` *(opt-in W4A4)* | **2,901** | — | **2,770** | — | **2,576** | — |
 | `osmos35b` | **2,630** | **2,599** | **2,576** | **2,508** | **2,405** | **2,154** @ 256K · **1,847** @ 512K · **1,433** @ 1M |
 | `qwen4-35b-a3b-fp8` | **2,410** | **2,412** | **2,380** | **2,329** | **2,239** | **2,053** @ 256K · **1,760** @ 512K · **1,379** @ 1M |
 | `qwen4-35b-a3b-gsq-iq3xxs` | **2,352** | **2,316** | **2,297** | **2,250** | **2,150** | **1,952** @ 256K · **1,700** @ 512K · **1,341** @ 1M |
@@ -316,6 +315,7 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `osmos-evo-1214` | 192\* | **389** | **541** | **615** | **576** | **520** @ 256K |
 | `osmos-evo-1017` | 159\* | **403** | **531** | **610** | **592** | **285** @ 1,013K |
 | `ud-q2_k_xl-1214` | 164\* | **508** | **505** | **471** | **454** | **425** @ 256K |
+| `muse-glimmer-1.5 --int4` *(30B W4A4+FQ4)* | **772** | — | **634** | — | **422** | — |
 | `muse-glimmer-1.5` *(30B dense)* | **614** | **568** | **529** | **454** | **366** | **271** @ 256K |
 | `osmos-evo-inkling` | **388** | **393** | **384** | **365** | **318** | **267** @ 256K |
 
@@ -422,6 +422,8 @@ Draft-round latency (`oseq_draft_all`, `nctx=2048`): `qwen4-gsq` **2.51 / 2.67 /
 | `qwen4-35b-a3b-fp8 --int4` *(opt-in W4A4)* | **150/164 (91.5%)** | **97/100 (97.0%)** | — |
 | `osmos-evo-1017` | **149/164 (90.9%)** | **99/100 (99.0%)** | **17/20 (85.0%)** |
 | `qwen38-ud-iq3_xxs` | **148/164 (90.2%)** | **97/100 (97.0%)** | **17/20 (85.0%)** |
+| `minicpm5` *(Q8_0)* | **142/164 (86.6%)** *(142/144 finished)* | **96/100 (96.0%)** | — |
+| `minicpm5 --int4` *(opt-in W4A4)* | **129/164 (78.7%)** *(129/133 finished)* | **97/100 (97.0%)** | — |
 | `osmos1.7b` *(v-r15)* | **110/164 (67.1%)** | **94/100 (94.0%)** | **14/20 (70.0%)** |
 
 #### Max-context multi-needle recall (10 planted + 1 unplanted)

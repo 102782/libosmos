@@ -155,17 +155,17 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
 }
 
 // each family's bar on the mean KL(base || int4) over the windows, about 1.5x what these windows measured on this
-// machine's packs (2026-12-19: osmos1.7b BF16 0.211 / Q8_0 0.197, Muse-Glimmer 0.072, MiniCPM5 Q8_0 1.392 - its own
-// line in CHANGELOG 0.34.0 - NemoChonk-Nano 0.147, Inkling-2-Mini 0.051, Qwen4-35B-A3B-FP8 0.225 with its Engram as
-// OSMOS_TEST_W4A4_TABLE) - a regression in the W4A4 maths or a family's wiring shows. DeepSeek-V4.1 and Hy4: not
-// measured over these windows yet (their files elsewhere), the old single bar until they are. No family unlisted.
+// machine's packs under the universal state-boundary W4A4 rule (2026-12-19: osmos1.7b BF16 0.115 / Q8_0 0.164,
+// Muse-Glimmer 0.048, MiniCPM5 Q8_0 0.200, NemoChonk-Nano 0.117, Inkling-2-Mini 0.051, Qwen4-35B-A3B-FP8 0.151 with
+// its Engram as OSMOS_TEST_W4A4_TABLE) - a regression in the W4A4 maths or a family's wiring shows. DeepSeek-V4.1 and
+// Hy4: not measured over these windows yet (their files elsewhere), the old single bar until they are. No family unlisted.
 static double kl_bar(const char* family) {
   static const struct {
     const char* family;
     double bar;
   } bars[] = {
-      {"lfm3", 0.32},     {"muse-glimmer", 0.11}, {"minicpm5_moe", 2.1}, {"mistral5", 0.23},
-      {"inkling2", 0.08}, {"qwen4exp", 0.34},     {"deepseek41", 0.45},  {"hy_v4_flash", 0.45},
+      {"lfm3", 0.25},     {"muse-glimmer", 0.08}, {"minicpm5_moe", 0.30}, {"mistral5", 0.18},
+      {"inkling2", 0.08}, {"qwen4exp", 0.23},     {"deepseek41", 0.45},   {"hy_v4_flash", 0.45},
   };
   for (const auto& b : bars)
     if (!std::strcmp(b.family, family)) return b.bar;

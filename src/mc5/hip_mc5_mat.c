@@ -55,8 +55,8 @@ bool mc5_repack_w4a4(Mc5Forward *f, char *err)
   for (int l = 0; l < g->n_layers; l++)
   {
     const Mc5Layer *L = &w->layer[l];
-    if (!repack_one_w4a4(f, L->q, err) || !repack_one_w4a4(f, L->gate, err) || !repack_one_w4a4(f, L->k, err) ||
-        !repack_one_w4a4(f, L->v, err) || !repack_one_w4a4(f, L->out, err))
+    /* Keep state-boundary projections (KV cache writers k/v and post-attention out) in source precision */
+    if (!repack_one_w4a4(f, L->q, err) || !repack_one_w4a4(f, L->gate, err))
       return false;
     if (l < g->n_dense)
     {

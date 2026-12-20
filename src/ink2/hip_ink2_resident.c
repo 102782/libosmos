@@ -279,16 +279,13 @@ bool ink2_upload(Ink2Forward *f, char *err)
     mark_raw(m, want, L->rel), mark_raw(m, want, L->out), mark_raw(m, want, L->gate);
     mark_raw(m, want, L->sink), mark_raw(m, want, L->router);
     mark_raw(m, want, L->k_conv_proj), mark_raw(m, want, L->v_conv_proj);
-    mark_raw(m, w4_want, L->q), mark_raw(m, w4_want, L->k), mark_raw(m, w4_want, L->v);
-    mark_raw(m, w4_want, L->rel), mark_raw(m, w4_want, L->out), mark_raw(m, w4_want, L->gate);
+    /* Keep state-boundary projections (KV writers k/v, post-attention out, and loop ctrl_*) in source precision */
+    mark_raw(m, w4_want, L->q), mark_raw(m, w4_want, L->rel), mark_raw(m, w4_want, L->gate);
     for (int c = 0; c < INK2_CTRLS; c++)
     {
       mark_raw(m, want, L->ctrl_down[c]);
       mark_raw(m, want, L->ctrl_gain[c]);
       mark_raw(m, want, L->ctrl_forget[c]);
-      mark_raw(m, w4_want, L->ctrl_down[c]);
-      mark_raw(m, w4_want, L->ctrl_gain[c]);
-      mark_raw(m, w4_want, L->ctrl_forget[c]);
     }
   }
   RawMask rm = {m, want};

@@ -193,25 +193,15 @@ bool q4x_repack_w4a4(Q4xForward *f, char *err)
   {
     const Q4xLayer *L = &w->layer[l];
     const bool qg = L->gate != L->qkv || (ch % W4A4_TILE_ROWS == 0 && in % W4A4_TILE_ROWS == 0);
+    /* Keep state-boundary projections (KV writers k/v, post-mixer ssm_out/out, residual hc_*, indexer ix_*,
+       and Engram ple_*) in source precision; run big mixer inputs (qkv/gate/q) and FFN/MoE in W4A4 */
     const GgufTensor *const ts[] = {
-        L->hc_attn_down != L->hc_attn_inject ? L->hc_attn_down : NULL,
-        L->hc_attn_up,
-        L->hc_ffn_down != L->hc_ffn_inject ? L->hc_ffn_down : NULL,
-        L->hc_ffn_up,
         qg ? L->qkv : NULL,
         qg ? L->gate : NULL,
-        L->ssm_out,
         L->q,
-        L->k,
-        L->v,
-        L->out,
-        L->ix_k,
-        L->ix_q,
         L->sh_gate,
         L->sh_up,
         L->sh_down,
-        L->ple_key,
-        L->ple_value,
     };
     for (size_t i = 0; i < sizeof ts / sizeof *ts; i++)
       if (!repack_one_w4a4(f, ts[i], err))

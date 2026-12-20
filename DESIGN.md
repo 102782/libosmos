@@ -9807,8 +9807,17 @@ Opt-in whole-engine **4-bit weight × 4-bit activation (`W4A4`)** execution (`os
 
 Byte-exact HIP allocation ledger (`test_engine_ledger_gpu --wrap=hipMalloc`): `0` bytes leaked and byte-for-byte `alloc_count::held() == ledger_taken` across all 6 locally-present families (`osmos1.7b-int4`, `mg-30b-int4`, `minicpm5-int4`, `qwen4-fp8-int4`, `inkling-2-mini-int4`, `nemochonk-nano-int4`) plus `ds4-2L-resident`.
 
-**Review (2026-12-19).** The 32-token KL column above is the last 32 positions of one short prompt; over 4 windows x 32 of a
-longer one (`test_w4a4_models_gpu`'s bars since): osmos1.7b `0.20-0.21`, Muse-Glimmer `0.072`, NemoChonk-Nano `0.147`,
-Inkling-2-Mini `0.051`, Qwen4-35B-A3B-FP8 `0.225`, MiniCPM5 `1.392` (`54%` top-1; every tensor class adds to it, attention most: its activations, not
-one wire). A MoE's routed experts: all `W4H32` or the build refused (`--int4`), or all source precision (`--int4-dense`) -
-never chosen by the budget, so a pack's bits never depend on the machine it loads on. CHANGELOG 0.34.0's Review Fixes.
+**Review & state-boundary precision invariant (2026-12-19).** The 32-token KL column above was the last 32 positions of one short prompt under initial all-projection W4A4; over 4 windows × 32 of a longer prompt (`test_w4a4_models_gpu`), all-projection W4A4 measured `0.20–0.21` (`osmos1.7b`), `0.072` (`Muse-Glimmer`), `0.147` (`NemoChonk-Nano`), `0.051` (`Inkling-2-Mini`), `0.225` (`Qwen4-35B-A3B-FP8`), and `1.392` (`MiniCPM5`, `53.9%` top-1, looping on HumanEval-164: `63/164` w/ `100` cuts). Per-projection ablation across families identified a single zero-magic-number architectural invariant applied across all 8 families: keep **state-boundary projections** in source precision — KV/cache writers (`k`/`v`/`kv_a`/`kv`/`comp_kv`), post-mixer output projections (`out`/`out_b`/`ssm_out`/`gdp_out`/`conv out_proj`), and tiny residual/Engram/indexer/control gates (`hc_*`/`ple_*`/`ix_*`/`ctrl_*`/`comp_gate`), letting skipped uniform-`Q4_K` `mg` tensors fall through to lossless `FQ4` `W4A8` — while running big mixer inputs (`q`/`q_a`/`q_b`/`gate`/`qkv`/`in_proj`), dense/shared FFN, and all routed MoE experts in `W4H32`.
+
+Measured under the state-boundary invariant (100% 0-ULP bit-exact, `test_engine_ledger_gpu` `0` bytes leaked across all 6 families):
+
+| Pack (`--int4`) | 128-tok KLD (`top-1`) | Held VRAM (`base -> int4`) | `decode_bench` Plain `S=1/2/4/8` | `decode_bench` Drafted `S=1/2/4/8` | Prefill `4K / 32K / 128K` (`base -> int4`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `osmos1.7b-BF16` / `Q8_0` (`lfm3`) | `0.115` (`87.5%`) / `0.164` (`83.6%`) | `3.97 -> 2.17` / `2.21 -> 1.57 GiB` | — | — | — |
+| `Muse-Glimmer-1.5` (`mg` `W4A4+FQ4`) | `0.048` (`90.6%`) | `17.04 -> 17.74 GiB` | `12.8 / 24.7 / 48.4 / 94.0` | `25.7 / 57.9 / 91.2 / 130.7` (`113.3` clean) | `602/509/363 -> 772/634/422` (`+16–28%`) |
+| `MiniCPM5-15B-Q8_0` (`mc5`) | `0.200` (`79.7%`, **7.0× drop**) | `16.28 -> 9.62 GiB` (`1.69×`) | `90.9 / 138.8 / 210.1 / 301.4` | `131.5 / 226.3 / 322.0 / 410.5` (`355.1` clean) | `4,619/2,530 -> 4,997/2,696` (`+6.5–8.2%`) |
+| `Qwen4-35B-A3B-FP8` (`q4x`) | `0.151` (`80.5%`, `−33%`) | `37.83 -> 22.24 GiB` (`1.70×`) | `43.9 / 75.8 / 126.2 / 202.2` | `87.1 / 136.9 / 226.1 / 324.3` (`307.4` clean) | `2,518/2,458/2,292 -> 2,901/2,770/2,576` (`+12–15%`) |
+| `NemoChonk-Nano-95B` (`m5`) | `0.117` (`88.3%`, `−20%`) | `54.31 -> 53.84 GiB` | `35.8 / 57.0 / 90.0 / 129.5` | `53.4 / 84.2 / 111.2 / 141.3` (`135.3` clean) | `1,940/1,883/1,689 -> 1,891/1,909/1,700` |
+| `Inkling-2-Mini` (`ink2`) | `0.051` (`89.8%`) | `19.25 -> 16.90 GiB` (`1.14×`) | — | — | — |
+
+On `MiniCPM5-15B-Q8_0` (shipped `temp=1.0, top_p=0.95`, `P=8, max_tokens=4096`), state-boundary `--int4` scored **`129/164 (78.7%)` HumanEval-164** (`129/133 = 97.0%` of finished, cuts `100 -> 31`, `452.8 tok/s` agg) and **`97/100 (97.0%)` GSM8K-100** (`445.6 tok/s` agg), vs shipped `Q8_0` `142/164 (86.6%)` (`326.0 tok/s`) and `96/100 (96.0%)` (`288.4 tok/s`). A MoE's routed experts: all `W4H32` or the build refused (`--int4`), or all source precision (`--int4-dense`) — never chosen by the budget, so a pack's bits never depend on the machine it loads on. CHANGELOG 0.34.0's Review Fixes.

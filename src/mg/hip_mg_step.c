@@ -56,7 +56,7 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const MgSpan *spans, uint3
   const bool any_mm = (!p_q && mg_mm_takes(L0->q, q, D)) || (!p_k && mg_mm_takes(L0->k, kv, D)) ||
                       (!p_v && mg_mm_takes(L0->v, kv, D)) || (!p_g && mg_mm_takes(L0->gate, q, D));
   const bool l0_x16 = !f->probe && n <= f->x16_rows && any_mm;
-  const bool l0_xn = !(p_q && p_k && p_v && p_g) || f->probe != NULL;
+  const bool l0_xn = !(p_q && p_k && p_v && p_g) || (any_w4 && any_fq) || f->probe != NULL;
   if (any_w4)
   {
     if (!w4a4_rms_quant(f->h, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, D, l0_xn ? f->xn : NULL, D, &f->w4_d, f->st))

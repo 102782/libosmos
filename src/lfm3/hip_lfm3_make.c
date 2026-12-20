@@ -61,17 +61,15 @@ static bool repack_w4a4(Lfm3Forward *f, bool want_int4, char *err)
   const Lfm3Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   const uint32_t H = (uint32_t)g->n_heads, q = H * (uint32_t)g->head_dim;
-  const uint32_t kv = (uint32_t)g->n_kv_heads * (uint32_t)g->head_dim;
   bool any_w4 = false, all_ffn = g->n_layers > 0, ok = true;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     const Lfm3Layer *L = &f->w->layer[l];
     bool rep = false;
+    /* Keep state-boundary projections (KV writers k/v and post-mixer out/out_proj) in source precision */
     if (g->kind[l] == LFM3_CONV)
     {
       ok = repack_w4a4_one(f, L->in_proj, 3 * D, D, &rep, err);
-      any_w4 = any_w4 || rep;
-      ok = ok && repack_w4a4_one(f, L->out_proj, D, D, &rep, err);
       any_w4 = any_w4 || rep;
     }
     else
@@ -80,7 +78,7 @@ static bool repack_w4a4(Lfm3Forward *f, bool want_int4, char *err)
       {
         const GgufTensor *t;
         uint32_t r, c;
-      } am[] = {{L->q, q, D}, {L->k, kv, D}, {L->v, kv, D}, {L->gate, H, D}, {L->out, D, q}};
+      } am[] = {{L->q, q, D}, {L->gate, H, D}};
       for (size_t i = 0; ok && i < sizeof am / sizeof *am; i++)
       {
         ok = repack_w4a4_one(f, am[i].t, am[i].r, am[i].c, &rep, err);

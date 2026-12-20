@@ -24,7 +24,7 @@ static uint64_t compute_identity(const MgForward *f)
       (uint64_t)g->n_layers, (uint64_t)g->n_embd,   (uint64_t)g->n_vocab,    (uint64_t)g->n_ff,
       (uint64_t)g->native_ctx,(uint64_t)g->n_heads, (uint64_t)g->n_kv_heads, (uint64_t)g->head_dim,
       (uint64_t)g->rope_dim, (uint64_t)g->window,   (uint64_t)g->n_swa,      (uint64_t)g->n_global,
-      (uint64_t)f->kv_type,  (uint64_t)(f->int4 ? 2u : f->w4a8 ? 1u : 0u),
+      (uint64_t)f->kv_type,  (uint64_t)(f->int4 ? (f->w4a8 ? 3u : 2u) : f->w4a8 ? 1u : 0u),
   };
   uint64_t h = fnv(fields, sizeof fields, FNV_SEED);
   uint32_t fb[5];
@@ -95,19 +95,20 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
   if (want_int4)
   {
     const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-    const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim), kvdim = (uint32_t)(g->n_kv_heads * g->head_dim);
+    const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim);
     bool any_w4 = false, all_ffn = g->n_layers > 0, ok = true;
     for (int l = 0; ok && l < g->n_layers; l++)
     {
       const MgLayer *L = &f->w->layer[l];
+      /* Keep state-boundary projections (KV writers k/v and post-attention out) out of W4A4 so they keep source
+         precision (or lossless FQ4 W4A8 below when uniform Q4_K) */
       const struct
       {
         const GgufTensor *t;
         uint32_t r, c;
         bool is_ffn;
       } mats[] = {
-          {L->q, qdim, D, false},        {L->k, kvdim, D, false},      {L->v, kvdim, D, false},
-          {L->gate, qdim, D, false},     {L->out, D, qdim, false},     {L->ffn_gate, ff, D, true},
+          {L->q, qdim, D, false},        {L->gate, qdim, D, false},     {L->ffn_gate, ff, D, true},
           {L->ffn_up, ff, D, true},      {L->ffn_down, D, ff, true},
       };
       for (size_t i = 0; ok && i < sizeof mats / sizeof *mats; i++)
@@ -122,12 +123,10 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
     }
     if (!ok)
       return false;
-    /* Keep output (lm_head) and embed high-precision under --int4 (Decision B) */
+    /* Keep output (lm_head) and embed high-precision under --int4; fall through so skipped uniform-Q4_K tensors
+       (k/v/out/output) repack to lossless FQ4 (W4A8) rather than raw W4A16 */
     f->int4 = any_w4;
     f->all_ffn_w4a4 = all_ffn;
-    f->w4a8 = false;
-    f->all_ffn_fq4 = false;
-    return true;
   }
   if (no_w4a8)
   {

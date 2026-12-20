@@ -27,7 +27,7 @@ static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool
   *need_act = fq_q || fq_k || fq_v || fq_g;
   *need_w4 = w4_q || w4_k || w4_v || w4_g;
   *need_x16 = !f->probe && n <= f->x16_rows && any_mm;
-  *need_xn = !(p_q && p_k && p_v && p_g) || f->probe != NULL;
+  *need_xn = !(p_q && p_k && p_v && p_g) || (*need_w4 && *need_act) || f->probe != NULL;
 }
 
 static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l)
@@ -41,9 +41,11 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
 
   bool all_w4 = false, all_fq = false, need_xn = false, need_act = false, need_w4 = false, x16_ready = false;
   attn_needs(f, l, n, &all_w4, &all_fq, &need_xn, &need_act, &need_w4, &x16_ready);
-  (void)need_xn, (void)need_act, (void)need_w4;
+  (void)need_xn;
 
   bool ok = mg_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false);
+  if (ok && need_w4 && need_act)
+    ok = fq4_quant_x(f->xn, D, n, D, &f->act_d, f->st);
   if (ok && all_w4)
   {
     const W4a4Out outs[4] = {
@@ -63,6 +65,18 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
         {mg_fq4(f, L->gate), qdim, f->gate, qdim},
     };
     ok = fq4_mat_multi(outs, 4, D, &f->act_d, n, f->st);
+  }
+  else if (ok && mg_w4a4(f, L->q) && mg_w4a4(f, L->gate) && mg_fq4(f, L->k) && mg_fq4(f, L->v))
+  {
+    const W4a4Out wouts[2] = {
+        {mg_w4a4(f, L->q), qdim, f->q, qdim},
+        {mg_w4a4(f, L->gate), qdim, f->gate, qdim},
+    };
+    const Fq4Out fouts[2] = {
+        {mg_fq4(f, L->k), kvdim, f->k, kvdim},
+        {mg_fq4(f, L->v), kvdim, f->v, kvdim},
+    };
+    ok = w4a4_mat_multi(wouts, 2, D, &f->w4_d, n, f->st) && fq4_mat_multi(fouts, 2, D, &f->act_d, n, f->st);
   }
   else if (ok)
   {

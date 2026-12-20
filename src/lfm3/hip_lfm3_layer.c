@@ -82,10 +82,15 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
     ok = w4a4_mat_multi(outs, nw, D, &f->w4_d, n, f->st);
     if (ok && !w_q)
       ok = lfm3_mat(f, L->q, q, D, f->xn, n, f->qf, read);
-    if (ok && !w_k)
-      ok = lfm3_mat(f, L->k, kv, D, f->xn, n, f->kf, read);
-    if (ok && !w_v)
-      ok = lfm3_mat(f, L->v, kv, D, f->xn, n, f->vf, read);
+    if (ok && !w_k && !w_v)
+      ok = lfm3_mat2_16(f, L->k, kv, f->kf, L->v, kv, f->vf, D, f->xn, n, read, false);
+    else
+    {
+      if (ok && !w_k)
+        ok = lfm3_mat(f, L->k, kv, D, f->xn, n, f->kf, read);
+      if (ok && !w_v)
+        ok = lfm3_mat(f, L->v, kv, D, f->xn, n, f->vf, read);
+    }
     if (ok && !w_g)
       ok = lfm3_mat(f, L->gate, H, D, f->xn, n, f->g, read);
   }

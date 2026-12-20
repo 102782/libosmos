@@ -114,10 +114,9 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
   for (int l = 0; l < g->n_layers; l++)
   {
     const Hy4Layer *L = &w->layer[l];
-    mark_w4(m, want, L->q_a), mark_w4(m, want, L->kv_a), mark_w4(m, want, L->gate);
-    mark_w4(m, want, L->q_b), mark_w4(m, want, L->out);
-    if (!g->sliding[l])
-      mark_w4(m, want, L->ix_k), mark_w4(m, want, L->ix_q_b);
+    /* Keep state-boundary projections (MLA KV writer kv_a, post-attention out, and sparse indexer ix_k/ix_q_b)
+       in source precision; run q_a/q_b/gate and dense/MoE FFN in W4A4 */
+    mark_w4(m, want, L->q_a), mark_w4(m, want, L->gate), mark_w4(m, want, L->q_b);
     if (l < g->n_dense)
       mark_w4(m, want, L->ffn_gate), mark_w4(m, want, L->ffn_up), mark_w4(m, want, L->ffn_down);
     else

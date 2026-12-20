@@ -97,26 +97,40 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   if (ink2_proj_batch(f, L, d, full, apart, aq, ak, av, q_norm, k_norm, v_norm, n, dyn_k, dyn_v, proj_ctrl, &sink_done,
                       &pok))
     GPU(pok && (sink_done || ink2_mat(f, L->sink, d->sink, f->xn, n, f->sink)));
-  else if (ink2_is_w4(f, L->q) && ink2_is_w4(f, L->gate) && ink2_is_w4(f, L->rel) && ink2_is_w4(f, L->k) &&
-           ink2_is_w4(f, L->v))
+  else if (ink2_is_w4(f, L->q) && ink2_is_w4(f, L->gate) && ink2_is_w4(f, L->rel))
   {
     const W4a4Act act = {f->w4_x_q, f->w4_x_sx, C, f->max_tokens};
     const W4a4Out qgr[3] = {{d->q, H * D, f->q, H * D}, {d->gate, H * D, f->gate, H * D}, {d->rel, H * R, f->rel, H * R}};
     GPU(rms_w4(f, aq, q_norm, n, C, f->xn, f->xn, &act) && w4a4_mat_multi(qgr, 3, C, &act, n, f->st));
     if (!apart)
     {
-      const W4a4Out kv[2] = {{d->k, KV * D, f->k, KV * D}, {d->v, KV * D, f->v, KV * D}};
-      GPU(w4a4_mat_multi(kv, 2, C, &act, n, f->st));
+      if (ink2_is_w4(f, L->k) && ink2_is_w4(f, L->v))
+      {
+        const W4a4Out kv[2] = {{d->k, KV * D, f->k, KV * D}, {d->v, KV * D, f->v, KV * D}};
+        GPU(w4a4_mat_multi(kv, 2, C, &act, n, f->st));
+      }
+      else
+        GPU(ink2_mat2(f, L->k, d->k, f->k, L->v, d->v, f->v, f->xn, n, false));
     }
     GPU(ink2_mat(f, L->sink, d->sink, f->xn, n, f->sink));
     if (apart)
     {
-      GPU(rms_w4(f, ak, k_norm, n, C, full ? f->kn : NULL, f->kn, &act) &&
-          w4a4_mat(d->k, KV * D, C, &act, n, f->k, KV * D, f->st) &&
-          (!full || ink2_mat(f, L->k_conv_proj, d->k_conv_proj, xk, n, dyn_k)));
-      GPU(rms_w4(f, av, v_norm, n, C, full ? f->vn : NULL, f->vn, &act) &&
-          w4a4_mat(d->v, KV * D, C, &act, n, f->v, KV * D, f->st) &&
-          (!full || ink2_mat(f, L->v_conv_proj, d->v_conv_proj, xv, n, dyn_v)));
+      if (ink2_is_w4(f, L->k))
+        GPU(rms_w4(f, ak, k_norm, n, C, full ? f->kn : NULL, f->kn, &act) &&
+            w4a4_mat(d->k, KV * D, C, &act, n, f->k, KV * D, f->st) &&
+            (!full || ink2_mat(f, L->k_conv_proj, d->k_conv_proj, xk, n, dyn_k)));
+      else
+        GPU(ink2_rms_for(f, L->k, ak, k_norm, n, f->kn, &ready) &&
+            ink2_mat2(f, L->k, d->k, f->k, NULL, NULL, NULL, xk, n, ready) &&
+            (!full || ink2_mat2(f, L->k_conv_proj, d->k_conv_proj, dyn_k, NULL, NULL, NULL, xk, n, ready)));
+      if (ink2_is_w4(f, L->v))
+        GPU(rms_w4(f, av, v_norm, n, C, full ? f->vn : NULL, f->vn, &act) &&
+            w4a4_mat(d->v, KV * D, C, &act, n, f->v, KV * D, f->st) &&
+            (!full || ink2_mat(f, L->v_conv_proj, d->v_conv_proj, xv, n, dyn_v)));
+      else
+        GPU(ink2_rms_for(f, L->v, av, v_norm, n, f->vn, &ready) &&
+            ink2_mat2(f, L->v, d->v, f->v, NULL, NULL, NULL, xv, n, ready) &&
+            (!full || ink2_mat2(f, L->v_conv_proj, d->v_conv_proj, dyn_v, NULL, NULL, NULL, xv, n, ready)));
     }
   }
   else

@@ -60,11 +60,12 @@ static bool direct_units(Forward *f, PoolUnit *all)
 
 static bool w4_eligible(const Weights *w, int n_layers, const GgufTensor *t)
 {
+  /* Keep state-boundary projections (MLA KV writers kv/comp_kv, post-attention out_b, comp_gate, and sparse
+     indexer ix_k/ix_q_b) in source precision; run q_a/q_b and shared/routed MoE FFN in W4A4 */
   for (int l = 0; l < n_layers; l++)
   {
     const LayerWeights *L = &w->layer[l];
-    if (t == L->q_a || t == L->q_b || t == L->kv || t == L->out_b || t == L->comp_kv || t == L->comp_gate ||
-        t == L->ix_k || t == L->ix_q_b || t == L->sh_gate || t == L->sh_up || t == L->sh_down)
+    if (t == L->q_a || t == L->q_b || t == L->sh_gate || t == L->sh_up || t == L->sh_down)
       return true;
   }
   return false;

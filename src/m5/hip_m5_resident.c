@@ -287,17 +287,16 @@ static bool repack_w4a4_dense(M5Forward *f, char *err)
   for (int l = 0; l < g->n_layers; l++)
   {
     const M5Layer *L = &w->layer[l];
+    /* Keep state-boundary projections (KV writers k/v, post-mixer gdp_out/dsa.out, and sparse indexer ix_q/ix_k)
+       in source precision; run mixer inputs (gdp_qkv/gdp_o_gate/dsa.q) and FFN/MoE in W4A4 */
     if (g->is_gdp[l])
     {
-      if (!repack_one_w4a4(f, L->gdp_qkv, err) || !repack_one_w4a4(f, L->gdp_o_gate, err) ||
-          !repack_one_w4a4(f, L->gdp_out, err))
+      if (!repack_one_w4a4(f, L->gdp_qkv, err) || !repack_one_w4a4(f, L->gdp_o_gate, err))
         return false;
     }
     else
     {
-      if (!repack_one_w4a4(f, L->dsa.q, err) || !repack_one_w4a4(f, L->dsa.k, err) ||
-          !repack_one_w4a4(f, L->dsa.v, err) || !repack_one_w4a4(f, L->dsa.out, err) ||
-          !repack_one_w4a4(f, L->dsa.ix_q, err) || !repack_one_w4a4(f, L->dsa.ix_k, err))
+      if (!repack_one_w4a4(f, L->dsa.q, err))
         return false;
     }
     if (g->ffn_kind[l] == M5_FFN_DENSE)

@@ -187,11 +187,12 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
       {(void **)&f->w4_q.sx, need_w4_q ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)qdim) : 0},
       {(void **)&f->attn_scratch, f->attn_scratch_bytes},
   };
+  const bool need_fq4_ff = f->w4a8 && !f->all_ffn_w4a4;
   const GpuArenaSlice s_ffn[] = {
-      {(void **)&f->act_ff.q, f->w4a8 ? n * ff : 0},
-      {(void **)&f->act_ff.sx, f->w4a8 ? n * ns_ff * MG_F : 0},
-      {(void **)&f->act_ff.xsum, f->w4a8 ? n * nb_ff * MG_F : 0},
-      {(void **)&f->act_ff.part, f->w4a8 ? n * ns_ff * MG_F : 0},
+      {(void **)&f->act_ff.q, need_fq4_ff ? n * ff : 0},
+      {(void **)&f->act_ff.sx, need_fq4_ff ? n * ns_ff * MG_F : 0},
+      {(void **)&f->act_ff.xsum, need_fq4_ff ? n * nb_ff * MG_F : 0},
+      {(void **)&f->act_ff.part, need_fq4_ff ? n * ns_ff * MG_F : 0},
       {(void **)&f->w4_ff.q, need_w4_ff ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)ff) : 0},
       {(void **)&f->w4_ff.sx, need_w4_ff ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)ff) : 0},
       {(void **)&f->ga, all_ffn_packed ? 0 : n * ff * MG_F},
