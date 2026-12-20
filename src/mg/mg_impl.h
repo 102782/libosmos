@@ -108,8 +108,7 @@ struct MgForward
   bool *df_in_joint;
   void *df_joints[2 * Q4X_DFLASH_MAX_LAYERS];
   bool df_all_mm;
-  bool df_w4a8;
-  bool df_all_fq4_layers;
+  bool df_w4a8; /* every drafter matrix FQ4 (df_fq4), or none */
   float *taps;
   int tap_of[MG_MAX_LAYERS];
   uint32_t df_ring, df_window;

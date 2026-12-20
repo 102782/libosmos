@@ -274,7 +274,7 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
   const uint32_t qkv_r[3] = {q, kv, kv};
   float *const qkv_y[3] = {d->q, d->k, d->v};
-  const bool att_x16 = !h->f32_layer_in && use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
+  const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
                          mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->x, D, N)) &&
@@ -283,7 +283,7 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          layer_attn(h, g, d, r, l, lanes, B, pos0, ctx_from, att_x16) &&
          (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, att_x16)
                    : h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D)) &&
-         add_and_norm(h, g, d->h, d->a, L->ffn_norm, N, use_x16, use_x16 && !h->f32_layer_in ? NULL : d->x) &&
+         add_and_norm(h, g, d->h, d->a, L->ffn_norm, N, use_x16, use_x16 ? NULL : d->x) &&
          ffn_block(h, L, d, D, ff, N, d->x, use_x16) &&
          add_and_norm(h, g, d->h, d->a, next_w, N, use_x16, next_dst);
 }

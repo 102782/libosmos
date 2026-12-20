@@ -58,6 +58,8 @@ static bool df_fq4_run_k(MgDfAdapter *a, const GgufTensor *const *ts, const uint
                          const uint32_t *yss, uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n)
 {
   MgForward *f = a->f;
+  if (!k || k > FQ4_JOINT_MAX)
+    return false;
   const uint32_t D = (uint32_t)f->w->geo.n_embd;
   const bool use_act_d = f->act_d.q && cols == D && n <= f->act_d.cap_rows;
   if (use_act_d)
@@ -116,40 +118,21 @@ static bool h_df_mat2(void *c, const GgufTensor *t0, uint32_t rows0, float *y0, 
                       uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n)
 {
   MgDfAdapter *a = c;
-  if (mg_df_fq4(a->f, t0) && mg_df_fq4(a->f, t1))
-  {
-    const GgufTensor *ts[2] = {t0, t1};
-    const uint32_t rs[2] = {rows0, rows1}, yss[2] = {ys0, ys1};
-    float *ys[2] = {y0, y1};
-    return df_fq4_run_k(a, ts, rs, ys, yss, 2u, cols, x, xs, n);
-  }
-  if (mg_df_fq4(a->f, t0) || mg_df_fq4(a->f, t1))
-    return h_df_mat(c, t0, rows0, cols, x, xs, n, y0, ys0) && h_df_mat(c, t1, rows1, cols, x, xs, n, y1, ys1);
-  return a->std.host.mat2(&a->std, t0, rows0, y0, ys0, t1, rows1, y1, ys1, cols, x, xs, n);
+  if (!mg_df_fq4(a->f, t0))
+    return a->std.host.mat2(&a->std, t0, rows0, y0, ys0, t1, rows1, y1, ys1, cols, x, xs, n);
+  const GgufTensor *ts[2] = {t0, t1};
+  const uint32_t rs[2] = {rows0, rows1}, yss[2] = {ys0, ys1};
+  float *ys[2] = {y0, y1};
+  return df_fq4_run_k(a, ts, rs, ys, yss, 2u, cols, x, xs, n);
 }
 
 static bool h_df_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
                        uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
 {
   MgDfAdapter *a = c;
-  bool all_fq4 = k > 0u && k <= FQ4_JOINT_MAX;
-  bool any_fq4 = false;
-  for (uint32_t i = 0; i < k; i++)
-  {
-    const bool is_f = mg_df_fq4(a->f, t[i]) != NULL;
-    all_fq4 &= is_f;
-    any_fq4 |= is_f;
-  }
-  if (all_fq4)
-    return df_fq4_run_k(a, t, rows, y, ys, k, cols, x, xs, n);
-  if (any_fq4)
-  {
-    for (uint32_t i = 0; i < k; i++)
-      if (!h_df_mat(c, t[i], rows[i], cols, x, xs, n, y[i], ys[i]))
-        return false;
-    return true;
-  }
-  return a->std.host.mat_n(&a->std, t, rows, y, ys, k, cols, x, xs, n, ready);
+  if (!mg_df_fq4(a->f, t[0]))
+    return a->std.host.mat_n(&a->std, t, rows, y, ys, k, cols, x, xs, n, ready);
+  return df_fq4_run_k(a, t, rows, y, ys, k, cols, x, xs, n);
 }
 
 static bool h_df_ffn(void *c, const Q4xDflashLayer *L, uint32_t D, uint32_t ff, uint32_t n, const float *x, float *out)
@@ -287,11 +270,8 @@ static bool a_make_host(void *c, bool use_mm, DfHost *out)
       out->mat_n = h_df_mat_n;
     if (out->head_ready)
       out->head_ready = h_head_ready;
-    if (f->df_all_fq4_layers)
-    {
-      out->f32_layer_in = true;
-      out->ffn = h_df_ffn;
-    }
+    out->f32_layer_in = true;
+    out->ffn = h_df_ffn;
   }
   return true;
 }
@@ -324,8 +304,8 @@ static DfBatchCtx batch_ctx(MgForward *f, MgDfAdapter *a)
                       .window_override = f->df_window,
                       .max_ctx = f->max_ctx,
                       .max_draft_cap = tok_cap < back_cap ? tok_cap : back_cap,
-                      .seed_mm_min = f->df_all_fq4_layers ? 0u : MV_MAX_TOKENS,
-                      .seed_mm_retry = !f->df_all_fq4_layers,
+                      .seed_mm_min = f->df_w4a8 ? 0u : MV_MAX_TOKENS,
+                      .seed_mm_retry = !f->df_w4a8,
                       .draft_mm_retry = true,
                       .require_seeded = true,
                       .f_steps = f->steps,
