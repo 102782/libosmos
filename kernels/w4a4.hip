@@ -1352,13 +1352,16 @@ __global__ __launch_bounds__(256) void w4a4_gate_up_swiglu_decode1_cuda(
   }
 }
 
-// K-split-4 M = 2..16 native IMMA.16832.S8.S8 verify kernel (1 tile/CTA, 4 warps compute 4 groups in parallel,
-// bank-conflict-free sh_p[4][8][32], warp 0 folds in exact ascending g order -> 0-ULP bit-exact).
-__global__ __launch_bounds__(128) void w4a4_wmma_cuda_m16_ks4(MultiSpec ms, uint32_t ng, uint32_t n_tok,
-                                                              const uint8_t* __restrict__ aq,
-                                                              const float* __restrict__ asx) {
-  __shared__ float sh_p[4][8][32];
-  __shared__ float sh_d[4][16];
+// K-split M = 2..16 native IMMA.16832.S8.S8 verify kernel (1 tile/CTA, KS warps compute KS groups in parallel,
+// bank-conflict-free sh_p[KS][kE][32], warp 0 folds in exact ascending g order -> 0-ULP bit-exact).
+template <int KS, bool N8>
+__global__ __launch_bounds__(KS * 32) void w4a4_wmma_cuda_m16_ks(MultiSpec ms, uint32_t ng, uint32_t n_tok,
+                                                                 const uint8_t* __restrict__ aq,
+                                                                 const float* __restrict__ asx) {
+  static_assert(KS == 4 || KS == 8, "KS must be 4 or 8");
+  constexpr int kE = N8 ? 4 : 8;
+  __shared__ float sh_p[KS][kE][32];
+  __shared__ float sh_d[KS][16];
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t g_row = lane >> 2, q_col = lane & 3u;
   const uint32_t gtile = blockIdx.x;
@@ -1370,31 +1373,39 @@ __global__ __launch_bounds__(128) void w4a4_wmma_cuda_m16_ks4(MultiSpec ms, uint
   const uint8_t* wp = ms.w[si] + (uint64_t) ltile * ng * kSubTileBytes;
   const uint32_t sc_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 2u;
   const uint32_t t_lo = g_row, t_hi = 8u + g_row;
-  const bool ok_lo = t_lo < n_tok, ok_hi = t_hi < n_tok;
-  const uint32_t dt[4] = {2u * q_col, 2u * q_col + 1u, 8u + 2u * q_col, 8u + 2u * q_col + 1u};
-  const bool ok_d[4] = {dt[0] < n_tok, dt[1] < n_tok, dt[2] < n_tok, dt[3] < n_tok};
+  const bool ok_lo = t_lo < n_tok, ok_hi = !N8 && (t_hi < n_tok);
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = dt2 + 1u;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
-  osmos_f8 acc = {};
-  for (uint32_t g0 = 0u; g0 < ng; g0 += 4u) {
+  float acc[kE] = {};
+  for (uint32_t g0 = 0u; g0 < ng; g0 += (uint32_t) KS) {
     const uint32_t g = g0 + wave;
     if (g < ng) {
       const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
       const W4A32 af = w4a4_load_a32(sub, g_row, q_col);
       const uint32_t x_lo = ok_lo ? *(const uint32_t*) (aq + (uint64_t) t_lo * cols_b + g * 16u + q_col * 4u) : 0u;
-      const uint32_t x_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + g * 16u + q_col * 4u) : 0u;
-      const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
-      const float sx0 = ok_d[0] ? asx[(uint64_t) dt[0] * ng + g] : 0.0f;
-      const float sx1 = ok_d[1] ? asx[(uint64_t) dt[1] * ng + g] : 0.0f;
-      const float sx2 = ok_d[2] ? asx[(uint64_t) dt[2] * ng + g] : 0.0f;
-      const float sx3 = ok_d[3] ? asx[(uint64_t) dt[3] * ng + g] : 0.0f;
-      sh_p[wave][0][lane] = __fmul_rn((float) id[0], sx0);
-      sh_p[wave][1][lane] = __fmul_rn((float) id[1], sx1);
-      sh_p[wave][2][lane] = __fmul_rn((float) id[2], sx0);
-      sh_p[wave][3][lane] = __fmul_rn((float) id[3], sx1);
-      sh_p[wave][4][lane] = __fmul_rn((float) id[4], sx2);
-      sh_p[wave][5][lane] = __fmul_rn((float) id[5], sx3);
-      sh_p[wave][6][lane] = __fmul_rn((float) id[6], sx2);
-      sh_p[wave][7][lane] = __fmul_rn((float) id[7], sx3);
+      const float sx0 = ok0 ? asx[(uint64_t) dt0 * ng + g] : 0.0f;
+      const float sx1 = ok1 ? asx[(uint64_t) dt1 * ng + g] : 0.0f;
+      if constexpr (N8) {
+        const osmos_i4 id = w4a4_mma_s8_k32_n8(af, w4a4_unpack_b32_n8(x_lo));
+        sh_p[wave][0][lane] = __fmul_rn((float) id[0], sx0);
+        sh_p[wave][1][lane] = __fmul_rn((float) id[1], sx1);
+        sh_p[wave][2][lane] = __fmul_rn((float) id[2], sx0);
+        sh_p[wave][3][lane] = __fmul_rn((float) id[3], sx1);
+      } else {
+        const uint32_t x_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + g * 16u + q_col * 4u) : 0u;
+        const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
+        const float sx2 = ok2 ? asx[(uint64_t) dt2 * ng + g] : 0.0f;
+        const float sx3 = ok3 ? asx[(uint64_t) dt3 * ng + g] : 0.0f;
+        sh_p[wave][0][lane] = __fmul_rn((float) id[0], sx0);
+        sh_p[wave][1][lane] = __fmul_rn((float) id[1], sx1);
+        sh_p[wave][2][lane] = __fmul_rn((float) id[2], sx0);
+        sh_p[wave][3][lane] = __fmul_rn((float) id[3], sx1);
+        sh_p[wave][4][lane] = __fmul_rn((float) id[4], sx2);
+        sh_p[wave][5][lane] = __fmul_rn((float) id[5], sx3);
+        sh_p[wave][6][lane] = __fmul_rn((float) id[6], sx2);
+        sh_p[wave][7][lane] = __fmul_rn((float) id[7], sx3);
+      }
       if (q_col == 0u) {
         sh_d[wave][g_row] = (float) (*(const _Float16*) (sub + 256u + sc_off0));
         sh_d[wave][g_row + 8u] = (float) (*(const _Float16*) (sub + 256u + sc_off0 + 8u));
@@ -1402,32 +1413,25 @@ __global__ __launch_bounds__(128) void w4a4_wmma_cuda_m16_ks4(MultiSpec ms, uint
     }
     __syncthreads();
     if (wave == 0u) {
-      const uint32_t lim = (ng - g0 < 4u) ? (ng - g0) : 4u;
-      if (lim == 4u) {
+      const uint32_t lim = (ng - g0 < (uint32_t) KS) ? (ng - g0) : (uint32_t) KS;
+      auto fold_one = [&](uint32_t w_i) __attribute__((always_inline)) {
+        const float d0 = sh_d[w_i][g_row], d1 = sh_d[w_i][g_row + 8u];
+        acc[0] = fmaf(d0, sh_p[w_i][0][lane], acc[0]);
+        acc[1] = fmaf(d0, sh_p[w_i][1][lane], acc[1]);
+        acc[2] = fmaf(d1, sh_p[w_i][2][lane], acc[2]);
+        acc[3] = fmaf(d1, sh_p[w_i][3][lane], acc[3]);
+        if constexpr (!N8) {
+          acc[4] = fmaf(d0, sh_p[w_i][4][lane], acc[4]);
+          acc[5] = fmaf(d0, sh_p[w_i][5][lane], acc[5]);
+          acc[6] = fmaf(d1, sh_p[w_i][6][lane], acc[6]);
+          acc[7] = fmaf(d1, sh_p[w_i][7][lane], acc[7]);
+        }
+      };
+      if (lim == (uint32_t) KS) {
 #pragma unroll
-        for (uint32_t w_i = 0u; w_i < 4u; w_i++) {
-          const float d0 = sh_d[w_i][g_row], d1 = sh_d[w_i][g_row + 8u];
-          acc[0] = fmaf(d0, sh_p[w_i][0][lane], acc[0]);
-          acc[1] = fmaf(d0, sh_p[w_i][1][lane], acc[1]);
-          acc[2] = fmaf(d1, sh_p[w_i][2][lane], acc[2]);
-          acc[3] = fmaf(d1, sh_p[w_i][3][lane], acc[3]);
-          acc[4] = fmaf(d0, sh_p[w_i][4][lane], acc[4]);
-          acc[5] = fmaf(d0, sh_p[w_i][5][lane], acc[5]);
-          acc[6] = fmaf(d1, sh_p[w_i][6][lane], acc[6]);
-          acc[7] = fmaf(d1, sh_p[w_i][7][lane], acc[7]);
-        }
+        for (uint32_t w_i = 0u; w_i < (uint32_t) KS; w_i++) fold_one(w_i);
       } else {
-        for (uint32_t w_i = 0u; w_i < lim; w_i++) {
-          const float d0 = sh_d[w_i][g_row], d1 = sh_d[w_i][g_row + 8u];
-          acc[0] = fmaf(d0, sh_p[w_i][0][lane], acc[0]);
-          acc[1] = fmaf(d0, sh_p[w_i][1][lane], acc[1]);
-          acc[2] = fmaf(d1, sh_p[w_i][2][lane], acc[2]);
-          acc[3] = fmaf(d1, sh_p[w_i][3][lane], acc[3]);
-          acc[4] = fmaf(d0, sh_p[w_i][4][lane], acc[4]);
-          acc[5] = fmaf(d0, sh_p[w_i][5][lane], acc[5]);
-          acc[6] = fmaf(d1, sh_p[w_i][6][lane], acc[6]);
-          acc[7] = fmaf(d1, sh_p[w_i][7][lane], acc[7]);
-        }
+        for (uint32_t w_i = 0u; w_i < lim; w_i++) fold_one(w_i);
       }
     }
     __syncthreads();
@@ -1435,17 +1439,21 @@ __global__ __launch_bounds__(128) void w4a4_wmma_cuda_m16_ks4(MultiSpec ms, uint
   if (wave == 0u) {
     float* y = ms.y[si];
     const uint32_t ys = ms.ys[si], r0 = ltile * kTile;
-    if (ok_d[0]) y[(uint64_t) dt[0] * ys + r0 + g_row] = acc[0], y[(uint64_t) dt[0] * ys + r0 + g_row + 8u] = acc[2];
-    if (ok_d[1]) y[(uint64_t) dt[1] * ys + r0 + g_row] = acc[1], y[(uint64_t) dt[1] * ys + r0 + g_row + 8u] = acc[3];
-    if (ok_d[2]) y[(uint64_t) dt[2] * ys + r0 + g_row] = acc[4], y[(uint64_t) dt[2] * ys + r0 + g_row + 8u] = acc[6];
-    if (ok_d[3]) y[(uint64_t) dt[3] * ys + r0 + g_row] = acc[5], y[(uint64_t) dt[3] * ys + r0 + g_row + 8u] = acc[7];
+    if (ok0) y[(uint64_t) dt0 * ys + r0 + g_row] = acc[0], y[(uint64_t) dt0 * ys + r0 + g_row + 8u] = acc[2];
+    if (ok1) y[(uint64_t) dt1 * ys + r0 + g_row] = acc[1], y[(uint64_t) dt1 * ys + r0 + g_row + 8u] = acc[3];
+    if constexpr (!N8) {
+      if (ok2) y[(uint64_t) dt2 * ys + r0 + g_row] = acc[4], y[(uint64_t) dt2 * ys + r0 + g_row + 8u] = acc[6];
+      if (ok3) y[(uint64_t) dt3 * ys + r0 + g_row] = acc[5], y[(uint64_t) dt3 * ys + r0 + g_row + 8u] = acc[7];
+    }
   }
 }
 
 // Large-grid M = 2..16 native IMMA.16832.S8.S8 kernel (2 warps/CTA, zero LDS, zero barriers, for lm_head).
+template <bool N8>
 __global__ __launch_bounds__(64) void w4a4_wmma_cuda_m16(MultiSpec ms, uint32_t ng, uint32_t n_tok,
                                                          const uint8_t* __restrict__ aq,
                                                          const float* __restrict__ asx) {
+  constexpr int kE = N8 ? 4 : 8;
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t g_row = lane >> 2, q_col = lane & 3u;
   const uint32_t gtile = blockIdx.x * 2u + wave;
@@ -1457,89 +1465,203 @@ __global__ __launch_bounds__(64) void w4a4_wmma_cuda_m16(MultiSpec ms, uint32_t 
   const uint8_t* wp = ms.w[si] + (uint64_t) ltile * ng * kSubTileBytes;
   const uint32_t sc_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 2u;
   const uint32_t t_lo = g_row, t_hi = 8u + g_row;
-  const bool ok_lo = t_lo < n_tok, ok_hi = t_hi < n_tok;
-  const uint32_t dt[4] = {2u * q_col, 2u * q_col + 1u, 8u + 2u * q_col, 8u + 2u * q_col + 1u};
-  const bool ok_d[4] = {dt[0] < n_tok, dt[1] < n_tok, dt[2] < n_tok, dt[3] < n_tok};
+  const bool ok_lo = t_lo < n_tok, ok_hi = !N8 && (t_hi < n_tok);
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = dt2 + 1u;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
-  osmos_f8 acc = {};
-  uint32_t g = 0u;
-  for (; g + 2u <= ng; g += 2u) {
-    const uint8_t* sub0 = wp + (uint64_t) g * kSubTileBytes;
-    const uint8_t* sub1 = sub0 + kSubTileBytes;
-    const W4A32 af0 = w4a4_load_a32(sub0, g_row, q_col);
-    const W4A32 af1 = w4a4_load_a32(sub1, g_row, q_col);
-    const float d00 = (float) (*(const _Float16*) (sub0 + 256u + sc_off0));
-    const float d01 = (float) (*(const _Float16*) (sub0 + 256u + sc_off0 + 8u));
-    const float d10 = (float) (*(const _Float16*) (sub1 + 256u + sc_off0));
-    const float d11 = (float) (*(const _Float16*) (sub1 + 256u + sc_off0 + 8u));
-    const uint32_t x0_lo = ok_lo ? *(const uint32_t*) (aq + (uint64_t) t_lo * cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x0_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x1_lo = ok_lo ? *(const uint32_t*) (aq + (uint64_t) t_lo * cols_b + (g + 1u) * 16u + q_col * 4u) : 0u;
-    const uint32_t x1_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + (g + 1u) * 16u + q_col * 4u) : 0u;
-    const osmos_i8 id0 = w4a4_mma_s8_k32(af0, w4a4_unpack_b32(x0_lo, x0_hi));
-    const float sx00 = ok_d[0] ? asx[(uint64_t) dt[0] * ng + g] : 0.0f;
-    const float sx01 = ok_d[1] ? asx[(uint64_t) dt[1] * ng + g] : 0.0f;
-    const float sx02 = ok_d[2] ? asx[(uint64_t) dt[2] * ng + g] : 0.0f;
-    const float sx03 = ok_d[3] ? asx[(uint64_t) dt[3] * ng + g] : 0.0f;
-    acc[0] = sub_accum(acc[0], d00, sx00, id0[0]);
-    acc[1] = sub_accum(acc[1], d00, sx01, id0[1]);
-    acc[2] = sub_accum(acc[2], d01, sx00, id0[2]);
-    acc[3] = sub_accum(acc[3], d01, sx01, id0[3]);
-    acc[4] = sub_accum(acc[4], d00, sx02, id0[4]);
-    acc[5] = sub_accum(acc[5], d00, sx03, id0[5]);
-    acc[6] = sub_accum(acc[6], d01, sx02, id0[6]);
-    acc[7] = sub_accum(acc[7], d01, sx03, id0[7]);
-    const osmos_i8 id1 = w4a4_mma_s8_k32(af1, w4a4_unpack_b32(x1_lo, x1_hi));
-    const float sx10 = ok_d[0] ? asx[(uint64_t) dt[0] * ng + g + 1u] : 0.0f;
-    const float sx11 = ok_d[1] ? asx[(uint64_t) dt[1] * ng + g + 1u] : 0.0f;
-    const float sx12 = ok_d[2] ? asx[(uint64_t) dt[2] * ng + g + 1u] : 0.0f;
-    const float sx13 = ok_d[3] ? asx[(uint64_t) dt[3] * ng + g + 1u] : 0.0f;
-    acc[0] = sub_accum(acc[0], d10, sx10, id1[0]);
-    acc[1] = sub_accum(acc[1], d10, sx11, id1[1]);
-    acc[2] = sub_accum(acc[2], d11, sx10, id1[2]);
-    acc[3] = sub_accum(acc[3], d11, sx11, id1[3]);
-    acc[4] = sub_accum(acc[4], d10, sx12, id1[4]);
-    acc[5] = sub_accum(acc[5], d10, sx13, id1[5]);
-    acc[6] = sub_accum(acc[6], d11, sx12, id1[6]);
-    acc[7] = sub_accum(acc[7], d11, sx13, id1[7]);
-  }
-  if (g < ng) {
-    const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+  float acc[kE] = {};
+  auto step_g = [&](const uint8_t* sub, uint32_t g) __attribute__((always_inline)) {
     const W4A32 af = w4a4_load_a32(sub, g_row, q_col);
     const float d0 = (float) (*(const _Float16*) (sub + 256u + sc_off0));
     const float d1 = (float) (*(const _Float16*) (sub + 256u + sc_off0 + 8u));
     const uint32_t x_lo = ok_lo ? *(const uint32_t*) (aq + (uint64_t) t_lo * cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + g * 16u + q_col * 4u) : 0u;
-    const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
-    const float sx0 = ok_d[0] ? asx[(uint64_t) dt[0] * ng + g] : 0.0f;
-    const float sx1 = ok_d[1] ? asx[(uint64_t) dt[1] * ng + g] : 0.0f;
-    const float sx2 = ok_d[2] ? asx[(uint64_t) dt[2] * ng + g] : 0.0f;
-    const float sx3 = ok_d[3] ? asx[(uint64_t) dt[3] * ng + g] : 0.0f;
-    acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
-    acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
-    acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
-    acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
-    acc[4] = sub_accum(acc[4], d0, sx2, id[4]);
-    acc[5] = sub_accum(acc[5], d0, sx3, id[5]);
-    acc[6] = sub_accum(acc[6], d1, sx2, id[6]);
-    acc[7] = sub_accum(acc[7], d1, sx3, id[7]);
+    const float sx0 = ok0 ? asx[(uint64_t) dt0 * ng + g] : 0.0f;
+    const float sx1 = ok1 ? asx[(uint64_t) dt1 * ng + g] : 0.0f;
+    if constexpr (N8) {
+      const osmos_i4 id = w4a4_mma_s8_k32_n8(af, w4a4_unpack_b32_n8(x_lo));
+      acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
+      acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
+      acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
+      acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
+    } else {
+      const uint32_t x_hi = ok_hi ? *(const uint32_t*) (aq + (uint64_t) t_hi * cols_b + g * 16u + q_col * 4u) : 0u;
+      const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
+      const float sx2 = ok2 ? asx[(uint64_t) dt2 * ng + g] : 0.0f;
+      const float sx3 = ok3 ? asx[(uint64_t) dt3 * ng + g] : 0.0f;
+      acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
+      acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
+      acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
+      acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
+      acc[4] = sub_accum(acc[4], d0, sx2, id[4]);
+      acc[5] = sub_accum(acc[5], d0, sx3, id[5]);
+      acc[6] = sub_accum(acc[6], d1, sx2, id[6]);
+      acc[7] = sub_accum(acc[7], d1, sx3, id[7]);
+    }
+  };
+  uint32_t g = 0u;
+  for (; g + 2u <= ng; g += 2u) {
+    const uint8_t* sub0 = wp + (uint64_t) g * kSubTileBytes;
+    step_g(sub0, g);
+    step_g(sub0 + kSubTileBytes, g + 1u);
   }
+  if (g < ng) step_g(wp + (uint64_t) g * kSubTileBytes, g);
+
   float* y = ms.y[si];
   const uint32_t ys = ms.ys[si], r0 = ltile * kTile;
-  if (ok_d[0]) y[(uint64_t) dt[0] * ys + r0 + g_row] = acc[0], y[(uint64_t) dt[0] * ys + r0 + g_row + 8u] = acc[2];
-  if (ok_d[1]) y[(uint64_t) dt[1] * ys + r0 + g_row] = acc[1], y[(uint64_t) dt[1] * ys + r0 + g_row + 8u] = acc[3];
-  if (ok_d[2]) y[(uint64_t) dt[2] * ys + r0 + g_row] = acc[4], y[(uint64_t) dt[2] * ys + r0 + g_row + 8u] = acc[6];
-  if (ok_d[3]) y[(uint64_t) dt[3] * ys + r0 + g_row] = acc[5], y[(uint64_t) dt[3] * ys + r0 + g_row + 8u] = acc[7];
+  if (ok0) y[(uint64_t) dt0 * ys + r0 + g_row] = acc[0], y[(uint64_t) dt0 * ys + r0 + g_row + 8u] = acc[2];
+  if (ok1) y[(uint64_t) dt1 * ys + r0 + g_row] = acc[1], y[(uint64_t) dt1 * ys + r0 + g_row + 8u] = acc[3];
+  if constexpr (!N8) {
+    if (ok2) y[(uint64_t) dt2 * ys + r0 + g_row] = acc[4], y[(uint64_t) dt2 * ys + r0 + g_row + 8u] = acc[6];
+    if (ok3) y[(uint64_t) dt3 * ys + r0 + g_row] = acc[5], y[(uint64_t) dt3 * ys + r0 + g_row + 8u] = acc[7];
+  }
 }
 
-// M = 2..16 fused gate+up+SwiGLU: 1 CTA of 128 threads (4 warps: 2 gate + 2 up) per 32 output rows,
-// zero K-loop barriers, native IMMA.16832.S8.S8, saturates all 170 SMs.
+// Small-grid M = 2..16 fused gate+up+SwiGLU (e.g., shared expert ff=512 -> out_ng=16):
+// 1 CTA = 32 output rows, 512 threads = 2 tiles x 8 K-split warps sharing x/asx across gate+up, exact ascending g fold.
+template <bool N8>
+__global__ __launch_bounds__(512) void w4a4_gate_up_swiglu_small_cuda_ks8(
+    const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t in_ng, uint32_t out_ng, uint32_t n_tok,
+    const uint8_t* __restrict__ iaq, const float* __restrict__ iasx, uint8_t* __restrict__ oaq,
+    float* __restrict__ oasx) {
+  constexpr int kE = N8 ? 4 : 8;
+  __shared__ union {
+    struct {
+      float pg[2][8][kE][32];
+      float pu[2][8][kE][32];
+      float dg[2][8][16];
+      float du[2][8][16];
+    } k;
+    float sw[N8 ? 8 : 16][32];
+  } sh;
+
+  const uint32_t og = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+  const uint32_t sub_t = wave >> 3, kw = wave & 7u;
+  const uint32_t g_row = lane >> 2, q_col = lane & 3u;
+  const uint32_t gtile = og * 2u + sub_t;
+  const uint32_t in_cols_b = in_ng * 16u, out_cols_b = out_ng * 16u;
+  const uint8_t* wgp = wg + (uint64_t) gtile * in_ng * kSubTileBytes;
+  const uint8_t* wup = wu + (uint64_t) gtile * in_ng * kSubTileBytes;
+  const uint32_t sc_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 2u;
+  const uint32_t t_lo = g_row, t_hi = 8u + g_row;
+  const bool ok_lo = t_lo < n_tok, ok_hi = !N8 && (t_hi < n_tok);
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = dt2 + 1u;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
+
+  float ag[kE] = {}, au[kE] = {};
+  for (uint32_t g0 = 0u; g0 < in_ng; g0 += 8u) {
+    const uint32_t g = g0 + kw;
+    if (g < in_ng) {
+      const uint8_t* sg = wgp + (uint64_t) g * kSubTileBytes;
+      const uint8_t* su = wup + (uint64_t) g * kSubTileBytes;
+      const W4A32 afg = w4a4_load_a32(sg, g_row, q_col);
+      const W4A32 afu = w4a4_load_a32(su, g_row, q_col);
+      const uint32_t x_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + g * 16u + q_col * 4u) : 0u;
+      const float sx0 = ok0 ? iasx[(uint64_t) dt0 * in_ng + g] : 0.0f;
+      const float sx1 = ok1 ? iasx[(uint64_t) dt1 * in_ng + g] : 0.0f;
+      if constexpr (N8) {
+        const W4B32_N8 bf = w4a4_unpack_b32_n8(x_lo);
+        const osmos_i4 ig = w4a4_mma_s8_k32_n8(afg, bf);
+        const osmos_i4 iu = w4a4_mma_s8_k32_n8(afu, bf);
+        sh.k.pg[sub_t][kw][0][lane] = __fmul_rn((float) ig[0], sx0);
+        sh.k.pg[sub_t][kw][1][lane] = __fmul_rn((float) ig[1], sx1);
+        sh.k.pg[sub_t][kw][2][lane] = __fmul_rn((float) ig[2], sx0);
+        sh.k.pg[sub_t][kw][3][lane] = __fmul_rn((float) ig[3], sx1);
+        sh.k.pu[sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
+        sh.k.pu[sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
+        sh.k.pu[sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
+        sh.k.pu[sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
+      } else {
+        const uint32_t x_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
+        const W4B32 bf = w4a4_unpack_b32(x_lo, x_hi);
+        const osmos_i8 ig = w4a4_mma_s8_k32(afg, bf);
+        const osmos_i8 iu = w4a4_mma_s8_k32(afu, bf);
+        const float sx2 = ok2 ? iasx[(uint64_t) dt2 * in_ng + g] : 0.0f;
+        const float sx3 = ok3 ? iasx[(uint64_t) dt3 * in_ng + g] : 0.0f;
+        sh.k.pg[sub_t][kw][0][lane] = __fmul_rn((float) ig[0], sx0);
+        sh.k.pg[sub_t][kw][1][lane] = __fmul_rn((float) ig[1], sx1);
+        sh.k.pg[sub_t][kw][2][lane] = __fmul_rn((float) ig[2], sx0);
+        sh.k.pg[sub_t][kw][3][lane] = __fmul_rn((float) ig[3], sx1);
+        sh.k.pg[sub_t][kw][4][lane] = __fmul_rn((float) ig[4], sx2);
+        sh.k.pg[sub_t][kw][5][lane] = __fmul_rn((float) ig[5], sx3);
+        sh.k.pg[sub_t][kw][6][lane] = __fmul_rn((float) ig[6], sx2);
+        sh.k.pg[sub_t][kw][7][lane] = __fmul_rn((float) ig[7], sx3);
+        sh.k.pu[sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
+        sh.k.pu[sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
+        sh.k.pu[sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
+        sh.k.pu[sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
+        sh.k.pu[sub_t][kw][4][lane] = __fmul_rn((float) iu[4], sx2);
+        sh.k.pu[sub_t][kw][5][lane] = __fmul_rn((float) iu[5], sx3);
+        sh.k.pu[sub_t][kw][6][lane] = __fmul_rn((float) iu[6], sx2);
+        sh.k.pu[sub_t][kw][7][lane] = __fmul_rn((float) iu[7], sx3);
+      }
+      if (q_col == 0u) {
+        sh.k.dg[sub_t][kw][g_row] = (float) (*(const _Float16*) (sg + 256u + sc_off0));
+        sh.k.dg[sub_t][kw][g_row + 8u] = (float) (*(const _Float16*) (sg + 256u + sc_off0 + 8u));
+        sh.k.du[sub_t][kw][g_row] = (float) (*(const _Float16*) (su + 256u + sc_off0));
+        sh.k.du[sub_t][kw][g_row + 8u] = (float) (*(const _Float16*) (su + 256u + sc_off0 + 8u));
+      }
+    }
+    __syncthreads();
+    if (kw == 0u) {
+      const uint32_t lim = (in_ng - g0 < 8u) ? (in_ng - g0) : 8u;
+      auto fold_one = [&](uint32_t s) __attribute__((always_inline)) {
+        const float dg0 = sh.k.dg[sub_t][s][g_row], dg1 = sh.k.dg[sub_t][s][g_row + 8u];
+        const float du0 = sh.k.du[sub_t][s][g_row], du1 = sh.k.du[sub_t][s][g_row + 8u];
+        ag[0] = fmaf(dg0, sh.k.pg[sub_t][s][0][lane], ag[0]);
+        ag[1] = fmaf(dg0, sh.k.pg[sub_t][s][1][lane], ag[1]);
+        ag[2] = fmaf(dg1, sh.k.pg[sub_t][s][2][lane], ag[2]);
+        ag[3] = fmaf(dg1, sh.k.pg[sub_t][s][3][lane], ag[3]);
+        au[0] = fmaf(du0, sh.k.pu[sub_t][s][0][lane], au[0]);
+        au[1] = fmaf(du0, sh.k.pu[sub_t][s][1][lane], au[1]);
+        au[2] = fmaf(du1, sh.k.pu[sub_t][s][2][lane], au[2]);
+        au[3] = fmaf(du1, sh.k.pu[sub_t][s][3][lane], au[3]);
+        if constexpr (!N8) {
+          ag[4] = fmaf(dg0, sh.k.pg[sub_t][s][4][lane], ag[4]);
+          ag[5] = fmaf(dg0, sh.k.pg[sub_t][s][5][lane], ag[5]);
+          ag[6] = fmaf(dg1, sh.k.pg[sub_t][s][6][lane], ag[6]);
+          ag[7] = fmaf(dg1, sh.k.pg[sub_t][s][7][lane], ag[7]);
+          au[4] = fmaf(du0, sh.k.pu[sub_t][s][4][lane], au[4]);
+          au[5] = fmaf(du0, sh.k.pu[sub_t][s][5][lane], au[5]);
+          au[6] = fmaf(du1, sh.k.pu[sub_t][s][6][lane], au[6]);
+          au[7] = fmaf(du1, sh.k.pu[sub_t][s][7][lane], au[7]);
+        }
+      };
+      if (lim == 8u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < 8u; s++) fold_one(s);
+      } else {
+        for (uint32_t s = 0u; s < lim; s++) fold_one(s);
+      }
+    }
+    __syncthreads();
+  }
+  if (kw == 0u) {
+    const uint32_t r0 = sub_t * 16u + g_row;
+    if (ok0) sh.sw[dt0][r0] = silu_f(ag[0]) * au[0], sh.sw[dt0][r0 + 8u] = silu_f(ag[2]) * au[2];
+    if (ok1) sh.sw[dt1][r0] = silu_f(ag[1]) * au[1], sh.sw[dt1][r0 + 8u] = silu_f(ag[3]) * au[3];
+    if constexpr (!N8) {
+      if (ok2) sh.sw[dt2][r0] = silu_f(ag[4]) * au[4], sh.sw[dt2][r0 + 8u] = silu_f(ag[6]) * au[6];
+      if (ok3) sh.sw[dt3][r0] = silu_f(ag[5]) * au[5], sh.sw[dt3][r0 + 8u] = silu_f(ag[7]) * au[7];
+    }
+  }
+  __syncthreads();
+  if (wave < n_tok) {
+    const float v = rht32(sh.sw[wave][lane], lane, og * kGroup);
+    float sx = 0.0f;
+    quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + (uint64_t) wave * out_cols_b + og * 16u), sx);
+    if (lane == 0u) oasx[(uint64_t) wave * out_ng + og] = sx;
+  }
+}
+
+// Large-grid M = 2..16 fused gate+up+SwiGLU: 1 CTA of 128 threads (4 warps: 2 gate + 2 up) per 32 output rows,
+// zero K-loop barriers, 1-2 KB SMEM, native IMMA.16832.S8.S8.
+template <bool N8>
 __global__ __launch_bounds__(128) void w4a4_gate_up_swiglu_small_cuda(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t in_ng, uint32_t out_ng, uint32_t n_tok,
     const uint8_t* __restrict__ iaq, const float* __restrict__ iasx, uint8_t* __restrict__ oaq,
     float* __restrict__ oasx) {
-  __shared__ float sh_up[16][32];
-  __shared__ float sh_sw[16][32];
+  constexpr int kE = N8 ? 4 : 8;
+  __shared__ float sh_buf[N8 ? 8 : 16][32];
   const uint32_t og = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
   const uint32_t g_row = lane >> 2, q_col = lane & 3u;
   const uint32_t is_up = wave >> 1, sub_t = wave & 1u;
@@ -1548,95 +1670,69 @@ __global__ __launch_bounds__(128) void w4a4_gate_up_swiglu_small_cuda(
   const uint8_t* wp = (is_up ? wu : wg) + (uint64_t) gtile * in_ng * kSubTileBytes;
   const uint32_t sc_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 2u;
   const uint32_t t_lo = g_row, t_hi = 8u + g_row;
-  const bool ok_lo = t_lo < n_tok, ok_hi = t_hi < n_tok;
-  const uint32_t dt[4] = {2u * q_col, 2u * q_col + 1u, 8u + 2u * q_col, 8u + 2u * q_col + 1u};
-  const bool ok_d[4] = {dt[0] < n_tok, dt[1] < n_tok, dt[2] < n_tok, dt[3] < n_tok};
+  const bool ok_lo = t_lo < n_tok, ok_hi = !N8 && (t_hi < n_tok);
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = dt2 + 1u;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
-  osmos_f8 acc = {};
-  uint32_t g = 0u;
-  for (; g + 2u <= in_ng; g += 2u) {
-    const uint8_t* sub0 = wp + (uint64_t) g * kSubTileBytes;
-    const uint8_t* sub1 = sub0 + kSubTileBytes;
-    const W4A32 af0 = w4a4_load_a32(sub0, g_row, q_col);
-    const W4A32 af1 = w4a4_load_a32(sub1, g_row, q_col);
-    const float d00 = (float) (*(const _Float16*) (sub0 + 256u + sc_off0));
-    const float d01 = (float) (*(const _Float16*) (sub0 + 256u + sc_off0 + 8u));
-    const float d10 = (float) (*(const _Float16*) (sub1 + 256u + sc_off0));
-    const float d11 = (float) (*(const _Float16*) (sub1 + 256u + sc_off0 + 8u));
-    const uint32_t x0_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x0_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x1_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + (g + 1u) * 16u + q_col * 4u) : 0u;
-    const uint32_t x1_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + (g + 1u) * 16u + q_col * 4u) : 0u;
-    const osmos_i8 id0 = w4a4_mma_s8_k32(af0, w4a4_unpack_b32(x0_lo, x0_hi));
-    const float sx00 = ok_d[0] ? iasx[(uint64_t) dt[0] * in_ng + g] : 0.0f;
-    const float sx01 = ok_d[1] ? iasx[(uint64_t) dt[1] * in_ng + g] : 0.0f;
-    const float sx02 = ok_d[2] ? iasx[(uint64_t) dt[2] * in_ng + g] : 0.0f;
-    const float sx03 = ok_d[3] ? iasx[(uint64_t) dt[3] * in_ng + g] : 0.0f;
-    acc[0] = sub_accum(acc[0], d00, sx00, id0[0]);
-    acc[1] = sub_accum(acc[1], d00, sx01, id0[1]);
-    acc[2] = sub_accum(acc[2], d01, sx00, id0[2]);
-    acc[3] = sub_accum(acc[3], d01, sx01, id0[3]);
-    acc[4] = sub_accum(acc[4], d00, sx02, id0[4]);
-    acc[5] = sub_accum(acc[5], d00, sx03, id0[5]);
-    acc[6] = sub_accum(acc[6], d01, sx02, id0[6]);
-    acc[7] = sub_accum(acc[7], d01, sx03, id0[7]);
-    const osmos_i8 id1 = w4a4_mma_s8_k32(af1, w4a4_unpack_b32(x1_lo, x1_hi));
-    const float sx10 = ok_d[0] ? iasx[(uint64_t) dt[0] * in_ng + g + 1u] : 0.0f;
-    const float sx11 = ok_d[1] ? iasx[(uint64_t) dt[1] * in_ng + g + 1u] : 0.0f;
-    const float sx12 = ok_d[2] ? iasx[(uint64_t) dt[2] * in_ng + g + 1u] : 0.0f;
-    const float sx13 = ok_d[3] ? iasx[(uint64_t) dt[3] * in_ng + g + 1u] : 0.0f;
-    acc[0] = sub_accum(acc[0], d10, sx10, id1[0]);
-    acc[1] = sub_accum(acc[1], d10, sx11, id1[1]);
-    acc[2] = sub_accum(acc[2], d11, sx10, id1[2]);
-    acc[3] = sub_accum(acc[3], d11, sx11, id1[3]);
-    acc[4] = sub_accum(acc[4], d10, sx12, id1[4]);
-    acc[5] = sub_accum(acc[5], d10, sx13, id1[5]);
-    acc[6] = sub_accum(acc[6], d11, sx12, id1[6]);
-    acc[7] = sub_accum(acc[7], d11, sx13, id1[7]);
-  }
-  if (g < in_ng) {
-    const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+  float acc[kE] = {};
+  auto step_g = [&](const uint8_t* sub, uint32_t g) __attribute__((always_inline)) {
     const W4A32 af = w4a4_load_a32(sub, g_row, q_col);
     const float d0 = (float) (*(const _Float16*) (sub + 256u + sc_off0));
     const float d1 = (float) (*(const _Float16*) (sub + 256u + sc_off0 + 8u));
     const uint32_t x_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + g * 16u + q_col * 4u) : 0u;
-    const uint32_t x_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
-    const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
-    const float sx0 = ok_d[0] ? iasx[(uint64_t) dt[0] * in_ng + g] : 0.0f;
-    const float sx1 = ok_d[1] ? iasx[(uint64_t) dt[1] * in_ng + g] : 0.0f;
-    const float sx2 = ok_d[2] ? iasx[(uint64_t) dt[2] * in_ng + g] : 0.0f;
-    const float sx3 = ok_d[3] ? iasx[(uint64_t) dt[3] * in_ng + g] : 0.0f;
-    acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
-    acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
-    acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
-    acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
-    acc[4] = sub_accum(acc[4], d0, sx2, id[4]);
-    acc[5] = sub_accum(acc[5], d0, sx3, id[5]);
-    acc[6] = sub_accum(acc[6], d1, sx2, id[6]);
-    acc[7] = sub_accum(acc[7], d1, sx3, id[7]);
+    const float sx0 = ok0 ? iasx[(uint64_t) dt0 * in_ng + g] : 0.0f;
+    const float sx1 = ok1 ? iasx[(uint64_t) dt1 * in_ng + g] : 0.0f;
+    if constexpr (N8) {
+      const osmos_i4 id = w4a4_mma_s8_k32_n8(af, w4a4_unpack_b32_n8(x_lo));
+      acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
+      acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
+      acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
+      acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
+    } else {
+      const uint32_t x_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
+      const osmos_i8 id = w4a4_mma_s8_k32(af, w4a4_unpack_b32(x_lo, x_hi));
+      const float sx2 = ok2 ? iasx[(uint64_t) dt2 * in_ng + g] : 0.0f;
+      const float sx3 = ok3 ? iasx[(uint64_t) dt3 * in_ng + g] : 0.0f;
+      acc[0] = sub_accum(acc[0], d0, sx0, id[0]);
+      acc[1] = sub_accum(acc[1], d0, sx1, id[1]);
+      acc[2] = sub_accum(acc[2], d1, sx0, id[2]);
+      acc[3] = sub_accum(acc[3], d1, sx1, id[3]);
+      acc[4] = sub_accum(acc[4], d0, sx2, id[4]);
+      acc[5] = sub_accum(acc[5], d0, sx3, id[5]);
+      acc[6] = sub_accum(acc[6], d1, sx2, id[6]);
+      acc[7] = sub_accum(acc[7], d1, sx3, id[7]);
+    }
+  };
+  uint32_t g = 0u;
+  for (; g + 2u <= in_ng; g += 2u) {
+    const uint8_t* sub0 = wp + (uint64_t) g * kSubTileBytes;
+    step_g(sub0, g);
+    step_g(sub0 + kSubTileBytes, g + 1u);
   }
+  if (g < in_ng) step_g(wp + (uint64_t) g * kSubTileBytes, g);
+
   const uint32_t r0 = sub_t * 16u + g_row;
   if (is_up) {
-    sh_up[dt[0]][r0] = acc[0], sh_up[dt[0]][r0 + 8u] = acc[2];
-    sh_up[dt[1]][r0] = acc[1], sh_up[dt[1]][r0 + 8u] = acc[3];
-    sh_up[dt[2]][r0] = acc[4], sh_up[dt[2]][r0 + 8u] = acc[6];
-    sh_up[dt[3]][r0] = acc[5], sh_up[dt[3]][r0 + 8u] = acc[7];
+    if (ok0) sh_buf[dt0][r0] = acc[0], sh_buf[dt0][r0 + 8u] = acc[2];
+    if (ok1) sh_buf[dt1][r0] = acc[1], sh_buf[dt1][r0 + 8u] = acc[3];
+    if constexpr (!N8) {
+      if (ok2) sh_buf[dt2][r0] = acc[4], sh_buf[dt2][r0 + 8u] = acc[6];
+      if (ok3) sh_buf[dt3][r0] = acc[5], sh_buf[dt3][r0 + 8u] = acc[7];
+    }
   }
   __syncthreads();
   if (!is_up) {
-    sh_sw[dt[0]][r0] = silu_f(acc[0]) * sh_up[dt[0]][r0];
-    sh_sw[dt[0]][r0 + 8u] = silu_f(acc[2]) * sh_up[dt[0]][r0 + 8u];
-    sh_sw[dt[1]][r0] = silu_f(acc[1]) * sh_up[dt[1]][r0];
-    sh_sw[dt[1]][r0 + 8u] = silu_f(acc[3]) * sh_up[dt[1]][r0 + 8u];
-    sh_sw[dt[2]][r0] = silu_f(acc[4]) * sh_up[dt[2]][r0];
-    sh_sw[dt[2]][r0 + 8u] = silu_f(acc[6]) * sh_up[dt[2]][r0 + 8u];
-    sh_sw[dt[3]][r0] = silu_f(acc[5]) * sh_up[dt[3]][r0];
-    sh_sw[dt[3]][r0 + 8u] = silu_f(acc[7]) * sh_up[dt[3]][r0 + 8u];
+    if (ok0) sh_buf[dt0][r0] = silu_f(acc[0]) * sh_buf[dt0][r0], sh_buf[dt0][r0 + 8u] = silu_f(acc[2]) * sh_buf[dt0][r0 + 8u];
+    if (ok1) sh_buf[dt1][r0] = silu_f(acc[1]) * sh_buf[dt1][r0], sh_buf[dt1][r0 + 8u] = silu_f(acc[3]) * sh_buf[dt1][r0 + 8u];
+    if constexpr (!N8) {
+      if (ok2) sh_buf[dt2][r0] = silu_f(acc[4]) * sh_buf[dt2][r0], sh_buf[dt2][r0 + 8u] = silu_f(acc[6]) * sh_buf[dt2][r0 + 8u];
+      if (ok3) sh_buf[dt3][r0] = silu_f(acc[5]) * sh_buf[dt3][r0], sh_buf[dt3][r0 + 8u] = silu_f(acc[7]) * sh_buf[dt3][r0 + 8u];
+    }
   }
   __syncthreads();
   const uint32_t col_base = og * kGroup;
   for (uint32_t lt = wave; lt < n_tok; lt += 4u) {
-    const float v = rht32(sh_sw[lt][lane], lane, col_base);
+    const float v = rht32(sh_buf[lt][lane], lane, col_base);
     float sx = 0.0f;
     quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + (uint64_t) lt * out_cols_b + og * 16u), sx);
     if (lane == 0u) oasx[(uint64_t) lt * out_ng + og] = sx;
@@ -2216,12 +2312,24 @@ bool w4a4_mat_multi(const W4a4Out* outs, uint32_t n_out, uint32_t cols, const W4
     w4a4_decode1_kernel<<<dim3(total_tiles), dim3(128), 0, st(stream)>>>(ms, ng, act->q, act->sx);
     return ok();
   }
-  if (n <= 16u) {
-    if (total_tiles < 1024u && ng >= 4u) {
-      w4a4_wmma_cuda_m16_ks4<<<dim3(total_tiles), dim3(128), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
+  if (n <= 8u) {
+    if (total_tiles < 1024u && ng >= 16u) {
+      w4a4_wmma_cuda_m16_ks<8, true><<<dim3(total_tiles), dim3(256), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
       return ok();
     }
-    w4a4_wmma_cuda_m16<<<dim3((total_tiles + 1u) / 2u), dim3(64), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
+    if (total_tiles < 1024u && ng >= 4u) {
+      w4a4_wmma_cuda_m16_ks<4, true><<<dim3(total_tiles), dim3(128), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
+      return ok();
+    }
+    w4a4_wmma_cuda_m16<true><<<dim3((total_tiles + 1u) / 2u), dim3(64), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
+    return ok();
+  }
+  if (n <= 16u) {
+    if (total_tiles < 1024u && ng >= 4u) {
+      w4a4_wmma_cuda_m16_ks<4, false><<<dim3(total_tiles), dim3(128), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
+      return ok();
+    }
+    w4a4_wmma_cuda_m16<false><<<dim3((total_tiles + 1u) / 2u), dim3(64), 0, st(stream)>>>(ms, ng, n, act->q, act->sx);
     return ok();
   }
   if (n <= 32u) {
@@ -2273,8 +2381,23 @@ bool w4a4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows, uint32_t
         (const uint8_t*) wg, (const uint8_t*) wu, in_ng, in_act->q, in_act->sx, out_act->q, out_act->sx);
     return ok();
   }
+  if (n <= 8u) {
+    if (out_ng <= 64u && in_ng >= 8u) {
+      w4a4_gate_up_swiglu_small_cuda_ks8<true><<<dim3(out_ng), dim3(512), 0, st(stream)>>>(
+          (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
+      return ok();
+    }
+    w4a4_gate_up_swiglu_small_cuda<true><<<dim3(out_ng), dim3(128), 0, st(stream)>>>(
+        (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
+    return ok();
+  }
   if (n <= 16u) {
-    w4a4_gate_up_swiglu_small_cuda<<<dim3(out_ng), dim3(128), 0, st(stream)>>>(
+    if (out_ng <= 64u && in_ng >= 8u) {
+      w4a4_gate_up_swiglu_small_cuda_ks8<false><<<dim3(out_ng), dim3(512), 0, st(stream)>>>(
+          (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
+      return ok();
+    }
+    w4a4_gate_up_swiglu_small_cuda<false><<<dim3(out_ng), dim3(128), 0, st(stream)>>>(
         (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
     return ok();
   }

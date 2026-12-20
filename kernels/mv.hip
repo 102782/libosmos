@@ -121,11 +121,16 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   constexpr Tune k = tune(T, NT);
   if constexpr (T == quant::kF32)
     if (rows < (uint64_t) cus() * mv::kWavesPerBlock * k.r) return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
-  // BF16 on CUDA (sm_120, 170 SMs): 128-bit coalesced BF16 loads with U=4 (divides 3072/4096 cleanly with zero tail
-  // and keeps register pressure low); WPB=4 on short rows to saturate 170 SMs (0-ULP exact).
-  if constexpr (osmos_cuda && T == quant::kBF16 && NT == 1) {
-    if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
-    return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+  // BF16 on CUDA (sm_120, 170 SMs): 128-bit coalesced BF16 loads with U=4; WPB=1 on short rows (<=512) spreads
+  // narrow projections (hc_inject 4x2048, router, ssm gates) across SMs instead of clamping to 1 CTA (0-ULP exact).
+  if constexpr (osmos_cuda && T == quant::kBF16) {
+    if constexpr (NT == 1) {
+      if (rows <= 512u) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
+      if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+    } else if (rows <= 512u) {
+      return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
+    }
   }
   // BF16 on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=8 for >= 2048-col large matrices (and 2048-col rows);
   // NT=3..4 large tall matrices: U=4 for cols <= 4096 (-20.8% on 19616x3072 NT=4), R=2 U=1 for cols > 4096 (-3.5% on 36864x5632).

@@ -518,6 +518,15 @@ bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hip
       }
     }
   }
+  if constexpr (CT == 1 && ((T == quant::kQ8_0 && S::kSlab == 128) ||
+                            ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128)))) {
+    if (z == 1u && n <= 8u && rt <= 512u) {
+      mm::kernel_n8<T, S><<<dim3(rt, nm, 1u), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+          m.y[0], m.y[1], m.ys[0], m.ys[1]);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
 #endif
   mm::kernel<T, S, CT><<<dim3(rt, nm, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n, m.y[0],
@@ -816,6 +825,16 @@ bool gm_gemm(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm
 template <quant::Type T, int CT, typename S>
 bool gm_shape(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
   const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
+#if defined(__CUDACC__)
+  if constexpr (CT == 1 && ((T == quant::kQ8_0 && S::kSlab == 128) ||
+                            ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128)))) {
+    if (z == 1u && n <= 8u) {
+      mm::kernel_gated_mean_n8<T, S><<<dim3(gm.dim / mm::kTile, 1, 1), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t*) w, cols, (const _Float16*) x16, n, gm);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+#endif
   mm::kernel_gated_mean<T, S, CT><<<dim3(gm.dim / mm::kTile, 1, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t*) w, cols, (const _Float16*) x16, n, gm);
   return hipGetLastError() == hipSuccess;

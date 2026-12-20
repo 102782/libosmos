@@ -97,6 +97,9 @@ struct W4A32 {
 struct W4B32 {
   int32_t r[4];
 };
+struct W4B32_N8 {
+  int32_t r[2];
+};
 
 __device__ inline W4A32 w4a4_load_a32(const uint8_t* sub, uint32_t g_row, uint32_t q_col) {
   const uint32_t w_lo = *(const uint32_t*) (sub + g_row * 16u + q_col * 4u);
@@ -110,6 +113,10 @@ __device__ inline W4B32 w4a4_unpack_b32(uint32_t x_lo, uint32_t x_hi) {
            i4_sext4(x_hi & 0x0F0F0F0Fu), i4_sext4((x_hi >> 4) & 0x0F0F0F0Fu)}};
 }
 
+__device__ inline W4B32_N8 w4a4_unpack_b32_n8(uint32_t x_lo) {
+  return {{i4_sext4(x_lo & 0x0F0F0F0Fu), i4_sext4((x_lo >> 4) & 0x0F0F0F0Fu)}};
+}
+
 __device__ inline osmos_i8 w4a4_mma_s8_k32(W4A32 a, W4B32 b) {
   int d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -119,6 +126,14 @@ __device__ inline osmos_i8 w4a4_mma_s8_k32(W4A32 a, W4B32 b) {
       : "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
       : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[2]), "r"(b.r[3]));
   return osmos_i8{d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
+}
+
+__device__ inline osmos_i4 w4a4_mma_s8_k32_n8(W4A32 a, W4B32_N8 b) {
+  int d[4] = {0, 0, 0, 0};
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
+  return osmos_i4{d[0], d[1], d[2], d[3]};
 }
 #endif
 
