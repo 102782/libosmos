@@ -67,6 +67,11 @@ typedef struct DevExperts
 } DevExperts;
 
 void dev_experts_destroy(DevExperts *de);
+/* Place highest-priority live units into discrete GPU Tier-0 VRAM slabs (up to budget_cap bytes, reserving
+   vram_reserve bytes past ledger headroom). Populates de, vram_tab[layers * 3 * experts], and in_vram[layers * experts]. */
+bool dev_experts_load_tier0(OsmosLedger *ledger, const PoolUnit *units, uint32_t layers, uint32_t experts,
+                            const uint32_t *order, const bool *live, uint64_t budget_cap, uint64_t vram_reserve,
+                            DevExperts *de, const void **vram_tab, bool *in_vram, char err[OSMOS_ERR]);
 
 /* Resident GPU W4H32 slabs for --int4 MoE experts (owned by Experts, freed by experts_destroy) */
 typedef struct W4a4Experts

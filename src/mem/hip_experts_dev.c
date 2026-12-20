@@ -106,12 +106,13 @@ float experts_resident_frac(const Experts *e, bool whole)
 }
 
 /* Stream Tier 0 units from regular fds into <= DEV_SLAB_MAX device VRAM slabs (0 internal waste) */
-static bool load_vram_tier(const ExpertsSetup *s, const PoolUnit *units, const uint32_t *list, size_t cnt,
-                           const void **h_tab, DevExperts *de, char err[OSMOS_ERR])
+static bool load_vram_slabs(OsmosLedger *ledger, const PoolUnit *units, uint32_t E, const ExpertTensors *tensors,
+                            const uint32_t *list, size_t cnt, const void **h_tab, bool *in_vram, DevExperts *de,
+                            char err[OSMOS_ERR])
 {
   if (!cnt)
     return true;
-  de->ledger = s->ledger;
+  de->ledger = ledger;
   uint32_t n_slabs = 0;
   for (size_t i = 0; i < cnt;)
   {
@@ -144,11 +145,11 @@ static bool load_vram_tier(const ExpertsSetup *s, const PoolUnit *units, const u
       sb += ub, i++;
     }
     void *slab = NULL;
-    const hipError_t he = ledger_malloc(s->ledger, &slab, sb);
+    const hipError_t he = ledger_malloc(ledger, &slab, sb);
     if (he != hipSuccess)
     {
       free(stage), dev_experts_destroy(de);
-      return ledger_check(s->ledger, he, err, "VRAM expert slab");
+      return ledger_check(ledger, he, err, "VRAM expert slab");
     }
     de->slabs[si++] = slab;
     de->bytes += sb;
@@ -180,12 +181,79 @@ static bool load_vram_tier(const ExpertsSetup *s, const PoolUnit *units, const u
         }
         off += align_up(pu->part[p].bytes, DEV_PART_ALIGN);
       }
-      record_parts(h_tab, s->tensors, s->n_experts, u, ptrs, pu->n_parts);
+      if (tensors)
+        record_parts(h_tab, tensors, E, u, ptrs, pu->n_parts);
+      else
+      {
+        const uint32_t l = u / E, e = u % E;
+        const size_t base = (size_t)l * 3u * E + e;
+        for (int p = 0; p < pu->n_parts && p < POOL_PARTS; p++)
+          h_tab[base + (size_t)p * E] = ptrs[p];
+        if (pu->n_parts == 2)
+          h_tab[base + 2u * E] = ptrs[1];
+      }
+      if (in_vram)
+        in_vram[u] = true;
     }
   }
   free(stage);
   de->n_units = cnt;
   return true;
+}
+
+static bool load_vram_tier(const ExpertsSetup *s, const PoolUnit *units, const uint32_t *list, size_t cnt,
+                           const void **h_tab, DevExperts *de, char err[OSMOS_ERR])
+{
+  return load_vram_slabs(s->ledger, units, s->n_experts, s->tensors, list, cnt, h_tab, NULL, de, err);
+}
+
+bool dev_experts_load_tier0(OsmosLedger *ledger, const PoolUnit *units, uint32_t layers, uint32_t experts,
+                            const uint32_t *order, const bool *live, uint64_t budget_cap, uint64_t vram_reserve,
+                            DevExperts *de, const void **vram_tab, bool *in_vram, char err[OSMOS_ERR])
+{
+  if (!de || !units || !order || !vram_tab || !in_vram || !layers || !experts)
+    return osmos_fail(err, "dev_experts_load_tier0: invalid arguments"), false;
+  memset(de, 0, sizeof *de);
+  const size_t n = (size_t)layers * experts;
+  memset(in_vram, 0, n * sizeof *in_vram);
+  memset((void *)vram_tab, 0, n * 3u * sizeof *vram_tab);
+  if (!ledger_is_discrete(ledger) || !budget_cap)
+    return true;
+  int dev_id = 0;
+  GpuDeviceInfo info = {0};
+  double vbw = 1000.0;
+  if (hipGetDevice(&dev_id) == hipSuccess && gpu_device_info(dev_id, &info) && info.bw_gbps > 0.0)
+    vbw = info.bw_gbps;
+  const uint64_t vl = ledger_vram_left_settled(ledger);
+  const uint64_t vres = vram_reserve ? vram_reserve : DEV_EXPERT_DEFAULT_SLACK;
+  const uint64_t v_avail = vl > vres ? vl - vres : 0;
+  const uint64_t v_cap = v_avail < budget_cap ? v_avail : budget_cap;
+  if (!v_cap)
+    return true;
+
+  uint32_t *live_order = malloc(n * sizeof *live_order);
+  int *tier_of = malloc(n * sizeof *tier_of);
+  uint32_t *vlist = malloc(n * sizeof *vlist);
+  if (!live_order || !tier_of || !vlist)
+    return free(live_order), free(tier_of), free(vlist), osmos_fail(err, "out of memory (VRAM tier0 plan)"), false;
+  size_t n_live = 0;
+  for (size_t i = 0; i < n; i++)
+    if (!live || live[order[i]])
+      live_order[n_live++] = order[i];
+  MemTier vtier = {.kind = MEM_TIER_VRAM, .device = dev_id, .bw_gbps = vbw, .capacity = v_cap};
+  uint64_t used = 0;
+  (void)mem_tier_assign(units, n, live_order, n_live, DEV_PART_ALIGN, &vtier, 1u, tier_of, &used);
+  size_t vcnt = 0;
+  for (size_t u = 0; u < n; u++)
+    if (tier_of[u] == 0)
+      vlist[vcnt++] = (uint32_t)u;
+  if (vcnt > 1)
+    qsort_r(vlist, vcnt, sizeof *vlist, cmp_unit_disk, (void *)units);
+  const bool ok = load_vram_slabs(ledger, units, experts, NULL, vlist, vcnt, vram_tab, in_vram, de, err);
+  if (ok)
+    de->total_units = n_live;
+  free(live_order), free(tier_of), free(vlist);
+  return ok;
 }
 
 /* Load Tier 1 units sequentially into a single UVA pinned HostSlots region (whole-resident overflow) */

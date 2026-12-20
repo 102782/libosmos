@@ -181,7 +181,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       osmos_wave_barrier();
 #pragma unroll
       for (int g = 0; g < G; g++) {
-        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
         const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
         acc[0] = osmos_mma(ag, bg, acc[0]);
       }
@@ -238,14 +238,14 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       // running the exact same osmos_mma chain in g = 0..G-1 order (0-ULP identical)
 #pragma unroll
       for (int g = 0; g < G; g++) {
-        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
         const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
         acc[0] = osmos_mma(ag, bg, acc[0]);
       }
       osmos_wave_barrier();
     } else {
       osmos_fa a[G];
-      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
       osmos_wave_barrier();
       if (kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
         osmos_fb bc[G], bn[G];
@@ -428,7 +428,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
           osmos_fa a[RM];
           osmos_fb bn[RN];
 #pragma unroll
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           if (g + 1 < G) {
             const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
 #pragma unroll
@@ -449,7 +449,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
           osmos_fa a[RM];
           osmos_fb b[RN];
 #pragma unroll
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           const uint64_t g_off = g_base + (uint64_t) g * kFrag;
 #pragma unroll
           for (int j = 0; j < RN; j++) b[j] = osmos_load_b(xb[j] + g_off);
@@ -522,7 +522,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
-  if constexpr (!osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R)) {
+  if constexpr (osmos_cuda || T == quant::kBF16 || T == quant::kBF16R) {
     constexpr int kEpiStride = kTile + 1;
     static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
     __syncthreads();
@@ -591,7 +591,7 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
   }
   const uint32_t row0 = bx * BM, c0 = bz * BN;
   if (row0 >= rows) return;
-  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31, col = lane & 15;
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31;
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
@@ -606,7 +606,7 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
   const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
   constexpr int kHStride = kTile + 2;
   static_assert(8 * kTile * kHStride * sizeof(_Float16) <= sizeof(lds2), "lds2 fits per-wave 16x18 f16 tile");
-  const bool fast_store = !osmos_cuda && (((uintptr_t) xe16 & 15u) == 0u);
+  const bool fast_store = (((uintptr_t) xe16 & 15u) == 0u);
   if (fast_store) __syncthreads();
   _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) ((uint8_t*) lds2 + wave * kTile * kHStride * sizeof(_Float16));
   bool over = false;
@@ -619,19 +619,19 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
       const uint32_t r0 = row0 + (wr * RM + i) * kTile;
       if (r0 >= rows) continue;
       if (fast_store) {
-        const uint32_t t = t_tile + (uint32_t) col;
-        if (t < n) {
 #pragma unroll
-          for (int e = 0; e < 8; e++) {
+        for (int e = 0; e < 8; e++) {
+          const uint32_t ce = (uint32_t) osmos_acc_col(e);
+          const uint32_t t = t_tile + ce;
+          _Float16 hv = (_Float16) 0.0f;
+          if (t < n) {
             const float uv = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
             float val = m5act::clamped_relu2(uv, clamp_scale, inv_clamp);
             over |= !(fabsf(val) <= kF16Max);
             osmos_keep(val);
-            hepi[col][osmos_acc_row(e)] = (_Float16) val;
+            hv = (_Float16) val;
           }
-        } else {
-#pragma unroll
-          for (int e = 0; e < 8; e++) hepi[col][osmos_acc_row(e)] = (_Float16) 0.0f;
+          hepi[ce][osmos_acc_row(e)] = hv;
         }
         osmos_wave_barrier();
         const int tk = lane >> 1, c_off = (lane & 1) * 8;
@@ -775,8 +775,8 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
             ag[i] = *(const osmos_h16*) (lg + lr * RL + gs * 16);
             au[i] = *(const osmos_h16*) (lu + lr * RL + gs * 16);
           } else {
-            ag[i] = osmos_load_a(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
-            au[i] = osmos_load_a(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
+            ag[i] = osmos_load_a_lds(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
+            au[i] = osmos_load_a_lds(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
           }
         }
 #pragma unroll

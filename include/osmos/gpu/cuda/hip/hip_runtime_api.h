@@ -63,6 +63,18 @@ typedef cudaEvent_t hipEvent_t;
 #define hipEventElapsedTime cudaEventElapsedTime
 #define hipLaunchKernel cudaLaunchKernel
 
+/* CUDA Graph capture & replay (discrete GPU decode launch-overhead elimination) */
+#define OSMOS_HAS_CUDA_GRAPHS 1
+typedef cudaGraph_t hipGraph_t;
+typedef cudaGraphExec_t hipGraphExec_t;
+#define hipStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
+#define hipStreamBeginCapture cudaStreamBeginCapture
+#define hipStreamEndCapture cudaStreamEndCapture
+#define hipGraphInstantiate(exec, graph) cudaGraphInstantiate((exec), (graph), 0)
+#define hipGraphLaunch cudaGraphLaunch
+#define hipGraphExecDestroy cudaGraphExecDestroy
+#define hipGraphDestroy cudaGraphDestroy
+
 #define hipSetDeviceFlags cudaSetDeviceFlags
 #define hipDeviceScheduleBlockingSync cudaDeviceScheduleBlockingSync
 #define hipInit(flags) cudaFree(0) /* (the runtime's context made: CUDA starts it on first use) */

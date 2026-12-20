@@ -178,6 +178,8 @@ struct Forward
   HostSlots *hs;           /* the membrane's memory: registered host pages an O_DIRECT read DMAs into */
   HostSlots *hs_stream;    /* the stream's */
   Membrane *mem; /* every expert's cache and a prompt's stream (membrane.h) */
+  DevExperts dev_ex;       /* Tier-0 resident VRAM slabs for hottest routed experts on discrete GPUs */
+  const void **vram_tab;   /* [n_layers][3][n_experts] host table of Tier-0 VRAM part pointers (NULL if non-VRAM) */
   Resident *res;            /* the layers' tensors and a share of the experts, in GPU memory (resident.h) */
   HipSlots *gpu_slots;      /* res's memory (hip_slots.h): made before it, destroyed after */
   uint32_t n_expert_units;  /* the pool's units: layer * n_experts + expert */
@@ -390,6 +392,19 @@ static inline bool fwd_small(const Forward *f, uint32_t picks)
   return f->lane && !f->reading && picks < (uint32_t)f->g->n_experts;
 }
 
+static inline bool fwd_vram_ready(const Forward *f, uint32_t unit, const void *ex[POOL_PARTS])
+{
+  if (!f->vram_tab)
+    return false;
+  const uint32_t E = (uint32_t)f->g->n_experts, l = unit / E, e = unit % E;
+  const size_t base = (size_t)l * 3u * E + e;
+  if (!f->vram_tab[base])
+    return false;
+  if (ex)
+    ex[0] = f->vram_tab[base], ex[1] = f->vram_tab[base + E], ex[2] = f->vram_tab[base + 2u * E];
+  return true;
+}
+
 /* a resident tensor's bytes as the GPU reads them (its copy in the resident set) */
 static inline const uint8_t *fwd_dev(const Forward *f, const GgufTensor *t)
 {
@@ -526,7 +541,9 @@ bool fwd_engram(Forward *f, int l, int nth, char *err);
 /* hip_ds4_seq.c: sequence lifecycle reset and tap-scrub helpers shared with hip_ds4_state.c */
 void fwd_seq_reset(Seq *s);
 void fwd_scrub_taps(Forward *f, const Seq *s, int32_t from_pos);
-/* hip_ds4_resident.c's, for hip_ds4_make.c: the dense part, the experts' pool, the tables, and the guess's routers */
+/* hip_ds4_resident.c's, for hip_ds4_make.c and hip_ds4_draft_make.c: VRAM resident slots + dense/experts setup */
+Slots fwd_vram_slots(OsmosLedger *ledger);
+bool fwd_vram_upload(void *dev, const void *host, uint64_t bytes, void *ctx);
 bool fwd_dense(Forward *f, char *err);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
 void fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */

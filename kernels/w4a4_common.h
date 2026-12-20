@@ -87,6 +87,41 @@ __device__ inline int i4_sext4(uint32_t u) {
   return (int) (u | ((u & 0x08080808u) * 0x1Eu));
 }
 
+#if defined(__CUDACC__)
+// Native CUDA mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 primitives for W4H32 (0-ULP bit-exact):
+// Uses permutation-invariance of integer dot products to place even nibbles in k[0..15] and odd nibbles in k[16..31],
+// avoiding byte-interleave overhead and emitting 1 full-width IMMA.16832.S8.S8 per 16x8x32 tile on sm_120.
+struct W4A32 {
+  int32_t r[4];
+};
+struct W4B32 {
+  int32_t r[4];
+};
+
+__device__ inline W4A32 w4a4_load_a32(const uint8_t* sub, uint32_t g_row, uint32_t q_col) {
+  const uint32_t w_lo = *(const uint32_t*) (sub + g_row * 16u + q_col * 4u);
+  const uint32_t w_hi = *(const uint32_t*) (sub + (g_row + 8u) * 16u + q_col * 4u);
+  return {{i4_sext4(w_lo & 0x0F0F0F0Fu), i4_sext4(w_hi & 0x0F0F0F0Fu),
+           i4_sext4((w_lo >> 4) & 0x0F0F0F0Fu), i4_sext4((w_hi >> 4) & 0x0F0F0F0Fu)}};
+}
+
+__device__ inline W4B32 w4a4_unpack_b32(uint32_t x_lo, uint32_t x_hi) {
+  return {{i4_sext4(x_lo & 0x0F0F0F0Fu), i4_sext4((x_lo >> 4) & 0x0F0F0F0Fu),
+           i4_sext4(x_hi & 0x0F0F0F0Fu), i4_sext4((x_hi >> 4) & 0x0F0F0F0Fu)}};
+}
+
+__device__ inline osmos_i8 w4a4_mma_s8_k32(W4A32 a, W4B32 b) {
+  int d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[2]), "r"(b.r[3]));
+  return osmos_i8{d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
+}
+#endif
+
 // Exact 16-element signed 4-bit dot product via 4x sudot4 / __dp4a (0-ULP identical to v_wmma_i32_16x16x16_iu4_w32).
 __device__ inline int32_t dot16_i4(uint2 w, uint2 x) {
   int d = 0;

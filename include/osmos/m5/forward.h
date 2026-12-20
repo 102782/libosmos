@@ -49,6 +49,7 @@ typedef struct M5Options
   int devices[8];  /* explicit GPU device IDs for multi-GPU layer split (n_devices <= 1: single current device) */
   uint32_t n_devices;
   uint32_t lanes;  /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
+  int cpu_threads; /* CPU offload worker threads for Tier-1 pinned-RAM experts (0: off, GPU only) */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */

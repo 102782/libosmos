@@ -161,6 +161,22 @@ static bool copy_on_stream(void *dst, const void *src, uint64_t bytes, void *ctx
   return ops_copy(dst, src, bytes, NULL);
 }
 
+static void *vram_slot_alloc(uint64_t bytes, void *ctx)
+{
+  void *p = NULL;
+  return ledger_malloc((OsmosLedger *)ctx, &p, bytes) == hipSuccess ? p : NULL;
+}
+
+static void vram_slot_free(void *dev, void *ctx) { ledger_free((OsmosLedger *)ctx, dev); }
+
+Slots fwd_vram_slots(OsmosLedger *ledger) { return (Slots){vram_slot_alloc, vram_slot_free, ledger}; }
+
+bool fwd_vram_upload(void *dev, const void *host, uint64_t bytes, void *ctx)
+{
+  (void)ctx;
+  return !bytes || hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice) == hipSuccess;
+}
+
 bool fwd_dense(Forward *f, char *err)
 {
   const Weights *w = f->w;
@@ -204,8 +220,13 @@ bool fwd_dense(Forward *f, char *err)
       res[i].part[1] = (PoolRange){-1, 0, QUANT_Q5_KR_BYTES(rows, cols) - t_res[i]->bytes}, res[i].n_parts = 2;
   }
   char perr[OSMOS_ERR] = "";
-  if (!(f->gpu_slots = hip_slots_create(f->ledger, perr)) ||
-      !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), FWD_FETCH_THREADS, perr)))
+  if (ledger_is_discrete(f->ledger))
+  {
+    if (!(f->res = resident_create_upload(res, n_t, fwd_vram_slots(f->ledger), fwd_vram_upload, FWD_FETCH_THREADS, perr)))
+      ok = osmos_fail(err, "%s", perr);
+  }
+  else if (!(f->gpu_slots = hip_slots_create(f->ledger, perr)) ||
+           !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), FWD_FETCH_THREADS, perr)))
     ok = osmos_fail(err, "%s", perr);
   for (size_t i = 0; ok && i < n_t; i++)
   {
@@ -328,28 +349,91 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
       return true;
     }
   }
-  ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
+  const size_t n_u = (size_t)f->n_layers * E;
+  bool *live_mem = NULL;
+  uint32_t *order_mem = NULL;
+  bool discrete_tier0 = false;
+  if (ok && ledger_is_discrete(f->ledger) && !huge_pages && budget > fixed)
+  {
+    const uint64_t exp_budget = budget - fixed;
+    const uint64_t vres = guess_b + (512ull << 20);
+    bool *in_vram = calloc(n_u, sizeof *in_vram);
+    f->vram_tab = calloc(n_u * 3u, sizeof *f->vram_tab);
+    ok = (in_vram && f->vram_tab) || osmos_fail(err, "out of memory (ds4 VRAM tier0)");
+    ok = ok && dev_experts_load_tier0(f->ledger, f->units, (uint32_t)f->n_layers, E, order, f->live, exp_budget, vres,
+                                      &f->dev_ex, f->vram_tab, in_vram, err);
+    if (ok && f->dev_ex.n_units > 0)
+    {
+      discrete_tier0 = true;
+      live_mem = calloc(n_u, sizeof *live_mem);
+      order_mem = malloc(n_u * sizeof *order_mem);
+      ok = (live_mem && order_mem) || osmos_fail(err, "out of memory (ds4 tier1 plan)");
+      if (ok)
+      {
+        size_t k = 0;
+        for (size_t i = 0; i < n_u; i++)
+          if ((!f->live || f->live[order[i]]) && !in_vram[order[i]])
+            live_mem[order[i]] = true, order_mem[k++] = order[i];
+        const size_t n_live_mem = k;
+        for (size_t i = 0; i < n_u; i++)
+          if (!live_mem[order[i]])
+            order_mem[k++] = order[i];
+        if (n_live_mem == 0)
+        {
+          free(in_vram), free(live_mem), free(order_mem), free(order);
+          f->budget = fixed + f->dev_ex.bytes;
+          fwd_whole_init(f);
+          return true;
+        }
+      }
+    }
+    else if (ok)
+    {
+      free((void *)f->vram_tab), f->vram_tab = NULL;
+    }
+    free(in_vram);
+  }
+  const uint32_t *plan_order = discrete_tier0 ? order_mem : order;
+  const bool *plan_live = discrete_tier0 ? live_mem : f->live;
+  uint64_t plan_budget = budget, plan_fixed = fixed;
+  if (ok && ledger_is_discrete(f->ledger))
+  {
+    const uint64_t rl = ledger_ram_left_settled(f->ledger);
+    const uint64_t r_cap = rl > (64ull << 20) ? rl - (64ull << 20) : 1;
+    const uint64_t exp_b = budget > fixed ? budget - fixed : 1;
+    const uint64_t rem_b = exp_b > f->dev_ex.bytes ? exp_b - f->dev_ex.bytes : 1;
+    plan_budget = rem_b < r_cap ? rem_b : r_cap;
+    plan_fixed = 0;
+  }
+  ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, plan_order, plan_live, 0, plan_budget, plan_fixed,
+                           ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan (their units, or their order)"));
   /* A3: whole-resident builds never guess -> skip guess_router (-146 MiB VRAM); streamed builds account & build it */
   if (ok && plan.n_warm < plan.n_live && guess_b)
   {
     ok = fwd_guess_routers(f, f->w, err);
     fixed = built(f);
-    ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
-                osmos_fail(err, "the experts' plan (their units, or their order)"));
+    if (!ledger_is_discrete(f->ledger))
+    {
+      plan_fixed = fixed;
+      ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, plan_order, plan_live, 0, plan_budget, plan_fixed,
+                               ARENA_GRAIN, &plan) ||
+                  osmos_fail(err, "the experts' plan (their units, or their order)"));
+    }
   }
   ok = ok && (direct_units(f, f->units) || osmos_fail(err, "out of memory (the pools' units)"));
   if (ok)
   {
     Experts ex;
     plan.huge_pages = huge_pages;
-    ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, order, &plan, ARENA_GRAIN, FWD_FETCH_THREADS,
-                        copy_on_stream, NULL, f->ahead_limit, false, &ex, err);
+    const membrane_copy_fn copy_fn = ledger_is_discrete(f->ledger) ? experts_host_copy : copy_on_stream;
+    ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, plan_order, &plan, ARENA_GRAIN,
+                        FWD_FETCH_THREADS, copy_fn, NULL, f->ahead_limit, false, &ex, err);
     f->mem = ex.mem, f->hs = ex.slots, f->hs_stream = ex.stream;
   }
-  free(order);
+  free(live_mem), free(order_mem), free(order);
   if (ok)
-    f->budget = fixed + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
+    f->budget = fixed + f->dev_ex.bytes + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
   return ok;
 }
 
@@ -358,13 +442,32 @@ void fwd_whole_init(Forward *f)
   if (f->whole_checked)
     return;
   f->whole_checked = true;
-  if (!membrane_whole(f->mem))
+  if (f->mem && !membrane_whole(f->mem))
     return;
   const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
   const size_t n = (size_t)L * E;
-  const void **tab = experts_ready_tab(f->mem, L, E, 3);
-  if (!tab)
-    return;
+  const void **tab = NULL;
+  if (f->vram_tab)
+  {
+    tab = calloc(n * 3u, sizeof *tab);
+    if (!tab)
+      return;
+    for (uint32_t l = 0; l < L; l++)
+      for (uint32_t e = 0; e < E; e++)
+      {
+        const uint32_t u = l * E + e;
+        const size_t base = (size_t)l * 3u * E + e;
+        const void *ex[POOL_PARTS] = {NULL, NULL, NULL};
+        if (fwd_vram_ready(f, u, ex) || (f->mem && membrane_ready(f->mem, u, ex)))
+          tab[base] = ex[0], tab[base + E] = ex[1], tab[base + 2u * E] = ex[2];
+      }
+  }
+  else
+  {
+    tab = experts_ready_tab(f->mem, L, E, 3);
+    if (!tab)
+      return;
+  }
   const bool ok = fwd_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
                   fwd_put((void *)f->exp_tab, tab, n * 3 * sizeof *tab) &&
                   fwd_alloc(&f->bufs, &f->picks_d, n * sizeof *f->picks_d) &&

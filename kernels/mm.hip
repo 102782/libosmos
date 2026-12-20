@@ -243,11 +243,10 @@ struct GroupPlan {
                                 T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
                                 T == quant::kIQ1_S || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
                                 T == quant::kQ8_0;
-  // At n <= 64, 4-wave group_ct / group_rm avoid cross-wave K-loop barriers and double occupancy vs 32KB group_gemm
-  // for SL=128 codebook types and Q2_K, while group_gemm<2,2,2,4> wins decisively at n > 64.
+  // On CUDA (170-SM sm_120, 65536 regs/SM), group_gemm beats group_ct across all kGemm types including IQ1_M/IQ2/Q2_K.
   static constexpr bool kGemmMid =
-      kGemm && !(T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
-                 T == quant::kQ2_K);
+      kGemm && (osmos_cuda || !(T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
+                 T == quant::kQ2_K));
 };
 constexpr int kGroupRm = 2, kGroupGemmRm = 2, kGroupGemmRn = 2, kGroupGemmWr = 2, kGroupGemmWc = 4;
 
@@ -461,7 +460,7 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
   // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
   // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
-  if (gx * gy * gz <= kLowGridBlocks) {
+  if (!osmos_cuda && gx * gy * gz <= kLowGridBlocks) {
     mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
         <<<dim3(gx, gy, gz), 256, 0, s>>>(
             (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,

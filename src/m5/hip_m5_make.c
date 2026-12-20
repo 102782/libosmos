@@ -6,11 +6,14 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "lane.h"
 #include "m5_impl.h"
+#include "osmos/cpu/q8.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/mem/host_slots.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
@@ -46,6 +49,7 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
   f->int4 = o->int4, f->int4_dense = o->int4_dense;
   f->q8 = !o->no_int8 && q8_enabled();
+  f->cpu_threads = o->cpu_threads;
   f->vision = primary && o->vision;
   f->kv_q4 = o->kv_q4;
   f->kv_fmt = o->kv_q4 ? M5_KV_Q4_0 : (g->fp8_kv_cache ? M5_KV_FP8 : M5_KV_BF16);
@@ -134,6 +138,65 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
     return osmos_fail(err, "out of memory (expert pick counters)");
   if (f->whole && (!m5_alloc(&f->bufs, &f->picks_d, np_dev * 4u) || hipMemset(f->picks_d, 0, np_dev * 4u) != hipSuccess))
     return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (expert pick counters)");
+
+  /* Optional CPU offload lane for Tier-1 pinned-RAM routed experts on discrete GPUs (--cpu-threads N) */
+  if (f->cpu_threads > 0 && f->whole && f->ex.slots && f->h_tab && f->q8 && !f->w4a4_experts &&
+      (uint32_t)g->latent_dim % 256u == 0u && (uint32_t)g->ff_exp % 256u == 0u && cpu_q8_ready())
+  {
+    const uintptr_t rlo = (uintptr_t)host_slots_base(f->ex.slots);
+    const uintptr_t rhi = rlo + (uintptr_t)host_slots_bytes(f->ex.slots);
+    const uint32_t max_r = M5_MV_TOKENS * (uint32_t)g->n_used;
+    uint8_t *cslot = (max_r > 0 && max_r <= M5_CPU_MAX_ROWS) ? calloc(ml, 1u) : NULL;
+    bool any_cpu = false;
+    for (uint32_t s = 0; cslot && s < ml; s++)
+    {
+      if (!lane_q8_type(t[s].up->type) || !lane_q8_type(t[s].down->type))
+        continue;
+      const void *const *stab = f->h_tab + (size_t)s * 3u * E;
+      for (uint32_t e = 0; e < E; e++)
+      {
+        const uintptr_t addr = (uintptr_t)stab[e];
+        if (addr >= rlo && addr < rhi)
+        {
+          cslot[s] = 1u, any_cpu = true;
+          break;
+        }
+      }
+    }
+    if (!any_cpu)
+      free(cslot);
+    else
+    {
+      const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp;
+      int cores[CPU_LANE_THREADS_MAX];
+      const int *pin = cpu_lane_pick_cores(f->cpu_threads, cores) ? cores : NULL;
+      f->cpu_slot = cslot;
+      f->cpu = cpu_lane_create(f->cpu_threads, pin, max_r, lat, ffe);
+      if (!f->cpu)
+        return osmos_fail(err, "m5: CPU offload pool failed (%d threads)", f->cpu_threads);
+      f->ram_lo = rlo, f->ram_hi = rhi;
+      f->cpu_max_rows = max_r;
+      const bool cok = m5_alloc(&f->bufs, &f->cpu_logit_r, (uint64_t)M5_MV_TOKENS * E * M5_F) &&
+                       m5_alloc(&f->bufs, &f->cpu_rin_d, (uint64_t)M5_MV_TOKENS * lat * M5_F) &&
+                       m5_alloc(&f->bufs, &f->cpu_xq_d, (uint64_t)M5_MV_TOKENS * lat) &&
+                       m5_alloc(&f->bufs, &f->cpu_xqd_d, (uint64_t)M5_MV_TOKENS * (lat / 32u) * M5_F) &&
+                       gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_idx, &f->cpu_idx_d, (uint64_t)max_r * 4u) &&
+                       gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_wtok, &f->cpu_wtok_d,
+                                           (uint64_t)max_r * M5_F) &&
+                       m5_pinned(&f->bufs, &f->cpu_rin, (uint64_t)M5_MV_TOKENS * lat * M5_F) &&
+                       gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_y, &f->cpu_y_dev,
+                                           (uint64_t)max_r * lat * M5_F) &&
+                       gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_seq, &f->cpu_seq_dev, sizeof(uint32_t)) &&
+                       m5_pinned(&f->bufs, &f->cpu_tab_h, sizeof(M5CpuGpuTab)) &&
+                       m5_alloc(&f->bufs, &f->cpu_tab_d, sizeof(M5CpuGpuTab)) &&
+                       (f->cpu_x = malloc((size_t)max_r * lat * sizeof(float))) != NULL &&
+                       (f->cpu_w = malloc((size_t)max_r * sizeof(float))) != NULL &&
+                       (f->cpu_e = malloc((size_t)max_r * sizeof *f->cpu_e)) != NULL;
+      if (!cok)
+        return gpu_fail_alloc(f->ledger, err, "m5: memory refused (CPU offload lane buffers)");
+      *f->cpu_seq = 0u, f->cpu_value = 0u;
+    }
+  }
   return true;
 }
 
@@ -176,6 +239,20 @@ void m5_stage_destroy_body(M5Forward *f)
     return;
   if (f->st)
     (void)gpu_stream_drain(f->st);
+  cpu_lane_destroy(f->cpu);
+  f->cpu = NULL;
+  free(f->cpu_x), free(f->cpu_w), free(f->cpu_e), free(f->cpu_slot);
+  f->cpu_x = NULL, f->cpu_w = NULL, f->cpu_e = NULL, f->cpu_slot = NULL;
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  for (uint32_t i = 0; i < f->n_graphs; i++)
+    if (f->graphs[i].exec)
+      (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[i].exec), f->graphs[i].exec = NULL;
+  f->n_graphs = 0;
+  for (uint32_t i = 0; i < f->n_mtp_graphs; i++)
+    if (f->mtp_graphs[i].exec)
+      (void)hipGraphExecDestroy((hipGraphExec_t)f->mtp_graphs[i].exec), f->mtp_graphs[i].exec = NULL;
+  f->n_mtp_graphs = 0;
+#endif
   gpu_event_destroy(f->wait_ev);
   if (f->st)
     hipStreamDestroy((hipStream_t)f->st), f->st = NULL;

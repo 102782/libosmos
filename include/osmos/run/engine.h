@@ -107,6 +107,7 @@ typedef struct OsmosOptions
   bool kv_q4;                  /* native Q4_0 KV cache (osmos-serve's --kv-q4; Mistral 5's - others refuse it) */
   const char *devices;         /* multi-GPU device list ("auto" or "0,1,..."; NULL = single default GPU; Mistral 5's) */
   uint32_t lanes;              /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
+  int cpu_threads;             /* CPU offload worker threads for RAM-resident experts (0: off, GPU only) */
 } OsmosOptions;
 
 /*

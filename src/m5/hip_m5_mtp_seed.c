@@ -181,7 +181,7 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   const bool read = f->last_read;
   bool launched = (off > 0);
   if (ok && off > 0)
-    ok = mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
+    ok = m5_ctrl_sync(f) && mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
   /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring in batched GPU launches */
   M5TailCopy tail_batch[M5_TAIL_BATCH_MAX];
   uint32_t n_tail = 0;

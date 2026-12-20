@@ -360,10 +360,61 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
           cur->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + r] = sd->ssm_st[gi];
         }
     }
-    ok = ok && hipMemcpyAsync(cur->R, f->h_bounce_R, r_bytes, hipMemcpyHostToDevice, (hipStream_t)cur->st) == hipSuccess &&
-         m5_layer_prep_at(cur, cur->layer_lo, n, read, on_x);
-    for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
-      ok = m5_layer(cur, n_seqs, n, min_pos, max_pos, max_len, l, read, on_x);
+    ok = ok && m5_ctrl_sync(cur) &&
+         hipMemcpyAsync(cur->R, f->h_bounce_R, r_bytes, hipMemcpyHostToDevice, (hipStream_t)cur->st) == hipSuccess;
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+    const uint32_t ix_bucket = m5_ix_bucket(cur, max_pos);
+    const uint32_t graph_pos =
+        ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
+    const uint32_t graph_max_len = n - n_seqs + 1u;
+    const bool stage_graph = ok && cur->whole && !read && !cur->probe;
+    if (stage_graph)
+    {
+      void *exec = NULL;
+      for (uint32_t i = 0; i < cur->n_graphs; i++)
+        if (cur->graphs[i].n_seqs == n_seqs && cur->graphs[i].n == n && cur->graphs[i].ix_bucket == ix_bucket)
+        {
+          exec = cur->graphs[i].exec;
+          break;
+        }
+      if (exec)
+      {
+        ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)cur->st) == hipSuccess;
+      }
+      else if (hipStreamBeginCapture((hipStream_t)cur->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
+      {
+        ok = m5_layer_prep_at(cur, cur->layer_lo, n, false, on_x);
+        for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
+          ok = m5_layer(cur, n_seqs, n, 0u, graph_pos, graph_max_len, l, false, on_x);
+        hipGraph_t gr = NULL;
+        const hipError_t eend = hipStreamEndCapture((hipStream_t)cur->st, &gr);
+        hipGraphExec_t ge = NULL;
+        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+        {
+          if (cur->n_graphs == M5_GRAPH_CAP)
+          {
+            (void)hipGraphExecDestroy((hipGraphExec_t)cur->graphs[0].exec);
+            memmove(&cur->graphs[0], &cur->graphs[1], (M5_GRAPH_CAP - 1u) * sizeof cur->graphs[0]);
+            cur->n_graphs--;
+          }
+          cur->graphs[cur->n_graphs++] = (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, false, (void *)ge};
+          ok = hipGraphLaunch(ge, (hipStream_t)cur->st) == hipSuccess;
+        }
+        else
+          ok = false;
+        if (gr)
+          (void)hipGraphDestroy(gr);
+      }
+      else
+        ok = false;
+    }
+    else
+#endif
+    {
+      ok = ok && m5_layer_prep_at(cur, cur->layer_lo, n, read, on_x);
+      for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
+        ok = m5_layer(cur, n_seqs, n, min_pos, max_pos, max_len, l, read, on_x);
+    }
   }
 
   if (ok && !f->pin_flags[0] && !f->pin_flags[1])

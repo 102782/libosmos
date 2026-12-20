@@ -66,6 +66,7 @@ typedef osmos_h16 osmos_fb;
 __device__ inline osmos_fa osmos_load_a(const _Float16* rows, int stride) {
   return *(const osmos_h16*) (rows + (threadIdx.x % 32 % 16) * stride);
 }
+__device__ inline osmos_fa osmos_load_a_lds(const _Float16* rows, int stride) { return osmos_load_a(rows, stride); }
 __device__ inline osmos_fb osmos_load_b(const _Float16* frag) { return *(const osmos_h16*) (frag + threadIdx.x % 32 % 16 * 16); }
 __device__ inline osmos_f8 osmos_mma(osmos_fa a, osmos_fb b, osmos_f8 c) { return osmos_wmma_f16(a, b, c); }
 __device__ inline int osmos_acc_row(int j) { return 2 * j + threadIdx.x % 32 / 16; }
@@ -151,11 +152,15 @@ __device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, 
 // On CUDA (65536 regs/SM), __launch_bounds__(256, 2) caps heavy WMMA kernels to 128 regs/thread and forces stack spills.
 #define osmos_launch_256_2 __launch_bounds__(256)
 #define osmos_sleep(n) __nanosleep(64u * (n))  // s_sleep's unit: 64 clocks (a back-off, not a time)
-#define osmos_keep(x) asm volatile("" : "+f"(x))
-#define osmos_keep3(a, b, c) asm volatile("" : "+f"(a), "+f"(b), "+f"(c))
+// On CUDA (-ffp-contract=off), ptxas never fuses mul/fma with f32->f16 conversion (no AMD v_fma_mixlo_f16),
+// so keeping osmos_keep as a no-op removes hundreds of volatile scheduling barriers in quant decode & epilogues.
+#define osmos_keep(x) ((void) (x))
+#define osmos_keep3(a, b, c) ((void) (a), (void) (b), (void) (c))
 __device__ inline void osmos_wave_barrier() { __syncwarp(); }
 __device__ inline void osmos_s_barrier() { __syncthreads(); }
-__device__ inline int osmos_readfirstlane(int v) { return __shfl_sync(0xFFFFFFFFu, v, 0); }
+// AMD's v_readfirstlane_b32 is an SGPR promotion hint on wave-uniform values (never deadlocks on divergent EXEC);
+// on CUDA, ptxas promotes uniform values to UR registers automatically without a warp shuffle.
+__device__ inline int osmos_readfirstlane(int v) { return v; }
 __device__ inline float osmos_other_half(float v) { return __shfl_xor_sync(0xFFFFFFFFu, v, 16); }
 __device__ inline uint32_t osmos_other_half_u(uint32_t v) { return __shfl_xor_sync(0xFFFFFFFFu, v, 16); }
 __device__ inline float osmos_exp2f(float x) { return exp2f(x); }
@@ -297,6 +302,16 @@ __device__ inline osmos_fa osmos_load_a(const _Float16* rows, int stride) {
   const int g = threadIdx.x % 32 / 4, q = threadIdx.x % 4;
   return {{osmos_pair(rows + g * stride + 2 * q), osmos_pair(rows + (g + 8) * stride + 2 * q),
            osmos_pair(rows + g * stride + 2 * q + 8), osmos_pair(rows + (g + 8) * stride + 2 * q + 8)}};
+}
+__device__ inline osmos_fa osmos_load_a_lds(const _Float16* rows, int stride) {
+  const int l = threadIdx.x & 31;
+  const uint32_t saddr = (uint32_t) __cvta_generic_to_shared(rows + (l & 15) * stride + ((l >> 4) << 3));
+  osmos_fa a;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(a.r[0]), "=r"(a.r[1]), "=r"(a.r[2]), "=r"(a.r[3])
+               : "r"(saddr)
+               : "memory");
+  return a;
 }
 __device__ inline osmos_fb osmos_load_b(const _Float16* frag) {
   const int g = threadIdx.x % 32 / 4, q = threadIdx.x % 4;

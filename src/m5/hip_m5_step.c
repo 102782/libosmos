@@ -163,25 +163,101 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
       }
   }
 
-  /* 1. Embed + vision spans + Wide Residual init + block 0 pre-read */
-  bool on_x = false;
-  bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
-
-  /* 2. Run primary stage decoder blocks [layer_lo..layer_hi), then any secondary GPU pipeline stages */
-  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
-    ok = m5_layer(f, n_seqs, n, min_pos, max_pos, max_len, l, read, &on_x);
-  if (ok && f->n_stages > 1u)
-    ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, read, &on_x, err);
-
+  /* 1. Sync step controls (VRAM mirror on discrete GPU) + Embed + Wide Residual init + block 0 pre-read */
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
-  ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
+  const bool dense_kept = (kept == n);
+  bool on_x = false;
+  bool ok = m5_ctrl_sync(f);
 
-  /* 4. Output LM head for kept rows */
-  if (ok && kept)
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  const uint32_t ix_bucket = m5_ix_bucket(f, max_pos);
+  const uint32_t graph_pos =
+      ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
+  const uint32_t graph_max_len = n - n_seqs + 1u;
+  const bool use_graph = ok && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
+  const bool graph_head = use_graph && f->n_stages == 1u;
+  if (use_graph)
   {
-    f->x16 = f->x16_head;
-    const float *h_src = kept == n ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
-    ok = h_src != NULL && m5_mat(f, f->w->output, V, D, h_src, kept, f->logits, read);
+    void *exec = NULL;
+    for (uint32_t i = 0; i < f->n_graphs; i++)
+      if (f->graphs[i].n_seqs == n_seqs && f->graphs[i].n == n && f->graphs[i].kept == kept &&
+          f->graphs[i].ix_bucket == ix_bucket && f->graphs[i].with_head == graph_head)
+      {
+        exec = f->graphs[i].exec;
+        break;
+      }
+    if (exec)
+    {
+      ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
+    }
+    else
+    {
+      if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
+      {
+        ok = embed_with_spans(f, n, NULL, 0, err) && m5_layer_prep0(f, n, false, &on_x);
+        for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+          ok = m5_layer(f, n_seqs, n, 0u, graph_pos, graph_max_len, l, false, &on_x);
+        if (ok && graph_head && kept)
+        {
+          f->x16 = f->x16_head;
+          ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
+        }
+        hipGraph_t gr = NULL;
+        const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
+        hipGraphExec_t ge = NULL;
+        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+        {
+          if (f->n_graphs == M5_GRAPH_CAP)
+          {
+            (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[0].exec);
+            memmove(&f->graphs[0], &f->graphs[1], (M5_GRAPH_CAP - 1u) * sizeof f->graphs[0]);
+            f->n_graphs--;
+          }
+          f->graphs[f->n_graphs++] = (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, graph_head, (void *)ge};
+          ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
+        }
+        else
+        {
+          ok = false;
+        }
+        if (gr)
+          (void)hipGraphDestroy(gr);
+      }
+      else
+      {
+        ok = false;
+      }
+    }
+    if (ok && f->n_stages > 1u)
+    {
+      ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, false, &on_x, err);
+      if (ok && kept)
+      {
+        f->x16 = f->x16_head;
+        ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
+      }
+    }
+  }
+  else
+#endif
+  {
+    ok = ok && embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
+
+    /* 2. Run primary stage decoder blocks [layer_lo..layer_hi), then any secondary GPU pipeline stages */
+    for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+      ok = m5_layer(f, n_seqs, n, min_pos, max_pos, max_len, l, read, &on_x);
+    if (ok && f->n_stages > 1u)
+      ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, read, &on_x, err);
+
+    ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
+
+    /* 4. Output LM head for kept rows */
+    if (ok && kept)
+    {
+      f->x16 = f->x16_head;
+      const float *h_src = dense_kept ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
+      ok = h_src != NULL && m5_mat(f, f->w->output, V, D, h_src, kept, f->logits, read);
+    }
   }
 
   bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
@@ -189,6 +265,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     drained = gpu_stream_drain(f->st);
   if (drained)
     f->stream_idle = true;
+  if (f->cpu && !cpu_lane_wait(f->cpu))
+    ok = false;
   ok = ok && drained;
   if (f->ex.mem && drained)
     membrane_end(f->ex.mem);

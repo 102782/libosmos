@@ -187,6 +187,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .int4_dense = o->int4_dense,
       .kv_q4 = o->kv_q4,
       .lanes = o->lanes,
+      .cpu_threads = o->cpu_threads,
   };
   if (!resolve_m5_devices(m->w, o, inline_mtp, mo.devices, &mo.n_devices, err))
     return e_destroy(e), NULL;
@@ -279,7 +280,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_m5 = {
     "mistral5",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION |
-        OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES,
+        OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES | OSMOS_TAKES_CPU_THREADS,
     OSMOS_FILES_OVERLAY,
     m_open,
     m_close,

@@ -128,7 +128,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              rows,
                              ledger,
                              true,
-                             0,
+                             o->cpu_threads,
                              NULL,
                              o->npu,
                              o->npu_share == 0.0f ? OSMOS_NPU_SHARE_DS : o->npu_share,
@@ -223,7 +223,8 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
-        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
+        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4 |
+        OSMOS_TAKES_CPU_THREADS, /* its options (engine_impl.h) */
     OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,

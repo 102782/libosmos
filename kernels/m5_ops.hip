@@ -334,10 +334,16 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
   if (cached) {
     float4 reg1[RegVecs];
     float4 reg2[HasR2 ? RegVecs : 1];
+    float4 g1r[osmos_cuda ? RegVecs : 1];
+    float4 g2r[(osmos_cuda && HasR2) ? RegVecs : 1];
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
+        if constexpr (osmos_cuda) {
+          g1r[j] = __ldg(g1v + d4);
+          if constexpr (HasR2) g2r[j] = __ldg(g2v + d4);
+        }
         float4 upd = uv[d4];
         if (ev) {
           const float4 e = ev[d4];
@@ -401,14 +407,14 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
         const float4 m1 = reg1[j];
-        const float4 gg1 = g1v[d4];
+        const float4 gg1 = osmos_cuda ? g1r[j] : g1v[d4];
         const float4 y1 =
             make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
         if (o1v) o1v[d4] = y1;
         if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
         if constexpr (HasR2) {
           const float4 m2 = reg2[j];
-          const float4 gg2 = g2v[d4];
+          const float4 gg2 = osmos_cuda ? g2r[j] : g2v[d4];
           const float4 y2 =
               make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
           if (o2v) o2v[d4] = y2;
@@ -551,7 +557,7 @@ __global__ __launch_bounds__(kThreads) void clamped_relu2_q8_kernel(const float*
   if (scale) v *= scale[r];
   const float amax = rnd::wave_amax(fabsf(v));
   const float inv = lane_q8_inv(amax);
-  const float sc = inv > 0.0f ? amax / LANE_Q8_MAX : 0.0f;
+  const float sc = lane_q8_scale(amax);
   q[(uint64_t) r * cols + col] = (int8_t) (int) rintf(v * inv);
   if (lane == 0u) d[(uint64_t) r * nb + b] = sc;
 }

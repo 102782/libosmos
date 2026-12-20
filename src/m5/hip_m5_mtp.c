@@ -36,6 +36,8 @@ static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_po
             (!g->mtp_shortcut_moe || ops_rms(f->mtp_x, D, D, F->sc_norm, g->rms_eps, n, f->x_sc, D, f->st));
   if (ok && !f->whole && g->mtp_shortcut_moe)
     ok = m5_moe_prefetch(f, &M->moe, F->router_bias, f->mtp_moe_slot, -2, n, false, f->x_sc, &pf);
+  if (ok && f->cpu && f->whole && g->mtp_shortcut_moe)
+    ok = m5_moe_cpu_prefetch(f, &M->moe, F->router_bias, f->mtp_moe_slot, -2, n, f->x_sc, &pf);
   return ok &&
          m5_dsa_run(f, &M->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b, f->mtp_kv_pool,
                     f->mtp_ix_pool, f->mtp_kv_page_stride, f->mtp_kv_fmt, n_seqs, n, 0u, max_pos, 1u, f->xn, false,
@@ -147,16 +149,71 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
         max_pos = (uint32_t)pos[j];
     }
     f->stream_idle = false;
-    ok = mtp_block(f, na, na, max_pos, in_h, out_h) &&
-         (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, out_h, D, na, f->logits, dv, f->st)
-                      : m5_mat(f, f->w->output, dv, D, out_h, na, f->logits, false)) &&
-         q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+    ok = m5_ctrl_sync(f);
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+    const uint32_t ix_bucket = m5_ix_bucket(f, max_pos);
+    const uint32_t graph_pos =
+        ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
+    const bool swapped = (in_h != f->mtp_in_h);
+    const bool mtp_graph = ok && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
+    if (mtp_graph)
+    {
+      void *exec = NULL;
+      for (uint32_t i = 0; i < f->n_mtp_graphs; i++)
+        if (f->mtp_graphs[i].na == na && f->mtp_graphs[i].ix_bucket == ix_bucket &&
+            f->mtp_graphs[i].swapped == swapped)
+        {
+          exec = f->mtp_graphs[i].exec;
+          break;
+        }
+      if (exec)
+      {
+        ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
+      }
+      else if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
+      {
+        ok = mtp_block(f, na, na, graph_pos, in_h, out_h) &&
+             (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, out_h, D, na, f->logits, dv, f->st)
+                          : m5_mat(f, f->w->output, dv, D, out_h, na, f->logits, false)) &&
+             q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+        hipGraph_t gr = NULL;
+        const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
+        hipGraphExec_t ge = NULL;
+        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+        {
+          if (f->n_mtp_graphs == M5_GRAPH_CAP)
+          {
+            (void)hipGraphExecDestroy((hipGraphExec_t)f->mtp_graphs[0].exec);
+            memmove(&f->mtp_graphs[0], &f->mtp_graphs[1], (M5_GRAPH_CAP - 1u) * sizeof f->mtp_graphs[0]);
+            f->n_mtp_graphs--;
+          }
+          f->mtp_graphs[f->n_mtp_graphs++] = (struct M5MtpGraphEntry){na, ix_bucket, swapped, (void *)ge};
+          ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
+        }
+        else
+          ok = false;
+        if (gr)
+          (void)hipGraphDestroy(gr);
+      }
+      else
+        ok = false;
+    }
+    else
+#endif
+    {
+      ok = ok && mtp_block(f, na, na, max_pos, in_h, out_h) &&
+           (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, out_h, D, na, f->logits, dv, f->st)
+                        : m5_mat(f, f->w->output, dv, D, out_h, na, f->logits, false)) &&
+           q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+    }
     /* wait even when a launch failed (as step_impl does): the membrane's holds end only once the stream drained */
     bool drained = gpu_stream_wait(f->wait_ev, f->st, true);
     if (!drained)
       drained = gpu_stream_drain(f->st);
     if (drained)
       f->stream_idle = true;
+    if (f->cpu && !cpu_lane_wait(f->cpu))
+      ok = false;
     ok = ok && drained;
     if (f->ex.mem && drained)
       membrane_end(f->ex.mem);

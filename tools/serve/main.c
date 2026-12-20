@@ -181,6 +181,7 @@ int main(int argc, char **argv)
                           .kv_q8 = a.kv_q8,
                           .kv_q4 = a.kv_q4,
                           .devices = a.devices,
+                          .cpu_threads = a.cpu_threads,
                           .profile = a.profile,
                           .rope_stages = a.rope_stages,
                           .no_int8 = a.no_int8,

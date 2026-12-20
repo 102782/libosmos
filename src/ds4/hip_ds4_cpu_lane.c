@@ -26,7 +26,9 @@ bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
   uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
   if (!toks)
     toks = 1;
-  if (!(f->cpu = cpu_lane_create(threads, cores, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))
+  int auto_cores[CPU_LANE_THREADS_MAX];
+  const int *pin = cores ? cores : (cpu_lane_pick_cores(threads, auto_cores) ? auto_cores : NULL);
+  if (!(f->cpu = cpu_lane_create(threads, pin, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))
     return refused(f, err, "the CPU lane's pool (its threads, a core it cannot be pinned to, or a CPU without AVX-512 VNNI)");
   for (int i = 0; i < f->w->n_files; i++)
   {
@@ -69,7 +71,13 @@ void fwd_cpu_destroy(Forward *f)
 
 bool fwd_cpu_takes(const Forward *f, uint32_t unit, uint32_t picks)
 {
-  if (!f->cpu || (f->live && !f->live[unit]) || !fwd_small(f, picks) || membrane_in_memory(f->mem, unit))
+  if (!f->cpu || (f->live && !f->live[unit]) || !fwd_small(f, picks) || fwd_vram_ready(f, unit, NULL))
+    return false;
+  if (!f->mem)
+    return false;
+  /* Discrete GPUs: CPU offloads Tier-1 pinned-RAM experts (fast DDR5 AVX-512, zero mmap faults) while Membrane's
+     O_DIRECT + wave-streaming readers handle Tier-2 cold NVMe misses. APUs: CPU handles cold misses only. */
+  if (ledger_is_discrete(f->ledger) ? !membrane_in_memory(f->mem, unit) : membrane_in_memory(f->mem, unit))
     return false;
   const LayerWeights *L = &f->w->layer[unit / (uint32_t)f->g->n_experts]; /* the contract's types (cpu_lane's) */
   return lane_q8_types(L->exp_gate->type, L->exp_up->type, L->exp_down->type) && L->exp_gate->type == L->exp_up->type;

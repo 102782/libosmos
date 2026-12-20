@@ -280,12 +280,15 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
   const bool is_gdp = g->is_gdp[l];
   const uint8_t ffn = g->ffn_kind[l];
 
-  /* 0. Streamed Shortcut MoE exact prefetch: x_sc is already ready before the mixer, so start exact cold NVMe
-        expert reads BEFORE GDP/DSA + Shared Expert run on GPU (0% wasted reads, 0-ULP bit-exact!) */
+  /* 0. Shortcut MoE exact prefetch: x_sc is already ready before the mixer, so start either cold NVMe reads
+        (streamed builds) or early router + lat_down + D2H (CPU-offload decode) BEFORE GDP/DSA runs on GPU! */
   M5MoePrefetch pf = {0};
   if (!f->whole && ffn == M5_FFN_MOE &&
       !m5_moe_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l] - f->moe_slot_base, l, n, read, f->x_sc,
                        &pf))
+    return false;
+  if (!read && f->cpu && f->whole && ffn == M5_FFN_MOE &&
+      !m5_moe_cpu_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l] - f->moe_slot_base, l, n, f->x_sc, &pf))
     return false;
 
   /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn */

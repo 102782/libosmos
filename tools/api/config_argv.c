@@ -73,6 +73,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--kv-q4");
   if (ok && c->devices[0])
     ok = push2(argv, &n, "--devices", c->devices);
+  if (ok && c->cpu_threads)
+    ok = push_fmt(c, argv, &n, "--cpu-threads", "%u", c->cpu_threads);
   if (ok && c->no_int8)
     ok = push(argv, &n, "--no-int8");
   if (ok && c->int4)

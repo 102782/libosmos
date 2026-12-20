@@ -12,6 +12,17 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/run/gpu.h"
+
+static uint64_t align16(uint64_t v) { return (v + 15u) & ~15ull; }
+
+bool m5_ctrl_sync(const M5Forward *f)
+{
+  if (!f || !f->dev_ctrl)
+    return true;
+  return hipMemcpyAsync(f->dev_ctrl, f->pin_ctrl, f->ctrl_bytes, hipMemcpyHostToDevice, (hipStream_t)f->st) ==
+         hipSuccess;
+}
 
 static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
@@ -93,18 +104,45 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       (f->is_primary && !m5_pinned(&f->bufs, &f->pin_ids, lr * 4)))
     return fail_alloc(f, err, "m5: GPU memory refused (persistent step buffers)");
 
-  /* 2. Coherent mapped host/device step controls */
+  /* 2. Step controls: unified APU uses zero-copy mapped host memory; discrete GPU stages into a single
+        contiguous pinned buffer mirrored to VRAM in one tiny async H2D copy per step (avoids PCIe stalls). */
   const uint64_t gdp_ptr_bytes = (uint64_t)(g->n_gdp ? g->n_gdp : 1) * M5_MAX_RUNS * sizeof(float *);
-  if (!gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, n * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_seq_of, &f->seq_of, n * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos_of, &f->pos_of, n * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok_off, &f->tok_off, M5_MAX_RUNS * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok_len, &f->tok_len, M5_MAX_RUNS * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos0, &f->pos0, M5_MAX_RUNS * 4) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pages, &f->d_pages, M5_MAX_RUNS * sizeof(int32_t *)) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_conv_ptrs, &f->d_conv_ptrs, gdp_ptr_bytes) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_ssm_ptrs, &f->d_ssm_ptrs, gdp_ptr_bytes) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, (2u + Q4X_TILE_RUNS) * 4u))
+  if (ledger_is_discrete(f->ledger))
+  {
+    uint64_t off = 0;
+    const uint64_t o_toff = off; off = align16(off + M5_MAX_RUNS * 4u);
+    const uint64_t o_tlen = off; off = align16(off + M5_MAX_RUNS * 4u);
+    const uint64_t o_pos0 = off; off = align16(off + M5_MAX_RUNS * 4u);
+    const uint64_t o_pages = off; off = align16(off + M5_MAX_RUNS * sizeof(int32_t *));
+    const uint64_t o_conv = off; off = align16(off + gdp_ptr_bytes);
+    const uint64_t o_ssm = off; off = align16(off + gdp_ptr_bytes);
+    const uint64_t o_tok = off; off = align16(off + n * 4u);
+    const uint64_t o_seq = off; off = align16(off + n * 4u);
+    const uint64_t o_pos = off; off = align16(off + n * 4u);
+    f->ctrl_bytes = off;
+    if (!m5_pinned(&f->bufs, &f->pin_ctrl, off) || !m5_alloc(&f->bufs, &f->dev_ctrl, off) ||
+        !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, (2u + Q4X_TILE_RUNS) * 4u))
+      return fail_alloc(f, err, "m5: step control allocation refused");
+    f->pin_tok_off = (uint32_t *)(f->pin_ctrl + o_toff), f->tok_off = (uint32_t *)(f->dev_ctrl + o_toff);
+    f->pin_tok_len = (uint32_t *)(f->pin_ctrl + o_tlen), f->tok_len = (uint32_t *)(f->dev_ctrl + o_tlen);
+    f->pin_pos0 = (int32_t *)(f->pin_ctrl + o_pos0), f->pos0 = (int32_t *)(f->dev_ctrl + o_pos0);
+    f->pin_pages = (const int32_t **)(f->pin_ctrl + o_pages), f->d_pages = (const int32_t **)(f->dev_ctrl + o_pages);
+    f->pin_conv_ptrs = (float **)(f->pin_ctrl + o_conv), f->d_conv_ptrs = (float **)(f->dev_ctrl + o_conv);
+    f->pin_ssm_ptrs = (float **)(f->pin_ctrl + o_ssm), f->d_ssm_ptrs = (float **)(f->dev_ctrl + o_ssm);
+    f->pin_tok = (int32_t *)(f->pin_ctrl + o_tok), f->tok = (int32_t *)(f->dev_ctrl + o_tok);
+    f->pin_seq_of = (uint32_t *)(f->pin_ctrl + o_seq), f->seq_of = (uint32_t *)(f->dev_ctrl + o_seq);
+    f->pin_pos_of = (uint32_t *)(f->pin_ctrl + o_pos), f->pos_of = (uint32_t *)(f->dev_ctrl + o_pos);
+  }
+  else if (!gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok, &f->tok, n * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_seq_of, &f->seq_of, n * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos_of, &f->pos_of, n * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok_off, &f->tok_off, M5_MAX_RUNS * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_tok_len, &f->tok_len, M5_MAX_RUNS * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pos0, &f->pos0, M5_MAX_RUNS * 4) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_pages, &f->d_pages, M5_MAX_RUNS * sizeof(int32_t *)) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_conv_ptrs, &f->d_conv_ptrs, gdp_ptr_bytes) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_ssm_ptrs, &f->d_ssm_ptrs, gdp_ptr_bytes) ||
+           !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->pin_flags, &f->overflow, (2u + Q4X_TILE_RUNS) * 4u))
     return fail_alloc(f, err, "m5: mapped host memory refused (step controls)");
   f->pin_flags[0] = 0, f->pin_flags[1] = 0;
   f->fault = f->overflow + 1, f->run_live_h = (uint32_t *)(f->pin_flags + 2), f->run_live_d = (uint32_t *)(f->overflow + 2);

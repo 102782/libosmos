@@ -470,6 +470,8 @@ void forward_destroy(Forward *f)
   membrane_destroy(f->mem);
   fwd_npu_destroy(f);
   host_slots_destroy(f->hs), host_slots_destroy(f->hs_stream);
+  dev_experts_destroy(&f->dev_ex);
+  free((void *)f->vram_tab);
   resident_destroy(f->res);
   hip_slots_destroy(f->gpu_slots);
   rowread_destroy(f->eg_read);
@@ -527,9 +529,20 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg)
 }
 
 const float *forward_stream(const Forward *f) { return f ? f->b.h : NULL; }
-bool forward_whole(const Forward *f) { return f && (f->w4a4_experts || (f->mem && membrane_whole(f->mem))); }
+bool forward_whole(const Forward *f) { return f && (f->w4a4_experts || !f->mem || membrane_whole(f->mem)); }
 bool forward_apart(const Forward *f) { return !f || !f->w4a4_experts; }
-float forward_resident_frac(const Forward *f) { return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem); }
+float forward_resident_frac(const Forward *f)
+{
+  if (!f)
+    return 0.0f;
+  if (f->w4a4_experts || !f->mem)
+    return 1.0f;
+  const float mf = membrane_resident_frac(f->mem);
+  if (!f->dev_ex.n_units || !f->dev_ex.total_units || f->dev_ex.n_units >= f->dev_ex.total_units)
+    return mf;
+  const double vf = (double)f->dev_ex.n_units / (double)f->dev_ex.total_units;
+  return (float)(vf + (1.0 - vf) * (double)mf);
+}
 uint64_t forward_kv_bytes(const Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t forward_kv_pages(const Forward *f) { return f ? f->kv_pages : 0; }
 uint32_t forward_kv_used(const Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }

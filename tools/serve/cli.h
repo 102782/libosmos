@@ -28,6 +28,7 @@ typedef struct ServeArgs
   uint64_t budget_bytes, ram_kept, kv_bytes;
   float draft_cum, recur_cd, npu_share;
   int lanes;
+  int cpu_threads;
   int32_t eos[SERVE_MAX_EOS];
   int n_eos;
   SlotFlags sf;

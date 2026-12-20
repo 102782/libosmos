@@ -42,7 +42,7 @@ __device__ __attribute__((always_inline)) inline void tile_rm(const uint8_t* __r
     osmos_wave_barrier();
     osmos_fa a[RM][G];
     for (int rm = 0; rm < RM; rm++)
-      for (int g = 0; g < G; g++) a[rm][g] = osmos_load_a(lds + rm * kTile * S::kRowLds + g * kTile, S::kRowLds);
+      for (int g = 0; g < G; g++) a[rm][g] = osmos_load_a_lds(lds + rm * kTile * S::kRowLds + g * kTile, S::kRowLds);
     osmos_wave_barrier();
     if (PIPE && kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
       osmos_fb bc[G], bn[G];
@@ -261,7 +261,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
               const int gs = g ^ (lr & (G - 1));
               a[r] = *(const osmos_h16*) (lds + lr * RL + gs * 16);
             } else {
-              a[r] = osmos_load_a(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
+              a[r] = osmos_load_a_lds(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
             }
           }
           if (g + 1 < G) {
@@ -566,7 +566,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
       osmos_wave_barrier();
       osmos_fa a[G];
 #pragma unroll
-      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
       osmos_wave_barrier();
 #pragma unroll
       for (int ct = 0; ct < CT; ct++)
@@ -733,8 +733,8 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
         } else
 #endif
         {
-          ag[i] = osmos_load_a(lds2[0] + (wr * RM + i) * kTile * RL + g * kTile, RL);
-          au[i] = osmos_load_a(lds2[1] + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          ag[i] = osmos_load_a_lds(lds2[0] + (wr * RM + i) * kTile * RL + g * kTile, RL);
+          au[i] = osmos_load_a_lds(lds2[1] + (wr * RM + i) * kTile * RL + g * kTile, RL);
         }
       }
 #pragma unroll
@@ -895,7 +895,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_crelu2_kernel(
       osmos_wave_barrier();
       osmos_fa a[G];
 #pragma unroll
-      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
       osmos_wave_barrier();
 #pragma unroll
       for (int ct = 0; ct < CT; ct++)
@@ -1086,7 +1086,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
             } else
 #endif
             {
-              a[r] = osmos_load_a(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
+              a[r] = osmos_load_a_lds(lds + (wr * RM + r) * kTile * RL + i * SL + g * kTile, RL);
             }
           }
           if (g + 1 < G) {

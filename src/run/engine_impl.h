@@ -59,6 +59,7 @@ enum
   OSMOS_TAKES_INT4 = 1u << 14,   /* opt-in whole-engine W4A4 execution (osmos/gpu/w4a4.h) */
   OSMOS_TAKES_KV_Q4 = 1u << 15,  /* native Q4_0 KV cache (Mistral 5) */
   OSMOS_TAKES_DEVICES = 1u << 16, /* multi-GPU pipeline split (--devices, Mistral 5) */
+  OSMOS_TAKES_CPU_THREADS = 1u << 17, /* CPU offload worker threads (--cpu-threads, DeepSeek & Mistral 5) */
 };
 
 typedef struct OsmosFamily

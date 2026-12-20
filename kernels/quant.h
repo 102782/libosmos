@@ -76,6 +76,69 @@ __device__ inline uint64_t ld64_u(const uint8_t* p) {
   __builtin_memcpy(&v, p, sizeof v);
   return v;
 }
+#if defined(__CUDACC__)
+// Aligned 64-bit read-only loads for unaligned odd-stride blocks (MXFP4 17B, MXFP8 33B, Q8_0 34B):
+// avoids nvcc lowering __builtin_memcpy to 16-32 byte-by-byte LD.E.U8 instructions, never reads outside
+// the 8-byte aligned words already containing valid bytes of the block.
+__device__ __forceinline__ uint64_t ldg64_u(const uint8_t* p) {
+  const uintptr_t a = (uintptr_t) p;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t lo = __ldg(p8);
+  const uint64_t hi = __ldg(p8 + (off != 0u));
+  const uint32_t sh = off * 8u;
+  return off ? ((lo >> sh) | (hi << (64u - sh))) : lo;
+}
+__device__ __forceinline__ void ldg_mxfp4_block(const uint8_t* b, uint32_t& e, uint64_t& qw0, uint64_t& qw1) {
+  const uintptr_t a = (uintptr_t) b;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t u0 = __ldg(p8), u1 = __ldg(p8 + 1), u2 = __ldg(p8 + 2);
+  e = (uint32_t) (u0 >> (off * 8u)) & 0xFFu;
+  if (off == 7u) {
+    qw0 = u1, qw1 = u2;
+  } else {
+    const uint32_t sh = (off + 1u) * 8u, rsh = 64u - sh;
+    qw0 = (u0 >> sh) | (u1 << rsh);
+    qw1 = (u1 >> sh) | (u2 << rsh);
+  }
+}
+__device__ __forceinline__ void ldg_mxfp8_block4(const uint8_t* b, uint32_t& e, uint64_t (&qw)[4]) {
+  const uintptr_t a = (uintptr_t) b;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t u0 = __ldg(p8), u1 = __ldg(p8 + 1), u2 = __ldg(p8 + 2), u3 = __ldg(p8 + 3), u4 = __ldg(p8 + 4);
+  e = (uint32_t) (u0 >> (off * 8u)) & 0xFFu;
+  if (off == 7u) {
+    qw[0] = u1, qw[1] = u2, qw[2] = u3, qw[3] = u4;
+  } else {
+    const uint32_t sh = (off + 1u) * 8u, rsh = 64u - sh;
+    qw[0] = (u0 >> sh) | (u1 << rsh);
+    qw[1] = (u1 >> sh) | (u2 << rsh);
+    qw[2] = (u2 >> sh) | (u3 << rsh);
+    qw[3] = (u3 >> sh) | (u4 << rsh);
+  }
+}
+__device__ __forceinline__ void ldg_q8_block4(const uint8_t* b, uint16_t& d_bits, uint32_t (&qw)[8]) {
+  const uintptr_t a = (uintptr_t) b;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t u0 = __ldg(p8), u1 = __ldg(p8 + 1), u2 = __ldg(p8 + 2), u3 = __ldg(p8 + 3), u4 = __ldg(p8 + 4);
+  d_bits = (uint16_t) (u0 >> (off * 8u));
+  uint64_t q64[4];
+  if (off == 6u) {
+    q64[0] = u1, q64[1] = u2, q64[2] = u3, q64[3] = u4;
+  } else {
+    const uint32_t sh = (off + 2u) * 8u, rsh = 64u - sh;
+    q64[0] = (u0 >> sh) | (u1 << rsh);
+    q64[1] = (u1 >> sh) | (u2 << rsh);
+    q64[2] = (u2 >> sh) | (u3 << rsh);
+    q64[3] = (u3 >> sh) | (u4 << rsh);
+  }
+#pragma unroll
+  for (int i = 0; i < 4; i++) qw[2 * i] = (uint32_t) q64[i], qw[2 * i + 1] = (uint32_t) (q64[i] >> 32);
+}
+#endif
 // E8M0 power-of-two scales as exact F32 bits for all e in 0..255 (0-ULP identical to ldexpf(1.0f, e - 128 / 127))
 __device__ inline float e8m0_m128(uint32_t e) {
   return __uint_as_float(e >= 2u ? ((e - 1u) << 23) : (1u << (21u + e)));
@@ -90,12 +153,22 @@ template <Type T> __device__ void decode(const uint8_t* b, int k, float* v);
 
 // d * x (wide 64-bit load of the 8 int8 codes: 0-ULP identical to byte loads)
 template <> __device__ inline void decode<kQ8_0>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = f16(__ldg((const uint16_t*) b));
+  const uint64_t q = ldg64_u(b + 2 + k * kChunk);
+  const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul((float) (int8_t) (q0 >> (8 * j)), d);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul((float) (int8_t) (q1 >> (8 * j)), d);
+#else
   const float d = f16(ld16(b));
   uint64_t q;
   __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
   const int8_t* qs = (const int8_t*) &q;
 #pragma unroll
   for (int j = 0; j < kChunk; j++) v[j] = mul((float) qs[j], d);
+#endif
 }
 
 // (d * sc) * q - (dmin * m); 8 groups of 32, q 4 low bits from qs and a fifth from qh. a block is 176 bytes and
@@ -361,9 +434,20 @@ template <> __device__ inline void decode<kQ3_K>(const uint8_t* b, int k, float*
 // IQ4_NL lays them out (value j < 16 byte j's low nibble, 16 + j its high), worth E2M1 doubled {0, 1, 2, 3, 4, 6, 8,
 // 12} and their negatives
 template <> __device__ inline void decode<kMXFP4>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = e8m0_m128(__ldg(b));
+  const uint64_t q = ldg64_u(b + 1 + (k % 2) * kChunk);
+  const uint32_t sh = 4u * (uint32_t) (k / 2);
+  const uint32_t q0 = (uint32_t) q >> sh, q1 = (uint32_t) (q >> 32) >> sh;
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul(d, (float) kMxfp4Values[(q0 >> (8 * j)) & 0x0Fu]);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, (float) kMxfp4Values[(q1 >> (8 * j)) & 0x0Fu]);
+#else
   const float d = e8m0_m128(b[0]);
   const uint8_t* qs = b + 1 + (k % 2) * kChunk;
   for (int j = 0; j < kChunk; j++) v[j] = mul(d, (float) kMxfp4Values[(qs[j] >> (4 * (k / 2))) & 0x0F]);
+#endif
 }
 
 // NVFP4 (ggml 40): 4 UE4M3 scales (sub-block s: values 16s .. 16s + 15), then 32 bytes - sub-block s's value j in byte
@@ -380,21 +464,24 @@ template <> __device__ inline void decode<kNVFP4>(const uint8_t* b, int k, float
 // unsloth's Engram tables: an E8M0 scale e (2^(e - 127)), then 32 E4M3 codes, value j byte 1 + j (a code 0x7F / 0xFF
 // NaN, as torch's float8_e4m3fn); each product exact (4 significant bits, the smallest 2^-136: no rounding)
 template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = e8m0_m127(__ldg(b));
+  const uint64_t q64 = ldg64_u(b + 1 + k * kChunk);
+  const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32);
+  float f0, f1;
+  rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
+#else
   const float d = e8m0_m127(b[0]);
   const uint64_t q = ld64_u(b + 1 + k * kChunk);
   const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
-  if constexpr (osmos_cuda) {
-    float f0, f1;
-    rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
-  } else {
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
-  }
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+#endif
 }
 
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
@@ -456,21 +543,47 @@ template <> __device__ inline void decode<kIQ1_M>(const uint8_t* b, int k, float
 // upstream's F8_E4M3: a byte a value, no scale (a code 0x7F / 0xFF NaN, as torch's float8_e4m3fn); exact
 template <> __device__ inline void decode<kF8_E4M3>(const uint8_t* b, int k, float* v) {
   const uint8_t* p = b + k * kChunk;
-  if constexpr (osmos_cuda) {
-#pragma unroll
-    for (int j = 0; j < kChunk; j += 2) {
-      const uint16_t c2 = (uint16_t) p[j] | ((uint16_t) p[j + 1] << 8);
-      rnd::e4m3x2_to_f32(c2, v[j], v[j + 1]);
-    }
-  } else {
-    for (int j = 0; j < kChunk; j++) v[j] = rnd::e4m3_value(p[j]);
-  }
+#if defined(__CUDACC__)
+  const uint64_t q64 = ldg64_u(p);
+  const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32);
+  rnd::e4m3x2_to_f32((uint16_t) q0, v[0], v[1]);
+  rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), v[2], v[3]);
+  rnd::e4m3x2_to_f32((uint16_t) q1, v[4], v[5]);
+  rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), v[6], v[7]);
+#else
+  for (int j = 0; j < kChunk; j++) v[j] = rnd::e4m3_value(p[j]);
+#endif
 }
 
-// the top half of an F32; 8 values a chunk like the others
+// the top half of an F32; 8 values a chunk like the others (1x 128-bit coalesced load when aligned, 0-ULP identical)
 template <> __device__ inline void decode<kBF16>(const uint8_t* b, int k, float* v) {
+  const uint8_t* p = b + 2 * k * kChunk;
+#if defined(__CUDACC__)
+  const uint4 w = __ldg((const uint4*) p);
+  v[0] = __uint_as_float((w.x & 0xFFFFu) << 16);
+  v[1] = __uint_as_float(w.x & 0xFFFF0000u);
+  v[2] = __uint_as_float((w.y & 0xFFFFu) << 16);
+  v[3] = __uint_as_float(w.y & 0xFFFF0000u);
+  v[4] = __uint_as_float((w.z & 0xFFFFu) << 16);
+  v[5] = __uint_as_float(w.z & 0xFFFF0000u);
+  v[6] = __uint_as_float((w.w & 0xFFFFu) << 16);
+  v[7] = __uint_as_float(w.w & 0xFFFF0000u);
+#else
+  if (((uintptr_t) p & 15u) == 0u) {
+    const uint4 w = *(const uint4*) p;
+    v[0] = __uint_as_float((w.x & 0xFFFFu) << 16);
+    v[1] = __uint_as_float(w.x & 0xFFFF0000u);
+    v[2] = __uint_as_float((w.y & 0xFFFFu) << 16);
+    v[3] = __uint_as_float(w.y & 0xFFFF0000u);
+    v[4] = __uint_as_float((w.z & 0xFFFFu) << 16);
+    v[5] = __uint_as_float(w.z & 0xFFFF0000u);
+    v[6] = __uint_as_float((w.w & 0xFFFFu) << 16);
+    v[7] = __uint_as_float(w.w & 0xFFFF0000u);
+  } else {
 #pragma unroll
-  for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld16(b + 2 * (k * kChunk + j)) << 16);
+    for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld16(p + 2 * j) << 16);
+  }
+#endif
 }
 template <> __device__ inline void decode<kBF16R>(const uint8_t* b, int k, float* v) { decode<kBF16>(b, k, v); }
 

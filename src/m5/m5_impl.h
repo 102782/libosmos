@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "osmos/cpu/lane.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -27,6 +28,16 @@ static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_
 #define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
 #define M5_EXPERT_READERS 12
 #define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
+#define M5_CPU_MAX_ROWS 256u /* max decode (token * topk) rows for CPU-offload lane */
+
+typedef struct M5CpuGpuTab
+{
+  const void *wg[M5_CPU_MAX_ROWS], *wu[M5_CPU_MAX_ROWS];
+  int32_t cnt[M5_CPU_MAX_ROWS], xrow[M5_CPU_MAX_ROWS];
+  int32_t gidx[M5_CPU_MAX_ROWS], sidx[M5_CPU_MAX_ROWS];
+  float wsel[M5_CPU_MAX_ROWS];
+  int32_t cpu_row[M5_CPU_MAX_ROWS];
+} M5CpuGpuTab;
 #define M5_IX_SCORE_CAP_BYTES (128ull << 20)
 #define M5_ATTN_SCR_CAP_BYTES (512ull << 20)
 
@@ -93,7 +104,9 @@ struct M5Forward
   int32_t *slot, *ids, *pin_ids;
   void *argmax;
 
-  /* Coherent mapped host/device step controls (zero H2D/D2H copies per step) */
+  /* Step controls: mapped host/device on unified APUs; pinned + VRAM mirror on discrete GPUs */
+  uint8_t *pin_ctrl, *dev_ctrl;
+  uint64_t ctrl_bytes;
   int32_t *pin_tok, *tok;
   uint32_t *pin_seq_of, *seq_of;
   uint32_t *pin_pos_of, *pos_of;
@@ -191,6 +204,23 @@ struct M5Forward
   void *probe_arg;
   GpuBufs bufs;
 
+  /* Per-stage CUDA Graph cache for decode (whole=yes, !read; dense ix_bucket=0 and power-of-2 sparse buckets) */
+#define M5_GRAPH_CAP 16
+  struct M5GraphEntry
+  {
+    uint32_t n_seqs, n, kept, ix_bucket;
+    bool with_head;
+    void *exec; /* hipGraphExec_t */
+  } graphs[M5_GRAPH_CAP];
+  uint32_t n_graphs;
+  struct M5MtpGraphEntry
+  {
+    uint32_t na, ix_bucket;
+    bool swapped;
+    void *exec;
+  } mtp_graphs[M5_GRAPH_CAP];
+  uint32_t n_mtp_graphs;
+
   /* Multi-GPU pipeline layer split (single-GPU: is_primary=is_last=true, layer_lo=0, layer_hi=n_layers, n_stages=1) */
   int device_id;
   int layer_lo, layer_hi;
@@ -201,6 +231,22 @@ struct M5Forward
   float *h_bounce_R, *h_bounce_h;
   OsmosLedger *stage_ledger;
   uint64_t stage_moe_bytes;
+
+  /* Optional CPU-offload lane for Tier-1 pinned-RAM routed experts on discrete GPUs (--cpu-threads N) */
+  int cpu_threads;
+  CpuLane *cpu;
+  uintptr_t ram_lo, ram_hi;
+  uint32_t cpu_max_rows, cpu_value;
+  int32_t *cpu_idx, *cpu_idx_d;
+  float *cpu_wtok, *cpu_wtok_d, *cpu_rin, *cpu_rin_d, *cpu_logit_r;
+  int8_t *cpu_xq_d;
+  float *cpu_xqd_d;
+  float *cpu_x, *cpu_w;
+  float *cpu_y, *cpu_y_dev;
+  uint32_t *cpu_seq, *cpu_seq_dev;
+  CpuLaneExpert *cpu_e;
+  M5CpuGpuTab *cpu_tab_h, *cpu_tab_d;
+  uint8_t *cpu_slot; /* [n_moe_slots]: true iff slot supports CPU Q8 and has >= 1 Tier-1 RAM expert */
 };
 
 struct M5Seq
@@ -293,6 +339,7 @@ bool m5_pinned(GpuBufs *b, void *p, uint64_t bytes);
 bool m5_resident_load(M5Forward *f, char *err);
 uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4);
 bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err);
+bool m5_ctrl_sync(const M5Forward *f);
 bool m5_stream_bufs_make(M5Forward *f, char *err);
 bool m5_seen(M5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
@@ -307,6 +354,7 @@ bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, 
 typedef struct M5MoePrefetch
 {
   bool active;
+  bool cpu_pre; /* Shortcut MoE decode: router + lat_down + D2H + wait_ev already queued before mixer */
   uint32_t guess_k;
   MoeRoute rt;
 } M5MoePrefetch;
@@ -322,6 +370,8 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
                 bool on_x, bool read, float *out, int layer_id);
 bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
                      uint32_t n, bool read, const float *x_sc, M5MoePrefetch *pf);
+bool m5_moe_cpu_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot,
+                         int layer_id, uint32_t n, const float *x_sc, M5MoePrefetch *pf);
 bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
                 uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
                 float *out_sh, int layer_id, const M5MoePrefetch *pf);
@@ -332,6 +382,20 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
               bool read, bool *on_x);
 
 /* Multi-GPU pipeline layer split (hip_m5_mgpu.c / hip_m5_make.c) */
+/* Power-of-2 sparse DSA indexer context bucket for CUDA Graph caching (0 = dense <= ix_topk) */
+static inline uint32_t m5_ix_bucket(const M5Forward *f, uint32_t max_pos)
+{
+  const uint32_t topk = (uint32_t)f->w->geo.ix_topk;
+  const uint32_t need = max_pos + 1u;
+  if (need <= topk)
+    return 0u;
+  uint32_t b = topk << 1;
+  while (b < need && b < f->max_ctx)
+    b <<= 1;
+  if (b > f->max_ctx)
+    b = f->max_ctx;
+  return b >= need ? b : need;
+}
 bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t);
 void m5_stage_init_fields(M5Forward *s, const M5Weights *w, const M5Options *o, OsmosLedger *ledger, int dev, int lo,
                           int hi, bool primary, bool last);
