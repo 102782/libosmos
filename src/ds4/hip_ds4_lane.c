@@ -95,7 +95,8 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
     toks = 1;
   f->lane_pairs = (uint32_t)pairs, f->lane_rows = (uint32_t)rows;
   /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run */
-  const bool want_q8 = (!f->no_int8 || cpu_threads > 0) && D % LANE_Q8_VALUES == 0 && FF % LANE_Q8_VALUES == 0;
+  const bool want_q8 = (!f->no_int8 || cpu_threads > 0 || f->lane_threads > 0) && D % LANE_Q8_VALUES == 0 &&
+                       FF % LANE_Q8_VALUES == 0;
   const bool discrete = ledger_is_discrete(f->ledger);
   if ((discrete ? (!fwd_pinned(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
                    !fwd_alloc(&f->bufs, &f->lane_dev, sizeof(LaneTabs)))
@@ -111,6 +112,28 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
   if (cpu_threads && !fwd_cpu_create(f, cpu_threads, cpu_cores, err))
     return false;
   f->lane_threads = cpu_threads; /* (the order: ForwardOptions' lane, then forward_lane_mode) */
+  return true;
+}
+
+bool fwd_lane_make_stage(Forward *f, char *err)
+{
+  Forward *root = f->root;
+  if (!fwd_lane_make(f, 0, NULL, err))
+    return false;
+  f->lane = root->lane;
+  f->lane_threads = root->lane_threads;
+  if (root->cpu)
+  {
+    f->cpu = root->cpu;
+    memcpy(f->map, root->map, sizeof f->map);
+    memcpy(f->map_len, root->map_len, sizeof f->map_len);
+    f->cpu_xf = root->cpu_xf, f->cpu_rw = root->cpu_rw;
+    f->cpu_x = root->cpu_x, f->cpu_w = root->cpu_w;
+    f->cpu_y = root->cpu_y, f->cpu_seq = root->cpu_seq, f->on_cpu = root->on_cpu;
+    if (hipHostGetDevicePointer((void **)&f->cpu_y_dev, f->cpu_y, 0) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&f->cpu_seq_dev, f->cpu_seq, 0) != hipSuccess)
+      return osmos_fail(err, "ds4: GPU %d failed mapping shared CPU lane buffers", f->device_id);
+  }
   return true;
 }
 
@@ -453,7 +476,8 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
     ok = ok && lane_sync_entries(f, nr, ne) && entries(f, l, picks, nr, ne, q8);
   }
   /* the CPU's rows: the stream waits for their post, then takes them into ye beside the GPU's */
-  ok = ok && (!nc || (ops_wait(f->cpu_seq_dev, f->cpu_value, NULL) &&
+  const Forward *root = f->root ? f->root : f;
+  ok = ok && (!nc || (ops_wait(f->cpu_seq_dev, root->cpu_value, NULL) &&
                       ops_copy_rows(b->ye, f->cpu_y_dev, d->cpu_row, n_cpu, D, NULL)));
   ok = ok && ops_gather_sum_add(b->moe, b->ye, d->order, K, n, D, b->sye, NULL);
   return ok || osmos_fail(err, "a GPU call failed (the lane's experts)");

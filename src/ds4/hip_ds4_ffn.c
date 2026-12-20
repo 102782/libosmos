@@ -347,7 +347,7 @@ bool fwd_moe(Forward *f, int l, char *err)
   /* a quantized router or guess router running fwd_mat on n > MM_MAX_TOKENS overwrites b->x16 with partial chunks */
   const bool router_clobbers =
       fwd_mm_takes(fwd_type(f, L->router), E, D) ||
-      (f->mem && !membrane_whole(f->mem) && f->next < f->n_layers &&
+      (f->mem && !membrane_whole(f->mem) && f->next < f->layer_hi &&
        fwd_mm_takes(fwd_type(f, f->w->layer[f->next].router), E, D));
   ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n,
                         f->probe ? b->ridx : f->r_ids_dev, b->rw, NULL) &&

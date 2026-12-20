@@ -39,10 +39,12 @@ typedef cudaEvent_t hipEvent_t;
 #define hipHostMalloc(p, n, flags) cudaHostAlloc((p), (n), (flags))
 #define hipHostMallocDefault cudaHostAllocDefault
 #define hipHostMallocMapped cudaHostAllocMapped
+#define hipHostMallocPortable cudaHostAllocPortable
 #define hipHostMallocCoherent 0u
 #define hipHostFree cudaFreeHost
 #define hipHostRegister cudaHostRegister
 #define hipHostRegisterMapped cudaHostRegisterMapped
+#define hipHostRegisterPortable cudaHostRegisterPortable
 #define hipHostUnregister cudaHostUnregister
 #define hipHostGetDevicePointer cudaHostGetDevicePointer
 

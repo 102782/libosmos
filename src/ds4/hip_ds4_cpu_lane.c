@@ -39,9 +39,9 @@ bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
       return refused(f, err, "a model file could not be mapped (the CPU lane)");
     f->map[i] = m, f->map_len[i] = (uint64_t)st.st_size;
   }
-  const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent; /* the GPU reads what the CPU wrote, uncached */
-  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, toks * D * sizeof(float), 0) != hipSuccess ||
-      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, pairs * sizeof(float), 0) != hipSuccess ||
+  const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable; /* the GPU reads what the CPU wrote, uncached */
+  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, toks * D * sizeof(float), hipHostMallocPortable) != hipSuccess ||
+      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, pairs * sizeof(float), hipHostMallocPortable) != hipSuccess ||
       !(f->cpu_x = malloc(pairs * D * sizeof(float))) || !(f->cpu_w = malloc(pairs * sizeof(float))) ||
       ledger_host_malloc(f->ledger, (void **)&f->cpu_y, rows * D * sizeof(float), mapped) != hipSuccess ||
       ledger_host_malloc(f->ledger, (void **)&f->cpu_seq, sizeof(uint32_t), mapped) != hipSuccess ||
@@ -123,11 +123,12 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
       memcpy(f->cpu_x + (uint64_t)r * D, f->cpu_xf + (uint64_t)tok[r] * D, D * sizeof(float)),
           f->cpu_w[r] = f->cpu_rw[pair[r]];
     }
+  Forward *root = f->root ? f->root : f;
   const CpuLaneJob job = {L->exp_gate->type, L->exp_down->type, D, f->g->expert_ff, f->g->clamp_exp[l], f->cpu_x,
-                          f->cpu_w, picks, f->cpu_e, nc, f->cpu_y, f->cpu_seq, ++f->cpu_value};
+                          f->cpu_w, picks, f->cpu_e, nc, f->cpu_y, f->cpu_seq, ++root->cpu_value};
   if (!cpu_lane_submit(f->cpu, &job))
     return osmos_fail(err, "the CPU lane refused a layer's experts");
   for (uint32_t k = 0; k < nc; k++)
-    f->cpu_picks += f->cpu_e[k].cnt;
+    root->cpu_picks += f->cpu_e[k].cnt;
   return true;
 }

@@ -22,6 +22,7 @@
 #include "osmos/mem/resident.h"
 #include "osmos/mem/rowread.h"
 #include "osmos/mem/rowstream.h"
+#include "osmos/mem/tier.h"
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/quant.h"
@@ -354,11 +355,25 @@ struct Forward
   int n_visits, n_rings, next, ring;
   const RecurVisit *visit;
   Recur *recur;
+  /* Multi-GPU pipeline layer split (single-GPU: root=self, is_primary=is_last=true, layer_lo=0, layer_hi=n_layers,
+     n_stages=1, stages[0]=self) */
+  struct Forward *root;
+  int device_id;
+  int layer_lo, layer_hi;
+  bool is_primary, is_last;
+  uint32_t n_stages;
+  struct Forward *stages[OSMOS_MAX_GPUS];
+  OsmosLedger *stage_ledger; /* owned by secondary stages; NULL on primary */
+  float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
+  uint32_t bounce_rows;
 };
 
 struct Seq
 {
   Forward *f;
+  struct Seq *root_seq;                  /* primary Seq (self on primary; owning Seq on secondary stages) */
+  struct Seq *stage_seq[OSMOS_MAX_GPUS]; /* stage_seq[0] = self; secondary GPU stages' sequence state */
+  uint32_t kv_synced;                    /* pages synced to this secondary stage's kv.d_pages */
   GpuBufs bufs;  /* its GPU buffers, recorded as made (its forward's ledger's) */
   KvSeqPages kv; /* logical-to-physical page map into f->kv_pool (compressed KV & indexer keys) */
   int32_t pos;
@@ -450,6 +465,7 @@ bool fwd_settle_spin(Forward *f);         /* short-wait spin settle (drafter rou
 void fwd_taps_plan(Forward *f, const bool *at);
 /* hip_ds4_lane.c, hip_ds4_npu.c, hip_ds4_draft.c: what forward_create_with makes last (ForwardOptions' lane, npu, drafter) */
 bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err);
+bool fwd_lane_make_stage(Forward *f, char *err);
 /* whether layer l's routed experts take the int8 path: with the lane's CPU half, the types both sides decode
    (lane_q8_types: the CPU's bits the GPU's); without it, every type the GPU's lane takes (q8_takes), unless OSMOS_Q8 0 */
 bool fwd_lane_q8(const Forward *f, int l);
@@ -530,6 +546,22 @@ bool fwd_cpu_parts(const Forward *f, uint32_t unit, const void *part[POOL_PARTS]
 bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_t *tok, const int32_t *pair,
                     char *err);
 
+
+/* hip_ds4_make.c / hip_ds4_mgpu.c: per-stage buffer init/teardown and multi-GPU pipeline split */
+bool fwd_stage_init_bufs(Forward *f, bool has_npu, uint32_t kv_tokens, char *err);
+void fwd_stage_destroy_body(Forward *f);
+bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint32_t kv_pages,
+                   uint32_t layer_lo[OSMOS_MAX_GPUS], uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tokens,
+                            const uint32_t layer_lo[OSMOS_MAX_GPUS], const uint32_t layer_hi[OSMOS_MAX_GPUS],
+                            char err[OSMOS_ERR]);
+void ds4_mgpu_destroy_stages(Forward *f);
+bool ds4_mgpu_drain_all(const Forward *f);
+const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out);
+bool ds4_mgpu_seq_create(Forward *f, Seq *s, char err[OSMOS_ERR]);
+void ds4_mgpu_seq_destroy(Seq *s);
+bool ds4_mgpu_handoff_to(Forward *root, uint32_t prev_d, uint32_t cur_d, char err[OSMOS_ERR]);
+bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR]);
 
 /* hip_ds4_engram.c: Engram shard validation, gate folding, async row prefetch, and per-layer gating */
 int fwd_engram_fd(const Forward *f, const Weights *w);

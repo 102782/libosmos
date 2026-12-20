@@ -93,7 +93,8 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   h->base = m;
   ledger_keep_host(l, h->base, h->bytes), h->kept = true;
   void *dev = NULL;
-  if (hipHostRegister(h->base, h->bytes, hipHostRegisterMapped) != hipSuccess)
+  if (hipHostRegister(h->base, h->bytes, hipHostRegisterMapped | hipHostRegisterPortable) != hipSuccess &&
+      hipHostRegister(h->base, h->bytes, hipHostRegisterMapped) != hipSuccess)
     osmos_fail(err, "host slots: %llu bytes could not be registered with HIP", (unsigned long long)h->bytes);
   else if (h->registered = true, hipHostGetDevicePointer(&dev, h->base, 0) != hipSuccess || dev != h->base)
     osmos_fail(err, "host slots: the GPU's address of the memory is not the host's");
