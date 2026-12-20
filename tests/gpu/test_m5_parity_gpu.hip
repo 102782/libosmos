@@ -482,15 +482,20 @@ int main() {
       CHECK(d_rb[i] == d_ref[i] && memcmp(&c_rb[i], &c_ref[i], 4) == 0);
     printf("PASS 0.34.2 Q1: 0-ULP MTP rollback-after-seed & re-seed parity\n");
 
-    // Q2: spec=0 -> spec=1 unseeded gap MUST fail closed (never zero-fill KV and falsely mark draft_ready=true!)
+    // Q2: spec=0 -> spec=1 unseeded gap keeps drafting (the gap zeroed): draft_ready now and after the next round
     CHECK(m5_seq_reset_to(s2, err));
     uint32_t l4 = 4, l2 = 2;
     CHECK(m5_step(f, &s2, &l4, 1, g.prompt_ids.data(), nullptr, err));
     /* deliberately skip seeding [0..4) (simulating spec=0 history) */
     CHECK(m5_step(f, &s2, &l2, 1, g.prompt_ids.data() + 4, nullptr, err));
     CHECK(m5_mtp_seed_seq(f, s2, 4, 6, err));
-    CHECK(!m5_seq_draft_ready(s2));
-    printf("PASS 0.34.2 Q2: spec=0->spec=1 unseeded gap stays fail-closed (!draft_ready)\n");
+    CHECK(m5_seq_draft_ready(s2));
+    CHECK(m5_mtp_draft_all(f, &s2, &dec_toks[0], 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+    CHECK(k_rb == (int) g.n_mtp);
+    CHECK(m5_step(f, &s2, &l1, 1, &dec_toks[0], nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, 6, 7, err));
+    CHECK(m5_seq_draft_ready(s2));
+    printf("PASS 0.34.2 Q2: spec=0->spec=1 unseeded gap keeps drafting (gap zeroed, draft_ready)\n");
 
     // Q7: save/load + mark_save/mark_load with seeded MTP + adversarial header checks
     CHECK(m5_seq_reset_to(s2, err));

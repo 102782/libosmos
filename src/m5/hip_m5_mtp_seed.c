@@ -14,6 +14,22 @@ static bool d2d(void *dst, const void *src, uint64_t bytes, void *st)
   return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
 }
 
+static bool zero_paged(void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t a, uint64_t b, void *st)
+{
+  while (a < b)
+  {
+    const uint64_t pg = a / KV_PAGE_TOKENS, off = a % KV_PAGE_TOKENS;
+    const uint64_t n = b - a < KV_PAGE_TOKENS - off ? b - a : KV_PAGE_TOKENS - off;
+    if (pages[pg] < 0)
+      return false;
+    uint8_t *at = (uint8_t *)slab + ((uint64_t)pages[pg] * KV_PAGE_TOKENS + off) * row_bytes;
+    if (hipMemsetAsync(at, 0, n * row_bytes, (hipStream_t)st) != hipSuccess)
+      return false;
+    a += n;
+  }
+  return true;
+}
+
 static float *mtp_slot_ptr(const M5Seq *s, int32_t pos)
 {
   const uint64_t D = (uint64_t)s->f->w->geo.n_embd;
@@ -126,30 +142,22 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
 
   const M5Geometry *g = &f->w->geo;
   const uint64_t D = (uint64_t)g->n_embd;
-  bool skipped[M5_MAX_RUNS] = {false};
+  const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
   bool ok = true;
   uint32_t kv_seq = 0, off = 0;
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
     M5Seq *s = todo[i];
     const int32_t ps = t_ps[i], pe = t_to[i];
-    /* Fail closed on unseeded history gap (e.g. spec=0 -> spec=1 mid-conversation) or missing preceding hidden:
-       never zero-fill MTP KV/IX or h_{ps-1} and falsely mark mtp_ready = true! */
-    if (ps - 1 > s->mtp_pos)
-    {
-      skipped[i] = true;
-      continue;
-    }
     if (ps >= pe)
       continue;
     const uint32_t cnt = (uint32_t)(pe - ps);
     const uint32_t at = (uint32_t)(ps - s->step_pos0);
-    const uint32_t prev_slot = (uint32_t)(ps - 1) % M5_RING_SLOTS;
-    if (at == 0 && (s->mtp_pend_pos != ps - 1 || s->mtp_pend_slot[prev_slot] != ps - 1))
-    {
-      skipped[i] = true;
-      continue;
-    }
+    /* an unseeded gap (spec=0 -> spec=1 mid-conversation) keeps drafting: zero it (shared pages never expose another
+       lane's KV) and draft from there - the drafts are only proposals, verify keeps the output exact */
+    if (ps - 1 > s->mtp_pos)
+      ok = zero_paged(f->mtp_kv_pool, s->kv.h_pages, mtp_kv_row, (uint64_t)s->mtp_pos, (uint64_t)(ps - 1), f->st) &&
+           zero_paged(f->mtp_ix_pool, s->kv.h_pages, M5_IX_FP8_BYTES, (uint64_t)s->mtp_pos, (uint64_t)(ps - 1), f->st);
     memcpy(f->pin_tok + off, f->last_tok + s->step_off + at, (size_t)cnt * 4);
     f->pin_pages[kv_seq] = s->kv.d_pages;
     for (uint32_t k = 0; k < cnt; k++)
@@ -157,11 +165,14 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
     /* Assemble h_{p-1} rows into f->mtp_x (never modifies f->h_out!) */
     const float *step_h = f->h_out + (uint64_t)s->step_off * D;
     float *dst = f->mtp_x + (uint64_t)off * D;
-    if (at > 0)
+    if (ok && at > 0)
       ok = d2d(dst, step_h + (uint64_t)(at - 1u) * D, (uint64_t)cnt * D * M5_F, f->st);
-    else
+    else if (ok)
     {
-      ok = d2d(dst, mtp_slot_ptr(s, ps - 1), D * M5_F, f->st);
+      /* h_{ps-1}: the ring's row when it holds ps - 1, else zero (the gap above) */
+      const bool held = s->mtp_pend_pos == ps - 1 && s->mtp_pend_slot[(uint32_t)(ps - 1) % M5_RING_SLOTS] == ps - 1;
+      ok = (held ? d2d(dst, mtp_slot_ptr(s, ps - 1), D * M5_F, f->st)
+                 : hipMemsetAsync(dst, 0, D * M5_F, (hipStream_t)f->st) == hipSuccess);
       if (ok && cnt > 1u)
         ok = d2d(dst + D, step_h, (uint64_t)(cnt - 1u) * D * M5_F, f->st);
     }
@@ -170,21 +181,10 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   const bool read = f->last_read;
   bool launched = (off > 0);
   if (ok && off > 0)
-  {
-    /* Filter apply_seed_spans to non-skipped entries only */
-    M5Seq *kv_seqs[M5_MAX_RUNS];
-    int32_t kv_ps[M5_MAX_RUNS], kv_to[M5_MAX_RUNS];
-    uint32_t nkv = 0;
-    for (uint32_t i = 0; i < ntodo; i++)
-      if (!skipped[i] && t_ps[i] < t_to[i])
-        kv_seqs[nkv] = todo[i], kv_ps[nkv] = t_ps[i], kv_to[nkv] = t_to[i], nkv++;
-    ok = mtp_seed_kv(f, kv_seqs, kv_ps, kv_to, nkv, kv_seq, off, read);
-  }
+    ok = mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
   /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring for rollback safety */
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
-    if (skipped[i])
-      continue;
     const M5Seq *s = todo[i];
     const int32_t tail_end = t_to[i];
     const int32_t tail_lo = tail_end - (int32_t)M5_RING_SLOTS > t_from[i] ? tail_end - (int32_t)M5_RING_SLOTS : t_from[i];
@@ -219,11 +219,6 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   for (uint32_t i = 0; i < ntodo; i++)
   {
     M5Seq *s = todo[i];
-    if (skipped[i])
-    {
-      s->mtp_pend_pos = -1, s->mtp_ready = false;
-      continue;
-    }
     const int32_t tail_end = t_to[i];
     const int32_t tail_lo = tail_end - (int32_t)M5_RING_SLOTS > t_from[i] ? tail_end - (int32_t)M5_RING_SLOTS : t_from[i];
     for (int32_t p = tail_lo; p < tail_end; p++)
