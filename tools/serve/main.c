@@ -90,7 +90,7 @@ static bool answer_of(Server *sv, const char *model, const char *after, char err
 /* Free GPU VRAM available for KV pool auto-sizing. On unified APUs (Strix Halo), falls back to osmos_machine_room
    (min of GPU free and host RAM past ram_kept). On discrete GPUs, osmos_machine_room includes host RAM for tiered
    expert offloading; since the KV cache lives strictly in GPU VRAM, sum only the selected GPU(s)' free VRAM here. */
-static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes)
+static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, uint64_t weight_est)
 {
   const int ng = gpu_device_count();
   GpuDeviceInfo info;
@@ -106,12 +106,10 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes)
   char derr[OSMOS_ERR] = "";
   if (devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr))
   {
-    if (is_auto)
-    {
-      nd = (uint32_t)(ng < OSMOS_MAX_GPUS ? ng : OSMOS_MAX_GPUS);
-      for (uint32_t i = 0; i < nd; i++)
-        devs[i] = (int)i;
-    }
+    /* auto: the GPUs the engine will pick (the same rule, gpu_auto_devices, its need the weights plus the engines'
+       ~3 GiB margin) - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
+    if (is_auto && !gpu_auto_devices(weight_est + (3ull << 30), devs, OSMOS_MAX_GPUS, &nd))
+      nd = 0;
     uint64_t sum = 0;
     for (uint32_t i = 0; i < nd; i++)
     {
@@ -202,7 +200,6 @@ int main(int argc, char **argv)
   sv.vision_reserve = enc_reserve;
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
   const uint64_t build_fill = enc_reserve <= UINT64_MAX - sv.ram_kept ? sv.ram_kept + enc_reserve : UINT64_MAX;
-  const uint64_t start_room = (!a.kv_bytes && !a.kv_tokens && a.lanes > 1) ? kv_vram_room(a.devices, build_fill, a.lanes) : 0;
   uint64_t weight_est = (a.int4 && !a.int4_dense && fx.int4_bytes) ? fx.int4_bytes : fx.model_bytes;
   if (a.stream_ngram && a.engram)
   {
@@ -210,6 +207,8 @@ int main(int argc, char **argv)
     if (stat(a.engram, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size < weight_est)
       weight_est -= (uint64_t)st.st_size;
   }
+  const uint64_t start_room =
+      (!a.kv_bytes && !a.kv_tokens && a.lanes > 1) ? kv_vram_room(a.devices, build_fill, a.lanes, weight_est) : 0;
   const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, fx.kv_page_bytes,
                                                 a.budget_bytes, fx.streams);
   const OsmosOptions o = {.max_ctx = sv.max_ctx,

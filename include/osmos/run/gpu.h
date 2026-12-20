@@ -17,6 +17,10 @@ typedef struct GpuDeviceInfo
 
 int gpu_device_count(void);
 bool gpu_device_info(int dev, GpuDeviceInfo *out);
+/* --devices auto's pick: the GPUs by bandwidth (ties the lower id first), taken until their free VRAM past
+   FIT_HEADROOM covers need -> out[0..*n) (at most cap); false when none could be read. One rule for every engine and
+   for osmos-serve's KV sizing, so the pool is sized for the GPUs the engine will use */
+bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n);
 bool gpu_sleep_on_waits(void);
 bool gpu_alive(void);
 bool gpu_identity(char *out, size_t cap);

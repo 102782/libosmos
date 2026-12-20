@@ -117,37 +117,9 @@ static bool resolve_q4x_devices(const Model *m, const OsmosOptions *o, int out_d
     return true;
   if (ng <= 0)
     return osmos_fail(err, "devices: no GPU devices available");
-  GpuDeviceInfo infos[OSMOS_MAX_GPUS];
-  int order[OSMOS_MAX_GPUS];
-  int n_ok = 0;
-  for (int d = 0; d < ng && n_ok < OSMOS_MAX_GPUS; d++)
-    if (gpu_device_info(d, &infos[n_ok]))
-      order[n_ok] = n_ok, n_ok++;
-  if (!n_ok)
-    return osmos_fail(err, "devices: could not query GPU device info");
-  for (int i = 0; i < n_ok; i++)
-    for (int j = i + 1; j < n_ok; j++)
-    {
-      const GpuDeviceInfo *a = &infos[order[i]], *b = &infos[order[j]];
-      if (b->bw_gbps > a->bw_gbps || (b->bw_gbps == a->bw_gbps && b->id < a->id))
-      {
-        const int tmp = order[i];
-        order[i] = order[j], order[j] = tmp;
-      }
-    }
   const uint64_t need = q4x_total_need_est(m, o);
-  uint64_t cap = 0;
-  uint32_t take = 0;
-  for (int i = 0; i < n_ok; i++)
-  {
-    const GpuDeviceInfo *inf = &infos[order[i]];
-    out_devs[take++] = inf->id;
-    const uint64_t usable = inf->free_bytes > FIT_HEADROOM ? inf->free_bytes - FIT_HEADROOM : 0;
-    cap += usable;
-    if (cap >= need)
-      break;
-  }
-  *out_n = take;
+  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
+    return osmos_fail(err, "devices: could not query GPU device info");
   return true;
 }
 

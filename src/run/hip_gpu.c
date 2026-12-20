@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 int gpu_device_count(void)
@@ -56,6 +57,41 @@ bool gpu_device_info(int dev, GpuDeviceInfo *out)
   out->free_bytes = (uint64_t)free_b;
   if (total_b)
     out->total_bytes = (uint64_t)total_b;
+  return true;
+}
+
+bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
+{
+  enum { MAX = 16 };
+  GpuDeviceInfo infos[MAX];
+  int order[MAX];
+  int n_ok = 0;
+  const int ng = gpu_device_count();
+  *n = 0;
+  for (int d = 0; d < ng && n_ok < MAX && (uint32_t)n_ok < cap; d++)
+    if (gpu_device_info(d, &infos[n_ok]))
+      order[n_ok] = n_ok, n_ok++;
+  if (!n_ok)
+    return false;
+  for (int i = 0; i < n_ok; i++)
+    for (int j = i + 1; j < n_ok; j++)
+    {
+      const GpuDeviceInfo *a = &infos[order[i]], *b = &infos[order[j]];
+      if (b->bw_gbps > a->bw_gbps || (b->bw_gbps == a->bw_gbps && b->id < a->id))
+      {
+        const int tmp = order[i];
+        order[i] = order[j], order[j] = tmp;
+      }
+    }
+  uint64_t got = 0;
+  for (int i = 0; i < n_ok; i++)
+  {
+    const GpuDeviceInfo *inf = &infos[order[i]];
+    out[(*n)++] = inf->id;
+    got += inf->free_bytes > FIT_HEADROOM ? inf->free_bytes - FIT_HEADROOM : 0;
+    if (got >= need)
+      break;
+  }
   return true;
 }
 
