@@ -197,9 +197,25 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
   __shared__ float wtok_s[kRouteThreads];
   const uint32_t tid = threadIdx.x, wave = tid >> 5, nk = n * k;
   const bool use_lds = nk <= kRouteThreads;
-  for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
-    router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
-                                 use_lds ? wtok_s : nullptr);
+#if defined(__CUDACC__)
+  constexpr bool kParScore = (Score != OPS_SCORE_SIGMOID_LOGIT_BIAS && R >= 16);
+  __shared__ float keys_s[kParScore ? 4096u : 1u];
+  if constexpr (kParScore) {
+    if (n <= 32u && (uint64_t) n * E <= 4096u) {
+      router::tokens_parallel<Score, R>(logits, bias, n, E, k, scale, keys_s, idx, wtok, use_lds ? idx_s : nullptr,
+                                        use_lds ? wtok_s : nullptr);
+    } else {
+      for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
+        router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
+                                     use_lds ? wtok_s : nullptr);
+    }
+  } else
+#endif
+  {
+    for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
+      router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
+                                   use_lds ? wtok_s : nullptr);
+  }
   __syncthreads();
   route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr,
              fault, picks);

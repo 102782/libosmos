@@ -700,7 +700,7 @@ __global__ __launch_bounds__(256) void w4a4_group_crelu2_blds_kernel(
 __global__ __launch_bounds__(256) void w4a4_mat_crelu2_decode1_cuda(
     const uint8_t* __restrict__ wu, uint32_t in_ng, const uint8_t* __restrict__ iaq, const float* __restrict__ iasx,
     float clamp_scale, float inv_clamp, uint8_t* __restrict__ oaq, float* __restrict__ oasx) {
-  __shared__ float s_du[2][8][16], s_pu[2][8][16], sw_lds[32];
+  __shared__ float s_du[2][2][8][16], s_pu[2][2][8][16], sw_lds[32];
   const uint32_t og = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
   const uint32_t t_i = wave >> 2, kw = wave & 3u;
   const uint32_t r = lane & 15u, hf = lane >> 4;
@@ -710,36 +710,148 @@ __global__ __launch_bounds__(256) void w4a4_mat_crelu2_decode1_cuda(
   const uint32_t sc_off = 256u + ((r & 1u) * 8u + (r >> 1)) * 2u;
   float au = 0.0f;
 
+  uint4 wuv = make_uint4(0u, 0u, 0u, 0u), xx = make_uint4(0u, 0u, 0u, 0u);
+  float du = 0.0f, sx = 0.0f;
+  if (slot < in_ng) {
+    const uint8_t* su = wup + (uint64_t) slot * kSubTileBytes;
+    wuv = *(const uint4*) (su + r * 16u);
+    du = (float) (*(const _Float16*) (su + sc_off));
+    xx = *(const uint4*) (iaq + slot * 16u);
+    sx = iasx[slot];
+  }
+  int buf = 0;
   for (uint32_t g0 = 0u; g0 < in_ng; g0 += 8u) {
-    const uint32_t g = g0 + slot;
+    const uint32_t g = g0 + slot, gn = g + 8u;
+    uint4 nwu = make_uint4(0u, 0u, 0u, 0u), nxx = make_uint4(0u, 0u, 0u, 0u);
+    float ndu = 0.0f, nsx = 0.0f;
+    if (gn < in_ng) {
+      const uint8_t* su = wup + (uint64_t) gn * kSubTileBytes;
+      nwu = *(const uint4*) (su + r * 16u);
+      ndu = (float) (*(const _Float16*) (su + sc_off));
+      nxx = *(const uint4*) (iaq + gn * 16u);
+      nsx = iasx[gn];
+    }
     if (g < in_ng) {
-      const uint8_t* su = wup + (uint64_t) g * kSubTileBytes;
-      const uint4 wuv = *(const uint4*) (su + r * 16u);
-      const uint4 xx = *(const uint4*) (iaq + g * 16u);
       const int32_t tu = dot16_i4(make_uint2(wuv.x, wuv.y), make_uint2(xx.x, xx.y)) +
                          dot16_i4(make_uint2(wuv.z, wuv.w), make_uint2(xx.z, xx.w));
-      s_du[t_i][slot][r] = (float) (*(const _Float16*) (su + sc_off));
-      s_pu[t_i][slot][r] = __fmul_rn((float) tu, iasx[g]);
+      s_du[buf][t_i][slot][r] = du;
+      s_pu[buf][t_i][slot][r] = __fmul_rn((float) tu, sx);
     }
     __syncthreads();
     if (slot == 0u) {
       const uint32_t lim = (in_ng - g0 < 8u) ? (in_ng - g0) : 8u;
       if (lim == 8u) {
 #pragma unroll
-        for (uint32_t s = 0u; s < 8u; s++) au = fmaf(s_du[t_i][s][r], s_pu[t_i][s][r], au);
+        for (uint32_t s = 0u; s < 8u; s++) au = fmaf(s_du[buf][t_i][s][r], s_pu[buf][t_i][s][r], au);
       } else {
-        for (uint32_t s = 0u; s < lim; s++) au = fmaf(s_du[t_i][s][r], s_pu[t_i][s][r], au);
+        for (uint32_t s = 0u; s < lim; s++) au = fmaf(s_du[buf][t_i][s][r], s_pu[buf][t_i][s][r], au);
       }
     }
-    __syncthreads();
+    wuv = nwu;
+    xx = nxx;
+    du = ndu;
+    sx = nsx;
+    buf ^= 1;
   }
   if (slot == 0u) sw_lds[t_i * 16u + r] = crelu2_act(au, clamp_scale, inv_clamp, false, 1.0f);
   __syncthreads();
   if (wave == 0u) {
     const float v = rht32(sw_lds[lane], lane, og * kGroup);
-    float sx = 0.0f;
-    quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + og * 16u), sx);
-    if (lane == 0u) oasx[og] = sx;
+    float sx_o = 0.0f;
+    quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + og * 16u), sx_o);
+    if (lane == 0u) oasx[og] = sx_o;
+  }
+}
+
+// K-split-16 M = 2 fused crelu2 + RHT32 quant (2 tiles x 16 slots/CTA, 1-barrier ping-pong + prefetch, 0-ULP).
+__global__ __launch_bounds__(512) void w4a4_mat_crelu2_dot2_cuda_ks16(
+    const uint8_t* __restrict__ wu, uint32_t in_ng, uint32_t out_ng, const uint8_t* __restrict__ iaq,
+    const float* __restrict__ iasx, float clamp_scale, float inv_clamp, uint8_t* __restrict__ oaq,
+    float* __restrict__ oasx) {
+  __shared__ float s_du[2][2][16][16], s_pu[2][2][16][2][16];
+  __shared__ float sw_lds[2][32];
+  const uint32_t og = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+  const uint32_t sub_t = wave >> 3, kw = wave & 7u;
+  const uint32_t r = lane & 15u, hf = lane >> 4;
+  const uint32_t slot = kw * 2u + hf;
+  const uint32_t gtile = og * 2u + sub_t;
+  const uint32_t in_cols_b = in_ng * 16u, out_cols_b = out_ng * 16u;
+  const uint8_t* wup = wu + (uint64_t) gtile * in_ng * kSubTileBytes;
+  const uint8_t* iaq1 = iaq + in_cols_b;
+  const float* iasx1 = iasx + in_ng;
+  const uint32_t sc_off = 256u + ((r & 1u) * 8u + (r >> 1)) * 2u;
+  float au0 = 0.0f, au1 = 0.0f;
+
+  uint4 wuv = make_uint4(0u, 0u, 0u, 0u), x0 = make_uint4(0u, 0u, 0u, 0u), x1 = make_uint4(0u, 0u, 0u, 0u);
+  float du = 0.0f, s0 = 0.0f, s1 = 0.0f;
+  if (slot < in_ng) {
+    const uint8_t* su = wup + (uint64_t) slot * kSubTileBytes;
+    wuv = *(const uint4*) (su + r * 16u);
+    du = (float) (*(const _Float16*) (su + sc_off));
+    x0 = *(const uint4*) (iaq + slot * 16u);
+    x1 = *(const uint4*) (iaq1 + slot * 16u);
+    s0 = iasx[slot];
+    s1 = iasx1[slot];
+  }
+  int buf = 0;
+  for (uint32_t g0 = 0u; g0 < in_ng; g0 += 16u) {
+    const uint32_t g = g0 + slot, gn = g + 16u;
+    uint4 nwu = make_uint4(0u, 0u, 0u, 0u), nx0 = make_uint4(0u, 0u, 0u, 0u), nx1 = make_uint4(0u, 0u, 0u, 0u);
+    float ndu = 0.0f, ns0 = 0.0f, ns1 = 0.0f;
+    if (gn < in_ng) {
+      const uint8_t* su = wup + (uint64_t) gn * kSubTileBytes;
+      nwu = *(const uint4*) (su + r * 16u);
+      ndu = (float) (*(const _Float16*) (su + sc_off));
+      nx0 = *(const uint4*) (iaq + gn * 16u);
+      nx1 = *(const uint4*) (iaq1 + gn * 16u);
+      ns0 = iasx[gn];
+      ns1 = iasx1[gn];
+    }
+    if (g < in_ng) {
+      const int32_t t0 = dot16_i4(make_uint2(wuv.x, wuv.y), make_uint2(x0.x, x0.y)) +
+                         dot16_i4(make_uint2(wuv.z, wuv.w), make_uint2(x0.z, x0.w));
+      const int32_t t1 = dot16_i4(make_uint2(wuv.x, wuv.y), make_uint2(x1.x, x1.y)) +
+                         dot16_i4(make_uint2(wuv.z, wuv.w), make_uint2(x1.z, x1.w));
+      s_du[buf][sub_t][slot][r] = du;
+      s_pu[buf][sub_t][slot][0][r] = __fmul_rn((float) t0, s0);
+      s_pu[buf][sub_t][slot][1][r] = __fmul_rn((float) t1, s1);
+    }
+    __syncthreads();
+    if (slot == 0u) {
+      const uint32_t lim = (in_ng - g0 < 16u) ? (in_ng - g0) : 16u;
+      if (lim == 16u) {
+#pragma unroll
+        for (uint32_t s = 0u; s < 16u; s++) {
+          const float dv = s_du[buf][sub_t][s][r];
+          au0 = fmaf(dv, s_pu[buf][sub_t][s][0][r], au0);
+          au1 = fmaf(dv, s_pu[buf][sub_t][s][1][r], au1);
+        }
+      } else {
+        for (uint32_t s = 0u; s < lim; s++) {
+          const float dv = s_du[buf][sub_t][s][r];
+          au0 = fmaf(dv, s_pu[buf][sub_t][s][0][r], au0);
+          au1 = fmaf(dv, s_pu[buf][sub_t][s][1][r], au1);
+        }
+      }
+    }
+    wuv = nwu;
+    x0 = nx0;
+    x1 = nx1;
+    du = ndu;
+    s0 = ns0;
+    s1 = ns1;
+    buf ^= 1;
+  }
+  if (slot == 0u) {
+    sw_lds[0][sub_t * 16u + r] = crelu2_act(au0, clamp_scale, inv_clamp, false, 1.0f);
+    sw_lds[1][sub_t * 16u + r] = crelu2_act(au1, clamp_scale, inv_clamp, false, 1.0f);
+  }
+  __syncthreads();
+  if (wave < 2u) {
+    const float v = rht32(sw_lds[wave][lane], lane, og * kGroup);
+    float sx_o = 0.0f;
+    quant_pack_wave_i4(v, lane, false, (uint32_t*) (oaq + (uint64_t) wave * out_cols_b + og * 16u), sx_o);
+    if (lane == 0u) oasx[(uint64_t) wave * out_ng + og] = sx_o;
   }
 }
 
@@ -751,8 +863,8 @@ __global__ __launch_bounds__(512) void w4a4_mat_crelu2_small_cuda_ks8(
   constexpr int kE = N8 ? 4 : 8;
   __shared__ union {
     struct {
-      float pu[2][8][kE][32];
-      float du[2][8][16];
+      float pu[2][2][8][kE][32];
+      float du[2][2][8][16];
     } k;
     float sw[N8 ? 8 : 16][32];
   } sh;
@@ -769,54 +881,76 @@ __global__ __launch_bounds__(512) void w4a4_mat_crelu2_small_cuda_ks8(
   const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = dt2 + 1u;
   const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
+  auto load_raw = [&](uint32_t g, uint32_t& w_lo, uint32_t& w_hi, uint32_t& x_lo, uint32_t& x_hi, float& sx0,
+                      float& sx1, float& sx2, float& sx3, float& d0, float& d1) __attribute__((always_inline)) {
+    const uint8_t* su = wup + (uint64_t) g * kSubTileBytes;
+    w_lo = *(const uint32_t*) (su + g_row * 16u + q_col * 4u);
+    w_hi = *(const uint32_t*) (su + (g_row + 8u) * 16u + q_col * 4u);
+    x_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + g * 16u + q_col * 4u) : 0u;
+    sx0 = ok0 ? iasx[(uint64_t) dt0 * in_ng + g] : 0.0f;
+    sx1 = ok1 ? iasx[(uint64_t) dt1 * in_ng + g] : 0.0f;
+    if constexpr (!N8) {
+      x_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
+      sx2 = ok2 ? iasx[(uint64_t) dt2 * in_ng + g] : 0.0f;
+      sx3 = ok3 ? iasx[(uint64_t) dt3 * in_ng + g] : 0.0f;
+    }
+    if (q_col == 0u) {
+      d0 = (float) (*(const _Float16*) (su + 256u + sc_off0));
+      d1 = (float) (*(const _Float16*) (su + 256u + sc_off0 + 8u));
+    }
+  };
+
   float au[kE] = {};
+  uint32_t w_lo = 0u, w_hi = 0u, x_lo = 0u, x_hi = 0u;
+  float sx0 = 0.0f, sx1 = 0.0f, sx2 = 0.0f, sx3 = 0.0f, d0 = 0.0f, d1 = 0.0f;
+  if (kw < in_ng) load_raw(kw, w_lo, w_hi, x_lo, x_hi, sx0, sx1, sx2, sx3, d0, d1);
+
+  int buf = 0;
   for (uint32_t g0 = 0u; g0 < in_ng; g0 += 8u) {
-    const uint32_t g = g0 + kw;
+    const uint32_t g = g0 + kw, gn = g + 8u;
+    uint32_t nw_lo = 0u, nw_hi = 0u, nx_lo = 0u, nx_hi = 0u;
+    float nsx0 = 0.0f, nsx1 = 0.0f, nsx2 = 0.0f, nsx3 = 0.0f, nd0 = 0.0f, nd1 = 0.0f;
+    if (gn < in_ng) load_raw(gn, nw_lo, nw_hi, nx_lo, nx_hi, nsx0, nsx1, nsx2, nsx3, nd0, nd1);
+
     if (g < in_ng) {
-      const uint8_t* su = wup + (uint64_t) g * kSubTileBytes;
-      const W4A32 afu = w4a4_load_a32(su, g_row, q_col);
-      const uint32_t x_lo = ok_lo ? *(const uint32_t*) (iaq + (uint64_t) t_lo * in_cols_b + g * 16u + q_col * 4u) : 0u;
-      const float sx0 = ok0 ? iasx[(uint64_t) dt0 * in_ng + g] : 0.0f;
-      const float sx1 = ok1 ? iasx[(uint64_t) dt1 * in_ng + g] : 0.0f;
+      const W4A32 afu = {{i4_sext4(w_lo & 0x0F0F0F0Fu), i4_sext4(w_hi & 0x0F0F0F0Fu),
+                          i4_sext4((w_lo >> 4) & 0x0F0F0F0Fu), i4_sext4((w_hi >> 4) & 0x0F0F0F0Fu)}};
       if constexpr (N8) {
         const osmos_i4 iu = w4a4_mma_s8_k32_n8(afu, w4a4_unpack_b32_n8(x_lo));
-        sh.k.pu[sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
-        sh.k.pu[sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
-        sh.k.pu[sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
-        sh.k.pu[sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
+        sh.k.pu[buf][sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
+        sh.k.pu[buf][sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
+        sh.k.pu[buf][sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
+        sh.k.pu[buf][sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
       } else {
-        const uint32_t x_hi = ok_hi ? *(const uint32_t*) (iaq + (uint64_t) t_hi * in_cols_b + g * 16u + q_col * 4u) : 0u;
         const osmos_i8 iu = w4a4_mma_s8_k32(afu, w4a4_unpack_b32(x_lo, x_hi));
-        const float sx2 = ok2 ? iasx[(uint64_t) dt2 * in_ng + g] : 0.0f;
-        const float sx3 = ok3 ? iasx[(uint64_t) dt3 * in_ng + g] : 0.0f;
-        sh.k.pu[sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
-        sh.k.pu[sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
-        sh.k.pu[sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
-        sh.k.pu[sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
-        sh.k.pu[sub_t][kw][4][lane] = __fmul_rn((float) iu[4], sx2);
-        sh.k.pu[sub_t][kw][5][lane] = __fmul_rn((float) iu[5], sx3);
-        sh.k.pu[sub_t][kw][6][lane] = __fmul_rn((float) iu[6], sx2);
-        sh.k.pu[sub_t][kw][7][lane] = __fmul_rn((float) iu[7], sx3);
+        sh.k.pu[buf][sub_t][kw][0][lane] = __fmul_rn((float) iu[0], sx0);
+        sh.k.pu[buf][sub_t][kw][1][lane] = __fmul_rn((float) iu[1], sx1);
+        sh.k.pu[buf][sub_t][kw][2][lane] = __fmul_rn((float) iu[2], sx0);
+        sh.k.pu[buf][sub_t][kw][3][lane] = __fmul_rn((float) iu[3], sx1);
+        sh.k.pu[buf][sub_t][kw][4][lane] = __fmul_rn((float) iu[4], sx2);
+        sh.k.pu[buf][sub_t][kw][5][lane] = __fmul_rn((float) iu[5], sx3);
+        sh.k.pu[buf][sub_t][kw][6][lane] = __fmul_rn((float) iu[6], sx2);
+        sh.k.pu[buf][sub_t][kw][7][lane] = __fmul_rn((float) iu[7], sx3);
       }
       if (q_col == 0u) {
-        sh.k.du[sub_t][kw][g_row] = (float) (*(const _Float16*) (su + 256u + sc_off0));
-        sh.k.du[sub_t][kw][g_row + 8u] = (float) (*(const _Float16*) (su + 256u + sc_off0 + 8u));
+        sh.k.du[buf][sub_t][kw][g_row] = d0;
+        sh.k.du[buf][sub_t][kw][g_row + 8u] = d1;
       }
     }
     __syncthreads();
     if (kw == 0u) {
       const uint32_t lim = (in_ng - g0 < 8u) ? (in_ng - g0) : 8u;
       auto fold_one = [&](uint32_t s) __attribute__((always_inline)) {
-        const float du0 = sh.k.du[sub_t][s][g_row], du1 = sh.k.du[sub_t][s][g_row + 8u];
-        au[0] = fmaf(du0, sh.k.pu[sub_t][s][0][lane], au[0]);
-        au[1] = fmaf(du0, sh.k.pu[sub_t][s][1][lane], au[1]);
-        au[2] = fmaf(du1, sh.k.pu[sub_t][s][2][lane], au[2]);
-        au[3] = fmaf(du1, sh.k.pu[sub_t][s][3][lane], au[3]);
+        const float du0 = sh.k.du[buf][sub_t][s][g_row], du1 = sh.k.du[buf][sub_t][s][g_row + 8u];
+        au[0] = fmaf(du0, sh.k.pu[buf][sub_t][s][0][lane], au[0]);
+        au[1] = fmaf(du0, sh.k.pu[buf][sub_t][s][1][lane], au[1]);
+        au[2] = fmaf(du1, sh.k.pu[buf][sub_t][s][2][lane], au[2]);
+        au[3] = fmaf(du1, sh.k.pu[buf][sub_t][s][3][lane], au[3]);
         if constexpr (!N8) {
-          au[4] = fmaf(du0, sh.k.pu[sub_t][s][4][lane], au[4]);
-          au[5] = fmaf(du0, sh.k.pu[sub_t][s][5][lane], au[5]);
-          au[6] = fmaf(du1, sh.k.pu[sub_t][s][6][lane], au[6]);
-          au[7] = fmaf(du1, sh.k.pu[sub_t][s][7][lane], au[7]);
+          au[4] = fmaf(du0, sh.k.pu[buf][sub_t][s][4][lane], au[4]);
+          au[5] = fmaf(du0, sh.k.pu[buf][sub_t][s][5][lane], au[5]);
+          au[6] = fmaf(du1, sh.k.pu[buf][sub_t][s][6][lane], au[6]);
+          au[7] = fmaf(du1, sh.k.pu[buf][sub_t][s][7][lane], au[7]);
         }
       };
       if (lim == 8u) {
@@ -826,8 +960,19 @@ __global__ __launch_bounds__(512) void w4a4_mat_crelu2_small_cuda_ks8(
         for (uint32_t s = 0u; s < lim; s++) fold_one(s);
       }
     }
-    __syncthreads();
+    w_lo = nw_lo;
+    w_hi = nw_hi;
+    x_lo = nx_lo;
+    x_hi = nx_hi;
+    sx0 = nsx0;
+    sx1 = nsx1;
+    sx2 = nsx2;
+    sx3 = nsx3;
+    d0 = nd0;
+    d1 = nd1;
+    buf ^= 1;
   }
+  __syncthreads();
   if (kw == 0u) {
     const uint32_t r0 = sub_t * 16u + g_row;
     if (ok0) {
@@ -1563,8 +1708,13 @@ bool w4a4_mat_crelu2(const void* wu, uint32_t rows, uint32_t cols, const W4a4Act
         (const uint8_t*) wu, in_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, out_act->q, out_act->sx);
     return ok();
   }
+  if (n == 2u && out_ng <= 512u && in_ng >= 16u) {
+    w4a4_mat_crelu2_dot2_cuda_ks16<<<dim3(out_ng), dim3(512), 0, st(stream)>>>(
+        (const uint8_t*) wu, in_ng, out_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, out_act->q, out_act->sx);
+    return ok();
+  }
   if (n <= 8u) {
-    if (out_ng <= 64u && in_ng >= 8u) {
+    if (out_ng <= 512u && in_ng >= 8u) {
       w4a4_mat_crelu2_small_cuda_ks8<true><<<dim3(out_ng), dim3(512), 0, st(stream)>>>(
           (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, clamp_scale, inv_clamp, out_act->q, out_act->sx);
       return ok();
@@ -1574,7 +1724,7 @@ bool w4a4_mat_crelu2(const void* wu, uint32_t rows, uint32_t cols, const W4a4Act
     return ok();
   }
   if (n <= 16u) {
-    if (out_ng <= 64u && in_ng >= 8u) {
+    if (out_ng <= 512u && in_ng >= 8u) {
       w4a4_mat_crelu2_small_cuda_ks8<false><<<dim3(out_ng), dim3(512), 0, st(stream)>>>(
           (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, clamp_scale, inv_clamp, out_act->q, out_act->sx);
       return ok();
