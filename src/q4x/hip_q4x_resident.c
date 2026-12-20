@@ -122,10 +122,12 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
       (f->mtp && f->mtp->model != w->model &&
        !(f->bf16r_mtp = calloc(f->mtp->model->n_tensors ? f->mtp->model->n_tensors : 1, 1))))
     return osmos_fail(err, "out of memory (bf16r table)");
-  bool ok = (w->output == w->embed || repack_one_bf16r(f, w->output)) && repack_one_bf16r(f, w->out_hc_down);
-  for (int l = 0; ok && l < w->geo.n_layers; l++)
+  bool ok = true;
+  if (f->is_primary)
+    ok = (w->output == w->embed || repack_one_bf16r(f, w->output)) && repack_one_bf16r(f, w->out_hc_down);
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
     ok = repack_layer_bf16r(f, &w->layer[l]);
-  if (ok && f->mtp)
+  if (ok && f->is_primary && f->mtp)
     ok = repack_one_bf16r(f, f->mtp->eh_proj) && repack_one_bf16r(f, f->mtp->head_down) &&
          repack_layer_bf16r(f, &f->mtp->layer);
   if (!ok || hipDeviceSynchronize() != hipSuccess)
@@ -190,7 +192,7 @@ bool q4x_repack_w4a4(Q4xForward *f, char *err)
     return osmos_fail(err, "out of memory (q4x w4a4 table)");
   const uint64_t ch = 2u * (uint64_t)g->ssm_groups * (uint64_t)g->ssm_state + (uint64_t)g->ssm_inner;
   const uint64_t in = (uint64_t)g->ssm_inner;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const Q4xLayer *L = &w->layer[l];
     const bool qg = L->gate != L->qkv || (ch % W4A4_TILE_ROWS == 0 && in % W4A4_TILE_ROWS == 0);
@@ -269,12 +271,17 @@ static uint64_t q4x_seq_vram_bytes(const Q4xForward *f)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
-  uint64_t bytes = (uint64_t)kv_pages_for(f->max_ctx, KV_PAGE_TOKENS) * 4u + Q4X_SLOTS * sb.ple;
+  uint64_t bytes = (uint64_t)kv_pages_for(f->max_ctx, KV_PAGE_TOKENS) * 4u + (f->is_primary ? Q4X_SLOTS * sb.ple : 0u);
   for (int k = 0; k < f->n_slots; k++)
-    bytes += g->recurrent[q4x_slot_layer(f, k)] ? Q4X_SLOTS * (sb.ssm + sb.conv) : sb.ix_ring;
-  if (f->mtp)
+  {
+    const int l = q4x_slot_layer(f, k);
+    if (l < f->layer_lo || l >= f->layer_hi)
+      continue;
+    bytes += g->recurrent[l] ? Q4X_SLOTS * (sb.ssm + sb.conv) : sb.ix_ring;
+  }
+  if (f->is_primary && f->mtp)
     bytes += sb.ix_ring + (uint64_t)g->hc * (uint64_t)g->n_embd * F;
-  if (f->df)
+  if (f->is_primary && f->df)
     bytes += 2u * (uint64_t)f->df->geo.n_layers * (uint64_t)f->df_ring *
              (uint64_t)f->df->geo.n_kv_heads * (uint64_t)f->df->geo.head_dim * F;
   return bytes;
@@ -307,15 +314,17 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
 {
   const Q4xWeights *w = f->w;
   const Gguf *m = w->model;
-  const uint32_t E = (uint32_t)w->geo.n_experts, L = (uint32_t)w->geo.n_layers, K = (uint32_t)w->geo.n_used;
-  const size_t n = q4x_weights_experts(w, NULL, NULL, 0);
-  if (!n)
+  const int lo = f->layer_lo, hi = f->layer_hi;
+  const uint32_t E = (uint32_t)w->geo.n_experts, L = (uint32_t)(hi - lo), K = (uint32_t)w->geo.n_used;
+  const size_t n_all = q4x_weights_experts(w, NULL, NULL, 0);
+  if (!n_all || !L)
     return f->whole = true, true;
   if (f->int4 && !f->int4_dense)
   {
     ExpertTensors et[Q4X_MAX_LAYERS];
     for (uint32_t l = 0; l < L; l++)
-      et[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
+      et[l] = (ExpertTensors){w->layer[lo + (int)l].exp_gate, w->layer[lo + (int)l].exp_up,
+                              w->layer[lo + (int)l].exp_down, false, false};
     if (!experts_try_w4a4_tensors(m, et, L, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, NULL, &f->w4_ex,
                                   &f->exp_tab, NULL, &f->w4a4_experts, err))
       return false;
@@ -327,13 +336,14 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   q4x_expert_bounds((uint32_t)P, E, &bd);
   const uint64_t moe_cap = (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + P) * 4 +
                            Q4X_GROUP_TENSORS * (uint64_t)bd.entries * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-  const uint64_t tab_bytes = n * Q4X_GROUP_TENSORS * sizeof(void *);
+  const uint64_t tab_bytes = (uint64_t)L * E * Q4X_GROUP_TENSORS * sizeof(void *);
   const uint64_t post = P * 4 + 2 * moe_cap > tab_bytes ? P * 4 + 2 * moe_cap : tab_bytes;
   if (ledger_is_discrete(f->ledger) && budget > f->fixed_bytes)
   {
     ExpertTensors et[Q4X_MAX_LAYERS];
     for (uint32_t l = 0; l < L; l++)
-      et[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
+      et[l] = (ExpertTensors){w->layer[lo + (int)l].exp_gate, w->layer[lo + (int)l].exp_up,
+                              w->layer[lo + (int)l].exp_down, false, false};
     const uint32_t nl = f->lanes ? f->lanes : 1u;
     const uint64_t vres = (uint64_t)nl * (q4x_seq_vram_bytes(f) + (256ull << 20)) + post + (256ull << 20);
     const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, Q4X_EXPERT_READERS, f->ledger, &f->bufs,
@@ -343,16 +353,17 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
       return false;
     return f->whole || alloc_streamed_tables(f, E, P, &bd, moe_cap, err);
   }
-  PoolUnit *units = calloc(n, sizeof *units);
+  PoolUnit *all_units = calloc(n_all, sizeof *all_units);
   uint32_t *warm = experts_order(L, E, NULL, false);
-  bool ok = units && warm && (f->exp_fds = malloc((size_t)m->n_files * sizeof *f->exp_fds));
+  bool ok = all_units && warm && (f->exp_fds = malloc((size_t)m->n_files * sizeof *f->exp_fds));
   for (int i = 0; ok && i < m->n_files; i++)
     f->exp_fds[i] = -1;
   for (int i = 0; ok && i < m->n_files; i++)
     ok = (f->exp_fds[i] = open(m->paths[i], O_RDONLY | O_DIRECT)) >= 0;
   if (!ok)
     osmos_fail(err, "out of memory, or a model file not opened O_DIRECT (the experts' reads)");
-  ok = ok && q4x_weights_experts(w, f->exp_fds, units, n) == n;
+  ok = ok && q4x_weights_experts(w, f->exp_fds, all_units, n_all) == n_all;
+  PoolUnit *units = all_units ? all_units + (size_t)lo * E : NULL;
   ExpertsPlan plan;
   char merr[OSMOS_ERR] = "";
   if (ok && !experts_plan(units, L, E, warm, NULL, 0, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
@@ -374,7 +385,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   }
   else if (ok) /* streamed: a step's tables the host's (q4x_moe), staged compact via MoeStage */
     ok = alloc_streamed_tables(f, E, P, &bd, moe_cap, err);
-  free(units), free(warm);
+  free(all_units), free(warm);
   return ok;
 }
 
@@ -389,15 +400,51 @@ static bool unused_inline_mtp(const Q4xForward *f, const GgufTensor *t)
   return n > 0 && strncmp(t->name, pfx, (size_t)n) == 0;
 }
 
+/* true when tensor name starts with "blk.<idx>." and writes idx into *out */
+static bool parse_blk_idx(const char *name, int *out)
+{
+  if (!name || strncmp(name, "blk.", 4) != 0)
+    return false;
+  char *end = NULL;
+  const long v = strtol(name + 4, &end, 10);
+  if (!end || end == name + 4 || *end != '.' || v < 0 || v > 100000)
+    return false;
+  *out = (int)v;
+  return true;
+}
+
+static bool outside_stage(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || (f->is_primary && f->layer_lo == 0 && f->layer_hi == f->w->geo.n_layers))
+    return false;
+  int blk = -1;
+  if (parse_blk_idx(t->name, &blk))
+  {
+    if (blk == f->w->geo.n_layers)
+      return !f->is_primary;
+    return blk < f->layer_lo || blk >= f->layer_hi;
+  }
+  return !f->is_primary;
+}
+
 bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t)
 {
   if (!f)
     return false;
+  if (outside_stage(f, t))
+    return true;
   if (f->w->overlay && gguf_tensor(f->w->overlay, t->name))
     return true;
   if ((f->stream_ngram || f->w->table) && !strcmp(t->name, GGUF_ENGRAM_TABLE))
     return true;
   return on_membrane(f, t) || unused_inline_mtp(f, t);
+}
+
+bool q4x_skip_overlay(const Q4xForward *f, const GgufTensor *t, const GgufTensor *skip)
+{
+  if (t == skip)
+    return true;
+  return outside_stage(f, t);
 }
 
 /* a standalone MTP file's redundant copies of token_embd / output (runtime borrows the main model's) */
@@ -428,12 +475,25 @@ static bool not_uploaded_mtp(const GgufTensor *t, void *arg)
   return q4x_skip_mtp(t);
 }
 
+static bool not_uploaded_overlay(const GgufTensor *t, void *arg)
+{
+  const UploadSkip *u = arg;
+  return q4x_skip_overlay(u->f, t, u->skip);
+}
+
 /* f: whose experts the membrane reads (NULL: a file of none - the overlay's, the heads'); l: the forward's ledger */
 bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip,
                 void ***dev, char *err)
 {
   UploadSkip u = {f, shadow, skip};
   return gpu_upload_table(l, g, READ_PIECE, not_uploaded, &u, dev, err);
+}
+
+bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev,
+                        char *err)
+{
+  UploadSkip u = {f, NULL, skip};
+  return gpu_upload_table(l, g, READ_PIECE, not_uploaded_overlay, &u, dev, err);
 }
 
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err)
@@ -469,6 +529,8 @@ static float f16_to_f32(uint16_t h)
 /* Qwen4 stores ple_conv1d.weight as F16 (or BF16); widen once at load so q4x_conv_runs keeps reading F32 */
 bool q4x_ple_conv(Q4xForward *f, char *err)
 {
+  if (!f->is_primary)
+    return true;
   const GgufTensor *t = f->w->layer[f->w->geo.ple_layer].ple_conv;
   if (t->type == QTYPE_F32)
     return true;
@@ -532,7 +594,11 @@ uint32_t q4x_attn_slots(const Q4xForward *f)
 {
   uint32_t n = 0;
   for (int s = 0; s < f->n_slots; s++)
-    n += !f->w->geo.recurrent[q4x_slot_layer(f, s)];
+  {
+    const int l = q4x_slot_layer(f, s);
+    if (l >= f->layer_lo && l < f->layer_hi && !f->w->geo.recurrent[l])
+      n++;
+  }
   return n;
 }
 
@@ -556,21 +622,22 @@ bool q4x_kv_pool_make(Q4xForward *f, uint32_t kv_tokens, char *err)
   if (!g->ix_ratio || KV_PAGE_TOKENS % (uint32_t)g->ix_ratio != 0)
     return osmos_fail(err, "q4x: ix_ratio does not divide KV_PAGE_TOKENS");
   const uint32_t kv_pages = kv_pages_for(kv_tokens, KV_PAGE_TOKENS);
-  if (!(f->kv_pool = kv_pool_create(kv_pages, KV_PAGE_TOKENS, err)))
+  if (f->is_primary && !(f->kv_pool = kv_pool_create(kv_pages, KV_PAGE_TOKENS, err)))
     return false;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
   const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
   for (int s = 0; s < f->n_slots; s++) /* every attention slot its slabs, under the sequences' one page table */
   {
-    if (g->recurrent[q4x_slot_layer(f, s)])
+    const int l = q4x_slot_layer(f, s);
+    if (l < f->layer_lo || l >= f->layer_hi || g->recurrent[l])
       continue;
     if (!q4x_alloc(f, &f->kc_pool[s], kv_slab) || !q4x_alloc(f, &f->vc_pool[s], kv_slab) ||
         !q4x_alloc(f, &f->ixk_pool[s], ix_slab))
       return osmos_fail(err, "GPU memory refused (the KV cache pool)");
     f->kv_bytes += 2 * kv_slab + ix_slab;
   }
-  if (f->mtp)
+  if (f->is_primary && f->mtp)
   {
     if (!q4x_alloc(f, &f->mkc_pool, kv_slab) || !q4x_alloc(f, &f->mvc_pool, kv_slab) ||
         !q4x_alloc(f, &f->mixk_pool, ix_slab))
