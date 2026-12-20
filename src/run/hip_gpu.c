@@ -13,6 +13,78 @@ int gpu_device_count(void)
   return hipGetDeviceCount(&n) == hipSuccess && n > 0 ? n : 0;
 }
 
+#ifdef OSMOS_CUDA_HIP_RUNTIME_API_H
+/* the CUDA build (the shim's <hip/hip_runtime_api.h> is cuda_runtime_api.h): a GPU's free memory without making a
+   context on it. NVML (the driver's libnvidia-ml, dlopen'd: no link dependency) reads it as the driver sees it; the
+   GPU matched by PCI bus id (CUDA's and NVML's orders differ under CUDA_VISIBLE_DEVICES / FASTEST_FIRST). Only for a
+   GPU with no primary context yet (cuDevicePrimaryCtxGetState): one with a context is read as before, exactly. NVML's
+   free then counts the context this process will make on the GPU when it uses it, which cudaMemGetInfo's never did -
+   so a context's allowance off it: 2026-12-20 on 2x RTX 5090 (170 SMs) a context took 503 and 517 MiB and NVML's
+   free after one equals cudaMemGetInfo's to the MiB; the allowance max(512 MiB, 3 MiB an SM) is at least that, so the
+   reading is never above the old one. false (the caller reads it the old way): no NVML, no driver entry point, a GPU
+   with a context, or any call failing */
+#include <dlfcn.h>
+#include <pthread.h>
+
+#include <cuda.h>
+#include <nvml.h>
+
+static struct
+{
+  pthread_once_t once;
+  bool ok;
+  nvmlReturn_t (*by_bus)(const char *, nvmlDevice_t *);
+  nvmlReturn_t (*mem)(nvmlDevice_t, nvmlMemory_v2_t *);
+  CUresult (*ctx_state)(CUdevice, unsigned int *, int *);
+  CUresult (*dev_get)(CUdevice *, int);
+} g_nv = {.once = PTHREAD_ONCE_INIT};
+
+static void nv_open(void)
+{
+  void *h = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (!h)
+    return;
+  nvmlReturn_t (*init)(void) = (nvmlReturn_t(*)(void))dlsym(h, "nvmlInit_v2");
+  g_nv.by_bus = (nvmlReturn_t(*)(const char *, nvmlDevice_t *))dlsym(h, "nvmlDeviceGetHandleByPciBusId_v2");
+  g_nv.mem = (nvmlReturn_t(*)(nvmlDevice_t, nvmlMemory_v2_t *))dlsym(h, "nvmlDeviceGetMemoryInfo_v2");
+  void *st = NULL, *dg = NULL;
+  enum cudaDriverEntryPointQueryResult q1, q2;
+  if (!init || !g_nv.by_bus || !g_nv.mem || init() != NVML_SUCCESS ||
+      cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &st, 12000, cudaEnableDefault, &q1) != cudaSuccess ||
+      cudaGetDriverEntryPointByVersion("cuDeviceGet", &dg, 12000, cudaEnableDefault, &q2) != cudaSuccess ||
+      q1 != cudaDriverEntryPointSuccess || q2 != cudaDriverEntryPointSuccess || !st || !dg)
+    return; /* (NVML left loaded: the process's life, as its handles) */
+  g_nv.ctx_state = (CUresult(*)(CUdevice, unsigned int *, int *))st;
+  g_nv.dev_get = (CUresult(*)(CUdevice *, int))dg;
+  g_nv.ok = true;
+}
+
+static bool cuda_free_without_context(int dev, uint64_t *free_b, uint64_t *total_b)
+{
+  (void)pthread_once(&g_nv.once, nv_open);
+  if (!g_nv.ok)
+    return false;
+  CUdevice cd;
+  unsigned int flags = 0;
+  int active = 1;
+  if (g_nv.dev_get(&cd, dev) != CUDA_SUCCESS || g_nv.ctx_state(cd, &flags, &active) != CUDA_SUCCESS || active)
+    return false; /* (a context already: cudaMemGetInfo makes nothing new) */
+  char bus[32];
+  nvmlDevice_t nd;
+  nvmlMemory_v2_t m = {.version = nvmlMemory_v2};
+  int sms = 0;
+  if (cudaDeviceGetPCIBusId(bus, (int)sizeof bus, dev) != cudaSuccess || g_nv.by_bus(bus, &nd) != NVML_SUCCESS ||
+      g_nv.mem(nd, &m) != NVML_SUCCESS || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+    return false;
+  const uint64_t per_sm = (uint64_t)(sms > 0 ? sms : 0) * (3ull << 20);
+  const uint64_t ctx = per_sm > (512ull << 20) ? per_sm : (512ull << 20);
+  *free_b = m.free > ctx ? m.free - ctx : 0;
+  *total_b = m.total > m.reserved ? m.total - m.reserved : m.total; /* (v2's total counts the driver's reserve;
+                                                                     cudaMemGetInfo's, read before, doesn't) */
+  return true;
+}
+#endif
+
 bool gpu_device_info(int dev, GpuDeviceInfo *out)
 {
   if (!out || dev < 0)
@@ -41,6 +113,20 @@ bool gpu_device_info(int dev, GpuDeviceInfo *out)
   else
     out->bw_gbps = out->integrated ? 256.0 : 500.0;
 
+#ifdef OSMOS_CUDA_HIP_RUNTIME_API_H
+  /* CUDA: a GPU this process holds no context on is read through NVML, not made current - cudaSetDevice makes its
+     primary context (~503 MiB on a 5090), kept for the process's life on a GPU --devices auto may never pick */
+  {
+    uint64_t nv_free = 0, nv_total = 0;
+    if (cuda_free_without_context(dev, &nv_free, &nv_total))
+    {
+      out->free_bytes = nv_free;
+      if (nv_total)
+        out->total_bytes = nv_total;
+      return true;
+    }
+  }
+#endif
   int prev = 0;
   const bool had_prev = hipGetDevice(&prev) == hipSuccess;
   if (!had_prev || prev != dev)
