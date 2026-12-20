@@ -77,14 +77,19 @@ __device__ inline void e4m3x2_to_f32(uint16_t c2, float& f0, float& f1) {
   asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"((uint16_t) h2));
   asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"((uint16_t) (h2 >> 16)));
 }
-__device__ inline float e4m3_value_finite(uint32_t c) {
+__device__ inline float e4m3_value(uint32_t c) {
   uint32_t h2;
   asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t) (c & 0xFFu)));
   float f;
   asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t) h2));
   return f;
 }
-__device__ inline float e4m3_value(uint32_t c) { return e4m3_value_finite(c); }
+// finite: the hardware cvt (hot in m5_dsa's KV reads), except the code 0x7F - which cvt makes NaN - read as the normal
+// it would be, +-480 (ggml's ue4m3 reads 0xFF without its sign as 480; HIP/CPU's bit form gives the same)
+__device__ inline float e4m3_value_finite(uint32_t c) {
+  const float f = e4m3_value(c);
+  return (c & 0x7Fu) == kE4m3Nan ? ((c & 0x80u) ? -480.0f : 480.0f) : f;
+}
 #else
 __device__ inline float e4m3_value_finite(uint32_t c) {
   const uint32_t mag = c & 0x7F, sign = (c & 0x80) << 24;
