@@ -973,6 +973,62 @@ static void test_0313_prompt_defuse_mark_and_cow(void)
   CHECK(strstr(resp, "500 Internal Server Error") != NULL);
   CHECK(strstr(resp, "engine exited") != NULL);
 
+  /* 6. 0.34.3: arg_may_hide_special skips routine \\n/\\"/C:\\Users while catching \u, \/, \\u, \\/;
+        tokenizer_encode_mark sync boundary parity; answer_open_stream coalesces headers + first SSE chunk */
+  {
+    const char *benign_arg =
+        "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"edit\",\"arguments\":\"{\\\"code\\\":\\\"printf(\\\\\\\"hi\\\\\\\\n\\\\\\\"); C:\\\\\\\\Users\\\\\\\\a\\\"}\"}}]}]";
+    Json *ba = json_parse(benign_arg, strlen(benign_arg), err);
+    CHECK(ba != NULL && !prompt_needs_defuse(ba, tok, false, false));
+    json_free(ba);
+
+    const char *esc_u =
+        "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"edit\",\"arguments\":\"{\\\"x\\\":\\\"\\\\u003cthink>\\\"}\"}}]}]";
+    Json *eu = json_parse(esc_u, strlen(esc_u), err);
+    CHECK(eu != NULL && prompt_needs_defuse(eu, tok, false, false));
+    json_free(eu);
+
+    const char *esc_bs_u =
+        "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"edit\",\"arguments\":\"{\\\"x\\\":\\\"\\\\\\\\u003cthink>\\\"}\"}}]}]";
+    Json *ebu = json_parse(esc_bs_u, strlen(esc_bs_u), err);
+    CHECK(ebu != NULL && prompt_needs_defuse(ebu, tok, false, false));
+    json_free(ebu);
+
+    const char *esc_sl =
+        "[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":"
+        "{\"name\":\"edit\",\"arguments\":\"{\\\"x\\\":\\\"<\\\\/think>\\\"}\"}}]}]";
+    Json *es = json_parse(esc_sl, strlen(esc_sl), err);
+    CHECK(es != NULL && prompt_needs_defuse(es, tok, false, false));
+    json_free(es);
+
+    /* tokenizer_encode_mark records exact special-token (sync_tok, sync_byte) <= max_byte */
+    const char *txt = "aaa<think>bbb</think>ccc";
+    int32_t m_ids[64], p_ids[64];
+    size_t st = 99, sb = 99;
+    const int64_t mn = tokenizer_encode_mark(tok, txt, NULL, strlen(txt), true, m_ids, 64, 15, &st, &sb);
+    const int64_t pn2 = tokenizer_encode(tok, txt, strlen(txt), true, p_ids, 64);
+    CHECK(mn > 0 && mn == pn2 && memcmp(m_ids, p_ids, (size_t)mn * sizeof *m_ids) == 0);
+    CHECK(sb == 10 && st == 4); /* "aaa"(3) + "<think>"(1) ends at byte 10 <= 15 */
+
+    /* answer_open_stream coalesces HTTP 200 SSE headers and initial assistant role chunk */
+    int sp[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    Http hh = {.fd = sp[0]};
+    Answer sa = {.fd = sp[0], .http = &hh, .stream = true, .model = "test-model", .d = a.d, .created = 1};
+    snprintf(sa.id, sizeof sa.id, "chatcmpl-test-1");
+    CHECK(answer_open_stream(&sa, "X-Test: 1\r\n") && sa.wrote_any && !sa.gone);
+    close(sp[0]);
+    char sbuf[1024] = {0};
+    const ssize_t sr = recv(sp[1], sbuf, sizeof sbuf - 1, 0);
+    close(sp[1]);
+    CHECK(sr > 0 && strstr(sbuf, "HTTP/1.1 200 OK\r\n") != NULL && strstr(sbuf, "X-Test: 1\r\n") != NULL &&
+          strstr(sbuf, "\"role\": \"assistant\"") != NULL);
+    answer_free(&sa);
+  }
+
   engine_destroy(&a.engine);
   tokenizer_destroy(tok);
   printf("  0.31.3 shared defuse budget, SeamWin, fast mark parity, COW shape & dead->500 ok\n");

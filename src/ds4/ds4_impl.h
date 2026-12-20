@@ -483,7 +483,7 @@ uint64_t fwd_compute_identity(const Forward *f);
 void fwd_decoder(Forward *f);
 void fwd_plan(Forward *f);
 bool fwd_compact(Forward *f, char *err);
-bool fwd_head(Forward *f, char *err);
+bool fwd_head(Forward *f, bool compact_head, char *err);
 bool fwd_moe(Forward *f, int l, char *err);
 /* hip_ds4_guess.c: a small step's next-layer experts guessed from this layer's FFN input - the guess queued before the
    routing event (its copy beside the picks'), its streamed experts wanted after it, the picks scored against it */

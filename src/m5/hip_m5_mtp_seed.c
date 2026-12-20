@@ -182,7 +182,9 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   bool launched = (off > 0);
   if (ok && off > 0)
     ok = mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
-  /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring for rollback safety */
+  /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring in batched GPU launches */
+  M5TailCopy tail_batch[M5_TAIL_BATCH_MAX];
+  uint32_t n_tail = 0;
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
     const M5Seq *s = todo[i];
@@ -191,9 +193,18 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
     for (int32_t p = tail_lo; ok && p < tail_end; p++)
     {
       const uint32_t row_at = (uint32_t)(p - s->step_pos0);
-      ok = d2d(mtp_slot_ptr(s, p), f->h_out + (uint64_t)(s->step_off + row_at) * D, D * M5_F, f->st);
-      launched = true;
+      tail_batch[n_tail++] = (M5TailCopy){mtp_slot_ptr(s, p), f->h_out + (uint64_t)(s->step_off + row_at) * D};
+      if (n_tail == M5_TAIL_BATCH_MAX)
+      {
+        ok = m5_copy_rows(tail_batch, n_tail, (uint32_t)D, f->st);
+        launched = true, n_tail = 0;
+      }
     }
+  }
+  if (ok && n_tail > 0)
+  {
+    ok = m5_copy_rows(tail_batch, n_tail, (uint32_t)D, f->st);
+    launched = true;
   }
   if (launched)
     f->stream_idle = false;

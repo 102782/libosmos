@@ -80,6 +80,8 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
 {
   if (!s || s->broken || n > mc5_seq_reach(s))
     return false;
+  if (!n)
+    return true;
   if (!drain_if_busy(s->f))
     return s->broken = true, false;
   s->pos -= (int32_t)n, s->back -= n;

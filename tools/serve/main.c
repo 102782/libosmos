@@ -53,7 +53,7 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint6
   const double cap_gb = sf->ram_gb;
   const uint64_t cap_b = cap_gb >= 0.0 ? serve_gib_to_bytes(cap_gb) : UINT64_MAX;
   const uint64_t ram = cap_gb >= 0.0 && cap_b < room ? cap_b : room;
-  const SlotsOptions so = {dir, sf->cap, ram, sf->gb, sf->min, sf->days, identity};
+  const SlotsOptions so = {dir, sf->cap, ram, sf->gb, sf->min, sf->days, identity, true};
   char serr[OSMOS_ERR] = "";
   if (!(sv->slots = slots_create(&so, serr)))
     return osmos_fail(err, "%s", serr);
@@ -159,9 +159,13 @@ int main(int argc, char **argv)
   }
   sv.vision_reserve = enc_reserve;
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
-  const uint64_t min_auto = (uint64_t)a.lanes * KV_PAGE_TOKENS;
-  const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
   const uint64_t build_fill = enc_reserve <= UINT64_MAX - sv.ram_kept ? sv.ram_kept + enc_reserve : UINT64_MAX;
+  uint64_t start_room = 0;
+  if (!a.kv_bytes && !a.kv_tokens && a.lanes > 1 && !osmos_machine_room(build_fill, &start_room))
+    start_room = 0;
+  const uint64_t weight_est = (a.int4 && !a.int4_dense && fx.int4_bytes) ? fx.int4_bytes : fx.model_bytes;
+  const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, fx.kv_page_bytes,
+                                                a.budget_bytes, fx.streams);
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
                           .budget = a.budget_bytes,

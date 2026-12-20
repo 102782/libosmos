@@ -57,7 +57,14 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const Lfm3Geometry *geo = &m->w->geo;
   /* seed_window: a DFlash2 drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its sliding window at
      most, the loader's check) - 0 would leave every prompt unseeded, a drafted turn refused */
-  *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, false, 0};
+  *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false,
+                        0, 0, false, false, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
+  uint64_t full_layers = 0;
+  for (int l = 0; l < geo->n_layers; l++)
+    full_layers += geo->kind[l] == LFM3_FULL;
+  facts->kv_page_bytes =
+      2ull * full_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(geo->n_kv_heads * geo->head_dim));
   return m;
 }
 

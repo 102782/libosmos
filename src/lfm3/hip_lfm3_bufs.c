@@ -28,7 +28,7 @@ bool lfm3_drain_st(Lfm3Forward *f)
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
   if (ok)
-    f->st_busy = false;
+    f->st_busy = false, f->tok_busy = false;
   return ok;
 }
 

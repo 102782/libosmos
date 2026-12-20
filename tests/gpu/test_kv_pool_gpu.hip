@@ -60,7 +60,7 @@ int main() {
 
   KvSeqPages a = {}, b = {};
   CHECK(kv_seq_pages_alloc(&a, l, 6) && kv_seq_pages_alloc(&b, l, 6));
-  CHECK(ledger_taken(l) == 2 * 6 * sizeof(int32_t));
+  CHECK(ledger_taken(l) == (uint64_t) (2 + (a.h_pinned ? 1 : 0) + (b.h_pinned ? 1 : 0)) * 6 * sizeof(int32_t));
 
   // Verify initial device page table is all -1
   std::vector<int32_t> dt(6, 0);

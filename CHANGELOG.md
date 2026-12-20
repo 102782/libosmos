@@ -1,5 +1,69 @@
 # Changelog
 
+## [0.34.3]: Multi-Stream Snappiness, TTFT / p50–p99 Tail Latency, Unified Memory Management & Pack Cleanup
+
+Cross-pack latency, memory-management, multi-stream scaling, and catalog-cleanup release benefiting every resident and streamed family. Delivers **`−42.4%` to `−59.1%` wall time** (`1.74×–2.45×`), **`−88.2%` to `−94.0%` p50 TTFT** (`8.5×–16.7×`), **`−65.8%` to `−74.9%` p95 TTFT**, **`−53.5%` to `−72.2%` p99/max TTFT**, and **100% (`28/28`) in-place cache hits** across 4-agent 64K-context workloads (`minicpm5`, `inkling-2-mini`, `muse-glimmer-1.5`, `nemochonk-nano --int4`), **`−7.3%` to `−21.9%`** wall time on constrained-RAM SSD slot thrashing, and **`+14.3%` to `+31.1%` `S=8` clean decode** / **`−70.6%` to `−87.2%` in-place TTFT** on multi-conversation SSD-slot throughput — while retiring 11 deprecated packs (keeping all engine/kernel/dialect/test code intact). Strictly **0-ULP bit-exact** (`plain == drafted`, `S=1..16`, `v0.34.2 == v0.34.3` across every benchmark), **`0` VGPR/SGPR spills**, **`0` leaked GPU bytes**, and **0 ASan/LSan/UBSan/TSan findings**.
+
+### Track 1: Multi-Stream TTFT, p50–p99 Tail Latency, `auto_kv` & `osmos-api` Snappiness (`tools/serve/`, `tools/api/`, `src/ds4/`, `src/text/`, `src/run/`)
+
+- **Multi-lane `auto_kv` sizing (`tools/serve/main.c`, `include/osmos/run/engine.h`, `src/run/hip_engine_*.c`):**
+  - Added `kv_page_bytes` to `OsmosFacts` across all 8 families so `osmos-serve`'s automatic KV pool (`--kv-tokens auto`) scales cleanly with `--parallel` up to `parallel * max_ctx` within free unified RAM (capped cleanly by `--fill` headroom) instead of capping at a single lane's `max_ctx`. Eliminates cross-agent KV thrashing on 4–16 concurrent resident agents (`12–16/28 → 28/28` in-place hits).
+- **Batched adaptive chunked prefill, wait-queue backfilling & lazy KV reclaim (`tools/serve/{multi.h,multi.c,conv.c,conv_read.c,kv_sched.c,round.c,stdin_reader.c,proto.c}`):**
+  - **Batched multi-lane prefill (`conv_read_batch`):** packs concurrent `READING` lanes into a single `osmos_read()` + `oseq_seed_all()` pass (skipping the `n - 1` prompt split & mark on `!osmos_reads_apart` families, and splitting cleanly into phase-1 + final-token phase-2 on `osmos_reads_apart` families). Also closed a `conv_read.c` `read_seqs` realloc bug (caught live on `tput:mg` `S=4`/`S=8`) where growing `read_seqs` on a solo read after `batch_phase` left `0..old_cap-1` invalidated (`test_serve_conv` #15).
+  - **Adaptive 4-page interleaved chunking (`SERVE_INTERLEAVE_CHUNK_PAGES = 4u`, `2048` tokens):** when decoding lanes are active (`n_ans > 0`), prefills slice at the `2048`-token compute-bound knee (`MC5/MG/LFM3/HY4_STEP_TOKENS`), keeping decode p50–p99 responsive without incurring the extra weight-read and stagger overhead of 512-token slices (verified via `1u` vs `4u` ablation: `agent:mc5` wall `109.2 → 97.4 s`, TTFT p95 `11.55 → 6.99 s`; `tput:mc5` S=2 prompts `2,605 → 3,302 tok/s`).
+  - **Wait-queue backfilling & circular `wait` deque (`multi.c`):** O(1) ring deque for waiting `GEN` requests + bounded backfilling (`SERVE_SHORT_STREAK_MAX`) so shorter/fitting turns aren't head-of-line blocked behind a large prompt waiting for KV pages.
+  - **Lazy KV page reclamation (`kv_sched.c`):** evicts idle lanes' KV pages lazily only when free pool pages are actually needed, preserving warm conversations across bursty multi-turn pauses.
+  - **Background `LINE_GEN` parsing (`stdin_reader.c`, `proto.c`):** parses incoming `GEN` commands (token arrays, sampling params, mark/image metadata) on the reader thread off the GPU scheduler loop.
+  - **Smart lane selection (`pick_lane` in `multi.c`):** when `Slots` holds a strictly longer prefix than any warm idle lane, assigns an empty/LRU lane so warm conversations stay hot instead of being overwritten.
+- **`osmos-api` tokenization & SSE snappiness (`src/text/tokenizer_encode.c`, `tools/api/{prompt.c,answer.c,chat.c,http_write.c,engine_reader.c}`):**
+  - Added single-pass `tokenizer_encode_mark` (avoids double-tokenizing prompts with user-turn marks).
+  - Coalesced SSE response headers + opening frame into a single `sendmsg()` (`http_stream_open_raw_h` / `send_iov` in `http_write.c`) and trimmed per-token pipe/SSE jitter in `answer.c` / `engine_reader.c`.
+
+### Track 2: Unified Memory Management, Pinned Async DMA & Async Non-Destructive `Slots` (`src/mem/`, `src/serve/`, `src/q4x/`)
+
+- **Pinned `STATE_CHUNK` async DMA & 4-way FNV-1a (`src/mem/hip_state_parts.c`, `include/osmos/gpu/state_parts.h`):**
+  - Replaced unpinned synchronous `hipMemcpy` with pinned reusable `STATE_CHUNK` staging buffers + async `hipMemcpyAsync` on `state_parts_save` / `state_parts_load`, paired with streaming 4-way 64-bit FNV-1a (`StatePartsHash` in `state_parts.h`) for state/mark checksumming.
+- **Pinned `KvSeqPages.h_pages` (`src/mem/hip_kv_pool.c`, `include/osmos/mem/kv_pool.h`):**
+  - Allocated `KvSeqPages.h_pages` as pinned host memory tracked cleanly by `OsmosLedger` (`0` leaked bytes), removing synchronous pageable H2D stalls on every `kv_pool_reserve_gpu` page-table update.
+- **Non-destructive `slots_read_stream` & async `Slots` spill writer (`src/serve/{slots.c,slots_async.c}`, `include/osmos/serve/slots.h`, `tools/serve/conv.c`):**
+  - Added non-destructive `slots_read_stream` so multiple concurrent conversations can share one cached prefix slot without evicting it on first hit (`test_serve_conv` #14), and preserved assistant tokens in `Slots` for `!osmos_reads_apart` families.
+  - Moved `Slots` NVMe spill writes onto a dedicated serialized background worker (`slots_async.c`, TSan-verified race-free) with safe flush/cancel on eviction, lookup, and teardown so setting aside a conversation no longer stalls the GPU scheduler loop.
+  - Removed redundant `q4x` MTP draft-buffer allocations in `src/q4x/hip_q4x_draft_mtp.c`.
+
+### Track 3: 0-ULP Resident-Pack Multi-Stream Kernels & Dispatch (`kernels/`, `src/{dflash,lfm3,mc5,ink2,mg,q4x,m5}/`)
+
+- **`w4a4_route_softmax_quant` (`kernels/w4a4_group.hip`, `include/osmos/gpu/w4a4.h`, `src/q4x/hip_q4x_moe.c`):**
+  - Added single-kernel fused softmax router + top-k + 4-bucket sort + `W4a4Act` activation quantization (`w4a4_route_softmax_one_kernel` & `w4a4_route_softmax_kernel`, **`0` VGPR/SGPR spills**, 16 waves/SIMD on `gfx1151`), wired into `q4x --int4` (`+3.5%` `S=1` drafted decode, 0-ULP verified by `test_w4a4_gpu`).
+- **`m5_copy_rows` (`kernels/m5_ops.hip`, `include/osmos/gpu/m5_ops.h`, `src/m5/hip_m5_mtp_seed.c`):**
+  - Added vectorized 0-ULP row-copy kernel (`copy_rows4_kernel` / `copy_rows_kernel`, **`0` VGPR/SGPR spills**, 16 waves/SIMD) replacing per-slot D2D `hipMemcpyAsync` loops when saving tail trunk hiddens into each lane's `mtp_pend_h` ring during `m5_mtp_seed_all`.
+- **Batched multi-lane seeding & zero-copy staging across resident packs (`src/dflash/`, `src/lfm3/`, `src/mc5/`, `src/ink2/`, `src/mg/`, `src/q4x/`):**
+  - Streamlined multi-lane seed/draft paths and coherent mapped staging across resident packs without altering a single ULP.
+
+### Track 4: Pack Catalog Cleanup (`tools/install/`, `tools/ci/fetch_shards.sh`, `README.md`, `tools/docs/make_charts.py`)
+
+- **Deprecated 11 packs + 1 alias (`29 → 18` active packs in `tools/install/packs.json`):**
+  - Moved `hy4-flash`, `osmos-evo-hy4`, `osmos-evo-1017` (and alias `osmos-evo-a`), `osmos-evo-1017-fast`, `ud-iq1_s`, `ud-iq1_m`, `ud-iq2_xxs`, `gsq-rco-coder`, `gsq-rco-coder-uncensored`, `qwen38-ud-iq3_xxs`, and `qwen38-ud-q4_k_xl` into a `"deprecated"` map with explicit migration messages in `osmos_install.py` (`tools/install/test_install.py` updated, `113/113` pass).
+  - Pinned CI shard URLs/SHA-256s in `tools/ci/fetch_shards.sh` so GPU CI coverage of `hy4`, `ds4-1017`, and `qwen38` stays intact. **Zero engine, kernel, dialect, or test code removed.**
+
+### Benchmarks & Verification (AMD Strix Halo 128 GB, `gfx1151`, `performance` mode, 100% 0-ULP bit-exact vs `v0.34.2`)
+
+- **4 concurrent agents × 8 turns (`agent_bench.py`, `ctx=65536`, `slots=off`, 32/32 turns bit-exact vs `v0.34.2`):**
+  - **`minicpm5`:** wall `180.7 →` **`97.4 s`** (**`−46.1%`**, `1.86×`), TTFT mean `8.65 →` **`2.05 s`** (`−76.3%`), p50 `6.02 →` **`0.70 s`** (**`−88.4%`**), p95 `27.82 →` **`6.99 s`** (`−74.9%`), p99/max `34.70 →` **`9.63 s`** (`−72.2%`), turn done p95 `39.65 →` **`15.82 s`** (`−60.1%`), in-place **`12/28 → 28/28`**.
+  - **`inkling-2-mini`:** wall `359.9 →` **`194.0 s`** (**`−46.1%`**, `1.86×`), TTFT mean `16.54 →` **`3.59 s`** (`−78.3%`), p50 `15.42 →` **`1.16 s`** (**`−92.5%`**), p95 `42.44 →` **`14.53 s`** (`−65.8%`), p99/max `49.49 →` **`23.03 s`** (`−53.5%`), turn done p95 `80.23 →` **`37.26 s`** (`−53.6%`), in-place **`13/28 → 28/28`**.
+  - **`muse-glimmer-1.5`:** wall `700.2 →` **`286.1 s`** (**`−59.1%`**, `2.45×`), TTFT mean `38.67 →` **`8.92 s`** (`−76.9%`), p50 `41.36 →` **`2.48 s`** (**`−94.0%`**), p95 `108.45 →` **`35.95 s`** (`−66.8%`), p99/max `144.39 →` **`60.31 s`** (`−58.2%`), turn done p95 `184.47 →` **`62.99 s`** (`−65.9%`), in-place **`15/28 → 28/28`**.
+  - **`nemochonk-nano --int4`:** wall `230.1 →` **`132.5 s`** (**`−42.4%`**, `1.74×`), TTFT mean `11.01 →` **`2.80 s`** (`−74.6%`), p50 `6.61 →` **`0.78 s`** (**`−88.2%`**), p95 `37.11 →` **`12.00 s`** (`−67.7%`), p99/max `44.25 →` **`17.76 s`** (`−59.9%`), turn done p95 `54.15 →` **`24.41 s`** (`−54.9%`), in-place **`16/28 → 28/28`**.
+- **Constrained-RAM SSD slot thrashing (`agent_bench.py --fast`, `6 agents × 6 turns`, `2 lanes`, `--slot-ram-gb 0.5`, 36/36 bit-exact):**
+  - **`minicpm5`:** wall `20.5 →` **`19.0 s`** (`−7.3%`), TTFT p50 `2.45 →` **`2.17 s`** (`−11.5%`), p95 `2.98 →` **`2.72 s`** (`−8.9%`), turn done p95 `4.41 →` **`4.04 s`** (`−8.3%`).
+  - **`muse-glimmer-1.5`:** wall `64.7 →` **`50.5 s`** (**`−21.9%`**), TTFT mean `8.01 →` **`6.13 s`** (`−23.5%`), p50 `7.59 →` **`6.21 s`** (`−18.2%`), p95 `11.55 →` **`10.08 s`** (`−12.7%`), max `12.52 →` **`10.46 s`** (`−16.5%`), turn done p95 `14.97 →` **`13.19 s`** (`−11.9%`), in-place `19/30 → 20/30`.
+- **Multi-conversation SSD-slot throughput (`throughput_bench.py`, `S=1/2/4/8`, drafted, 32/32 bit-exact):**
+  - **`minicpm5` `S=8`:** wall `94.7 →` **`84.1 s`** (`−11.2%`), overall `126.0 →` **`141.8 tok/s`** (`+12.6%`), decode alone `181.9 →` **`207.9 tok/s`** (**`+14.3%`**), prompts read `1,669 →` **`3,139 tok/s`** (**`+88.1%`**), TTFT p50 in-place `7.56 →` **`0.97 s`** (`7.8×`) / SSD `14.89 →` **`5.50 s`** (`2.7×`).
+  - **`muse-glimmer-1.5` `S=8`:** wall `277.4 →` **`242.8 s`** (`−12.5%`), overall `44.3 →` **`50.6 tok/s`** (`+14.3%`), decode alone `119.2 →` **`156.2 tok/s`** (**`+31.1%`**), prompts read `426 →` **`539 tok/s`** (`+26.6%`), TTFT p50 in-place `20.52 →` **`6.04 s`** (`3.4×`) / SSD `45.45 →` **`27.50 s`** (`1.65×`).
+- **Pure multi-stream decode (`decode_bench.py`, `S=1/2/4/8`, `plain + drafted`, 6 families):** 100% 0-ULP bit-exact vs `v0.34.2` across `lfm3`, `mc5`, `ink2`, `mg`, `q4x --int4`, and `m5 --int4` with zero regressions (`q4x` `S=1` drafted `+3.5%`, `m5` `S=1` plain `+1.7%`, `ink2` `S=8` max TTFT `11.82 → 10.57 s`, `mg` `S=8` max TTFT `27.70 → 26.55 s`).
+- **QA, Resource Audit, Sanitizers & Ledger:**
+  - `-Rpass-analysis=kernel-resource-usage` (`gfx1151`): **`0` VGPR spills, `0` SGPR spills** across `kernels/w4a4_group.hip` (`w4a4_route_softmax_*`: 30–39 VGPRs, 16 waves/SIMD) and `kernels/m5_ops.hip` (`copy_rows*`: 4–6 VGPRs, 16 waves/SIMD).
+  - Host, API, installer & sanitizer suites: `make tests`, `make asan` (ASan+LSan+UBSan), `make tsan` (0 races across `slots_async.c` & `stdin_reader.c`), `tests/api/test_api.py` (`253/253`), `tools/install/test_install.py` (`113/113`), `tools/serve/test_drive.py` (`6/6`), `bash -n tools/ci/fetch_shards.sh`.
+  - GPU & ledger suites: 19/19 runnable GPU test suites + `test_w4a4_gpu` + `test_engine_ledger_gpu` (**`0` leaked GPU bytes**, byte-exact `held == counted` including pinned `KvSeqPages.h_pages`).
+
 ## [0.34.2]: NemoChonk-Nano-95B Multi-Stream Throughput, Long-Context Scaling & 1M-Context Agent Quality
 
 Focused performance and quality release for **Mistral 5 NemoChonk-Nano-95B (`m5`)**, lifting multi-stream drafted throughput **`+7.7%` to `+11.5%`** at `S=8` (reaching **`154.0 tok/s`** at `S=8` and **`198.8 tok/s`** at `S=16` on `--int4`, **`140.0 / 169.6 tok/s`** on `--q8-dense`, and **`123.3 / 148.5 tok/s`** lossless), cutting 4K→128K decode drop nearly in half (`−6.7% → −3.9%` on `--q8-dense`, `−5.1% → −2.7%` lossless), lifting `--int4` prefill **`+5.7%` to `+13.1%`** through **1M context** (**`2,067 → 1,794 → 800 tok/s`**), and closing 8 audited 1M-context, MTP rollback/seeding, and Tekken v15 agent-streaming correctness bugs — validated end-to-end with **10/10 planted + 1/1 unplanted multi-needle recall at 256K, 512K, and 1,015K tokens** (`--int4` and `lossless`). Strictly **0-ULP bit-exact** (`plain == drafted`, `S=1..16`, `4K → 1M`), **`0` VGPR/SGPR spills**, **`0` leaked GPU bytes**, and **zero magic numbers**.

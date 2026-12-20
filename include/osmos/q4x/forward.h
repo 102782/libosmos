@@ -86,6 +86,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
 void q4x_forward_destroy(Q4xForward *f);
 void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
+uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots);
 uint64_t q4x_forward_bytes(const Q4xForward *f);
 uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
 uint32_t q4x_forward_kv_pages(const Q4xForward *f);

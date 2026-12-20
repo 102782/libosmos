@@ -598,6 +598,123 @@ __global__ __launch_bounds__(1024) void w4a4_route_scored_kernel(
                   sidx, wsel, nullptr, nullptr, cnt, xrow, wptr, fault, picks);
 }
 
+// Register-only single-wave softmax + top-K for n_exp <= 256 (0 LDS, 0 barriers, exact 0-ULP with q4x_route).
+constexpr float kQ4xSumFloor = 6.103515625e-5f;
+
+__device__ inline void w4a4_wave_softmax_256(const float* __restrict__ l, uint32_t n_exp, uint32_t k, int32_t& my_e,
+                                             float& my_w) {
+  const uint32_t lane = threadIdx.x & 31u;
+  float xr[8];
+#pragma unroll
+  for (uint32_t r = 0u; r < 8u; r++) {
+    const uint32_t i = lane + 32u * r;
+    xr[r] = i < n_exp ? l[i] : -INFINITY;
+  }
+  float mv = fmaxf(fmaxf(fmaxf(fmaxf(-INFINITY, xr[0]), fmaxf(-INFINITY, xr[4])),
+                         fmaxf(fmaxf(-INFINITY, xr[2]), fmaxf(-INFINITY, xr[6]))),
+                   fmaxf(fmaxf(fmaxf(-INFINITY, xr[1]), fmaxf(-INFINITY, xr[5])),
+                         fmaxf(fmaxf(-INFINITY, xr[3]), fmaxf(-INFINITY, xr[7]))));
+  for (int s = 16; s > 0; s >>= 1) mv = fmaxf(mv, __shfl_down(mv, s, 32));
+  const float m = __shfl(mv, 0, 32);
+  float pr[8];
+#pragma unroll
+  for (uint32_t r = 0u; r < 8u; r++) {
+    const uint32_t i = lane + 32u * r;
+    pr[r] = i < n_exp ? (0.0f + expf(xr[r] - m)) : 0.0f;
+  }
+  float sv = ((pr[0] + pr[4]) + (pr[2] + pr[6])) + ((pr[1] + pr[5]) + (pr[3] + pr[7]));
+  for (int s = 16; s > 0; s >>= 1) sv += __shfl_down(sv, s, 32);
+  const float inv = 1.0f / __shfl(sv, 0, 32);
+#pragma unroll
+  for (uint32_t r = 0u; r < 8u; r++) {
+    const uint32_t i = lane + 32u * r;
+    pr[r] = i < n_exp ? pick_key(pr[r] * inv) : 0.0f;
+  }
+  uint32_t taken = 0u;
+  float total = 0.0f;
+  my_e = 0, my_w = 0.0f;
+  for (uint32_t j = 0u; j < k; j++) {
+    float bv;
+    const int bi = wave_pick<8>(pr, n_exp, &taken, &bv);
+    total += bv;
+    if (lane == j) my_e = bi, my_w = bv;
+  }
+  my_w /= fmaxf(total, kQ4xSumFloor);
+}
+
+__global__ __launch_bounds__(32) void w4a4_route_softmax_one_kernel(
+    const float* __restrict__ logits, uint32_t k, uint32_t E, const void* const* __restrict__ tab,
+    int32_t* __restrict__ idx_out, float* __restrict__ wtok_out, int32_t* __restrict__ gidx,
+    int32_t* __restrict__ sidx, int32_t* __restrict__ cnt, int32_t* __restrict__ xrow,
+    const void** __restrict__ wptr, int32_t* __restrict__ fault, const float* __restrict__ x, uint32_t cols,
+    uint8_t* __restrict__ xq, float* __restrict__ xsx) {
+  if (blockIdx.x > 0u) {
+    w4a4_quant_block(x, 1u, cols, xq, xsx, blockIdx.x - 1u, 1u);
+    return;
+  }
+  __shared__ int32_t idx_s[32], bad_s;
+  const uint32_t lane = threadIdx.x;
+  int32_t my_e = -1;
+  float my_w = 0.0f;
+  w4a4_wave_softmax_256(logits, E, k, my_e, my_w);
+  if (lane == 0u) bad_s = 0;
+  if (lane < k) {
+    idx_s[lane] = my_e;
+    if (idx_out) idx_out[lane] = my_e;
+    wtok_out[lane] = my_w;
+  }
+  __syncthreads();
+  if (lane < k) {
+    bool b = my_e < 0 || (uint32_t) my_e >= E || !tab[my_e] || !tab[(uint64_t) E + (uint32_t) my_e] ||
+             !tab[(uint64_t) 2u * E + (uint32_t) my_e];
+    for (uint32_t s = 0u; !b && s < lane; s++) b = idx_s[s] == my_e;
+    if (b) bad_s = 1;
+  }
+  __syncthreads();
+  if (bad_s) {
+    if (lane < k) cnt[lane] = 0, gidx[lane] = 0, sidx[lane] = 0, xrow[lane] = 0;
+    if (lane == 0u) *fault = 1;
+    return;
+  }
+  if (lane < k) {
+    uint32_t r = 0u;
+    for (uint32_t s = 0u; s < k; s++)
+      if (idx_s[s] < my_e) r++;
+    const uint32_t eu = (uint32_t) my_e;
+    gidx[r] = 0, sidx[lane] = (int32_t) r, cnt[r] = 1, xrow[r] = (int32_t) r;
+    for (uint32_t q = 0u; q < 3u; q++) wptr[(uint64_t) q * k + r] = tab[(uint64_t) q * E + eu];
+  }
+}
+
+__global__ __launch_bounds__(1024) void w4a4_route_softmax_kernel(
+    const float* __restrict__ logits, uint32_t n, uint32_t k, uint32_t E, uint32_t chunk, uint32_t max_ent,
+    const void* const* __restrict__ tab, int32_t* __restrict__ idx_out, float* __restrict__ wtok_out,
+    int32_t* __restrict__ gidx, int32_t* __restrict__ sidx, int32_t* __restrict__ cnt, int32_t* __restrict__ xrow,
+    const void** __restrict__ wptr, int32_t* __restrict__ fault, const float* __restrict__ x, uint32_t cols,
+    uint8_t* __restrict__ xq, float* __restrict__ xsx) {
+  if (blockIdx.x > 0u) {
+    w4a4_quant_block(x, n, cols, xq, xsx, blockIdx.x - 1u, 32u);
+    return;
+  }
+  __shared__ int32_t idx_s[W4A4_ROUTE_MAX_EXPERTS];
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u, nk = n * k;
+  const bool use_lds = nk <= W4A4_ROUTE_MAX_EXPERTS;
+  for (uint32_t t = wave; t < n; t += 32u) {
+    int32_t my_e = 0;
+    float my_w = 0.0f;
+    w4a4_wave_softmax_256(logits + (uint64_t) t * E, E, k, my_e, my_w);
+    if (lane < k) {
+      const uint32_t m = t * k + lane;
+      if (use_lds) idx_s[m] = my_e;
+      if (idx_out) idx_out[m] = my_e;
+      wtok_out[m] = my_w;
+    }
+  }
+  __syncthreads();
+  w4a4_route_body(use_lds ? idx_s : idx_out, wtok_out, n, k, E, chunk, max_ent, tab, nullptr, gidx, sidx, nullptr,
+                  nullptr, nullptr, cnt, xrow, wptr, fault, nullptr);
+}
+
 /* the widest token_wave covers W4A4_ROUTE_SCORED_MAX_EXPERTS (32 lanes x kScoredR); w4a4_route_scored_quant refuses more */
 constexpr int kScoredR = (int) (W4A4_ROUTE_SCORED_MAX_EXPERTS / 32u);
 
@@ -1183,6 +1300,38 @@ bool w4a4_route_scored_quant(const float* logits, const float* bias, uint32_t n_
                                                              idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr,
                                                              fault, picks, x, cols, xq, xsx, gx, st(stream));
   return false;
+}
+
+bool w4a4_route_softmax_quant(const float* logits, uint32_t n_tok, uint32_t k, uint32_t n_exp, uint32_t chunk,
+                              const void* const* tab, int32_t* idx_out, float* wtok_out, int32_t* gidx, int32_t* sidx,
+                              int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault, const float* x,
+                              uint32_t cols, const W4a4Act* x_act, void* stream) {
+  if (!logits || !n_tok || !k || k > W4A4_ROUTE_SOFTMAX_MAX_K || !n_exp || n_exp > W4A4_ROUTE_SOFTMAX_MAX_EXPERTS ||
+      k > n_exp || !chunk || chunk > W4A4_GROUP_CHUNK || (uint64_t) n_tok * k > 0xffffffffu || !tab || !wtok_out ||
+      ((uint64_t) n_tok * k > W4A4_ROUTE_MAX_EXPERTS && !idx_out) || !gidx || !sidx || !cnt || !xrow || !wptr ||
+      !fault)
+    return false;
+  if (x && (!cols || (cols % kGroup) || !x_act || !x_act->q || !x_act->sx || !a16(x_act->q) || x_act->cols != cols ||
+            n_tok > x_act->cap_rows))
+    return false;
+  const uint32_t max_ent = w4a4_route_max_entries(n_tok * k, n_exp, chunk);
+  if (!max_ent || max_ent > 65535u) return false;
+  uint8_t* xq = x ? x_act->q : nullptr;
+  float* xsx = x ? x_act->sx : nullptr;
+  const hipStream_t s = st(stream);
+  if (n_tok == 1u) {
+    const uint32_t gx1 = 1u + (x ? cols / kGroup : 0u);
+    w4a4_route_softmax_one_kernel<<<gx1, 32, 0, s>>>(logits, k, n_exp, tab, idx_out, wtok_out, gidx, sidx, cnt, xrow,
+                                                     wptr, fault, x, cols, xq, xsx);
+    return ok();
+  }
+  const uint64_t total_g = x ? (uint64_t) n_tok * (cols / kGroup) : 0ull;
+  const uint64_t q_ctas = (total_g + 31ull) / 32ull;
+  if (1ull + q_ctas > 0xffffffffull) return false;
+  w4a4_route_softmax_kernel<<<(uint32_t) (1ull + q_ctas), 1024, 0, s>>>(logits, n_tok, k, n_exp, chunk, max_ent, tab,
+                                                                        idx_out, wtok_out, gidx, sidx, cnt, xrow, wptr,
+                                                                        fault, x, cols, xq, xsx);
+  return ok();
 }
 
 bool w4a4_group(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n_mat,

@@ -107,7 +107,10 @@ uint64_t q4x_identity(const Q4xForward *f) { return f ? f->identity : 0; }
 
 bool q4x_drain_streams(const Q4xForward *f)
 {
-  return gpu_stream_drain(NULL) && (!f || !f->s2 || gpu_stream_drain(f->s2));
+  const bool ok = gpu_stream_drain(NULL) && (!f || !f->s2 || gpu_stream_drain(f->s2));
+  if (ok && f)
+    ((Q4xForward *)f)->st_busy = false;
+  return ok;
 }
 
 bool q4x_seq_reset(Q4xSeq *s)
@@ -268,7 +271,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
     return false;
   if (!n)
     return true;
-  if (!q4x_drain_streams(s->f))
+  if (s->f->st_busy && !q4x_drain_streams(s->f))
     return false;
   const int keep = (int)(sizeof s->last / sizeof *s->last);
   memmove(s->last, s->last + n, (size_t)(keep - (int)n) * sizeof *s->last);

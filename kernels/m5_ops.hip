@@ -698,6 +698,24 @@ __global__ __launch_bounds__(kThreads) void concat2_kernel(const float* a, const
   if (side.x16) x16_side_rc(side, t, c, v);
 }
 
+struct TailCopyBatch {
+  M5TailCopy c[M5_TAIL_BATCH_MAX];
+};
+
+__global__ __launch_bounds__(kThreads) void copy_rows4_kernel(TailCopyBatch b, uint32_t dim4) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= dim4) return;
+  const M5TailCopy& cp = b.c[blockIdx.y];
+  ((float4*) cp.dst)[i] = ((const float4*) cp.src)[i];
+}
+
+__global__ __launch_bounds__(kThreads) void copy_rows_kernel(TailCopyBatch b, uint32_t dim) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= dim) return;
+  const M5TailCopy& cp = b.c[blockIdx.y];
+  cp.dst[i] = cp.src[i];
+}
+
 }  // namespace
 
 extern "C" bool m5_wide_init(const float* x, float* R, uint32_t n, uint32_t streams, uint32_t dim, void* stream) {
@@ -931,6 +949,24 @@ extern "C" bool m5_embed_overwrite(float* x, uint32_t t0, const float* rows, uin
   const uint64_t total = (uint64_t) n_rows * dim;
   embed_overwrite_kernel<<<(uint32_t) ((total + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(x, t0, rows,
                                                                                                       n_rows, dim);
+  return ok();
+}
+
+extern "C" bool m5_copy_rows(const M5TailCopy* copies, uint32_t count, uint32_t dim, void* stream) {
+  if (!copies || !count || count > M5_TAIL_BATCH_MAX || !dim) return false;
+  TailCopyBatch b{};
+  bool all16 = (dim & 3u) == 0u;
+  for (uint32_t i = 0u; i < count; i++) {
+    if (!copies[i].dst || !copies[i].src) return false;
+    b.c[i] = copies[i];
+    if (!aligned16(copies[i].dst) || !aligned16(copies[i].src)) all16 = false;
+  }
+  if (all16) {
+    const uint32_t dim4 = dim >> 2;
+    copy_rows4_kernel<<<dim3((dim4 + kThreads - 1u) / kThreads, count), kThreads, 0, st(stream)>>>(b, dim4);
+  } else {
+    copy_rows_kernel<<<dim3((dim + kThreads - 1u) / kThreads, count), kThreads, 0, st(stream)>>>(b, dim);
+  }
   return ok();
 }
 
