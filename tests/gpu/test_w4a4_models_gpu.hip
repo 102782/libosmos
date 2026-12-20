@@ -130,7 +130,27 @@ static std::vector<int32_t> tokenize_prompt(const char* model_path, uint32_t voc
 constexpr uint32_t kKlWindow = 32u;
 constexpr uint32_t kKlWindows = 4u;
 
-static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, uint32_t V, uint32_t* n_rows) {
+// an engine's sequences, made right after its build as osmos-serve makes its lanes (tools/serve/build.c) and reset
+// between checks: a build at FIT_BUDGET_NOW on a streaming MoE leaves the ledger's headroom and little past it, and an
+// engine's first read takes RAM the ledger does not count - a sequence made after it would be refused
+static OsmosSeq* lane(Osmos* e) {
+  char err[OSMOS_ERR] = "";
+  OsmosSeq* s = oseq_create(e, err);
+  if (!s) std::fprintf(stderr, "  oseq_create: %s\n", err);
+  CHECK(s != nullptr);
+  return s;
+}
+
+static OsmosSeq* fresh(OsmosSeq* s) {
+  char err[OSMOS_ERR] = "";
+  const bool ok = oseq_reset(s, err);
+  if (!ok) std::fprintf(stderr, "  oseq_reset: %s\n", err);
+  CHECK(ok && oseq_position(s) == 0);
+  return s;
+}
+
+static std::vector<float> kl_rows(Osmos* e, OsmosSeq* s, const std::vector<int32_t>& prompt, uint32_t V,
+                                  uint32_t* n_rows) {
   char err[OSMOS_ERR] = "";
   const uint32_t P = (uint32_t) prompt.size();
   std::vector<float> all;
@@ -138,9 +158,7 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
   for (uint32_t w = 1; w <= kKlWindows; w++) {
     const uint32_t end = P * w / kKlWindows;
     if (end < kKlWindow) continue;
-    OsmosSeq* s = oseq_create(e, err);
-    if (!s) std::fprintf(stderr, "  kl_rows: oseq_create (window %u): %s\n", w, err);
-    CHECK(s != nullptr);
+    fresh(s);
     std::vector<OsmosSeq*> seqs(end, s);
     CHECK(oseq_prompt(s, end - kKlWindow + 1u));
     CHECK(osmos_read(e, seqs.data(), prompt.data(), end, err));
@@ -150,7 +168,6 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
       all.insert(all.end(), row.begin(), row.end());
       (*n_rows)++;
     }
-    oseq_destroy(s);
   }
   return all;
 }
@@ -159,9 +176,8 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
 // machine's packs under the universal state-boundary W4A4 rule (2026-12-19: osmos1.7b BF16 0.115 / Q8_0 0.164,
 // Muse-Glimmer 0.048, MiniCPM5 Q8_0 0.200, NemoChonk-Nano 0.117, Inkling-2-Mini 0.051, Qwen4-35B-A3B-FP8 0.151 with
 // its Engram as OSMOS_TEST_W4A4_TABLE; DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL 0.051 under OSMOS_TEST_W4A4_DENSE - its W4H32
-// experts do not fit here - with its Engram and OSMOS_TEST_W4A4_BUDGET_GIB: a FIT_BUDGET_NOW stream leaves no room for
-// kl_rows' later sequences) - a regression in the W4A4 maths or a family's wiring shows. Hy4: not measured over these
-// windows yet (no checkpoint here), the old single bar until it is. No family unlisted.
+// experts do not fit here - with its Engram) - a regression in the W4A4 maths or a family's wiring shows. Hy4: not
+// measured over these windows yet (no checkpoint here), the old single bar until it is. No family unlisted.
 static double kl_bar(const char* family) {
   static const struct {
     const char* family;
@@ -214,6 +230,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
   OsmosStats sb{};
   osmos_stats(eb, &sb);
   const uint64_t id_base = osmos_identity(eb);
+  OsmosSeq* lb = lane(eb);
 
   const uint32_t kld_n = P < 32u ? P : 32u;
   const uint32_t kld_from = P - kld_n;
@@ -221,8 +238,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
   std::vector<int32_t> base_gen;
   double base_pf_toks = 0.0, base_dec_toks = 0.0;
   {
-    OsmosSeq* s = oseq_create(eb, err);
-    CHECK(s != nullptr);
+    OsmosSeq* s = fresh(lb);
     std::vector<OsmosSeq*> seqs(P, s);
     CHECK(oseq_prompt(s, kld_from + 1u));
     CHECK(osmos_read(eb, seqs.data(), prompt.data(), P, err));
@@ -263,11 +279,11 @@ static void verify_model(const char* label, const char* model_path, const char* 
       const double d1 = now_s();
       base_dec_toks = 32.0 / (d1 - d0);
     }
-    oseq_destroy(s);
   }
 
   uint32_t kl_n_base = 0;
-  const std::vector<float> base_kl = kl_rows(eb, prompt, V, &kl_n_base);
+  const std::vector<float> base_kl = kl_rows(eb, lb, prompt, V, &kl_n_base);
+  oseq_destroy(lb);
   osmos_destroy(eb);
 
   // 2. --int4 (W4A4) build (OSMOS_TEST_W4A4_DENSE: --int4-dense, the routed experts in source precision)
@@ -283,6 +299,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
   osmos_stats(e4, &s4);
   const uint64_t id_int4 = osmos_identity(e4);
   CHECK(id_int4 != id_base);
+  OsmosSeq* const l4[2] = {lane(e4), lane(e4)};
 
   std::printf("  arch=%s  whole=%d  apart(int4)=%d  held: base=%.2f GiB -> int4=%.2f GiB (%.2fx)\n", facts.family,
               osmos_whole(e4) ? 1 : 0, osmos_reads_apart(e4) ? 1 : 0,
@@ -294,8 +311,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
   std::vector<int32_t> int4_gen;
   std::vector<uint8_t> saved_int4_state;
   {
-    OsmosSeq* s = oseq_create(e4, err);
-    CHECK(s != nullptr);
+    OsmosSeq* s = fresh(l4[0]);
     std::vector<OsmosSeq*> seqs(P, s);
     CHECK(oseq_prompt(s, kld_from + 1u));
     CHECK(osmos_read(e4, seqs.data(), prompt.data(), P, err));
@@ -318,11 +334,10 @@ static void verify_model(const char* label, const char* model_path, const char* 
       CHECK(osmos_greedy(e4, 0, 1, &cur, err));
       int4_gen.push_back(cur);
     }
-    oseq_destroy(s);
   }
 
   uint32_t kl_n = 0;
-  const std::vector<float> int4_kl = kl_rows(e4, prompt, V, &kl_n);
+  const std::vector<float> int4_kl = kl_rows(e4, l4[0], prompt, V, &kl_n);
   CHECK(kl_n == kl_n_base && kl_n > 0u);
   double kld_sum = 0.0, kld_max = 0.0;
   uint32_t top1_ok = 0;
@@ -371,8 +386,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
   // 4. Strict 0-ULP determinism checks under --int4!
   {
     // 4a. Chunked osmos_read vs 1-shot osmos_read
-    OsmosSeq* s = oseq_create(e4, err);
-    CHECK(s != nullptr);
+    OsmosSeq* s = fresh(l4[0]);
     const uint32_t splits[] = {5, 11, 7, 13};
     uint32_t pos = 0, si = 0, last_chunk = 0;
     CHECK(oseq_prompt(s, P));
@@ -413,8 +427,7 @@ static void verify_model(const char* label, const char* model_path, const char* 
     CHECK(std::memcmp(next_mark.data(), next_ref.data(), (size_t) V * sizeof(float)) == 0);
 
     // 4d. State save/load -> 0-ULP!
-    OsmosSeq* s2 = oseq_create(e4, err);
-    CHECK(s2 != nullptr);
+    OsmosSeq* s2 = fresh(l4[1]);
     CHECK(oseq_load(s2, saved_int4_state.data(), saved_int4_state.size(), err));
     CHECK(osmos_batch(e4, &s2, &t_next, 1, err));
     std::vector<float> next_loaded;
@@ -486,17 +499,13 @@ static void verify_model(const char* label, const char* model_path, const char* 
                   draft_gen.size(), int4_gen.size(), (double) total_acc / (double) rounds,
                   (double) (draft_gen.size() - 1) / (df1 - df0));
     }
-
-    oseq_destroy(s2);
-    oseq_destroy(s);
   }
   std::printf("  0-ULP checks (chunked, rollback, mark, state, S=2%s): PASS\n",
               !osmos_reads_apart(e4) ? ", 1-tok==read" : "");
 
   // 5. Real 2048-token prefill & 32-token decode speed under --int4
   if (bench) {
-    OsmosSeq* s = oseq_create(e4, err);
-    CHECK(s != nullptr);
+    OsmosSeq* s = fresh(l4[0]);
     std::vector<int32_t> p2k(2048);
     for (uint32_t i = 0; i < 2048; i++) p2k[i] = prompt[i % P];
     std::vector<OsmosSeq*> sq2k(2048, s);
@@ -518,12 +527,13 @@ static void verify_model(const char* label, const char* model_path, const char* 
     }
     const double d1 = now_s();
     const double int4_dec_toks = 32.0 / (d1 - d0);
-    oseq_destroy(s);
     std::printf("  2K prefill: base=%.1f tok/s -> int4=%.1f tok/s (%+.1f%%)\n", base_pf_toks, int4_pf_toks,
                 100.0 * (int4_pf_toks - base_pf_toks) / base_pf_toks);
     std::printf("  1-tok dec:  base=%.1f tok/s -> int4=%.1f tok/s (%+.1f%%)\n", base_dec_toks, int4_dec_toks,
                 100.0 * (int4_dec_toks - base_dec_toks) / base_dec_toks);
   }
+  oseq_destroy(l4[1]);
+  oseq_destroy(l4[0]);
   osmos_destroy(e4);
 
   // 6. Cross-identity refusal: loading --int4 saved state into baseline engine MUST fail!
