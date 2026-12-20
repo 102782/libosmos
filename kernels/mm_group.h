@@ -341,7 +341,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_kernel(const uint8_t* 
                                                                   const uint32_t* __restrict__ xoff, uint32_t xts,
                                                                   float* __restrict__ y,
                                                                   const uint32_t* __restrict__ yoff, uint32_t ys) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
   const int32_t cm = cnt[m];
   if (cm <= 0 || c0 >= (uint32_t) cm) return;  // the whole block
@@ -356,7 +356,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_pair_kernel(
     const uint8_t* const* __restrict__ w0, const uint8_t* const* __restrict__ w1, const int32_t* __restrict__ cnt,
     uint32_t n_mat, uint32_t cols, const _Float16* __restrict__ x16, const uint32_t* __restrict__ xoff, uint32_t xts,
     float* __restrict__ y0, float* __restrict__ y1, const uint32_t* __restrict__ yoff, uint32_t ys) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const bool second = blockIdx.y >= n_mat;
   const uint32_t m = second ? blockIdx.y - n_mat : blockIdx.y, c0 = blockIdx.z * kTile * CT;
   const int32_t cm = cnt[m];

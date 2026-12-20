@@ -34,6 +34,18 @@ struct Shape {
   static constexpr int kLdsHalves = kSlabHalves > kPartHalves ? kSlabHalves : kPartHalves;
 };
 
+template <class S, int CT>
+constexpr int tile_sub_slab() {
+  return (osmos_cuda && CT == 1 && S::kSlab == 128) ? 64 : S::kSlab;
+}
+
+template <class S, int CT>
+constexpr int tile_lds_halves() {
+  constexpr int sl = tile_sub_slab<S, CT>();
+  constexpr int sh = S::kWaves * kTile * (sl + kPad);
+  return sh > S::kPartHalves ? sh : S::kPartHalves;
+}
+
 // the tiles' x double-buffered (each tile's fragments loaded under the one before's WMMAs) for a slab of few
 // fragments: a tile's G fragments are 8 G VGPRs, so a second set is cheap at G 2 and ruinous at 8. the order of the
 // sums is the same either way: the same bits
@@ -203,6 +215,41 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
       for (int g = 0; g < G; g++) acc[0] = osmos_mma(a[g], bx[g], acc[0]);
     }
+  } else if constexpr (osmos_cuda && CT == 1 && SL == 128) {
+    // Stream 128-col slabs as two 64-col sub-slabs on CUDA CT==1: cuts LDS 35.8 KB -> 18.4 KB (2x CTA occupancy on
+    // sm_120), keeps NR=4 full-block runs & coalesced 68B+ bursts, and eliminates a[8]+bx[8] stack spills (0-ULP).
+    constexpr int kSub = 64, kSubRowLds = kSub + kPad, kSubCpr = kSub / quant::kChunk;
+    _Float16* slds = lds_all + wave * kTile * kSubRowLds;
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+#pragma unroll 1
+      for (int sub = 0; sub < SL; sub += kSub) {
+        const uint32_t ks = k0 + (uint32_t) sub;
+        if constexpr (kRuns<T>) {
+          const int r = lane >> 1, c = (lane & 1) * 4;
+          int kk;
+          h8 hv[4];
+          quant::decode_hn<T, 4>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk, hv);
+#pragma unroll
+          for (int u = 0; u < 4; u++) *(h8*) (slds + r * kSubRowLds + (c + u) * quant::kChunk) = hv[u];
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            const int d = lane + kWave * i, r = d / kSubCpr, c = d % kSubCpr;
+            int kk;
+            const h8 hv = quant::decode_h<T>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk);
+            *(h8*) (slds + r * kSubRowLds + c * quant::kChunk) = hv;
+          }
+        }
+        osmos_wave_barrier();
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+          const osmos_fa ag = osmos_load_a_lds(slds + g * kTile, kSubRowLds);
+          const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (ks / kTile + g) * kFrag);
+          acc[0] = osmos_mma(ag, bg, acc[0]);
+        }
+        osmos_wave_barrier();
+      }
+    }
   } else
   for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
     constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
@@ -233,7 +280,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
     }
     osmos_wave_barrier();  // the wave's LDS in order: its writes, then its reads
-    if constexpr (CT == 1 && (T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kMXFP8)) {
+    if constexpr (CT == 1 && (osmos_cuda || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kMXFP8)) {
       // Stream one 16x16 fragment at a time at CT==1: cuts ~100 VGPRs (a[G]+bx[G]) for higher wave occupancy while
       // running the exact same osmos_mma chain in g = 0..G-1 order (0-ULP identical)
 #pragma unroll
@@ -868,7 +915,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel(const uint8_t* __rest
                                                             const _Float16* __restrict__ x16, uint32_t n,
                                                             float* __restrict__ y0, float* __restrict__ y1,
                                                             uint32_t ys0, uint32_t ys1) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t row0 = blockIdx.x * kTile;
   if (row0 >= (blockIdx.y ? rows1 : rows0)) return;  // the whole block
   tile<T, S, CT>(blockIdx.y ? w1 : w0, row0, cols, x16, cols, blockIdx.z * kTile * CT, n, blockIdx.y ? y1 : y0,
@@ -885,7 +932,7 @@ struct Parts {
 };
 template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void batch_kernel(Parts p, uint32_t count, uint32_t cols, uint32_t n) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t ti = blockIdx.x;
   uint32_t b = 0;
   while (b + 1 < count && ti >= p.tile_end[b]) b++;
@@ -902,7 +949,7 @@ struct PartsX16 {
 template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void batch_x16_kernel(PartsX16 px, uint32_t count, uint32_t cols,
                                                                      uint32_t n) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t ti = blockIdx.x;
   uint32_t b = 0;
   while (b + 1 < count && ti >= px.p.tile_end[b]) b++;
@@ -918,7 +965,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_silu(const uint8_t* _
                                                                  uint32_t cols, const _Float16* __restrict__ x16,
                                                                  uint32_t n, float* __restrict__ y, uint32_t ys,
                                                                  Silu ep) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t row0 = blockIdx.x * kTile;
   if (row0 >= rows) return;
   tile<T, S, CT, true>(w, row0, cols, x16, cols, blockIdx.z * kTile * CT, n, y, ys, lds, ep);
@@ -939,7 +986,7 @@ template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint8_t* __restrict__ w, uint32_t cols,
                                                                       const _Float16* __restrict__ x16, uint32_t n,
                                                                       GatedMean gm) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
   const uint32_t d0 = blockIdx.x * kTile, c0 = blockIdx.z * kTile * CT;
 
   float sum[CT][8] = {};

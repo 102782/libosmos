@@ -180,14 +180,27 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
-  // CUDA (170-SM sm_120): saturate SMs on short-row matrices (WPB=4, R=1) and hide GDDR7 latency with U=4 on Q5_KR/MXFP8 (0-ULP).
+  // CUDA (170-SM sm_120): saturate SMs on short-row matrices and hide GDDR7 latency with compact load-then-decode (0-ULP).
   if constexpr (osmos_cuda && T == quant::kQ5_KR) {
     if constexpr (NT == 1) {
-      if (rows <= 2048u) return call_nt<T, NT, 1, 2, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= 1536u) return call_nt<T, NT, 1, 6, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
       if (cols >= 2048u) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT <= 4) {
+      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (cols >= 2048u) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
+    }
+  }
+  if constexpr (osmos_cuda && (T == quant::kQ5_K || T == quant::kQ4_K)) {
+    if constexpr (NT == 1) {
+      if (rows <= 1536u) return call_nt<T, NT, 1, 4, 2>(w, rows, cols, x, xs, out, s);
+      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT <= 4) {
+      if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
     }
   }
   if constexpr (osmos_cuda && T == quant::kMXFP8 && NT == 1) {

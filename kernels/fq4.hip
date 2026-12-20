@@ -1771,13 +1771,13 @@ __device__ inline float fq4_dp4a_sub_m1(uint2 ww, const int8_t* aq, const float*
 }
 
 // K-split M = 1 decode kernel (1 tile/CTA, KSPLIT warps compute KSPLIT consecutive 256-col blocks in parallel,
-// then warp 0 folds in exact ascending b = b0..b0+KSPLIT-1 order -> 0-ULP bit-exact, STACK:0).
+// 4-subblock prefetch + double-buffered LDS eliminates the 2nd barrier per step and overlaps warp 0's exact
+// ascending-b fold with warps 1..KSPLIT-1's next-block GDDR7 loads -> 0-ULP bit-exact, STACK:0).
 template <uint32_t KSPLIT>
-__global__ __launch_bounds__(KSPLIT * 32) void fq4_sudot4_cuda_m1_ks(MultiSpec ms, uint32_t nb,
-                                                                     const int8_t* __restrict__ aq,
-                                                                     const float* __restrict__ asx,
-                                                                     const float* __restrict__ axsum) {
-  __shared__ float sh_sb[KSPLIT][16], sh_d[KSPLIT][16], sh_dm[KSPLIT][16];
+__global__ __launch_bounds__(KSPLIT * 32, 1024 / (KSPLIT * 32)) void fq4_sudot4_cuda_m1_ks(
+    MultiSpec ms, uint32_t nb, const int8_t* __restrict__ aq, const float* __restrict__ asx,
+    const float* __restrict__ axsum) {
+  __shared__ float sh_sb[2][KSPLIT][16], sh_d[2][KSPLIT][16], sh_dm[2][KSPLIT][16];
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t r = lane >> 1, sub = lane & 1u;
   const uint32_t gtile = blockIdx.x;
@@ -1788,6 +1788,7 @@ __global__ __launch_bounds__(KSPLIT * 32) void fq4_sudot4_cuda_m1_ks(MultiSpec m
   const uint8_t* w = ms.w[si] + (uint64_t) ltile * nb * kTileBytes;
   const uint32_t sd_off = ((r & 1u) * 8u + (r >> 1)) * 4u;
   float acc = 0.0f;
+  uint32_t buf = 0u;
 
   for (uint32_t b0 = 0; b0 < nb; b0 += KSPLIT) {
     const uint32_t b = b0 + wave;
@@ -1812,30 +1813,32 @@ __global__ __launch_bounds__(KSPLIT * 32) void fq4_sudot4_cuda_m1_ks(MultiSpec m
       sb = fq4_dp4a_sub_m1(w6, aq, asx, b, 6u, sub, sb);
       sb = fq4_dp4a_sub_m1(w7, aq, asx, b, 7u, sub, sb);
       if (sub == 0u) {
-        sh_sb[wave][r] = sb;
-        sh_d[wave][r] = *(const float*) (tb + 2048u + sd_off);
-        sh_dm[wave][r] = *(const float*) (tb + 2112u + sd_off);
+        sh_sb[buf][wave][r] = sb;
+        sh_d[buf][wave][r] = *(const float*) (tb + 2048u + sd_off);
+        sh_dm[buf][wave][r] = *(const float*) (tb + 2112u + sd_off);
       }
     }
     __syncthreads();
     if (wave == 0u && sub == 0u) {
 #pragma unroll
       for (uint32_t w_i = 0u; w_i < KSPLIT; w_i++) {
-        if (b0 + w_i < nb) acc = fq4_blk_finish(acc, sh_d[w_i][r], sh_sb[w_i][r], sh_dm[w_i][r], axsum[b0 + w_i]);
+        if (b0 + w_i < nb)
+          acc = fq4_blk_finish(acc, sh_d[buf][w_i][r], sh_sb[buf][w_i][r], sh_dm[buf][w_i][r], axsum[b0 + w_i]);
       }
     }
-    __syncthreads();
+    buf ^= 1u;
   }
   if (wave == 0u && sub == 0u) ms.y[si][ltile * kTile + r] = acc;
 }
 
-// K-split M = 2..16 native m16n8k32 verify kernel (1 tile/CTA, KSPLIT warps compute KSPLIT blocks in parallel,
-// bank-conflict-free sh_sb[KSPLIT][8][32], warp 0 folds in exact ascending b order -> 0-ULP bit-exact).
-template <uint32_t KSPLIT>
-__global__ __launch_bounds__(KSPLIT * 32) void fq4_wmma_cuda_m16_ks(MultiSpec ms, uint32_t nb, uint32_t n_tok,
-                                                                    const int8_t* __restrict__ aq,
-                                                                    const float* __restrict__ asx,
-                                                                    const float* __restrict__ axsum) {
+// K-split M = 2..16 native m16n8k32 verify kernel (1 tile/CTA, KSPLIT warps compute KSPLIT blocks in parallel;
+// all KSPLIT warps fold independent outputs in parallel: KSPLIT=8 -> 1 output/warp (3 CTAs/SM, 10 KB LDS, STACK:0),
+// KSPLIT=4 -> 2 outputs/warp (5 CTAs/SM, 5.6 KB LDS, STACK:0) -> 0-ULP bit-exact).
+template <uint32_t KSPLIT, uint32_t MINB>
+__global__ __launch_bounds__(KSPLIT * 32, MINB) void fq4_wmma_cuda_m16_ks(
+    MultiSpec ms, uint32_t nb, uint32_t n_tok, const int8_t* __restrict__ aq, const float* __restrict__ asx,
+    const float* __restrict__ axsum) {
+  static_assert(KSPLIT == 4u || KSPLIT == 8u, "KSPLIT must be 4 or 8");
   __shared__ float sh_sb[KSPLIT][8][32];
   __shared__ float sh_d[KSPLIT][16], sh_dm[KSPLIT][16];
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
@@ -1850,43 +1853,34 @@ __global__ __launch_bounds__(KSPLIT * 32) void fq4_wmma_cuda_m16_ks(MultiSpec ms
   const uint32_t sd_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 4u;
   const uint32_t t_lo = g_row, t_hi = 8u + g_row;
   const bool ok_lo = t_lo < n_tok, ok_hi = t_hi < n_tok;
-  const uint32_t dt[4] = {2u * q_col, 2u * q_col + 1u, 8u + 2u * q_col, 8u + 2u * q_col + 1u};
-  const bool ok_d[4] = {dt[0] < n_tok, dt[1] < n_tok, dt[2] < n_tok, dt[3] < n_tok};
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = 8u + dt1;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = dt2 < n_tok, ok3 = dt3 < n_tok;
 
-  osmos_f8 acc = {};
+  float acc0 = 0.0f, acc1 = 0.0f;
   for (uint32_t b0 = 0; b0 < nb; b0 += KSPLIT) {
     const uint32_t b = b0 + wave;
     if (b < nb) {
       const uint64_t blk_off = (uint64_t) b * kTileBytes;
       osmos_f8 sb = {};
-#pragma unroll 2
+#pragma unroll 1
       for (uint32_t g = 0; g < kSubPerBlk; g += 2u) {
         const Fq4A32 af0 = fq4_load_a32(wp + blk_off + g * 256u, g_row, q_col);
         const Fq4A32 af1 = fq4_load_a32(wp + blk_off + (g + 1u) * 256u, g_row, q_col);
-        const uint32_t col0 = b * kGroup + g * 32u + 4u * q_col;
-        const uint32_t col1 = col0 + 32u;
+        const uint32_t col0 = b * kGroup + g * 32u + 4u * q_col, col1 = col0 + 32u;
         Fq4B32 bf0, bf1;
-        if (ok_lo) {
-          bf0.r[0] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0);
-          bf0.r[1] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0 + 16u);
-          bf1.r[0] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col1);
-          bf1.r[1] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col1 + 16u);
-        } else {
-          bf0.r[0] = 0, bf0.r[1] = 0, bf1.r[0] = 0, bf1.r[1] = 0;
-        }
-        if (ok_hi) {
-          bf0.r[2] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0);
-          bf0.r[3] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0 + 16u);
-          bf1.r[2] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col1);
-          bf1.r[3] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col1 + 16u);
-        } else {
-          bf0.r[2] = 0, bf0.r[3] = 0, bf1.r[2] = 0, bf1.r[3] = 0;
-        }
+        bf0.r[0] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0) : 0;
+        bf0.r[1] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0 + 16u) : 0;
+        bf1.r[0] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col1) : 0;
+        bf1.r[1] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col1 + 16u) : 0;
+        bf0.r[2] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0) : 0;
+        bf0.r[3] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0 + 16u) : 0;
+        bf1.r[2] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col1) : 0;
+        bf1.r[3] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col1 + 16u) : 0;
         const osmos_i8 id0 = fq4_mma_u8s8_k32(af0, bf0);
-        const float2 sx0_p = ok_d[0] ? *(const float2*) (asx + (uint64_t) dt[0] * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
-        const float2 sx1_p = ok_d[1] ? *(const float2*) (asx + (uint64_t) dt[1] * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
-        const float2 sx2_p = ok_d[2] ? *(const float2*) (asx + (uint64_t) dt[2] * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
-        const float2 sx3_p = ok_d[3] ? *(const float2*) (asx + (uint64_t) dt[3] * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
+        const float2 sx0_p = ok0 ? *(const float2*) (asx + (uint64_t) dt0 * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
+        const float2 sx1_p = ok1 ? *(const float2*) (asx + (uint64_t) dt1 * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
+        const float2 sx2_p = ok2 ? *(const float2*) (asx + (uint64_t) dt2 * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
+        const float2 sx3_p = ok3 ? *(const float2*) (asx + (uint64_t) dt3 * ns + b * kSubPerBlk + g) : make_float2(0.0f, 0.0f);
         sb[0] = fq4_sub_accum(sb[0], sx0_p.x, id0[0]);
         sb[1] = fq4_sub_accum(sb[1], sx1_p.x, id0[1]);
         sb[2] = fq4_sub_accum(sb[2], sx0_p.x, id0[2]);
@@ -1915,36 +1909,46 @@ __global__ __launch_bounds__(KSPLIT * 32) void fq4_wmma_cuda_m16_ks(MultiSpec ms
       }
     }
     __syncthreads();
-    if (wave == 0u) {
+    if constexpr (KSPLIT == 8u) {
+      const uint32_t row_w = g_row + ((wave & 2u) ? 8u : 0u);
+      const uint32_t dtw = ((wave & 4u) ? 8u : 0u) + 2u * q_col + (wave & 1u);
+      if (dtw < n_tok) {
 #pragma unroll
-      for (uint32_t w_i = 0u; w_i < KSPLIT; w_i++) {
+        for (uint32_t w_i = 0u; w_i < 8u; w_i++) {
+          const uint32_t bw = b0 + w_i;
+          if (bw >= nb) break;
+          acc0 = fq4_blk_finish(acc0, sh_d[w_i][row_w], sh_sb[w_i][wave][lane], sh_dm[w_i][row_w],
+                                axsum[(uint64_t) dtw * nb + bw]);
+        }
+      }
+    } else {
+      const uint32_t row_w = g_row + ((wave & 1u) ? 8u : 0u);
+      const uint32_t dta = (wave & 2u) ? dt2 : dt0;
+      const uint32_t dtb = dta + 1u;
+      const uint32_t j0 = wave * 2u;
+#pragma unroll
+      for (uint32_t w_i = 0u; w_i < 4u; w_i++) {
         const uint32_t bw = b0 + w_i;
         if (bw >= nb) break;
-        const float d0 = sh_d[w_i][g_row], d1 = sh_d[w_i][g_row + 8u];
-        const float dm0 = sh_dm[w_i][g_row], dm1 = sh_dm[w_i][g_row + 8u];
-        const float xs0 = ok_d[0] ? axsum[(uint64_t) dt[0] * nb + bw] : 0.0f;
-        const float xs1 = ok_d[1] ? axsum[(uint64_t) dt[1] * nb + bw] : 0.0f;
-        const float xs2 = ok_d[2] ? axsum[(uint64_t) dt[2] * nb + bw] : 0.0f;
-        const float xs3 = ok_d[3] ? axsum[(uint64_t) dt[3] * nb + bw] : 0.0f;
-        acc[0] = fq4_blk_finish(acc[0], d0, sh_sb[w_i][0][lane], dm0, xs0);
-        acc[1] = fq4_blk_finish(acc[1], d0, sh_sb[w_i][1][lane], dm0, xs1);
-        acc[2] = fq4_blk_finish(acc[2], d1, sh_sb[w_i][2][lane], dm1, xs0);
-        acc[3] = fq4_blk_finish(acc[3], d1, sh_sb[w_i][3][lane], dm1, xs1);
-        acc[4] = fq4_blk_finish(acc[4], d0, sh_sb[w_i][4][lane], dm0, xs2);
-        acc[5] = fq4_blk_finish(acc[5], d0, sh_sb[w_i][5][lane], dm0, xs3);
-        acc[6] = fq4_blk_finish(acc[6], d1, sh_sb[w_i][6][lane], dm1, xs2);
-        acc[7] = fq4_blk_finish(acc[7], d1, sh_sb[w_i][7][lane], dm1, xs3);
+        const float dv = sh_d[w_i][row_w], dmv = sh_dm[w_i][row_w];
+        if (dta < n_tok) acc0 = fq4_blk_finish(acc0, dv, sh_sb[w_i][j0][lane], dmv, axsum[(uint64_t) dta * nb + bw]);
+        if (dtb < n_tok)
+          acc1 = fq4_blk_finish(acc1, dv, sh_sb[w_i][j0 + 1u][lane], dmv, axsum[(uint64_t) dtb * nb + bw]);
       }
     }
     __syncthreads();
   }
-  if (wave == 0u) {
-    float* y = ms.y[si];
-    const uint32_t ys = ms.ys[si], r0 = ltile * kTile;
-    if (ok_d[0]) y[(uint64_t) dt[0] * ys + r0 + g_row] = acc[0], y[(uint64_t) dt[0] * ys + r0 + g_row + 8u] = acc[2];
-    if (ok_d[1]) y[(uint64_t) dt[1] * ys + r0 + g_row] = acc[1], y[(uint64_t) dt[1] * ys + r0 + g_row + 8u] = acc[3];
-    if (ok_d[2]) y[(uint64_t) dt[2] * ys + r0 + g_row] = acc[4], y[(uint64_t) dt[2] * ys + r0 + g_row + 8u] = acc[6];
-    if (ok_d[3]) y[(uint64_t) dt[3] * ys + r0 + g_row] = acc[5], y[(uint64_t) dt[3] * ys + r0 + g_row + 8u] = acc[7];
+  float* y = ms.y[si];
+  const uint32_t ys = ms.ys[si], r0 = ltile * kTile;
+  if constexpr (KSPLIT == 8u) {
+    const uint32_t row_w = g_row + ((wave & 2u) ? 8u : 0u);
+    const uint32_t dtw = ((wave & 4u) ? 8u : 0u) + 2u * q_col + (wave & 1u);
+    if (dtw < n_tok) y[(uint64_t) dtw * ys + r0 + row_w] = acc0;
+  } else {
+    const uint32_t row_w = g_row + ((wave & 1u) ? 8u : 0u);
+    const uint32_t dta = (wave & 2u) ? dt2 : dt0;
+    if (dta < n_tok) y[(uint64_t) dta * ys + r0 + row_w] = acc0;
+    if (dta + 1u < n_tok) y[(uint64_t) (dta + 1u) * ys + r0 + row_w] = acc1;
   }
 }
 
@@ -1994,14 +1998,14 @@ __global__ __launch_bounds__(64) void fq4_sudot4_cuda_m1(MultiSpec ms, uint32_t 
 }
 
 // Coalesced K-split-4 M = 1 split-block gate+up+SwiGLU (1 CTA of 256 threads / 8 warps per 32 output rows:
-// warps 0..3 compute 4 consecutive blocks for tile 0, warps 4..7 for tile 1, then warp 0 and warp 4 fold in exact
-// ascending b order -> 0-ULP bit-exact, 4x more warps/SM for GDDR7).
+// warps 0..3 compute 4 consecutive blocks for tile 0, warps 4..7 for tile 1; double-buffered LDS removes the
+// 2nd barrier per iteration and overlaps kw=1..3 next-block GDDR7 loads with kw=0 exact ascending-b fold).
 __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t in_nb, const int8_t* __restrict__ iaq,
     const float* __restrict__ iasx, const float* __restrict__ iaxsum, int8_t* __restrict__ oaq,
     float* __restrict__ oasx, float* __restrict__ oaxsum_part) {
-  __shared__ float sh_sbg[2][4][16], sh_sbu[2][4][16];
-  __shared__ float sh_dg[2][4][16], sh_dmg[2][4][16], sh_du[2][4][16], sh_dmu[2][4][16];
+  __shared__ float sh_sbg[2][2][4][16], sh_sbu[2][2][4][16];
+  __shared__ float sh_dg[2][2][4][16], sh_dmg[2][2][4][16], sh_du[2][2][4][16], sh_dmu[2][2][4][16];
   __shared__ float sw_lds[32];
   const uint32_t sub_idx = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
   const uint32_t t_i = wave >> 2, kw = wave & 3u;
@@ -2011,6 +2015,7 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
   const uint8_t* wup = wu + (uint64_t) gtile * in_nb * kTileBytes;
   const uint32_t sd_off = ((r & 1u) * 8u + (r >> 1)) * 4u;
   float ag = 0.0f, au = 0.0f;
+  uint32_t buf = 0u;
 
   for (uint32_t b0 = 0; b0 < in_nb; b0 += 4u) {
     const uint32_t b = b0 + kw;
@@ -2057,12 +2062,12 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
         }
       }
       if (sub == 0u) {
-        sh_sbg[t_i][kw][r] = sbg;
-        sh_sbu[t_i][kw][r] = sbu;
-        sh_dg[t_i][kw][r] = *(const float*) (wgp + blk_off + 2048u + sd_off);
-        sh_dmg[t_i][kw][r] = *(const float*) (wgp + blk_off + 2112u + sd_off);
-        sh_du[t_i][kw][r] = *(const float*) (wup + blk_off + 2048u + sd_off);
-        sh_dmu[t_i][kw][r] = *(const float*) (wup + blk_off + 2112u + sd_off);
+        sh_sbg[buf][t_i][kw][r] = sbg;
+        sh_sbu[buf][t_i][kw][r] = sbu;
+        sh_dg[buf][t_i][kw][r] = *(const float*) (wgp + blk_off + 2048u + sd_off);
+        sh_dmg[buf][t_i][kw][r] = *(const float*) (wgp + blk_off + 2112u + sd_off);
+        sh_du[buf][t_i][kw][r] = *(const float*) (wup + blk_off + 2048u + sd_off);
+        sh_dmu[buf][t_i][kw][r] = *(const float*) (wup + blk_off + 2112u + sd_off);
       }
     }
     __syncthreads();
@@ -2071,12 +2076,12 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
       for (uint32_t w_i = 0u; w_i < 4u; w_i++) {
         if (b0 + w_i < in_nb) {
           const float xsum = iaxsum[b0 + w_i];
-          ag = fq4_blk_finish(ag, sh_dg[t_i][w_i][r], sh_sbg[t_i][w_i][r], sh_dmg[t_i][w_i][r], xsum);
-          au = fq4_blk_finish(au, sh_du[t_i][w_i][r], sh_sbu[t_i][w_i][r], sh_dmu[t_i][w_i][r], xsum);
+          ag = fq4_blk_finish(ag, sh_dg[buf][t_i][w_i][r], sh_sbg[buf][t_i][w_i][r], sh_dmg[buf][t_i][w_i][r], xsum);
+          au = fq4_blk_finish(au, sh_du[buf][t_i][w_i][r], sh_sbu[buf][t_i][w_i][r], sh_dmu[buf][t_i][w_i][r], xsum);
         }
       }
     }
-    __syncthreads();
+    buf ^= 1u;
   }
   if (kw == 0u && sub == 0u) sw_lds[t_i * 16u + r] = silu_f(ag) * au;
   __syncthreads();
@@ -2097,13 +2102,27 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
   }
 }
 
-// M = 2..16 native m16n8k32 Tensor Core verify kernel (2 warps/CTA -> 2x blocks for 170 SMs, zero LDS, zero barriers).
-__global__ __launch_bounds__(64) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t nb, uint32_t n_tok,
-                                                        const int8_t* __restrict__ aq, const float* __restrict__ asx,
-                                                        const float* __restrict__ axsum) {
+// Unpack 16x32 m16n8k32 A-fragment from one coalesced 64-bit load per lane across a warp (zero redundant loads,
+// 2 regs/sub-block in flight -> lets all 8 sub-blocks of a 256-col block burst from GDDR7 simultaneously).
+__device__ inline Fq4A32 fq4_unpack_a32_vec64(uint2 ww, uint32_t lane, uint32_t q_col) {
+  const uint32_t base = lane & ~3u, w_sh = (q_col & 1u) * 4u;
+  const bool hi_q = (q_col >= 2u);
+  const uint32_t a0x = __shfl_sync(0xFFFFFFFFu, ww.x, base + 0u), a0y = __shfl_sync(0xFFFFFFFFu, ww.y, base + 0u);
+  const uint32_t a1x = __shfl_sync(0xFFFFFFFFu, ww.x, base + 1u), a1y = __shfl_sync(0xFFFFFFFFu, ww.y, base + 1u);
+  const uint32_t a2x = __shfl_sync(0xFFFFFFFFu, ww.x, base + 2u), a2y = __shfl_sync(0xFFFFFFFFu, ww.y, base + 2u);
+  const uint32_t a3x = __shfl_sync(0xFFFFFFFFu, ww.x, base + 3u), a3y = __shfl_sync(0xFFFFFFFFu, ww.y, base + 3u);
+  return {{((hi_q ? a0y : a0x) >> w_sh) & 0x0F0F0F0Fu, ((hi_q ? a2y : a2x) >> w_sh) & 0x0F0F0F0Fu,
+           ((hi_q ? a1y : a1x) >> w_sh) & 0x0F0F0F0Fu, ((hi_q ? a3y : a3x) >> w_sh) & 0x0F0F0F0Fu}};
+}
+
+// M = 2..16 native m16n8k32 Tensor Core verify kernel for large-row matrices (e.g. lm_head): 4 warps/CTA,
+// 8x coalesced 64-bit sub-block burst per block (2,048 B/warp in flight), zero LDS, zero barriers, 0-ULP exact.
+__global__ __launch_bounds__(128) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t nb, uint32_t n_tok,
+                                                         const int8_t* __restrict__ aq, const float* __restrict__ asx,
+                                                         const float* __restrict__ axsum) {
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t g_row = lane >> 2, q_col = lane & 3u;
-  const uint32_t gtile = blockIdx.x * 2u + wave;
+  const uint32_t gtile = blockIdx.x * 4u + wave;
   uint32_t ltile = 0;
   const int si = find_slice(ms, gtile, ltile);
   if (si < 0) return;
@@ -2111,37 +2130,34 @@ __global__ __launch_bounds__(64) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t n
   const uint32_t cols = nb * kGroup, ns = nb * kSubPerBlk;
   const uint8_t* wp = ms.w[si] + (uint64_t) ltile * nb * kTileBytes;
   const uint32_t sd_off0 = ((g_row & 1u) * 8u + (g_row >> 1)) * 4u;
+  const uint32_t w_lane_off = (g_row + ((q_col >> 1) * 8u)) * 16u + (q_col & 1u) * 8u;
   const uint32_t t_lo = g_row, t_hi = 8u + g_row;
   const bool ok_lo = t_lo < n_tok, ok_hi = t_hi < n_tok;
-  const uint32_t dt[4] = {2u * q_col, 2u * q_col + 1u, 8u + 2u * q_col, 8u + 2u * q_col + 1u};
-  const bool ok_d[4] = {dt[0] < n_tok, dt[1] < n_tok, dt[2] < n_tok, dt[3] < n_tok};
+  const uint32_t dt0 = 2u * q_col, dt1 = dt0 + 1u, dt2 = 8u + dt0, dt3 = 8u + dt1;
+  const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = dt2 < n_tok, ok3 = dt3 < n_tok;
 
   osmos_f8 acc = {};
   for (uint32_t b = 0; b < nb; b++) {
     const uint64_t blk_off = (uint64_t) b * kTileBytes;
+    const uint8_t* wlp = wp + blk_off + w_lane_off;
+    uint2 ww[kSubPerBlk];
+#pragma unroll
+    for (uint32_t g = 0; g < kSubPerBlk; g++) ww[g] = *(const uint2*) (wlp + g * 256u);
     osmos_f8 sb = {};
 #pragma unroll
     for (uint32_t g = 0; g < kSubPerBlk; g++) {
-      const Fq4A32 af = fq4_load_a32(wp + blk_off + g * 256u, g_row, q_col);
-      const uint32_t col0 = b * kGroup + g * 32u + 4u * q_col;
+      const uint32_t col = b * kGroup + g * 32u + 4u * q_col;
       Fq4B32 bf;
-      if (ok_lo) {
-        bf.r[0] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0);
-        bf.r[1] = *(const int32_t*) (aq + (uint64_t) t_lo * cols + col0 + 16u);
-      } else {
-        bf.r[0] = 0, bf.r[1] = 0;
-      }
-      if (ok_hi) {
-        bf.r[2] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0);
-        bf.r[3] = *(const int32_t*) (aq + (uint64_t) t_hi * cols + col0 + 16u);
-      } else {
-        bf.r[2] = 0, bf.r[3] = 0;
-      }
-      const osmos_i8 id = fq4_mma_u8s8_k32(af, bf);
-      const float sx0 = ok_d[0] ? asx[(uint64_t) dt[0] * ns + b * kSubPerBlk + g] : 0.0f;
-      const float sx1 = ok_d[1] ? asx[(uint64_t) dt[1] * ns + b * kSubPerBlk + g] : 0.0f;
-      const float sx2 = ok_d[2] ? asx[(uint64_t) dt[2] * ns + b * kSubPerBlk + g] : 0.0f;
-      const float sx3 = ok_d[3] ? asx[(uint64_t) dt[3] * ns + b * kSubPerBlk + g] : 0.0f;
+      bf.r[0] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col) : 0;
+      bf.r[1] = ok_lo ? *(const int32_t*) (aq + (uint64_t) t_lo * cols + col + 16u) : 0;
+      bf.r[2] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col) : 0;
+      bf.r[3] = ok_hi ? *(const int32_t*) (aq + (uint64_t) t_hi * cols + col + 16u) : 0;
+      const osmos_i8 id = fq4_mma_u8s8_k32(fq4_unpack_a32_vec64(ww[g], lane, q_col), bf);
+      const uint32_t so = b * kSubPerBlk + g;
+      const float sx0 = ok0 ? asx[(uint64_t) dt0 * ns + so] : 0.0f;
+      const float sx1 = ok1 ? asx[(uint64_t) dt1 * ns + so] : 0.0f;
+      const float sx2 = ok2 ? asx[(uint64_t) dt2 * ns + so] : 0.0f;
+      const float sx3 = ok3 ? asx[(uint64_t) dt3 * ns + so] : 0.0f;
       sb[0] = fq4_sub_accum(sb[0], sx0, id[0]);
       sb[1] = fq4_sub_accum(sb[1], sx1, id[1]);
       sb[2] = fq4_sub_accum(sb[2], sx0, id[2]);
@@ -2155,10 +2171,10 @@ __global__ __launch_bounds__(64) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t n
     const float d1 = *(const float*) (wp + blk_off + 2048u + sd_off0 + 16u);
     const float dm0 = *(const float*) (wp + blk_off + 2112u + sd_off0);
     const float dm1 = *(const float*) (wp + blk_off + 2112u + sd_off0 + 16u);
-    const float xs0 = ok_d[0] ? axsum[(uint64_t) dt[0] * nb + b] : 0.0f;
-    const float xs1 = ok_d[1] ? axsum[(uint64_t) dt[1] * nb + b] : 0.0f;
-    const float xs2 = ok_d[2] ? axsum[(uint64_t) dt[2] * nb + b] : 0.0f;
-    const float xs3 = ok_d[3] ? axsum[(uint64_t) dt[3] * nb + b] : 0.0f;
+    const float xs0 = ok0 ? axsum[(uint64_t) dt0 * nb + b] : 0.0f;
+    const float xs1 = ok1 ? axsum[(uint64_t) dt1 * nb + b] : 0.0f;
+    const float xs2 = ok2 ? axsum[(uint64_t) dt2 * nb + b] : 0.0f;
+    const float xs3 = ok3 ? axsum[(uint64_t) dt3 * nb + b] : 0.0f;
     acc[0] = fq4_blk_finish(acc[0], d0, sb[0], dm0, xs0);
     acc[1] = fq4_blk_finish(acc[1], d0, sb[1], dm0, xs1);
     acc[2] = fq4_blk_finish(acc[2], d1, sb[2], dm1, xs0);
@@ -2170,10 +2186,10 @@ __global__ __launch_bounds__(64) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t n
   }
   float* y = ms.y[si];
   const uint32_t ys = ms.ys[si], r0 = ltile * kTile;
-  if (ok_d[0]) y[(uint64_t) dt[0] * ys + r0 + g_row] = acc[0], y[(uint64_t) dt[0] * ys + r0 + g_row + 8u] = acc[2];
-  if (ok_d[1]) y[(uint64_t) dt[1] * ys + r0 + g_row] = acc[1], y[(uint64_t) dt[1] * ys + r0 + g_row + 8u] = acc[3];
-  if (ok_d[2]) y[(uint64_t) dt[2] * ys + r0 + g_row] = acc[4], y[(uint64_t) dt[2] * ys + r0 + g_row + 8u] = acc[6];
-  if (ok_d[3]) y[(uint64_t) dt[3] * ys + r0 + g_row] = acc[5], y[(uint64_t) dt[3] * ys + r0 + g_row + 8u] = acc[7];
+  if (ok0) y[(uint64_t) dt0 * ys + r0 + g_row] = acc[0], y[(uint64_t) dt0 * ys + r0 + g_row + 8u] = acc[2];
+  if (ok1) y[(uint64_t) dt1 * ys + r0 + g_row] = acc[1], y[(uint64_t) dt1 * ys + r0 + g_row + 8u] = acc[3];
+  if (ok2) y[(uint64_t) dt2 * ys + r0 + g_row] = acc[4], y[(uint64_t) dt2 * ys + r0 + g_row + 8u] = acc[6];
+  if (ok3) y[(uint64_t) dt3 * ys + r0 + g_row] = acc[5], y[(uint64_t) dt3 * ys + r0 + g_row + 8u] = acc[7];
 }
 
 // Double-buffered B-in-LDS native m16n8k32 Tensor Core prefill kernel (0-ULP bit-exact).
@@ -2641,15 +2657,28 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split_cuda(
 }
 #endif  // defined(__CUDACC__)
 
+#if defined(__CUDACC__)
+static uint32_t fq4_sm_count() {
+  static const uint32_t n = [] {
+    int dev = 0, c = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&c, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess || c <= 0)
+      return 128u;
+    return (uint32_t) c;
+  }();
+  return n;
+}
+#endif
+
 static bool dispatch_fq4(const MultiSpec& ms, uint32_t total_tiles, uint32_t nb, const Fq4Act* act, uint32_t n,
                          hipStream_t s) {
 #if defined(__CUDACC__)
   if (n == 1u) {
-    if (total_tiles < 1024u && nb >= 16u) {
+    if (total_tiles < 1024u && nb >= 8u) {
       fq4_sudot4_cuda_m1_ks<8u><<<total_tiles, 256, 0, s>>>(ms, nb, act->q, act->sx, act->xsum);
       return ok();
     }
-    if (total_tiles < 1024u && nb >= 4u) {
+    if (total_tiles <= 1536u && nb >= 4u) {
       fq4_sudot4_cuda_m1_ks<4u><<<total_tiles, 128, 0, s>>>(ms, nb, act->q, act->sx, act->xsum);
       return ok();
     }
@@ -2658,12 +2687,17 @@ static bool dispatch_fq4(const MultiSpec& ms, uint32_t total_tiles, uint32_t nb,
     return ok();
   }
   if (n <= 16u) {
-    if (total_tiles < 1024u && nb >= 4u) {
-      fq4_wmma_cuda_m16_ks<4u><<<total_tiles, 128, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
+    const uint32_t ks8_lim = fq4_sm_count() * 3u;
+    if (total_tiles <= ks8_lim && nb >= 8u) {
+      fq4_wmma_cuda_m16_ks<8u, 3u><<<total_tiles, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
       return ok();
     }
-    const uint32_t blocks = (total_tiles + 1u) / 2u;
-    fq4_wmma_cuda_m16<<<blocks, 64, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
+    if (total_tiles < 1536u && nb >= 4u) {
+      fq4_wmma_cuda_m16_ks<4u, 2u><<<total_tiles, 128, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
+      return ok();
+    }
+    const uint32_t blocks = (total_tiles + 3u) / 4u;
+    fq4_wmma_cuda_m16<<<blocks, 128, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
     return ok();
   }
   if (n <= 512u) {

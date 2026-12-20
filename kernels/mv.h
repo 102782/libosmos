@@ -131,6 +131,166 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
         }
       }
     }
+  } else if constexpr (osmos_cuda && U > 1 &&
+                       (T == quant::kQ5_KR || T == quant::kQ5_K || T == quant::kQ4_K)) {
+    // Compact load-then-decode on CUDA: hoist all U*R DRAM weight loads into compact packed registers (3..8 regs/chunk
+    // instead of 8 floats + 8*U*NT x-regs), then decode & FMA one u at a time with L1-resident x loads.
+    // Exact same (u, j=0..7) fmaf order per (row, token) -> 0-ULP bit-exact, higher occupancy & zero spills.
+    const int lane = (int) (c0 & 31u);
+    if constexpr (T == quant::kQ5_KR) {
+      const int g = lane >> 2, half = lane & 1, gg = (lane & 3) >> 1;
+      const int seg_off = quant::kQ5rHead + g * quant::kQ5rSeg;
+      uint32_t dd[U][R], qs[U][R], qh_sm[U][R];
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const uint64_t boff = (uint64_t) ((c0 >> 5) + (uint32_t) u) * quant::kQ5rTile;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const int r = (int) (rid[q] & 15u);
+          const int slot = half * quant::kQ5rRows + r;
+          const uint8_t* b = base[q] + boff;
+          const uint8_t* seg = b + seg_off;
+          dd[u][q] = *(const uint32_t*) (b + r * 4);
+          qs[u][q] = *(const uint32_t*) (seg + slot * 8 + gg * 4);
+          const uint32_t qh = seg[quant::kQ5rQh + slot * 2 + gg];
+          const uint32_t sm = quant::ld16(seg + quant::kQ5rSm + r * 2);
+          qh_sm[u][q] = qh | (sm << 8);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        float4 xa[NT], xb[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+          const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) (c0 + u * kWave) * quant::kChunk);
+          xa[t] = xp[0], xb[t] = xp[1];
+        }
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint32_t ddv = dd[u][q], qsv = qs[u][q], p = qh_sm[u][q];
+          const uint32_t qh = p & 0xFFu, sm = p >> 8;
+          const float d = quant::mul(quant::f16(ddv & 0xFFFFu), (float) (sm & 0xFFu));
+          const float ndm = -quant::mul(quant::f16(ddv >> 16), (float) (sm >> 8));
+          float vv[quant::kChunk];
+#pragma unroll
+          for (int j = 0; j < quant::kChunk; j++) {
+            const int qv = (int) ((qsv >> (4 * j)) & 0x0Fu) | (int) (((qh >> j) & 1u) << 4);
+            vv[j] = fmaf(d, (float) qv, ndm);
+          }
+#pragma unroll
+          for (int t = 0; t < NT; t++) {
+            const float4 a = xa[t], b = xb[t];
+            float s = acc[q][t];
+            s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
+            s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
+            acc[q][t] = s;
+          }
+        }
+      }
+    } else if constexpr (T == quant::kQ5_K) {
+      const int g = lane >> 2, l0 = (lane & 3) * quant::kChunk;
+      const uint32_t sh = (uint32_t) ((g & 3) << 3);
+      const int qh_off = 16 + l0, qs_off = 48 + (g >> 1) * 32 + l0, nsh = 4 * (g & 1);
+      uint4 hdr[U][R];
+      uint64_t qh_r[U][R], qs_r[U][R];
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const uint64_t boff = (uint64_t) ((c0 >> 5) + (uint32_t) u) * quant::Block<quant::kQ5_K>::bytes;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint8_t* b = base[q] + boff;
+          hdr[u][q] = *(const uint4*) b;
+          qh_r[u][q] = *(const uint64_t*) (b + qh_off);
+          qs_r[u][q] = *(const uint64_t*) (b + qs_off);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        float4 xa[NT], xb[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+          const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) (c0 + u * kWave) * quant::kChunk);
+          xa[t] = xp[0], xb[t] = xp[1];
+        }
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint4 h = hdr[u][q];
+          const int sc = g < 4 ? (int) ((h.y >> sh) & 0x3Fu) : (int) (((h.w >> sh) & 0x0Fu) | (((h.y >> sh) >> 2) & 0x30u));
+          const int mn = g < 4 ? (int) ((h.z >> sh) & 0x3Fu) : (int) ((((h.w >> sh) >> 4) & 0x0Fu) | (((h.z >> sh) >> 2) & 0x30u));
+          const float d = quant::mul(quant::f16(h.x & 0xFFFFu), (float) sc);
+          const float ndm = -quant::mul(quant::f16(h.x >> 16), (float) mn);
+          const uint64_t qh = qh_r[u][q] >> g;
+          const uint64_t qs = qs_r[u][q] >> nsh;
+          const uint32_t qs_lo = (uint32_t) qs, qs_hi = (uint32_t) (qs >> 32);
+          const uint32_t qh_lo = (uint32_t) qh, qh_hi = (uint32_t) (qh >> 32);
+          float vv[quant::kChunk];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            const int q0 = (int) ((qs_lo >> (8 * j)) & 0x0Fu) | (int) (((qh_lo >> (8 * j)) & 1u) << 4);
+            const int q1 = (int) ((qs_hi >> (8 * j)) & 0x0Fu) | (int) (((qh_hi >> (8 * j)) & 1u) << 4);
+            vv[j] = fmaf(d, (float) q0, ndm);
+            vv[4 + j] = fmaf(d, (float) q1, ndm);
+          }
+#pragma unroll
+          for (int t = 0; t < NT; t++) {
+            const float4 a = xa[t], b = xb[t];
+            float s = acc[q][t];
+            s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
+            s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
+            acc[q][t] = s;
+          }
+        }
+      }
+    } else {
+      const int g = lane >> 2, l0 = (lane & 3) * quant::kChunk;
+      const uint32_t sh = (uint32_t) ((g & 3) << 3);
+      const int qs_off = 16 + (g >> 1) * 32 + l0, nsh = 4 * (g & 1);
+      uint4 hdr[U][R];
+      uint64_t qs_r[U][R];
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        const uint64_t boff = (uint64_t) ((c0 >> 5) + (uint32_t) u) * quant::Block<quant::kQ4_K>::bytes;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint8_t* b = base[q] + boff;
+          hdr[u][q] = *(const uint4*) b;
+          qs_r[u][q] = *(const uint64_t*) (b + qs_off);
+        }
+      }
+#pragma unroll
+      for (int u = 0; u < U; u++) {
+        float4 xa[NT], xb[NT];
+#pragma unroll
+        for (int t = 0; t < NT; t++) {
+          const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) (c0 + u * kWave) * quant::kChunk);
+          xa[t] = xp[0], xb[t] = xp[1];
+        }
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const uint4 h = hdr[u][q];
+          const int sc = g < 4 ? (int) ((h.y >> sh) & 0x3Fu) : (int) (((h.w >> sh) & 0x0Fu) | (((h.y >> sh) >> 2) & 0x30u));
+          const int mn = g < 4 ? (int) ((h.z >> sh) & 0x3Fu) : (int) ((((h.w >> sh) >> 4) & 0x0Fu) | (((h.z >> sh) >> 2) & 0x30u));
+          const float d = quant::mul(quant::f16(h.x & 0xFFFFu), (float) sc);
+          const float ndm = -quant::mul(quant::f16(h.x >> 16), (float) mn);
+          const uint64_t qs = qs_r[u][q] >> nsh;
+          const uint32_t qs_lo = (uint32_t) qs, qs_hi = (uint32_t) (qs >> 32);
+          float vv[quant::kChunk];
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            vv[j] = fmaf(d, (float) ((qs_lo >> (8 * j)) & 0x0Fu), ndm);
+            vv[4 + j] = fmaf(d, (float) ((qs_hi >> (8 * j)) & 0x0Fu), ndm);
+          }
+#pragma unroll
+          for (int t = 0; t < NT; t++) {
+            const float4 a = xa[t], b = xb[t];
+            float s = acc[q][t];
+            s = fmaf(vv[0], a.x, s), s = fmaf(vv[1], a.y, s), s = fmaf(vv[2], a.z, s), s = fmaf(vv[3], a.w, s);
+            s = fmaf(vv[4], b.x, s), s = fmaf(vv[5], b.y, s), s = fmaf(vv[6], b.z, s), s = fmaf(vv[7], b.w, s);
+            acc[q][t] = s;
+          }
+        }
+      }
+    }
   } else {
     float4 xa[U][NT], xb[U][NT];
 #pragma unroll

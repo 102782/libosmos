@@ -174,33 +174,43 @@ template <> __device__ inline void decode<kQ8_0>(const uint8_t* b, int k, float*
 // (d * sc) * q - (dmin * m); 8 groups of 32, q 4 low bits from qs and a fifth from qh. a block is 176 bytes and
 // every one 16-aligned (a tensor's data 32-aligned, its rows whole blocks): wide loads
 template <> __device__ inline void decode<kQ5_K>(const uint8_t* b, int k, float* v) {
-  const int g = k / 4, l0 = (k % 4) * kChunk;
-  const uint32_t dd = *(const uint32_t*) b;
-  const uint32_t s0 = *(const uint32_t*) (b + 4), s1 = *(const uint32_t*) (b + 8), s2 = *(const uint32_t*) (b + 12);
-  auto byte = [&](int i) { return (int) (((i < 4 ? s0 : i < 8 ? s1 : s2) >> (8 * (i % 4))) & 0xFF); };
-  const int s = g < 4 ? byte(g) & 0x3F : (byte(g + 4) & 0x0F) | ((byte(g - 4) >> 2) & 0x30);
-  const int m = g < 4 ? byte(g + 4) & 0x3F : (byte(g + 4) >> 4) | ((byte(g) >> 2) & 0x30);
-  const float d = mul(f16(dd & 0xFFFF), (float) s), dm = mul(f16(dd >> 16), (float) m);
-  const uint64_t qh = *(const uint64_t*) (b + 16 + l0);
-  const uint64_t qs = *(const uint64_t*) (b + 48 + (g / 2) * 32 + l0);
-  for (int j = 0; j < kChunk; j++) {
-    const int q = (int) ((qs >> (8 * j + 4 * (g % 2))) & 0x0F) | (int) (((qh >> (8 * j + g)) & 1) << 4);
-    v[j] = __fsub_rn(mul(d, (float) q), dm);
+  const int g = k >> 2, l0 = (k & 3) * kChunk;
+  const uint4 hdr = *(const uint4*) b;
+  const uint32_t dd = hdr.x, s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+  const uint32_t sh = (uint32_t) ((g & 3) << 3);
+  const int s = g < 4 ? (int) ((s0 >> sh) & 0x3Fu) : (int) (((s2 >> sh) & 0x0Fu) | (((s0 >> sh) >> 2) & 0x30u));
+  const int m = g < 4 ? (int) ((s1 >> sh) & 0x3Fu) : (int) ((((s2 >> sh) >> 4) & 0x0Fu) | (((s1 >> sh) >> 2) & 0x30u));
+  const float d = mul(f16(dd & 0xFFFF), (float) s), ndm = -mul(f16(dd >> 16), (float) m);
+  const uint64_t qh = (*(const uint64_t*) (b + 16 + l0)) >> g;
+  const uint64_t qs = (*(const uint64_t*) (b + 48 + (g >> 1) * 32 + l0)) >> (4 * (g & 1));
+  const uint32_t qs_lo = (uint32_t) qs, qs_hi = (uint32_t) (qs >> 32);
+  const uint32_t qh_lo = (uint32_t) qh, qh_hi = (uint32_t) (qh >> 32);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int q0 = (int) ((qs_lo >> (8 * j)) & 0x0Fu) | (int) (((qh_lo >> (8 * j)) & 1u) << 4);
+    const int q1 = (int) ((qs_hi >> (8 * j)) & 0x0Fu) | (int) (((qh_hi >> (8 * j)) & 1u) << 4);
+    v[j] = fmaf(d, (float) q0, ndm);
+    v[4 + j] = fmaf(d, (float) q1, ndm);
   }
 }
 
 // (d * sc) * q - (dmin * m); Q5_K's scales and layout without the fifth bit: 8 groups of 32, q the low (even group)
 // or high (odd) nibbles of qs's 32 bytes a pair of groups. 144 bytes a block, every one 16-aligned: wide loads
 template <> __device__ inline void decode<kQ4_K>(const uint8_t* b, int k, float* v) {
-  const int g = k / 4, l0 = (k % 4) * kChunk;
-  const uint32_t dd = *(const uint32_t*) b;
-  const uint32_t s0 = *(const uint32_t*) (b + 4), s1 = *(const uint32_t*) (b + 8), s2 = *(const uint32_t*) (b + 12);
-  auto byte = [&](int i) { return (int) (((i < 4 ? s0 : i < 8 ? s1 : s2) >> (8 * (i % 4))) & 0xFF); };
-  const int s = g < 4 ? byte(g) & 0x3F : (byte(g + 4) & 0x0F) | ((byte(g - 4) >> 2) & 0x30);
-  const int m = g < 4 ? byte(g + 4) & 0x3F : (byte(g + 4) >> 4) | ((byte(g) >> 2) & 0x30);
-  const float d = mul(f16(dd & 0xFFFF), (float) s), dm = mul(f16(dd >> 16), (float) m);
-  const uint64_t qs = *(const uint64_t*) (b + 16 + (g / 2) * 32 + l0);
-  for (int j = 0; j < kChunk; j++) v[j] = __fsub_rn(mul(d, (float) ((qs >> (8 * j + 4 * (g % 2))) & 0x0F)), dm);
+  const int g = k >> 2, l0 = (k & 3) * kChunk;
+  const uint4 hdr = *(const uint4*) b;
+  const uint32_t dd = hdr.x, s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+  const uint32_t sh = (uint32_t) ((g & 3) << 3);
+  const int s = g < 4 ? (int) ((s0 >> sh) & 0x3Fu) : (int) (((s2 >> sh) & 0x0Fu) | (((s0 >> sh) >> 2) & 0x30u));
+  const int m = g < 4 ? (int) ((s1 >> sh) & 0x3Fu) : (int) ((((s2 >> sh) >> 4) & 0x0Fu) | (((s1 >> sh) >> 2) & 0x30u));
+  const float d = mul(f16(dd & 0xFFFF), (float) s), ndm = -mul(f16(dd >> 16), (float) m);
+  const uint64_t qs = (*(const uint64_t*) (b + 16 + (g >> 1) * 32 + l0)) >> (4 * (g & 1));
+  const uint32_t qs_lo = (uint32_t) qs, qs_hi = (uint32_t) (qs >> 32);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    v[j] = fmaf(d, (float) ((qs_lo >> (8 * j)) & 0x0Fu), ndm);
+    v[4 + j] = fmaf(d, (float) ((qs_hi >> (8 * j)) & 0x0Fu), ndm);
+  }
 }
 
 // d * q + m; 32 values, q the low (values 0 .. 15) or high (16 .. 31) nibbles of qs's 16 bytes and a fifth bit,
@@ -262,16 +272,16 @@ __device__ inline const uint8_t* at(const uint8_t* w, uint32_t row, uint32_t col
 }
 
 template <> __device__ inline void decode<kQ5_KR>(const uint8_t* b, int k, float* v) {
-  const int r = k / 32, c = k % 32, g = c / 4, half = c % 2, gg = (c % 4) / 2, slot = half * kQ5rRows + r;
+  const int r = k >> 5, c = k & 31, g = c >> 2, half = c & 1, gg = (c & 3) >> 1, slot = half * kQ5rRows + r;
   const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
   const uint32_t dd = *(const uint32_t*) (b + r * 4);
   const uint32_t qs = *(const uint32_t*) (seg + slot * 8 + gg * 4);
   const uint32_t qh = seg[kQ5rQh + slot * 2 + gg], sm = ld16(seg + kQ5rSm + r * 2);
-  const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), dm = mul(f16(dd >> 16), (float) (sm >> 8));
+  const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), ndm = -mul(f16(dd >> 16), (float) (sm >> 8));
 #pragma unroll
   for (int j = 0; j < kChunk; j++) {
     const int q = (int) ((qs >> (4 * j)) & 0x0F) | (int) (((qh >> j) & 1) << 4);
-    v[j] = __fsub_rn(mul(d, (float) q), dm);
+    v[j] = fmaf(d, (float) q, ndm);
   }
 }
 
