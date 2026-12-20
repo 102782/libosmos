@@ -15,15 +15,35 @@ void serve_unbuild(Server *sv, Conv *conv, int lanes)
   sv->e = NULL;
 }
 
+static bool is_memory_refusal(const char *err)
+{
+  if (!err || !err[0])
+    return false;
+  return strstr(err, "ledger") || strstr(err, "memory") || strstr(err, "room") || strstr(err, "budget") ||
+         strstr(err, "RAM") || strstr(err, "VRAM") || strstr(err, "free") || strstr(err, "fit") ||
+         strstr(err, "alloc");
+}
+
 static bool build_once(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const OsmosOptions *o,
                        char err[OSMOS_ERR])
 {
   if (!(sv->e = osmos_create(m, o, err)))
     return false;
+  uint64_t room = 0;
+  const bool int4_experts = o->int4 && !o->int4_dense && osmos_facts(m).streams;
+  if (int4_experts && !osmos_room(sv->e, &room))
+    room = 0;
   for (int i = 0; i < lanes; i++)
     if (!conv_create(&conv[i], sv))
     {
-      osmos_fail(err, "%s", conv[i].err);
+      /* --int4's experts take what they need, the lanes after them: their refusal is --int4's, as an expert's */
+      if (int4_experts && is_memory_refusal(conv[i].err))
+        osmos_fail(err,
+                   "--int4: the routed experts as W4H32 left %.2f GiB, not enough for %d lane%s (%s); --int4-dense "
+                   "keeps the routed experts in source precision",
+                   (double)room / (1ull << 30), lanes, lanes == 1 ? "" : "s", conv[i].err);
+      else
+        osmos_fail(err, "%s", conv[i].err);
       serve_unbuild(sv, conv, lanes);
       return false;
     }
@@ -38,14 +58,6 @@ static void cache_kv_geometry(Server *sv)
   sv->kv_page_tokens = st.kv_page_tokens ? st.kv_page_tokens : KV_PAGE_TOKENS;
 }
 
-static bool is_memory_refusal(const char *err)
-{
-  if (!err || !err[0])
-    return false;
-  return strstr(err, "ledger") || strstr(err, "memory") || strstr(err, "room") || strstr(err, "budget") ||
-         strstr(err, "RAM") || strstr(err, "VRAM") || strstr(err, "free") || strstr(err, "fit") ||
-         strstr(err, "alloc");
-}
 
 typedef struct Sizing
 {

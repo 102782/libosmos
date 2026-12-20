@@ -102,6 +102,8 @@ static struct
   uint32_t calls;
   uint64_t budgets[16];
   bool refuse_zero_int4;
+  bool refuse_lanes; /* oseq_create refused (the room the experts left too small for a lane) */
+  uint32_t lanes_made;
   uint64_t dense_bytes;
   uint64_t total_room;
 } g_build_mock;
@@ -152,7 +154,9 @@ void osmos_destroy(Osmos *e) { free(e); }
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {
-  (void)err;
+  if (g_build_mock.refuse_lanes)
+    return osmos_fail(err, "mockfam: a GPU allocation refused"), NULL;
+  g_build_mock.lanes_made++;
   OsmosSeq *s = calloc(1, sizeof *s);
   if (s)
     s->e = e, s->reach = OSMOS_MAX_BLOCK;
@@ -1290,7 +1294,26 @@ static void test_serve_build_int4(void)
     assert(g_build_mock.calls >= 2 && g_build_mock.budgets[0] == 0);
     serve_unbuild(&sv, &conv, 1);
   }
-  printf("  serve_build --int4/--int4-dense auto-budget (MoE FIT_BUDGET_NOW, dense 0, --int4-dense sized) ok\n");
+  /* 5. MoE + --int4 + --budget auto: the experts leave no room for the lanes - refused as --int4's (the room the
+     experts left named, --int4-dense offered), never a bare allocation failure, and never a second build */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.refuse_lanes = true;
+  g_build_mock.dense_bytes = 79 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv[2] = {{0}};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    err[0] = 0;
+    assert(!serve_build(&sv, conv, 2, &moe, o, err));
+    assert(g_build_mock.calls == 1 && sv.e == NULL);
+    assert(strstr(err, "--int4") && strstr(err, "1.00 GiB") && strstr(err, "2 lanes") && strstr(err, "--int4-dense") &&
+           strstr(err, "a GPU allocation refused"));
+  }
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  printf("  serve_build --int4/--int4-dense auto-budget (MoE FIT_BUDGET_NOW, dense 0, --int4-dense sized, lanes "
+         "refused as --int4's) ok\n");
 }
 
 int main(void)
