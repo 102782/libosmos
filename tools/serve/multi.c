@@ -597,7 +597,8 @@ static void piece(Multi *m)
       break;
     if (osmos_kv_full(sv->e))
     {
-      if (multi_reclaim_any(m, !n_ans, bl[0]->used))
+      /* never preempt within a batch: a member could be the victim, its ids then gone (one lane may, as above) */
+      if (multi_reclaim_any(m, !n_ans && nb == 1, bl[0]->used))
         continue;
       if (m->fatal)
         return;

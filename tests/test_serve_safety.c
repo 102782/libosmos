@@ -43,6 +43,8 @@ struct Osmos
   bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
   bool cut_stdout_on_drafted_batch; /* the first drafted batch points stdout at /dev/full: the round's flush fails */
+  uint32_t pass_batch_reads;        /* multi-run reads let through before fail_batch_reads_kv_full starts */
+  uint32_t fail_batch_reads_kv_full; /* then this many multi-run reads refused KV-full (a pool full no plan foresaw) */
   uint32_t read_delay_us;           /* optional mock prefill piece latency so stdin_reader queues sibling GENs */
   int32_t next_tok;
   int32_t draft_toks[2];
@@ -285,6 +287,14 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
     assert(nr < OSMOS_MAX_RUNS);
     rs[nr] = seqs[i], rl[nr] = j - i, nr++;
     i = j;
+  }
+  if (nr > 1 && e->pass_batch_reads)
+    e->pass_batch_reads--;
+  else if (nr > 1 && e->fail_batch_reads_kv_full)
+  {
+    e->fail_batch_reads_kv_full--;
+    e->kv_full = true;
+    return osmos_fail(err, "KV cache pool full");
   }
   uint32_t saved_pages[OSMOS_MAX_RUNS];
   const uint32_t saved_used = e->kv_used;
@@ -1203,6 +1213,14 @@ static void test_multi_and_round(void)
       Osmos eng_b2 = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
       out_s = run_session(&eng_b2, 5, true, in4, off, 5, 0, &rc);
       assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_b2.max_read_runs == 4 && eng_b2.read_calls == 5);
+      free(out_s);
+
+      /* G1b: a batch read refused KV-full with no lane answering reclaims without preempting its own members (a
+              preempted member's ids are gone - the retry read them from NULL); it drops to one lane, which may */
+      Osmos eng_b3 = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 25000,
+                      .next_tok = 7, .pass_batch_reads = 1, .fail_batch_reads_kv_full = 2};
+      out_s = run_session(&eng_b3, 5, true, in4, off, 5, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL && !eng_b3.fail_batch_reads_kv_full);
       free(out_s);
       free(p100), free(in4);
 
