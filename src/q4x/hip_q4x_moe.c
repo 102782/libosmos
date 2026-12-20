@@ -46,7 +46,7 @@ static bool host_route(Q4xForward *f, int l, uint32_t e, MoeRoute *rt)
   *rt = (MoeRoute){f->h_by, f->h_row, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E, f->h_gidx, f->h_hidx,
                    f->h_est, 0, 0};
   return moe_route(f->h_pin_ids, e, k, E, MM_TILE, rt) &&
-         moe_experts_in_memory(f->mem, false, NULL, (uint32_t)l, E, rt, e, f->h_ex, NULL);
+         moe_experts_in_memory(f->ex.mem, false, f->h_tab, (uint32_t)l, E, rt, e, f->h_ex, NULL);
 }
 
 static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4xExpertTiles *et, uint32_t D, uint32_t ff)
@@ -162,7 +162,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   const bool model_layer = L >= f->w->layer && L < f->w->layer + g->n_layers;
   const bool mtp_layer = f->mtp && L == &f->mtp->layer;
   const bool tab = (f->exp_tab && model_layer) || (f->mtp_exp_tab && mtp_layer);
-  const bool streamed = f->mem && !f->exp_tab && model_layer;
+  const bool streamed = f->ex.mem && !f->exp_tab && model_layer;
   for (int i = 0; i < Q4X_GROUP_TENSORS; i++)
   {
     et.ptr[i] = b->ptr + (uint64_t)i * bd.entries;

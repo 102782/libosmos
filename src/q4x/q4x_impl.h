@@ -191,14 +191,16 @@ struct Q4xForward
   bool draft_depth; /* the MTP head's drafts a round by their cost (Q4X_MTP_DEPTH; Q4xOptions' no_draft_depth off) */
   bool reading; /* the steps a prompt's read (q4x_forward_reading): the matrix cores at any size, never int8 */
   int ple_fd;
-  /* the experts on a membrane (q4x_forward_whole): its memory, the model's files opened O_DIRECT, the device table
-     [layer][gate, up, down][expert] of their addresses; mem NULL: the experts their tensors', uploaded whole */
-  struct Membrane *mem;
-  struct HostSlots *exp_slots, *exp_stream;
+  /* the experts' store (q4x_forward_whole): Tier-0 VRAM slabs + Tier-1/2 pinned host slots & membrane, the model's
+     files opened O_DIRECT when streamed, and the device/host tables [layer][gate, up, down][expert] of their addresses */
+  Experts ex;
   int *exp_fds;
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
+  const void **h_tab;           /* host mirror of exp_tab (whole, or Tier-0 VRAM pointers when streamed) */
   const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
-  bool exp_units;               /* the experts the membrane's (q4x_weights_experts: none an overlay's) */
+  bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
+  bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
+  uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
   const void *(*h_ex)[POOL_PARTS]; /* streamed: a step's runs' experts' addresses (the membrane's) */
   uint32_t *h_by, *h_row, *h_run, *h_est; /* their routing (moe_route): picks, rows, runs, the sort's scratch */
   int32_t *h_gidx, *h_hidx, *h_cnt;       /* moe_route's slot scratch and the step's entry counts */

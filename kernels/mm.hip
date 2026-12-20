@@ -1,5 +1,9 @@
 // mm (include/osmos/gpu/mm.h): dense kernels live in mm.h, MoE grouped kernels in mm_group.h
 #include <cmath>
+#if defined(__CUDACC__)
+#include <atomic>
+#include <mutex>
+#endif
 
 #include "mm_group.h"
 #include "round.h"
@@ -446,10 +450,76 @@ bool with_shape(uint32_t cols, Fn&& fn) {
   return fn(Tuned<T>{}, std::bool_constant<kGemm<T>>{});
 }
 
+#if defined(__CUDACC__)
+// Per-device scratch ring for CUDA CT==1 small-row split-wave matmuls (kernel_split / kernel_silu_split).
+// 16 slots * 64 tiles * 8 waves * 256 floats = 8 MiB per device (lazily allocated once; race-free across streams).
+constexpr int kSplitMaxDevs = 16;
+constexpr uint32_t kSplitSlots = 16;
+constexpr uint32_t kSplitMaxTiles = 64;
+constexpr uint32_t kSplitMaxWaves = 8;
+constexpr size_t kSplitPartStride = (size_t) kSplitMaxTiles * kSplitMaxWaves * (4u * mm::kWave);
+
+struct SplitRing {
+  std::mutex mu;
+  float* part = nullptr;
+  uint32_t* done = nullptr;
+  std::atomic<uint32_t> next{0};
+  bool failed = false;
+};
+static SplitRing g_split_ring[kSplitMaxDevs];
+
+static bool split_slot_get(float** part_out, uint32_t** done_out) {
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kSplitMaxDevs) return false;
+  SplitRing& r = g_split_ring[dev];
+  if (!r.part) {
+    std::lock_guard<std::mutex> lk(r.mu);
+    if (!r.part && !r.failed) {
+      float* p = nullptr;
+      uint32_t* d = nullptr;
+      const size_t pbytes = (size_t) kSplitSlots * kSplitPartStride * sizeof(float);
+      const size_t dbytes = (size_t) kSplitSlots * kSplitMaxTiles * sizeof(uint32_t);
+      if (hipMalloc((void**) &p, pbytes) == hipSuccess && hipMalloc((void**) &d, dbytes) == hipSuccess &&
+          hipMemset(d, 0, dbytes) == hipSuccess) {
+        r.part = p;
+        r.done = d;
+      } else {
+        if (p) (void) hipFree(p);
+        if (d) (void) hipFree(d);
+        r.failed = true;
+      }
+    }
+    if (!r.part) return false;
+  }
+  const uint32_t slot = r.next.fetch_add(1u, std::memory_order_relaxed) & (kSplitSlots - 1u);
+  *part_out = r.part + (size_t) slot * kSplitPartStride;
+  *done_out = r.done + (size_t) slot * kSplitMaxTiles;
+  return true;
+}
+
+template <quant::Type T>
+constexpr bool kSplitType = T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kBF16R;
+#endif
+
 template <quant::Type T, int CT, typename S>
 bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream_t s) {
   const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT), rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
-  mm::kernel<T, S, CT><<<dim3(rows / mm::kTile, m.w[1] ? 2 : 1, z), mm::kWave * S::kWaves, 0, s>>>(
+  const uint32_t rt = rows / mm::kTile, nm = m.w[1] ? 2u : 1u;
+#if defined(__CUDACC__)
+  if constexpr (CT == 1 && kSplitType<T> && S::kWaves >= 4 && S::kWaves <= (int) kSplitMaxWaves) {
+    if (z == 1u && n <= 8u && rt <= 32u && rt * nm <= kSplitMaxTiles && cols >= (uint32_t) S::kSlab * (uint32_t) S::kWaves) {
+      float* part = nullptr;
+      uint32_t* done = nullptr;
+      if (split_slot_get(&part, &done)) {
+        mm::kernel_split<T, S><<<dim3(rt, (uint32_t) S::kWaves, nm), mm::kWave, 0, s>>>(
+            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+            m.y[0], m.y[1], m.ys[0], m.ys[1], part, done);
+        return hipGetLastError() == hipSuccess;
+      }
+    }
+  }
+#endif
+  mm::kernel<T, S, CT><<<dim3(rt, nm, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n, m.y[0],
       m.y[1], m.ys[0], m.ys[1]);
   return hipGetLastError() == hipSuccess;
@@ -501,8 +571,21 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
 template <quant::Type T, int CT, typename S>
 bool silu_shape(const void* w, uint32_t rows, uint32_t cols, const void* x16, uint32_t n, float* y, uint32_t ys,
                 mm::Silu ep, hipStream_t s) {
-  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT);
-  mm::kernel_silu<T, S, CT><<<dim3(rows / mm::kTile, 1, z), mm::kWave * S::kWaves, 0, s>>>(
+  const uint32_t z = (n + mm::kTile * CT - 1) / (mm::kTile * CT), rt = rows / mm::kTile;
+#if defined(__CUDACC__)
+  if constexpr (CT == 1 && kSplitType<T> && S::kWaves >= 4 && S::kWaves <= (int) kSplitMaxWaves) {
+    if (z == 1u && n <= 8u && rt <= kSplitMaxTiles && cols >= (uint32_t) S::kSlab * (uint32_t) S::kWaves) {
+      float* part = nullptr;
+      uint32_t* done = nullptr;
+      if (split_slot_get(&part, &done)) {
+        mm::kernel_silu_split<T, S><<<dim3(rt, (uint32_t) S::kWaves, 1u), mm::kWave, 0, s>>>(
+            (const uint8_t*) w, rows, cols, (const _Float16*) x16, n, y, ys, ep, part, done);
+        return hipGetLastError() == hipSuccess;
+      }
+    }
+  }
+#endif
+  mm::kernel_silu<T, S, CT><<<dim3(rt, 1, z), mm::kWave * S::kWaves, 0, s>>>(
       (const uint8_t*) w, rows, cols, (const _Float16*) x16, n, y, ys, ep);
   return hipGetLastError() == hipSuccess;
 }

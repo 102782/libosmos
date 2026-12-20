@@ -13,6 +13,7 @@
 #include "osmos/mem/arena.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/experts.h"
+#include "osmos/mem/ledger_hip.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/expert_units.h"
@@ -264,10 +265,44 @@ static bool on_membrane(const Q4xForward *f, const GgufTensor *t)
   return false;
 }
 
+static uint64_t q4x_seq_vram_bytes(const Q4xForward *f)
+{
+  const Q4xGeometry *g = &f->w->geo;
+  const Q4xSeqBytes sb = q4x_seq_bytes(g);
+  uint64_t bytes = (uint64_t)kv_pages_for(f->max_ctx, KV_PAGE_TOKENS) * 4u + Q4X_SLOTS * sb.ple;
+  for (int k = 0; k < f->n_slots; k++)
+    bytes += g->recurrent[q4x_slot_layer(f, k)] ? Q4X_SLOTS * (sb.ssm + sb.conv) : sb.ix_ring;
+  if (f->mtp)
+    bytes += sb.ix_ring + (uint64_t)g->hc * (uint64_t)g->n_embd * F;
+  if (f->df)
+    bytes += 2u * (uint64_t)f->df->geo.n_layers * (uint64_t)f->df_ring *
+             (uint64_t)f->df->geo.n_kv_heads * (uint64_t)f->df->geo.head_dim * F;
+  return bytes;
+}
+
+static bool alloc_streamed_tables(Q4xForward *f, uint32_t E, uint64_t P, const Q4xExpertBounds *bd, uint64_t moe_cap,
+                                  char *err)
+{
+  f->moe_cap = moe_cap;
+  const bool ok = (f->h_ex || (f->h_ex = malloc(E * sizeof *f->h_ex))) && (f->h_by = malloc(P * 4)) &&
+                  (f->h_row = malloc(P * 4)) && (f->h_run = malloc(4 * (size_t)E * 4)) &&
+                  (f->h_est = malloc(((size_t)E + 1) * 4)) && (f->h_gidx = malloc(bd->slots * 4)) &&
+                  (f->h_hidx = malloc(bd->slots * 4)) &&
+                  /* (an entry's picks one at least: an int8 decode's entries the picks at most) */
+                  (f->h_cnt = malloc((bd->entries > P ? bd->entries : P) * 4)) &&
+                  (f->h_ent = malloc((bd->entries > P ? bd->entries : P) * sizeof *f->h_ent)) &&
+                  (f->moe_build = malloc(f->moe_cap)) && q4x_pinned(f, &f->h_pin_ids, P * 4) &&
+                  q4x_pinned(f, &f->moe_pin, f->moe_cap) && q4x_alloc(f, &f->moe_dev, f->moe_cap);
+  if (!ok)
+    osmos_fail(err, "out of memory (the experts' host tables)");
+  return ok;
+}
+
 /* the experts as a membrane's units, sized to the budget (experts_plan: 0 every one, all read at once into memory the
    GPU reads in place; else what the rest of the build leaves, the warm set an expert of every layer at a time), their
-   files O_DIRECT; every one resident: the device table of their addresses (q4x_expert_tiles'). nothing where the
-   experts are not units (an overlay's expert tensor: uploaded with the rest) */
+   files O_DIRECT; every one resident: the device table of their addresses (q4x_expert_tiles'). on discrete GPUs with
+   budget past fixed_bytes, places experts in Tier-0 VRAM first and spills overflow to Tier-1 pinned RAM / Tier-2 NVMe.
+   nothing where the experts are not units (an overlay's expert tensor: uploaded with the rest) */
 bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
 {
   const Q4xWeights *w = f->w;
@@ -275,7 +310,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   const uint32_t E = (uint32_t)w->geo.n_experts, L = (uint32_t)w->geo.n_layers, K = (uint32_t)w->geo.n_used;
   const size_t n = q4x_weights_experts(w, NULL, NULL, 0);
   if (!n)
-    return true;
+    return f->whole = true, true;
   if (f->int4 && !f->int4_dense)
   {
     ExpertTensors et[Q4X_MAX_LAYERS];
@@ -285,7 +320,28 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
                                   &f->exp_tab, NULL, &f->w4a4_experts, err))
       return false;
     if (f->w4a4_experts)
-      return true;
+      return f->whole = true, true;
+  }
+  const uint64_t P = (uint64_t)f->max_tokens * K;
+  Q4xExpertBounds bd;
+  q4x_expert_bounds((uint32_t)P, E, &bd);
+  const uint64_t moe_cap = (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + P) * 4 +
+                           Q4X_GROUP_TENSORS * (uint64_t)bd.entries * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
+  const uint64_t tab_bytes = n * Q4X_GROUP_TENSORS * sizeof(void *);
+  const uint64_t post = P * 4 + 2 * moe_cap > tab_bytes ? P * 4 + 2 * moe_cap : tab_bytes;
+  if (ledger_is_discrete(f->ledger) && budget > f->fixed_bytes)
+  {
+    ExpertTensors et[Q4X_MAX_LAYERS];
+    for (uint32_t l = 0; l < L; l++)
+      et[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
+    const uint32_t nl = f->lanes ? f->lanes : 1u;
+    const uint64_t vres = (uint64_t)nl * (q4x_seq_vram_bytes(f) + (256ull << 20)) + post + (256ull << 20);
+    const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, Q4X_EXPERT_READERS, f->ledger, &f->bufs,
+                            &f->exp_fds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL,
+                            false, vres};
+    if (!experts_setup_discrete(&s, err))
+      return false;
+    return f->whole || alloc_streamed_tables(f, E, P, &bd, moe_cap, err);
   }
   PoolUnit *units = calloc(n, sizeof *units);
   uint32_t *warm = experts_order(L, E, NULL, false);
@@ -298,46 +354,26 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
     osmos_fail(err, "out of memory, or a model file not opened O_DIRECT (the experts' reads)");
   ok = ok && q4x_weights_experts(w, f->exp_fds, units, n) == n;
   ExpertsPlan plan;
-  Experts ex;
   char merr[OSMOS_ERR] = "";
-  const uint64_t P = (uint64_t)f->max_tokens * K;
-  Q4xExpertBounds bd;
-  q4x_expert_bounds((uint32_t)P, E, &bd);
-  const uint64_t moe_cap = (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + P) * 4 +
-                           Q4X_GROUP_TENSORS * (uint64_t)bd.entries * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-  const uint64_t tab_bytes = n * Q4X_GROUP_TENSORS * sizeof(void *);
-  const uint64_t post = P * 4 + 2 * moe_cap > tab_bytes ? P * 4 + 2 * moe_cap : tab_bytes;
   if (ok && !experts_plan(units, L, E, warm, NULL, 0, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
   plan.huge_pages = huge_pages;
   if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, Q4X_EXPERT_READERS, experts_host_copy,
-                            NULL, 0, true, &ex, merr))
+                            NULL, 0, true, &f->ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)
-    f->mem = ex.mem, f->exp_slots = ex.slots, f->exp_stream = ex.stream,
-    f->pinned_bytes = host_slots_bytes(ex.slots) + host_slots_bytes(ex.stream);
-  if (ok && membrane_whole(f->mem))
+    f->pinned_bytes = host_slots_bytes(f->ex.slots) + host_slots_bytes(f->ex.stream),
+    f->whole = membrane_whole(f->ex.mem);
+  if (ok && f->whole)
   {
-    const void **tab = experts_ready_tab(f->mem, L, E, Q4X_GROUP_TENSORS);
+    const void **tab = experts_ready_tab(f->ex.mem, L, E, Q4X_GROUP_TENSORS);
     ok = (tab && q4x_alloc(f, &f->exp_tab, tab_bytes) &&
           hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess) ||
          osmos_fail(err, "GPU memory refused (the experts' table)");
     free(tab);
   }
   else if (ok) /* streamed: a step's tables the host's (q4x_moe), staged compact via MoeStage */
-  {
-    f->moe_cap = moe_cap;
-    ok = (f->h_ex = malloc(E * sizeof *f->h_ex)) && (f->h_by = malloc(P * 4)) && (f->h_row = malloc(P * 4)) &&
-         (f->h_run = malloc(4 * (size_t)E * 4)) && (f->h_est = malloc(((size_t)E + 1) * 4)) &&
-         (f->h_gidx = malloc(bd.slots * 4)) && (f->h_hidx = malloc(bd.slots * 4)) &&
-         /* (an entry's picks one at least: an int8 decode's entries the picks at most) */
-         (f->h_cnt = malloc((bd.entries > P ? bd.entries : P) * 4)) &&
-         (f->h_ent = malloc((bd.entries > P ? bd.entries : P) * sizeof *f->h_ent)) && (f->moe_build = malloc(f->moe_cap)) &&
-         q4x_pinned(f, &f->h_pin_ids, P * 4) && q4x_pinned(f, &f->moe_pin, f->moe_cap) &&
-         q4x_alloc(f, &f->moe_dev, f->moe_cap);
-    if (!ok)
-      osmos_fail(err, "out of memory (the experts' host tables)");
-  }
+    ok = alloc_streamed_tables(f, E, P, &bd, moe_cap, err);
   free(units), free(warm);
   return ok;
 }

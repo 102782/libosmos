@@ -541,8 +541,8 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     f->moe_side = false;
     f->st = NULL;
   }
-  if (f->mem)
-    membrane_end(f->mem); /* the step's holds ended (its experts' kernels done) */
+  if (f->ex.mem)
+    membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
   if (!done)
   {
     for (uint32_t i = 0; i < runs; i++)

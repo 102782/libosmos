@@ -69,6 +69,7 @@ typedef struct Q4xOptions
   bool int4;         /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
+  uint32_t lanes;  /* planned concurrent sequence lanes for discrete-GPU VRAM reserve sizing (0: 1 lane) */
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32

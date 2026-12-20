@@ -194,21 +194,7 @@ template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
 // (normal or subnormal) shifted 7 into an f16 is exact value * 2^-8; multiplying by d * 2^8 (exponent + 8, exact for
 // normal d with exponent in [-111, +111]) produces the exact F32 product d * e4m3_value(c) bit-for-bit, then rounds
 // once to f16. NaN codes (0x7F, 0xFF) or extreme/subnormal/Inf/NaN scales fall back to generic decode<kFP8_128>
-__device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
-  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
-  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
-  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
-  if (nan || exp_d < 16u || exp_d > 238u) {
-    float v[kChunk];
-    decode<kFP8_128>(b, k, v);
-    h8 h;
-    for (int j = 0; j < kChunk; j++) {
-      osmos_keep(v[j]);
-      h[j] = (_Float16) v[j];
-    }
-    return h;
-  }
-  (void) du;
+__device__ inline h8 fp8_128_words_h(uint32_t q0, uint32_t q1, float d256) {
   h8 out;
 #pragma unroll
   for (int w = 0; w < 2; w++) {
@@ -226,6 +212,65 @@ __device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint3
     }
   }
   return out;
+}
+
+__device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
+  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
+  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
+  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
+  if (nan || exp_d < 16u || exp_d > 238u) {
+    float v[kChunk];
+    decode<kFP8_128>(b, k, v);
+    h8 h;
+    for (int j = 0; j < kChunk; j++) {
+      osmos_keep(v[j]);
+      h[j] = (_Float16) v[j];
+    }
+    return h;
+  }
+  (void) du;
+  return fp8_128_words_h(q0, q1, d256);
+}
+
+// Preload two rows (r0 = lane/4, r1 = r0 + 8; c = (lane%4)*4, 4 chunks = 32 vals each) of a 128-col FP8_128 slab
+// in one unbranched memory burst before checking NaN/extreme scale -> eliminates serialized PCIe round-trips (0-ULP).
+__device__ __forceinline__ void fp8_128_slab_to_lds(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                    uint32_t k0, int lane, _Float16* __restrict__ lds, int row_lds) {
+  const int r0 = lane >> 2, r1 = r0 + 8, c = (lane & 3) * 4;
+  int kk0, kk1;
+  const uint8_t* b0 = at<kFP8_128>(w, row0 + r0, cols, k0 / kChunk + c, &kk0);
+  const uint8_t* b1 = at<kFP8_128>(w, row0 + r1, cols, k0 / kChunk + c, &kk1);
+  const uint32_t du0 = *(const uint32_t*) b0, du1 = *(const uint32_t*) b1;
+  const uint32_t* qp0 = (const uint32_t*) (b0 + 4 + kk0 * kChunk);
+  const uint32_t* qp1 = (const uint32_t*) (b1 + 4 + kk1 * kChunk);
+  uint32_t q0[8], q1[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++) q0[i] = qp0[i], q1[i] = qp1[i];
+  const uint32_t e0 = (du0 >> 23) & 0xFFu, e1 = (du1 >> 23) & 0xFFu;
+  uint32_t nan0 = 0, nan1 = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    nan0 |= (q0[i] & 0x7F7F7F7Fu) + 0x01010101u;
+    nan1 |= (q1[i] & 0x7F7F7F7Fu) + 0x01010101u;
+  }
+  const float f0 = __uint_as_float(du0 + (8u << 23)), f1 = __uint_as_float(du1 + (8u << 23));
+  const bool bad0 = (nan0 & 0x80808080u) || e0 < 16u || e0 > 238u;
+  const bool bad1 = (nan1 & 0x80808080u) || e1 < 16u || e1 > 238u;
+  if (!bad0 && !bad1) {
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) = fp8_128_words_h(q0[2 * u], q0[2 * u + 1], f0);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) = fp8_128_words_h(q1[2 * u], q1[2 * u + 1], f1);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) =
+          bad0 ? fp8_128_chunk_h(b0, kk0 + u, du0, e0, f0) : fp8_128_words_h(q0[2 * u], q0[2 * u + 1], f0);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) =
+          bad1 ? fp8_128_chunk_h(b1, kk1 + u, du1, e1, f1) : fp8_128_words_h(q1[2 * u], q1[2 * u + 1], f1);
+    }
+  }
 }
 
 template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
@@ -939,13 +984,25 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     __builtin_memcpy(qw, b + 1 + k * kChunk, sizeof qw);
 #endif
     mxfp8_decode_raw<N>(b, k, e, qw, out);
-  } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale loaded once for N chunks
+  } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale + N chunks loaded in one burst
     static_assert(N == 2 || N == 4, "a run within one block");
     const uint32_t du = *(const uint32_t*) b;
+    const uint32_t* qp = (const uint32_t*) (b + 4 + k * kChunk);
+    uint32_t q[2 * N];
+#pragma unroll
+    for (int i = 0; i < 2 * N; i++) q[i] = qp[i];
     const uint32_t exp_d = (du >> 23) & 0xFFu;
     const float d256 = __uint_as_float(du + (8u << 23));
+    uint32_t nan = 0;
 #pragma unroll
-    for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+    for (int i = 0; i < 2 * N; i++) nan |= ((q[i] & 0x7F7F7F7Fu) + 0x01010101u);
+    if ((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u) {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+    } else {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_words_h(q[2 * i], q[2 * i + 1], d256);
+    }
   } else if constexpr (T == kQ2_0 && N > 1) {  // a 64-value block's 4-entry f16 LUT built once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
     uint32_t lut_lo, lut_hi;

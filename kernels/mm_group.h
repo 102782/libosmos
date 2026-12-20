@@ -155,7 +155,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;  // a thread's runs a stage
-  auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) {
+  auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
@@ -168,7 +168,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
       }
     }
   };
-  auto put_runs = [&](_Float16* buf, int ns, h8 (*v)[NR]) {
+  auto put_runs = [&](_Float16* buf, int ns, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
@@ -185,7 +185,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
         }
     }
   };
-  auto decode = [&](int p, int q, int ns, h8 (*out)[CH]) {
+  auto decode = [&](int p, int q, int ns, h8 (*out)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int i = 0; i < SP; i++)
       if (i < ns) {
@@ -199,7 +199,7 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
         }
       }
   };
-  auto put = [&](_Float16* buf, int ns, h8 (*v)[CH]) {
+  auto put = [&](_Float16* buf, int ns, h8 (*v)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int i = 0; i < SP; i++)
       if (i < ns)
@@ -341,7 +341,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_kernel(const uint8_t* 
                                                                   const uint32_t* __restrict__ xoff, uint32_t xts,
                                                                   float* __restrict__ y,
                                                                   const uint32_t* __restrict__ yoff, uint32_t ys) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
   const int32_t cm = cnt[m];
   if (cm <= 0 || c0 >= (uint32_t) cm) return;  // the whole block
@@ -356,7 +356,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_pair_kernel(
     const uint8_t* const* __restrict__ w0, const uint8_t* const* __restrict__ w1, const int32_t* __restrict__ cnt,
     uint32_t n_mat, uint32_t cols, const _Float16* __restrict__ x16, const uint32_t* __restrict__ xoff, uint32_t xts,
     float* __restrict__ y0, float* __restrict__ y1, const uint32_t* __restrict__ yoff, uint32_t ys) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<S, CT>()];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const bool second = blockIdx.y >= n_mat;
   const uint32_t m = second ? blockIdx.y - n_mat : blockIdx.y, c0 = blockIdx.z * kTile * CT;
   const int32_t cm = cnt[m];
@@ -553,15 +553,19 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
   {
     _Float16* lds = lds_all + wave * kTile * S::kRowLds;
     constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
-    auto run_slab = [&](const uint8_t* w, uint32_t k0, f8 (&acc)[CT]) {
+    auto run_slab = [&](const uint8_t* w, uint32_t k0, f8 (&acc)[CT]) osmos_cuda_inline {
+      if constexpr (osmos_cuda && T == quant::kFP8_128 && SL == 128 && NR == 4 && S::kLane / NR == 2) {
+        quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, lds, S::kRowLds);
+      } else {
 #pragma unroll
-      for (int i = 0; i < S::kLane / NR; i++) {
-        const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
-        int kk;
-        h8 hv[NR];
-        quant::decode_hn<T, NR>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk, hv);
+        for (int i = 0; i < S::kLane / NR; i++) {
+          const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
+          int kk;
+          h8 hv[NR];
+          quant::decode_hn<T, NR>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk, hv);
 #pragma unroll
-        for (int u = 0; u < NR; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+          for (int u = 0; u < NR; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+        }
       }
       osmos_wave_barrier();
       osmos_fa a[G];
@@ -667,7 +671,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   f8 run_g[RM][RN], acc_g[RM][RN], run_u[RM][RN], acc_u[RM][RN];
   const uint32_t slabs = cols / SL;
   const int nparts = slabs < (uint32_t) W ? (int) slabs : W;
-  auto decode_w = [&](const uint8_t* w, uint32_t k0, h8 (*out)[NR]) {
+  auto decode_w = [&](const uint8_t* w, uint32_t k0, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
@@ -679,7 +683,7 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
         out[c][0] = quant::decode_h<T>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
     }
   };
-  auto put_w = [&](_Float16* buf, h8 (*v)[NR]) {
+  auto put_w = [&](_Float16* buf, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
@@ -978,7 +982,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;
-  auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) {
+  auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
@@ -991,7 +995,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
       }
     }
   };
-  auto put_runs = [&](_Float16* buf, int ns, h8 (*v)[NR]) {
+  auto put_runs = [&](_Float16* buf, int ns, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
@@ -1008,7 +1012,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
         }
     }
   };
-  auto decode = [&](int p, int q, int ns, h8 (*out)[CH]) {
+  auto decode = [&](int p, int q, int ns, h8 (*out)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int i = 0; i < SP; i++)
       if (i < ns) {
@@ -1022,7 +1026,7 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
         }
       }
   };
-  auto put = [&](_Float16* buf, int ns, h8 (*v)[CH]) {
+  auto put = [&](_Float16* buf, int ns, h8 (*v)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int i = 0; i < SP; i++)
       if (i < ns)

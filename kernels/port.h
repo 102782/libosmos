@@ -13,6 +13,7 @@
 
 #define osmos_waves_per_eu(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))
 #define osmos_launch_256_2 __launch_bounds__(256, 2)
+#define osmos_cuda_inline
 #define osmos_sleep(n) __builtin_amdgcn_s_sleep(n)
 // an F32 kept in a register as it is: no fused v_fma_mixlo_f16 across a product and its f16 conversion
 #define osmos_keep(x) asm("" : "+v"(x))
@@ -151,6 +152,7 @@ __device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, 
 #define osmos_waves_per_eu(...)
 // On CUDA (65536 regs/SM), __launch_bounds__(256, 2) caps heavy WMMA kernels to 128 regs/thread and forces stack spills.
 #define osmos_launch_256_2 __launch_bounds__(256)
+#define osmos_cuda_inline __attribute__((always_inline))
 #define osmos_sleep(n) __nanosleep(64u * (n))  // s_sleep's unit: 64 clocks (a back-off, not a time)
 // On CUDA (-ffp-contract=off), ptxas never fuses mul/fma with f32->f16 conversion (no AMD v_fma_mixlo_f16),
 // so keeping osmos_keep as a no-op removes hundreds of volatile scheduling barriers in quant decode & epilogues.
@@ -312,6 +314,19 @@ __device__ inline osmos_fa osmos_load_a_lds(const _Float16* rows, int stride) {
                : "r"(saddr)
                : "memory");
   return a;
+}
+typedef float osmos_f4 __attribute__((ext_vector_type(4)));
+struct osmos_fb4 { uint32_t r[2]; };
+__device__ inline osmos_fb4 osmos_load_b_n8(const _Float16* frag) {
+  const int g = threadIdx.x % 32 / 4, q = threadIdx.x % 4;
+  return {{osmos_pair(frag + g * 16 + 2 * q), osmos_pair(frag + g * 16 + 2 * q + 8)}};
+}
+__device__ inline osmos_f4 osmos_mma_n8(osmos_fa a, osmos_fb4 b, osmos_f4 c) {
+  float d0 = c[0], d1 = c[1], d2 = c[2], d3 = c[3];
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
+  return osmos_f4{d0, d1, d2, d3};
 }
 __device__ inline osmos_fb osmos_load_b(const _Float16* frag) {
   const int g = threadIdx.x % 32 / 4, q = threadIdx.x % 4;

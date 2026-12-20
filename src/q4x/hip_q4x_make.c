@@ -28,9 +28,9 @@ void q4x_forward_destroy(Q4xForward *f)
   (void)hipDeviceSynchronize(); /* a failed step's kernels done: the experts' host memory is unmapped below */
   q4x_npu_destroy(f);            /* its imports of the buffers and weights first: freed below */
   q4x_recur_destroy(f);
-  membrane_destroy(f->mem); /* its readers stopped, then its memory */
-  host_slots_destroy(f->exp_slots), host_slots_destroy(f->exp_stream);
+  experts_destroy(&f->ex); /* its readers stopped, then its memory (VRAM slabs + pinned host slots) */
   w4a4_experts_destroy(&f->w4_ex);
+  free((void *)f->h_tab);
   for (int i = 0; f->exp_fds && i < f->w->model->n_files; i++)
     if (f->exp_fds[i] >= 0)
       close(f->exp_fds[i]);
@@ -117,6 +117,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;
+  f->lanes = o->lanes;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
   f->vision = o->vision;
@@ -240,7 +241,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return q4x_forward_destroy(f), NULL;
   f->fixed_bytes += (f->bufs.bytes - bufs_pre_exp) + f->w4_ex.bytes + f->npu_bytes;
   const bool q8_dims = !f->no_int8 && f->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
-  if (q8_dims && !f->w4a4_experts && (f->exp_tab || f->mem))
+  if (q8_dims && !f->w4a4_experts && (f->exp_tab || f->ex.mem))
     for (int l = 0; l < w->geo.n_layers; l++)
     {
       const Q4xLayer *L = &w->layer[l];
@@ -284,10 +285,10 @@ void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed)
     kv_pool_shuffle(f->kv_pool, seed);
 }
 
-bool q4x_forward_whole(const Q4xForward *f) { return f && (!f->mem || membrane_whole(f->mem)); }
+bool q4x_forward_whole(const Q4xForward *f) { return f && (f->whole || !f->ex.mem || membrane_whole(f->ex.mem)); }
 float q4x_forward_resident_frac(const Q4xForward *f)
 {
-  return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem);
+  return !f ? 0.0f : experts_resident_frac(&f->ex, f->whole);
 }
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)
