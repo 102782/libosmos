@@ -130,7 +130,7 @@ static bool h_df_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows
                        uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
 {
   MgDfAdapter *a = c;
-  if (!mg_df_fq4(a->f, t[0]))
+  if (!k || !mg_df_fq4(a->f, t[0]))
     return a->std.host.mat_n(&a->std, t, rows, y, ys, k, cols, x, xs, n, ready);
   return df_fq4_run_k(a, t, rows, y, ys, k, cols, x, xs, n);
 }
