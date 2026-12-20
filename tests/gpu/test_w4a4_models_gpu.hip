@@ -139,6 +139,7 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
     const uint32_t end = P * w / kKlWindows;
     if (end < kKlWindow) continue;
     OsmosSeq* s = oseq_create(e, err);
+    if (!s) std::fprintf(stderr, "  kl_rows: oseq_create (window %u): %s\n", w, err);
     CHECK(s != nullptr);
     std::vector<OsmosSeq*> seqs(end, s);
     CHECK(oseq_prompt(s, end - kKlWindow + 1u));
@@ -157,15 +158,17 @@ static std::vector<float> kl_rows(Osmos* e, const std::vector<int32_t>& prompt, 
 // each family's bar on the mean KL(base || int4) over the windows, about 1.5x what these windows measured on this
 // machine's packs under the universal state-boundary W4A4 rule (2026-12-19: osmos1.7b BF16 0.115 / Q8_0 0.164,
 // Muse-Glimmer 0.048, MiniCPM5 Q8_0 0.200, NemoChonk-Nano 0.117, Inkling-2-Mini 0.051, Qwen4-35B-A3B-FP8 0.151 with
-// its Engram as OSMOS_TEST_W4A4_TABLE) - a regression in the W4A4 maths or a family's wiring shows. DeepSeek-V4.1 and
-// Hy4: not measured over these windows yet (their files elsewhere), the old single bar until they are. No family unlisted.
+// its Engram as OSMOS_TEST_W4A4_TABLE; DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL 0.051 under OSMOS_TEST_W4A4_DENSE - its W4H32
+// experts do not fit here - with its Engram and OSMOS_TEST_W4A4_BUDGET_GIB: a FIT_BUDGET_NOW stream leaves no room for
+// kl_rows' later sequences) - a regression in the W4A4 maths or a family's wiring shows. Hy4: not measured over these
+// windows yet (no checkpoint here), the old single bar until it is. No family unlisted.
 static double kl_bar(const char* family) {
   static const struct {
     const char* family;
     double bar;
   } bars[] = {
       {"lfm3", 0.25},     {"muse-glimmer", 0.08}, {"minicpm5_moe", 0.30}, {"mistral5", 0.18},
-      {"inkling2", 0.08}, {"qwen4exp", 0.23},     {"deepseek41", 0.45},   {"hy_v4_flash", 0.45},
+      {"inkling2", 0.08}, {"qwen4exp", 0.23},     {"deepseek41", 0.08},   {"hy_v4_flash", 0.45},
   };
   for (const auto& b : bars)
     if (!std::strcmp(b.family, family)) return b.bar;
