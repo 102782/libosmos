@@ -43,6 +43,9 @@ typedef struct OsmosFacts
   bool keeps;                     /* whether this family implements keep (OSMOS_TAKES_KEEP) */
   bool vision;                    /* whether this model takes image rows (OSMOS_TAKES_VISION, its rotation's axes) */
   uint32_t embd;                  /* an image row's floats: the model's embedding width (0 without vision) */
+  uint64_t model_bytes;           /* total on-disk shard bytes of the model (0 if unknown) */
+  uint64_t int4_bytes;            /* conservative weight byte estimate under --int4 W4H32 repack (0 if unknown) */
+  uint64_t kv_page_bytes;         /* conservative bytes per KV_PAGE_TOKENS shared KV pool page (0 if unknown) */
 } OsmosFacts;
 
 typedef struct OsmosOptions

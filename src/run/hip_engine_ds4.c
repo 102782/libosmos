@@ -60,7 +60,16 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
+  for (int l = 0; l < geo->n_layers; l++)
+    if (geo->kv_source[l] && geo->compress[l])
+    {
+      const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)geo->compress[l];
+      facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
+      if (geo->ix_source[l])
+        facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim);
+    }
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;

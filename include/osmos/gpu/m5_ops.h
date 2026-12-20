@@ -64,6 +64,15 @@ bool m5_gather_sum_rms(const float *src, const int32_t *sidx, uint32_t K, uint32
 /* copy vision span rows [n_rows][dim] into embedding buffer x starting at row t0 */
 bool m5_embed_overwrite(float *x, uint32_t t0, const float *rows, uint32_t n_rows, uint32_t dim, void *stream);
 
+/* batch copy up to M5_TAIL_BATCH_MAX single rows of `dim` floats in one GPU launch (MTP pend_h ring saves) */
+#define M5_TAIL_BATCH_MAX 64u
+typedef struct M5TailCopy
+{
+  float *dst;
+  const float *src;
+} M5TailCopy;
+bool m5_copy_rows(const M5TailCopy *copies, uint32_t count, uint32_t dim, void *stream);
+
 /* concat [e, h] -> cat [n, 2*dim] for MTP input projection */
 bool m5_concat2(const float *a, const float *b, uint32_t n, uint32_t dim, float *out, const Q4xX16 *side, void *stream);
 

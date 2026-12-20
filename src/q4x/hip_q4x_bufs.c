@@ -298,8 +298,8 @@ bool q4x_buffers(Q4xForward *f, char *err)
   }
   const bool rows_ok = f->stream_ngram ? (b->pin_rows = malloc(n * (uint64_t)g->ple_heads * 4)) != NULL
                                        : q4x_pinned(f, &b->pin_rows, n * (uint64_t)g->ple_heads * 4);
-  return (rows_ok && q4x_pinned(f, &b->pin_tok, n * 4) && (b->slot = malloc(n * sizeof *b->slot)) &&
-          memset(b->slot, 0xff, n * sizeof *b->slot)) ||
+  return (rows_ok && q4x_pinned(f, &b->pin_tok, n * 4) && q4x_pinned(f, &b->pin_ids, (uint64_t)f->logit_rows * 4) &&
+          (b->slot = malloc(n * sizeof *b->slot)) && memset(b->slot, 0xff, n * sizeof *b->slot)) ||
          osmos_fail(err, "pinned memory refused (a step's tokens)");
 }
 

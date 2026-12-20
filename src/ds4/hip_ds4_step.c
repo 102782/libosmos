@@ -334,10 +334,17 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     }
     nth += pass ? 0 : g->engram[l];
   }
-  for (uint32_t k = f->probe ? 0 : f->n_sub - 1; ok && k < f->n_sub; k++)
+  memset(f->slot, 0xff, f->step_n * sizeof *f->slot);
+  f->vocab_rows = 0;
+  uint32_t total_want = 0;
+  for (uint32_t k = 0; k < f->n_sub; k++)
+    for (uint32_t j = 0; j < f->sub[k].n; j++)
+      total_want += f->sub[k].want[j];
+  const bool compact_head = !f->probe && (!f->logit_rows || total_want <= f->logit_rows);
+  for (uint32_t k = (f->probe || compact_head) ? 0 : f->n_sub - 1; ok && k < f->n_sub; k++)
   {
     enter(f, k);
-    ok = fwd_head(f, err);
+    ok = fwd_head(f, compact_head, err);
     leave(f, k);
   }
   pt = f->pf.on ? fwd_now() : 0;

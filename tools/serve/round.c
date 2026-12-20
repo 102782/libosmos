@@ -172,12 +172,8 @@ static void settle_finish(Multi *m, const Entry *e, const Settle *st, const int3
   ln->t = picks[e->off + st->acc];
   if (st->end)
     lane_finish_q(m, ln, st->end), *emitted = true;
-  else if ((uint32_t)oseq_position(ln->c->s) + 1 >= m->sv->max_ctx)
-  {
-    emit_tok_q(m, ln, ln->t), ln->produced++;
-    lane_finish_q(m, ln, server_eos(m->sv, ln->t) ? "stop" : "length");
-    *emitted = true;
-  }
+  else
+    (void)multi_emit_pending(m, ln), *emitted = true;
 }
 
 void round_all(Multi *m)
@@ -320,7 +316,10 @@ void round_all(Multi *m)
     else if (!ids_push(&ln->c->held, toks[in[j].off]))
       osmos_fail(ln->c->err, "out of memory"), lane_fail(m, ln);
     else
+    {
       ln->t = picks[in[j].off];
+      (void)multi_emit_pending(m, ln), end_emit = true;
+    }
     if (m->fatal)
       return;
   }

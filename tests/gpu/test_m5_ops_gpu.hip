@@ -922,6 +922,31 @@ static void test_o_gate_norm_vdim() {
   printf("PASS gdp_o_gate_norm (V=32/64 reg-cached + V=128 general 0-ULP)\n");
 }
 
+static void test_copy_rows() {
+  for (uint32_t dim : {3072u, 3075u}) {
+    constexpr uint32_t kN = 17;
+    std::vector<float> src(kN * dim), zero(kN * dim, 0.0f);
+    for (float& v : src) v = frand(-3.0f, 3.0f);
+    float* dsrc = d_up(src);
+    float* ddst = d_up(zero);
+    M5TailCopy cp[kN];
+    for (uint32_t i = 0; i < kN; i++) {
+      const uint32_t perm = (i * 5u + 3u) % kN;
+      cp[i] = {ddst + (size_t) perm * dim, dsrc + (size_t) i * dim};
+    }
+    CHECK(m5_copy_rows(cp, kN, dim, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto got = d_dn(ddst, kN * dim);
+    for (uint32_t i = 0; i < kN; i++) {
+      const uint32_t perm = (i * 5u + 3u) % kN;
+      CHECK(memcmp(got.data() + (size_t) perm * dim, src.data() + (size_t) i * dim, dim * sizeof(float)) == 0);
+    }
+    d_free(dsrc); d_free(ddst);
+  }
+  CHECK(!m5_copy_rows(nullptr, 1, 64, nullptr));
+  printf("PASS m5_copy_rows (float4 + scalar 0-ULP)\n");
+}
+
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
@@ -930,6 +955,7 @@ int main() {
   test_gdp();
   test_o_gate_norm_vdim();
   test_fused_crelu2_mm();
+  test_copy_rows();
   printf("ALL m5_ops & m5_gdp GPU TESTS PASSED\n");
   return 0;
 }

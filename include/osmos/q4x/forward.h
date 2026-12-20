@@ -86,6 +86,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
 void q4x_forward_destroy(Q4xForward *f);
 void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
+uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots);
 uint64_t q4x_forward_bytes(const Q4xForward *f);
 uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
 uint32_t q4x_forward_kv_pages(const Q4xForward *f);
@@ -217,10 +218,10 @@ q4x_identity
 q4x_seq_state_bytes .. q4x_seq_load_from
   a sequence as one byte string: a header (format, identity, position, last tokens), the n-gram conv history, each
   DeltaNet layer's state and conv history, each attention layer's cache rows below the position, then a 64-bit
-  FNV-1a of everything before it - its bytes, save (to a sink in pieces of at most STATE_CHUNK: osmos/model/
-  state_io.h), load (from a source, the same). load refuses another identity or format, a size not the state's of
-  its position, a position past max_ctx, a damaged state (the checksum read last, the parts sent as they come): the
-  sequence then empty, position 0 (never part one state and part another).
+  sum (StatePartsHash) of everything before it - its bytes, save (to a sink in pieces of at most STATE_CHUNK:
+  osmos/model/state_io.h), load (from a source, the same). load refuses another identity or format, a size not the
+  state's of its position, a position past max_ctx, a damaged state (the checksum read last, the parts sent as they
+  come): the sequence then empty, position 0 (never part one state and part another).
 
 q4x_seq_mark_bytes .. q4x_seq_mark_load
   a point the sequence goes back to (a conversation's prompt end): what a later token changes -

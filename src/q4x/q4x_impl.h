@@ -64,7 +64,7 @@ typedef struct Q4xBuf
   int32_t *ple_iota; /* their places 0 .. : q4x_rows' row indices over ple_sbuf */
   float *taps;       /* device: the step's taps, [token][n_taps][n_embd] (Q4xOptions' tap_layers; NULL: none) */
   void *top_part;                                                     /* q4x_greedy's slices' bests (ops_argmax) */
-  int32_t *pin_rows, *pin_tok, *pin_overflow;                         /* their pinned host copies */
+  int32_t *pin_rows, *pin_tok, *pin_ids, *pin_overflow;               /* their pinned host copies */
   float *logits;
   int32_t *slot; /* host, [max_tokens]: a row's logits slot (its own row), or -1 - its last step's (osmos/gpu/kept.h) */
   /* a vision build's (Q4xOptions' vision; NULL without): a step's rotary tables, each run's cells from its first
@@ -164,6 +164,8 @@ struct Q4xForward
   bool inj_side;           /* an inject on s2 not yet waited for (q4x_inj_wait) */
   bool moe_side;           /* a shared expert on s2 not yet waited for (q4x_moe) */
   bool sh_x16_ready;       /* fused shared expert preserved b.x16 (b.mixed's f16) for q4x_moe at n <= MM_MAX_TOKENS */
+  bool sh_w4_ready;        /* W4A4 shared expert already quantized b.mixed into (b.w4_q, b.w4_sx) for q4x_moe */
+  bool st_busy;            /* true while async work (MTP/DFlash seed) may still be in flight on NULL/s2 */
   hipEvent_t pin_free; /* the pinned buffers' last copy to the GPU done (q4x_pin_wait, q4x_pin_sent) */
   void *wait_ev;       /* spin-wait on decode/draft steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
   /* stream_ngram: the n-gram table's file and readers, a step's rows read into ple_stage (pinned) at its embed, copied

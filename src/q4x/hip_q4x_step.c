@@ -531,9 +531,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   const bool x16_head = ns == 1 && sp_k[0] <= MM_MAX_TOKENS && (narrow_mix || (sp_t[0] == 0 && sp_k[0] == n));
   const bool done = ok && head(f, sp_t, sp_k, ns, kept, row0, x16_head) &&
                     gpu_stream_wait(f->wait_ev, NULL, n <= Q4X_SIDE_STEP);
+  if (done)
+    f->st_busy = false;
   if (!done)
   {
-    (void)hipDeviceSynchronize(); /* drain any side-stream work before releasing membrane holds */
+    if (hipDeviceSynchronize() == hipSuccess) /* drain any side-stream work before releasing membrane holds */
+      f->st_busy = false;
     f->inj_side = false;
     f->moe_side = false;
     f->st = NULL;
@@ -577,13 +580,22 @@ bool q4x_batch(Q4xForward *f, Q4xSeq *s, const int32_t *tokens, uint32_t n, uint
   return q4x_step(f, &s, &n, 1, tokens, row0, err);
 }
 
+static bool q4x_kept_settle(void *ctx)
+{
+  Q4xForward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, NULL, true);
+  if (ok)
+    f->st_busy = false;
+  return ok;
+}
+
 const float *q4x_logits(const Q4xForward *f) { return f ? f->b.logits : NULL; }
 void q4x_kept_view(const Q4xForward *f, KeptView *k)
 {
   *k = (KeptView){0};
   if (f) /* (the picks' scratch: b->tok is always max_tokens * 4 and free between steps) */
     *k = (KeptView){f->b.slot, f->max_tokens, f->b.logits, (uint32_t)f->w->geo.n_vocab, f->b.tok, f->b.top_part, NULL,
-                    NULL, NULL, NULL};
+                    f->b.pin_ids, q4x_kept_settle, (void *)f};
 }
 
 bool q4x_kept(const Q4xForward *f, uint32_t row)

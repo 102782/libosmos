@@ -177,11 +177,21 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
      b.mixed's f16; when n > MM_MAX_TOKENS and n rows of width D fit inside b.x16, convert once with mm_x16_whole so
      both an mm-eligible router and fused_gu below share b.x16 without a second pass or mm_x16_rows */
   const bool sh_x16_ready = f->sh_x16_ready;
+  const bool sh_w4_ready = f->sh_w4_ready;
   f->sh_x16_ready = false;
+  f->sh_w4_ready = false;
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
   const bool x16_fits = n <= MM_X16_ROWS_MAX && n16 * D * 2 <= b->x16_bytes;
-  bool router_x16 = false;
-  if (n > MM_MAX_TOKENS && x16_fits && q4x_mm_takes(f, L->router, E, D, D, E))
+  bool router_x16 = false, router_w4_ready = false;
+  if (sh_w4_ready && q4x_is_w4a4(f, L->router))
+  {
+    const W4a4Act r_act = {b->w4_q, b->w4_sx, D, n};
+    if (!w4a4_mat(q4x_dev(f, L->router), E, D, &r_act, n, b->rl, E, NULL) ||
+        !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
+      return false;
+    router_w4_ready = !f->recur || !f->visit;
+  }
+  else if (n > MM_MAX_TOKENS && x16_fits && q4x_mm_takes(f, L->router, E, D, D, E))
   {
     if (!mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, NULL) ||
         !mm_tokens_x16(q4x_type(f, L->router), q4x_dev(f, L->router), E, b->rl, E, NULL, 0, NULL, 0, D, b->x16, n,
@@ -190,9 +200,13 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
       return false;
     router_x16 = true;
   }
-  else if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, (f->moe_side || sh_x16_ready) && n <= MM_MAX_TOKENS) ||
-           !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
-    return false;
+  else
+  {
+    if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, (f->moe_side || sh_x16_ready) && n <= MM_MAX_TOKENS) ||
+        !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
+      return false;
+    router_w4_ready = q4x_is_w4a4(f, L->router) && (!f->recur || !f->visit);
+  }
   if (f->w4a4_experts && model_layer)
   {
     const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
@@ -201,10 +215,18 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
     const W4a4Act h_act = {b->w4_hq, b->w4_hsx, ff, e};
     const bool wait_sh = f->moe_side;
     f->moe_side = false;
-    return q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
-           w4a4_route(b->ids, b->w, n, k, E, chunk, et.tab[0], NULL, b->w4_gidx, b->w4_sidx, NULL, NULL, NULL,
-                      b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow, NULL, NULL) &&
-           w4a4_quant_x(b->mixed, D, n, D, &x_act, NULL) &&
+    const bool need_q = !sh_w4_ready && !router_w4_ready;
+    const bool fused_rt = E <= W4A4_ROUTE_SOFTMAX_MAX_EXPERTS && k <= W4A4_ROUTE_SOFTMAX_MAX_K;
+    const bool routed =
+        fused_rt
+            ? w4a4_route_softmax_quant(b->rl, n, k, E, chunk, et.tab[0], e > W4A4_ROUTE_MAX_EXPERTS ? b->ids : NULL,
+                                       b->w, b->w4_gidx, b->w4_sidx, b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow,
+                                       need_q ? b->mixed : NULL, need_q ? D : 0u, need_q ? &x_act : NULL, NULL)
+            : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
+               w4a4_route(b->ids, b->w, n, k, E, chunk, et.tab[0], NULL, b->w4_gidx, b->w4_sidx, NULL, NULL, NULL,
+                          b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow, NULL, NULL) &&
+               (!need_q || w4a4_quant_x(b->mixed, D, n, D, &x_act, NULL)));
+    return routed &&
            w4a4_group_gate_up_swiglu(b->w4_wptr, b->w4_wptr + max_ent, b->w4_cnt, b->w4_xrow, b->w4_gidx, max_ent,
                                      chunk, ff, D, &x_act, INFINITY, NULL, &h_act, NULL) &&
            w4a4_group(b->w4_wptr + 2 * (uint64_t)max_ent, b->w4_cnt, b->w4_xrow, NULL, max_ent, chunk, D, ff, &h_act,
@@ -309,6 +331,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const bool side_stream = !f->sub_step && n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
   f->moe_side = false;
   f->sh_x16_ready = false;
+  f->sh_w4_ready = false;
   const bool sh_down_mm = q4x_mm_takes(f, L->sh_down, D, sff, sff, D);
   /* Prompt-sized shared expert: fuse sh_gate + sh_up + SwiGLU directly from b.x16 (b.mixed's f16) into b.xe16 (free
      during layer_part before q4x_moe), avoiding F32 b.shg/b.shu round-trips and leaving b.x16 intact for q4x_moe. */
@@ -353,6 +376,8 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
         return false;
       f->moe_side = true;
     }
+    else if (ok && !side_stream && !f->sub_step)
+      f->sh_w4_ready = true;
     return ok;
   }
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
