@@ -41,11 +41,13 @@ static bool validate_parts(const StatePart *p, int n, uint64_t *total_out)
   return true;
 }
 
-/* the STATE_CHUNK host bounce: pinned on the ledger (async DMA), else (refused) pageable - the copies then staged */
+/* the STATE_CHUNK host bounce: pinned on the ledger when room allows (async DMA), else pageable - avoids a settle()
+   stall and keeps ledger_why clean on benign tight-budget fallback */
 static uint8_t *alloc_bounce(OsmosLedger *ledger, bool *pinned)
 {
   void *buf = NULL;
-  if (ledger_host_malloc(ledger, &buf, STATE_CHUNK, hipHostMallocDefault) == hipSuccess && buf)
+  if ((!ledger || ledger_left(ledger) >= STATE_CHUNK) &&
+      ledger_host_malloc(ledger, &buf, STATE_CHUNK, hipHostMallocDefault) == hipSuccess && buf)
   {
     *pinned = true;
     return (uint8_t *)buf;

@@ -130,6 +130,15 @@ int main() {
   CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_paged, nullptr, l) == nullptr);
   CHECK(s_contig.buf == s_paged.buf);
 
+  // Tight ledger (< STATE_CHUNK left): falls back to pageable bounce without taking ledger bytes or setting ledger_why
+  OsmosLedger* tight = ledger_create_room(0, 0);
+  CHECK(tight);
+  VecSink s_tight;
+  s_tight.l = tight;
+  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_tight, nullptr, tight) == nullptr);
+  CHECK(s_tight.buf == s_paged.buf && s_tight.taken_max == 0 && ledger_taken(tight) == 0 && ledger_why(tight)[0] == 0);
+  ledger_destroy(tight);
+
   // Load saved stream into a SECOND sequence `b` (different shuffled physical pages!)
   CHECK(kv_pool_reserve_one_gpu(pool, &b, logical_rows, nullptr, &full, err) && !full && b.n_pages == 4);
   StatePart p_load[1] = {{d_pool_dst, logical_bytes, b.h_pages, page_bytes}};

@@ -64,7 +64,10 @@ int main(void)
     StatePartsHash h;
     state_parts_hash_init(&h);
     for (size_t at = 0; at < kBytes; at += cuts[c])
+    {
+      state_parts_hash_update(&h, NULL, 0); /* empty update with partial tail must be a clean no-op */
       state_parts_hash_update(&h, b + at, kBytes - at < cuts[c] ? kBytes - at : cuts[c]);
+    }
     assert(state_parts_hash_final(&h) == base);
   }
   printf("  pieces of 1..1000 bytes: the one sum\n");

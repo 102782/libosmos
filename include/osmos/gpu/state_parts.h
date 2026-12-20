@@ -61,6 +61,8 @@ static inline void state_parts_hash_block(StatePartsHash *s, const uint8_t *p)
 
 static inline void state_parts_hash_update(StatePartsHash *s, const void *buf, uint64_t n)
 {
+  if (!n)
+    return;
   const uint8_t *b = (const uint8_t *)buf;
   if (s->tail_n > 0)
   {
