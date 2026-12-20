@@ -257,6 +257,7 @@ __global__ __launch_bounds__(32) void route_scored_one_kernel(
         key_s[r * 32 + lane] = e < E ? pick_key(scv + bias[e]) : 0.0f;
       }
     }
+    osmos_wave_fence();  // (lane 0 reads the winner's sc_s, another lane's write: shuffles don't order shared memory)
     uint32_t taken = 0;
     float sum = 0.0f;
     for (uint32_t s = 0; s < k; s++) {
