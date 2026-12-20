@@ -564,8 +564,18 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
   return with_shape<T>(cols, [&](auto tag, auto allow_gemm) {
     using S = typename decltype(tag)::S;
     if (cols % S::kSlab) return false;
-    if constexpr (decltype(allow_gemm)::value)
-      if (n > kGemmMinTokens) return launch_gemm<T, S>(m, cols, x16, n, s);
+    if constexpr (decltype(allow_gemm)::value) {
+      if (n > kGemmMinTokens) {
+#if defined(__CUDACC__)
+        using P = GemmPlan<T>;
+        constexpr uint32_t BM = mm::kTile * P::Rm * P::Wr, BN = mm::kTile * P::Rn * P::Wc;
+        const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
+        const uint32_t gblks = ((rows + BM - 1u) / BM) * (m.w[1] ? 2u : 1u) * ((n + BN - 1u) / BN);
+        if (gblks < 96u && n <= 256u) return launch_shape<T, 4, S>(m, cols, x16, n, s);
+#endif
+        return launch_gemm<T, S>(m, cols, x16, n, s);
+      }
+    }
     switch (col_tiles<T>(n)) {
       case 1: return launch_shape<T, 1, S>(m, cols, x16, n, s);
       case 2: return launch_shape<T, 2, S>(m, cols, x16, n, s);

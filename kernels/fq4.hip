@@ -2700,16 +2700,17 @@ static bool dispatch_fq4(const MultiSpec& ms, uint32_t total_tiles, uint32_t nb,
     fq4_wmma_cuda_m16<<<blocks, 128, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
     return ok();
   }
-  if (n <= 512u) {
+  const uint32_t gx8 = (total_tiles + 7u) / 8u;
+  const uint32_t nt64 = (n + 63u) / 64u;
+  if (n <= 512u && (n <= 32u || gx8 * nt64 < fq4_sm_count() * 2u)) {
     const uint32_t nt_blks = (n + 31u) / 32u;
     if (nt_blks > launches::kMaxGridY) return false;
-    const dim3 g((total_tiles + 7u) / 8u, nt_blks);
+    const dim3 g(gx8, nt_blks);
     fq4_wmma_blds_cuda<2, 4, 8><<<g, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
     return ok();
   }
-  const uint32_t nt_blks = (n + 63u) / 64u;
-  if (nt_blks > launches::kMaxGridY) return false;
-  const dim3 g((total_tiles + 7u) / 8u, nt_blks);
+  if (nt64 > launches::kMaxGridY) return false;
+  const dim3 g(gx8, nt64);
   fq4_wmma_blds_cuda<4, 4, 16><<<g, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
   return ok();
 #else
