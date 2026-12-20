@@ -121,6 +121,13 @@ typedef struct M5DsaBatch
   const uint32_t *seq_of;    /* [n_tokens] sequence index of token t */
   const uint32_t *pos_of;    /* [n_tokens] absolute position of token t */
   const int32_t *const *pages; /* [n_seqs] device pointer to each seq's page table */
+  /* Optional batch hints (0 / NULL = safe conservative fallback): */
+  uint32_t min_pos;          /* min pos_of[t] in batch (when >= topk, skips dense2 prefill kernel) */
+  uint32_t max_pos;          /* max pos_of[t] in batch (when > 0, sizes split-K chunks to ceil(min(max_pos+1,topk)/128)) */
+  const uint32_t *tok_off;   /* optional [n_seqs] starting token index per seq (for sequence-aligned indexer scoring) */
+  const uint32_t *tok_len;   /* optional [n_seqs] token count per seq */
+  uint32_t max_len;          /* optional upper bound on max_s tok_len[s] (used with tok_off/tok_len) */
+  int32_t *overflow;         /* optional device overflow flag for prefill WMMA FP16 Q*scale conversion */
 } M5DsaBatch;
 
 /* quantize & store K, V into paged KV cache (fp8_kv=true -> 528 B/tok, false -> 1024 B/tok BF16) */

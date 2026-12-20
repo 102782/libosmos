@@ -15,13 +15,15 @@
 #define M5_MAX_RUNS 64     /* maximum concurrent sequences per step */
 #define M5_MTP_BLOCK 6     /* max inline MTP drafts per round (adaptive via DraftDepth, <= M5_MAX_BACK) */
 #define M5_MTP_VOCAB 65536 /* Tekken v15 BPE-frequency shortlist for MTP lm_head (92.6% coverage, 4x faster) */
-/* measured marginal verify row cost / 1-token step on gfx1151, by lanes in the step: 1, 2, <= 4, <= 8, more */
+/* measured marginal verify row cost / 1-token step on gfx1151 (pos=2048, read=false), by lanes: 1, 2, <= 4, <= 8, > 8 */
 #define M5_MTP_LANES {1u, 2u, 4u, 8u}
-#define M5_MTP_ROW_BF16 {0.08f, 0.15f, 0.36f, 0.66f, 0.76f} /* lossless (BF16 dense/head) */
-#define M5_MTP_ROW_Q8 {0.12f, 0.22f, 0.45f, 0.68f, 0.78f}   /* --q8-dense (Q8_0 dense overlay) */
-#define M5_MTP_STEP 0.034f    /* MTP draft step cost / 1-token step, Q4_0 shortlist head, lossless (1.45 / 43.4 ms) */
-#define M5_MTP_STEP_Q8 0.043f /* the same under the Q8_0 dense overlay (a faster 1-token step) */
-#define M5_MTP_GAMMA 1.3f     /* draft confidence calibration exponent */
+#define M5_MTP_ROW_BF16 {0.09f, 0.17f, 0.33f, 0.50f, 0.57f} /* lossless (BF16 dense/head) */
+#define M5_MTP_ROW_Q8 {0.14f, 0.24f, 0.35f, 0.44f, 0.60f}   /* --q8-dense (Q8_0 dense overlay) */
+#define M5_MTP_ROW_INT4 {0.13f, 0.16f, 0.29f, 0.38f, 0.44f} /* --int4 (W4H32 dense+experts, BF16 head) */
+#define M5_MTP_STEP 0.032f      /* MTP draft step cost / 1-token step, Q4_0 shortlist head, lossless */
+#define M5_MTP_STEP_Q8 0.045f   /* the same under the Q8_0 dense overlay (a faster 1-token step) */
+#define M5_MTP_STEP_INT4 0.049f /* the same under --int4 */
+#define M5_MTP_GAMMA 1.3f       /* draft confidence calibration exponent */
 
 typedef struct M5Forward M5Forward;
 typedef struct M5Seq M5Seq;

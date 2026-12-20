@@ -379,7 +379,12 @@ template <> __device__ inline void decode<kNVFP4>(const uint8_t* b, int k, float
 // NaN, as torch's float8_e4m3fn); each product exact (4 significant bits, the smallest 2^-136: no rounding)
 template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float* v) {
   const float d = e8m0_m127(b[0]);
-  for (int j = 0; j < kChunk; j++) v[j] = mul(d, rnd::e4m3_value(b[1 + k * kChunk + j]));
+  const uint64_t q = ld64_u(b + 1 + k * kChunk);
+  const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
 }
 
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128

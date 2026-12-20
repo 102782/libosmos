@@ -431,6 +431,76 @@ __global__ __launch_bounds__(kIxDecThreads) void dsa_ix_score_dec_grp_kernel(
   }
 }
 
+// Sequence-aligned persistent grouped decode indexer (read=false, H=4 or H=8): groups <=4 tokens strictly within one
+// sequence (blockIdx.z) so distinct sequences never serialize or cross-pollute K cache passes (0-ULP == dec1).
+template <uint32_t H>
+__global__ __launch_bounds__(kIxDecThreads) void dsa_ix_score_dec_seq_kernel(
+    const uint32_t* tok_off, const uint32_t* tok_len, const uint32_t* seq_of, const uint32_t* pos_of,
+    const int32_t* const* pages, uint32_t page_shift, uint64_t page_stride, const uint8_t* ix_base, const float* iq_deq,
+    const float* iw_scaled, uint32_t topk, uint32_t max_ctx, float* scores) {
+  static_assert(H == 4u || H == 8u, "sequence-aligned decode indexer expects H=4 or H=8");
+  __shared__ float sh_q[kIxDecGrp][H][128];
+  __shared__ float sh_w[kIxDecGrp][H];
+  const uint32_t s = blockIdx.z;
+  const uint32_t slen = tok_len[s];
+  const uint32_t off_in_seq = blockIdx.y * kIxDecGrp;
+  if (off_in_seq >= slen) return;
+  const uint32_t t0 = tok_off[s] + off_in_seq;
+  const uint32_t nt = slen - off_in_seq < kIxDecGrp ? (slen - off_in_seq) : kIxDecGrp;
+
+  uint32_t nctx[kIxDecGrp];
+  uint32_t most = 0u;
+  for (uint32_t ti = 0u; ti < kIxDecGrp; ti++) {
+    const uint32_t nc = ti < nt ? (pos_of[t0 + ti] + 1u) : 0u;
+    nctx[ti] = nc;
+    if (nc > topk && nc > most) most = nc;
+  }
+  if (!most) return;
+
+  const uint32_t n_tiles = (most + 7u) >> 3;
+  const uint32_t per = (n_tiles + gridDim.x - 1u) / gridDim.x;
+  const uint32_t t_lo = blockIdx.x * per;
+  if (t_lo >= n_tiles) return;
+  const uint32_t t_hi = t_lo + per < n_tiles ? t_lo + per : n_tiles;
+
+  const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  for (uint32_t i = tid; i < nt * H * 128u; i += kIxDecThreads) {
+    const uint32_t ti = i / (H * 128u), h = (i >> 7) & (H - 1u), d = i & 127u;
+    sh_q[ti][h][d] = iq_deq[(uint64_t) (t0 + ti) * (H * 128u) + h * 128u + d];
+  }
+  if (tid < nt * H) sh_w[tid / H][tid & (H - 1u)] = iw_scaled[(uint64_t) (t0 + (tid / H)) * H + (tid & (H - 1u))];
+  __syncthreads();
+
+  const int32_t* pg_tbl = pages[seq_of[t0]];
+  const uint32_t pg_mask = (1u << page_shift) - 1u;
+  for (uint32_t tile = t_lo; tile < t_hi; tile++) {
+    const uint32_t j = tile * 8u + warp;
+    if (j >= most) break;
+    const uint8_t* row = ix_base + (uint64_t) (uint32_t) pg_tbl[j >> page_shift] * page_stride +
+                         (uint64_t) (j & pg_mask) * kIxRowBytes;
+    uint32_t k4;
+    __builtin_memcpy(&k4, row + lane * 4u, 4);
+    const float ks = *(const float*) (row + 128u);
+    const float kv0 = rnd::e4m3_value_finite(k4 & 0xFFu) * ks;
+    const float kv1 = rnd::e4m3_value_finite((k4 >> 8) & 0xFFu) * ks;
+    const float kv2 = rnd::e4m3_value_finite((k4 >> 16) & 0xFFu) * ks;
+    const float kv3 = rnd::e4m3_value_finite(k4 >> 24) * ks;
+
+    for (uint32_t ti = 0u; ti < nt; ti++) {
+      if (nctx[ti] <= topk || j >= nctx[ti]) continue;
+      float total = 0.0f;
+#pragma unroll
+      for (uint32_t h = 0u; h < H; h++) {
+        const float* qh = sh_q[ti][h] + lane * 4u;
+        float d = fmaf(qh[0], kv0, fmaf(qh[1], kv1, fmaf(qh[2], kv2, qh[3] * kv3)));
+        for (int off = 16; off > 0; off >>= 1) d += osmos_shfl_xor_f(d, off);
+        if (d > 0.0f) total = fmaf(sh_w[ti][h], d, total);
+      }
+      if (lane == 0u) scores[(uint64_t) (t0 + ti) * max_ctx + j] = total;
+    }
+  }
+}
+
 // Deterministic top-K selection reusing shared kernels/select.h (8-wave radix select + LDS candidate cache + ballots)
 __global__ __launch_bounds__(sel::kSelectThreads) void dsa_ix_sel_single_kernel(
     const uint32_t* pos_of, const float* scores, uint32_t topk, uint32_t max_ctx, int32_t* sel_out, int32_t* npick) {
@@ -449,27 +519,27 @@ __global__ __launch_bounds__(sel::kSelectThreads) void dsa_ix_sel_single_kernel(
 }
 
 __global__ __launch_bounds__(sel::kSelectThreads) void dsa_ix_sel_chunk_kernel(
-    const uint32_t* pos_of, const float* scores, uint32_t topk, uint32_t max_ctx, uint32_t* ckey, uint32_t* citem,
-    uint32_t* ccount) {
+    const uint32_t* pos_of, const float* scores, uint32_t topk, uint32_t max_ctx, uint32_t n_chunks, uint32_t* ckey,
+    uint32_t* citem, uint32_t* ccount) {
   const uint32_t m = blockIdx.x, t = blockIdx.y;
   const uint32_t n_ctx = pos_of[t] + 1u;
   if (n_ctx <= topk) {
-    if (threadIdx.x == 0u) ccount[t * sel::kChunks + m] = 0u;
+    if (threadIdx.x == 0u) ccount[(uint64_t) t * n_chunks + m] = 0u;
     return;
   }
   const float* sc = scores + (uint64_t) t * max_ctx;
-  const uint32_t per = (n_ctx + sel::kChunks - 1u) / sel::kChunks;
+  const uint32_t per = (n_ctx + n_chunks - 1u) / n_chunks;
   const uint32_t lo = min(n_ctx, m * per), hi = min(n_ctx, lo + per);
-  uint32_t* ck = ckey + ((uint64_t) t * sel::kChunks + m) * topk;
-  uint32_t* ci = citem + ((uint64_t) t * sel::kChunks + m) * topk;
+  uint32_t* ck = ckey + ((uint64_t) t * n_chunks + m) * topk;
+  uint32_t* ci = citem + ((uint64_t) t * n_chunks + m) * topk;
   const uint32_t got = sel::select_core(
       hi - lo, topk, [&](uint32_t c) { return flt_to_ord(sc[lo + c]); },
       [&](uint32_t c, uint32_t slot) { ck[slot] = flt_to_ord(sc[lo + c]), ci[slot] = lo + c; });
-  if (threadIdx.x == 0u) ccount[t * sel::kChunks + m] = got;
+  if (threadIdx.x == 0u) ccount[(uint64_t) t * n_chunks + m] = got;
 }
 
 __global__ __launch_bounds__(sel::kSelectThreads) void dsa_ix_sel_merge_kernel(
-    const uint32_t* pos_of, uint32_t topk, int32_t* sel_out, int32_t* npick, const uint32_t* ckey,
+    const uint32_t* pos_of, uint32_t topk, uint32_t n_chunks, int32_t* sel_out, int32_t* npick, const uint32_t* ckey,
     const uint32_t* citem, const uint32_t* ccount) {
   __shared__ uint32_t off[sel::kChunks + 1u];
   const uint32_t tid = threadIdx.x, t = blockIdx.x;
@@ -480,26 +550,50 @@ __global__ __launch_bounds__(sel::kSelectThreads) void dsa_ix_sel_merge_kernel(
   }
   if (tid == 0u) {
     off[0] = 0u;
-    for (uint32_t m = 0u; m < sel::kChunks; m++) off[m + 1u] = off[m] + ccount[t * sel::kChunks + m];
+    for (uint32_t m = 0u; m < n_chunks; m++) off[m + 1u] = off[m] + ccount[(uint64_t) t * n_chunks + m];
   }
   __syncthreads();
-  const uint32_t* ck = ckey + (uint64_t) t * sel::kChunks * topk;
-  const uint32_t* ci = citem + (uint64_t) t * sel::kChunks * topk;
+  const uint32_t* ck = ckey + (uint64_t) t * n_chunks * topk;
+  const uint32_t* ci = citem + (uint64_t) t * n_chunks * topk;
   int32_t* dst = sel_out + (uint64_t) t * topk;
-  const auto at = [&](uint32_t i) { return sel::chunk_slot(off, topk, i); };
+  const auto at = [&](uint32_t i) { return sel::chunk_slot(off, topk, n_chunks, i); };
   sel::select_core(
-      off[sel::kChunks], topk, [&](uint32_t i) { return ck[at(i)]; },
+      off[n_chunks], topk, [&](uint32_t i) { return ck[at(i)]; },
       [&](uint32_t i, uint32_t slot) { dst[slot] = (int32_t) ci[at(i)]; });
   if (tid == 0u) npick[t] = (int32_t) topk;
+}
+
+inline uint32_t isqrt_u32(uint32_t x) {
+  uint32_t r = (uint32_t) sqrtf((float) x);
+  while ((uint64_t) (r + 1u) * (r + 1u) <= x) r++;
+  while ((uint64_t) r * r > x) r--;
+  return r;
+}
+
+// Optimal chunk count minimizing critical-path radix work (max_ctx / c + c * topk -> c* = sqrt(max_ctx / topk))
+// when small decode batches leave CUs idle (n_tokens <= sel::kChunkTok) and max_ctx >= 8 * topk.
+inline uint32_t dsa_ix_sel_chunks(uint32_t n_tokens, uint32_t max_ctx, uint32_t topk) {
+  if (!n_tokens || n_tokens > sel::kChunkTok || !topk || topk > kIxMaxChunkK || n_tokens > launches::kMaxGridY ||
+      max_ctx < 8u * topk)
+    return 1u;
+  uint32_t c = isqrt_u32(max_ctx / topk);
+  if (c > sel::kChunks) c = sel::kChunks;
+  return c >= 2u ? c : 1u;
 }
 
 inline uint64_t dsa_ix_meta_bytes(uint32_t n_tokens, uint32_t max_ctx) {
   const uint64_t q_b = (((uint64_t) n_tokens * 8u * 128u * sizeof(_Float16) + 255ull) & ~255ull) +
                        (((uint64_t) n_tokens * 8u * sizeof(float) + 255ull) & ~255ull);
   const uint32_t nt_c = n_tokens < sel::kChunkTok ? n_tokens : sel::kChunkTok;
-  uint32_t max_k = max_ctx / (4u * sel::kChunks);
+  uint32_t max_k = max_ctx / 8u;
   if (max_k > kIxMaxChunkK) max_k = kIxMaxChunkK;
-  const uint64_t ch_b = max_k ? ((sel::chunk_words(nt_c, max_k) * sizeof(uint32_t) + 255ull) & ~255ull) : 0ull;
+  uint64_t ch_b = 0ull;
+  if (max_k) {
+    uint32_t c_bound = isqrt_u32(max_ctx / max_k) + 1u;
+    if (c_bound > sel::kChunks) c_bound = sel::kChunks;
+    const uint64_t words = (uint64_t) nt_c * ((uint64_t) c_bound * 2ull * max_k + sel::kChunks);
+    ch_b = (words * sizeof(uint32_t) + 255ull) & ~255ull;
+  }
   return q_b > ch_b ? q_b : ch_b;
 }
 
@@ -722,7 +816,8 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
                                                                     const int32_t* __restrict__ sel,
                                                                     const int32_t* __restrict__ npick,
                                                                     uint32_t n_tokens, uint32_t topk, float scale,
-                                                                    float* __restrict__ out, Q4xX16 side) {
+                                                                    float* __restrict__ out, Q4xX16 side,
+                                                                    int32_t* __restrict__ q_ovf) {
   static_assert(kHQ == 16u || kHQ == 32u, "dsa_attn_wmma_kernel supports HQ=16 or HQ=32");
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   if constexpr (SKIP_DENSE2 && kHQ == 16u) {
@@ -752,13 +847,18 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
 
   // Load Q[t, 0..kHQ-1, 0..255] * scale into sh_q ONCE per token (coalesced float4 loads)
   const float4* q4 = (const float4*) (q + (uint64_t) t * kHQ * kHD);
+  bool q_over = false;
   for (uint32_t i = tid; i < kHQ * (kHD / 4u); i += kThreads) {
     const uint32_t h = i >> 6, d4 = i & 63u;
     const float4 v = q4[i];
-    _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale),
-                      (_Float16) (v.w * scale)};
+    const float s0 = v.x * scale, s1 = v.y * scale, s2 = v.z * scale, s3 = v.w * scale;
+    if (q_ovf)
+      q_over |= !(fabsf(s0) <= mm::kF16Max && fabsf(s1) <= mm::kF16Max && fabsf(s2) <= mm::kF16Max &&
+                  fabsf(s3) <= mm::kF16Max);
+    _Float16 h4[4] = {(_Float16) s0, (_Float16) s1, (_Float16) s2, (_Float16) s3};
     *(uint2*) (sh_q + h * kWmAttnQRow + d4 * 4u) = *(const uint2*) h4;
   }
+  if (q_over) atomicOr(q_ovf, 1);
   if (tid < kHQ) sh_m[tid] = -INFINITY, sh_l[tid] = 0.0f;
 
   const uint32_t np = npick ? (uint32_t) npick[t] : 0u;
@@ -1004,7 +1104,8 @@ template <bool FP8_KV>
 __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     const uint32_t* __restrict__ seq_of, const uint32_t* __restrict__ pos_of, const int32_t* const* __restrict__ pages,
     uint32_t page_shift, uint64_t kv_page_stride, const uint8_t* __restrict__ kv_base, const float* __restrict__ q,
-    const int32_t* __restrict__ npick, uint32_t n_tokens, float scale, float* __restrict__ out, Q4xX16 side) {
+    const int32_t* __restrict__ npick, uint32_t n_tokens, float scale, float* __restrict__ out, Q4xX16 side,
+    int32_t* __restrict__ q_ovf) {
   const uint32_t t0 = blockIdx.x * 2u, tid = threadIdx.x;
   if (!dsa_dense2_pair(t0, n_tokens, seq_of, npick)) return;
   constexpr uint32_t kHQ = 16u, kQRows = 32u, kHD = 256u, kThreads = 256u, kKeysPerStep = 32u;
@@ -1028,13 +1129,18 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
 
   // Load Q[t0..t0+1, 0..15, 0..255] * scale into sh_q[0..31] (contiguous across the 2 tokens!)
   const float4* q4 = (const float4*) (q + (uint64_t) t0 * kHQ * kHD);
+  bool q_over = false;
   for (uint32_t i = tid; i < kQRows * (kHD / 4u); i += kThreads) {
     const uint32_t h = i >> 6, d4 = i & 63u;
     const float4 v = q4[i];
-    _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale),
-                      (_Float16) (v.w * scale)};
+    const float s0 = v.x * scale, s1 = v.y * scale, s2 = v.z * scale, s3 = v.w * scale;
+    if (q_ovf)
+      q_over |= !(fabsf(s0) <= mm::kF16Max && fabsf(s1) <= mm::kF16Max && fabsf(s2) <= mm::kF16Max &&
+                  fabsf(s3) <= mm::kF16Max);
+    _Float16 h4[4] = {(_Float16) s0, (_Float16) s1, (_Float16) s2, (_Float16) s3};
     *(uint2*) (sh_q + h * kWmAttnQRow + d4 * 4u) = *(const uint2*) h4;
   }
+  if (q_over) atomicOr(q_ovf, 1);
   if (tid < kQRows) sh_m[tid] = -INFINITY, sh_l[tid] = 0.0f;
 
   const uint32_t n_keys0 = pos_of[t0] + 1u;
@@ -1349,7 +1455,19 @@ extern "C" bool m5_dsa_ix_select(const M5DsaBatch* b, const float* iq_deq, const
   } else {
     const uint32_t n_tiles = (max_ctx + 7u) >> 3;
     const uint32_t n_blks = n_tiles < kIxDecMaxBlks ? (n_tiles ? n_tiles : 1u) : kIxDecMaxBlks;
-    if (ix_heads == 4u && b->n_tokens > b->n_seqs) {
+    const bool seq_grp = (ix_heads == 4u || ix_heads == 8u) && b->tok_off && b->tok_len && b->max_len > 1u &&
+                         b->n_seqs > 0u && b->n_seqs <= launches::kMaxGridY;
+    if (seq_grp) {
+      const dim3 g(n_blks, (b->max_len + kIxDecGrp - 1u) / kIxDecGrp, b->n_seqs);
+      if (ix_heads == 4u)
+        dsa_ix_score_dec_seq_kernel<4u><<<g, kIxDecThreads, 0, s>>>(
+            b->tok_off, b->tok_len, b->seq_of, b->pos_of, b->pages, b->page_shift, b->ix_page_stride, b->ix_base,
+            iq_deq, iw_scaled, topk, max_ctx, scores);
+      else
+        dsa_ix_score_dec_seq_kernel<8u><<<g, kIxDecThreads, 0, s>>>(
+            b->tok_off, b->tok_len, b->seq_of, b->pos_of, b->pages, b->page_shift, b->ix_page_stride, b->ix_base,
+            iq_deq, iw_scaled, topk, max_ctx, scores);
+    } else if (ix_heads == 4u && b->n_tokens > b->n_seqs) {
       const dim3 g(n_blks, (b->n_tokens + kIxDecGrp - 1u) / kIxDecGrp);
       dsa_ix_score_dec_grp_kernel<4u><<<g, kIxDecThreads, 0, s>>>(b->seq_of, b->pos_of, b->pages, b->page_shift,
                                                                   b->ix_page_stride, b->ix_base, iq_deq, iw_scaled,
@@ -1371,14 +1489,17 @@ extern "C" bool m5_dsa_ix_select(const M5DsaBatch* b, const float* iq_deq, const
   }
   if (!ok()) return false;
 
-  if (topk <= kIxMaxChunkK && b->n_tokens <= launches::kMaxGridY && sel::chunked(b->n_tokens, max_ctx, topk)) {
+  const uint32_t n_chunks = dsa_ix_sel_chunks(b->n_tokens, max_ctx, topk);
+  const uint64_t ch_need = (uint64_t) b->n_tokens * n_chunks * (2ull * topk + 1ull) * sizeof(uint32_t);
+  if (n_chunks >= 2u && ch_need <= meta_b) {
     uint32_t* ck = (uint32_t*) scratch;
-    uint32_t* ci = ck + (uint64_t) b->n_tokens * sel::kChunks * topk;
-    uint32_t* cc = ci + (uint64_t) b->n_tokens * sel::kChunks * topk;
-    dsa_ix_sel_chunk_kernel<<<dim3(sel::kChunks, b->n_tokens), sel::kSelectThreads, 0, s>>>(
-        b->pos_of, scores, topk, max_ctx, ck, ci, cc);
+    uint32_t* ci = ck + (uint64_t) b->n_tokens * n_chunks * topk;
+    uint32_t* cc = ci + (uint64_t) b->n_tokens * n_chunks * topk;
+    dsa_ix_sel_chunk_kernel<<<dim3(n_chunks, b->n_tokens), sel::kSelectThreads, 0, s>>>(
+        b->pos_of, scores, topk, max_ctx, n_chunks, ck, ci, cc);
     if (!ok()) return false;
-    dsa_ix_sel_merge_kernel<<<b->n_tokens, sel::kSelectThreads, 0, s>>>(b->pos_of, topk, sel, npick, ck, ci, cc);
+    dsa_ix_sel_merge_kernel<<<b->n_tokens, sel::kSelectThreads, 0, s>>>(b->pos_of, topk, n_chunks, sel, npick, ck, ci,
+                                                                        cc);
     return ok();
   }
   dsa_ix_sel_single_kernel<<<b->n_tokens, sel::kSelectThreads, 0, s>>>(b->pos_of, scores, topk, max_ctx, sel, npick);
@@ -1393,55 +1514,59 @@ extern "C" bool m5_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* 
                             uint32_t n_heads, uint32_t head_dim, uint32_t topk, bool fp8_kv, bool read, float* out,
                             const Q4xX16* side, void* scratch, void* stream) {
   if (!b || !b->n_tokens || !b->kv_base || !b->seq_of || !b->pos_of || !b->pages || !q || (!read && !scratch) ||
-      (!out && (!side || !side->x16)) || !side_ok(side) || (n_heads != 16u && n_heads != 32u) || head_dim != 256u ||
-      !topk || topk > kAttnMaxChunks * kAttnChunk)
+      (sel && !npick) || (!out && (!side || !side->x16)) || !side_ok(side) || (n_heads != 16u && n_heads != 32u) ||
+      head_dim != 256u || !topk || topk > kAttnMaxChunks * kAttnChunk)
     return false;
   const float scale = 1.0f / sqrtf((float) head_dim);
   const hipStream_t s = st(stream);
+  int32_t* q_ovf = b->overflow ? b->overflow : (side ? side->overflow : nullptr);
   if (read) {
     if (n_heads == 16u) {
-      if (b->n_tokens >= 2u) {
+      const bool all_sparse = sel != nullptr && b->min_pos >= topk;
+      if (b->n_tokens >= 2u && !all_sparse) {
         if (fp8_kv)
           dsa_attn_wmma_dense2_kernel<true><<<b->n_tokens / 2u, 256, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
-              scale, out, side_of(side));
+              scale, out, side_of(side), q_ovf);
         else
           dsa_attn_wmma_dense2_kernel<false><<<b->n_tokens / 2u, 256, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
-              scale, out, side_of(side));
+              scale, out, side_of(side), q_ovf);
         if (!ok()) return false;
         if (!sel && b->n_seqs == 1u && (b->n_tokens & 1u) == 0u) return true;
         if (fp8_kv)
           dsa_attn_wmma_kernel<true, 16u, true><<<b->n_tokens, 128, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side));
+              topk, scale, out, side_of(side), q_ovf);
         else
           dsa_attn_wmma_kernel<false, 16u, true><<<b->n_tokens, 128, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side));
+              topk, scale, out, side_of(side), q_ovf);
       } else {
         if (fp8_kv)
           dsa_attn_wmma_kernel<true, 16u, false><<<b->n_tokens, 128, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side));
+              topk, scale, out, side_of(side), q_ovf);
         else
           dsa_attn_wmma_kernel<false, 16u, false><<<b->n_tokens, 128, 0, s>>>(
               b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side));
+              topk, scale, out, side_of(side), q_ovf);
       }
     } else {
       if (fp8_kv)
         dsa_attn_wmma_kernel<true, 32u, false><<<b->n_tokens, 256, 0, s>>>(
             b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-            topk, scale, out, side_of(side));
+            topk, scale, out, side_of(side), q_ovf);
       else
         dsa_attn_wmma_kernel<false, 32u, false><<<b->n_tokens, 256, 0, s>>>(
             b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-            topk, scale, out, side_of(side));
+            topk, scale, out, side_of(side), q_ovf);
     }
     return ok();
   }
-  const uint32_t n_chunks = (topk + kAttnChunk - 1u) / kAttnChunk;
+  uint32_t eff_k = topk;
+  if (b->max_pos > 0u && b->max_pos + 1u < eff_k) eff_k = b->max_pos + 1u;
+  const uint32_t n_chunks = (eff_k + kAttnChunk - 1u) / kAttnChunk;
   if (n_heads == 16u) {
     if (fp8_kv)
       dsa_attn_split_kernel<true, 16u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(

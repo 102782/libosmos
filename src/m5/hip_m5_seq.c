@@ -15,6 +15,8 @@ M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
   if (!s)
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f, s->bufs.ledger = f->ledger, s->mtp_pend_pos = -1, s->mtp_seed_from = -1;
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
   const M5Geometry *g = &f->w->geo;
 
   const uint64_t conv_each =
@@ -35,7 +37,7 @@ M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
     }
   }
   if (ok && f->has_mtp)
-    ok = m5_alloc(&s->bufs, &s->mtp_pend_h, (uint64_t)g->n_embd * M5_F);
+    ok = m5_alloc(&s->bufs, &s->mtp_pend_h, (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F);
   if (!ok)
     return m5_seq_destroy(s), gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (sequence state)"), NULL;
   return s;
@@ -60,13 +62,16 @@ bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR])
   osmos_clear(err);
   if (!s)
     return osmos_fail(err, "m5: no sequence");
-  if (!gpu_stream_drain(s->f->st))
+  if (!s->f->stream_idle && !gpu_stream_drain(s->f->st))
   {
     s->broken = true;
     return osmos_fail(err, "m5: GPU call failed before sequence reset");
   }
+  s->f->stream_idle = true;
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->mtp_pos = 0, s->mtp_pend_pos = -1, s->mtp_seed_from = -1, s->mtp_seed_step = 0;
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
   s->step_id = 0, s->step_pos0 = 0, s->step_off = 0, s->step_n = 0;
   s->back = 0, s->prompt_end = 0, s->broken = false, s->mtp_ready = false;
   return true;
@@ -88,14 +93,23 @@ bool m5_seq_rollback(M5Seq *s, uint32_t n)
 {
   if (!s || s->broken || n > s->back)
     return false;
-  if (n && !gpu_stream_drain(s->f->st))
-    return s->broken = true, false;
+  if (n && !s->f->stream_idle)
+  {
+    if (!gpu_stream_drain(s->f->st))
+      return s->broken = true, false;
+    s->f->stream_idle = true;
+  }
   s->pos -= (int32_t)n;
   s->back -= n;
   const int32_t max_mtp = s->pos > 0 ? s->pos - 1 : 0;
   if (s->mtp_pos > max_mtp)
     s->mtp_pos = max_mtp;
-  if (s->mtp_pend_pos >= s->pos)
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    if (s->mtp_pend_slot[k] >= s->pos)
+      s->mtp_pend_slot[k] = -1;
+  if (s->f->has_mtp && s->pos > 0 && s->mtp_pend_slot[(uint32_t)(s->pos - 1) % M5_RING_SLOTS] == s->pos - 1)
+    s->mtp_pend_pos = s->pos - 1;
+  else if (s->mtp_pend_pos >= s->pos)
     s->mtp_pend_pos = -1;
   s->mtp_ready = (s->f->has_mtp && s->pos > 0 && s->mtp_pos == s->pos - 1 && s->mtp_pend_pos == s->pos - 1);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);

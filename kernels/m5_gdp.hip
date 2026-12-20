@@ -684,6 +684,18 @@ __global__ __launch_bounds__(64) void gdp_o_gate_norm_kernel(const float* o, con
   const uint32_t HV = H * V;
   const uint64_t base = (uint64_t) t * HV + (uint64_t) h * V;
 
+  if (V <= 64u) {
+    const float g = tid < V ? o[base + tid] * silu(z[base + tid]) : 0.0f;
+    const float ss = tid < V ? fmaf(g, g, 0.0f) : 0.0f;
+    const float inv = rsqrtf(block_sum<64>(ss, lds) / (float) V + eps);
+    if (tid < V) {
+      const float y = g * inv * w[(uint64_t) h * V + tid];
+      if (out) out[base + tid] = y;
+      x16_side_rc(side, t, h * V + tid, y);
+    }
+    return;
+  }
+
   float ss = 0.0f;
   for (uint32_t d = tid; d < V; d += 64u) {
     const float g = o[base + d] * silu(z[base + d]);

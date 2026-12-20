@@ -53,6 +53,15 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
   return true;
 }
 
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR])
+{
+  (void)e, (void)row0, (void)s, (void)seeds, (void)pos, (void)err;
+  for (uint32_t i = 0; i < rows; i++)
+    ids[i] = 1;
+  return true;
+}
+
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {

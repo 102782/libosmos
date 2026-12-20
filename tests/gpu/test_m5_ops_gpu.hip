@@ -888,12 +888,47 @@ static void test_fused_crelu2_mm() {
   printf("PASS fused_crelu2_mm (dense 6 types + grouped MXFP4/MXFP8 all regimes 0-ULP bit-exact)\n");
 }
 
+static void test_o_gate_norm_vdim() {
+  for (uint32_t V : {32u, 64u, 128u}) {
+    const uint32_t N = 5, H = 8;
+    const float eps = 1e-5f;
+    std::vector<float> ho(N * H * V), hz(N * H * V), hw(H * V), ref(N * H * V);
+    for (float& v : ho) v = frand(-2.0f, 2.0f);
+    for (float& v : hz) v = frand(-2.0f, 2.0f);
+    for (float& v : hw) v = frand(0.5f, 1.5f);
+    for (uint32_t t = 0; t < N; t++)
+      for (uint32_t h = 0; h < H; h++) {
+        double ss = 0.0;
+        for (uint32_t d = 0; d < V; d++) {
+          float g = ho[(t * H + h) * V + d] * h_silu(hz[(t * H + h) * V + d]);
+          ss += (double) g * g;
+        }
+        float inv = 1.0f / sqrtf((float) (ss / (double) V) + eps);
+        for (uint32_t d = 0; d < V; d++) {
+          float g = ho[(t * H + h) * V + d] * h_silu(hz[(t * H + h) * V + d]);
+          ref[(t * H + h) * V + d] = g * inv * hw[h * V + d];
+        }
+      }
+    float *d_o = d_up(ho), *d_z = d_up(hz), *d_w = d_up(hw), *d_out = d_alloc<float>(N * H * V),
+          *d_out2 = d_alloc<float>(N * H * V);
+    CHECK(m5_gdp_o_gate_norm(d_o, d_z, d_w, eps, N, H, V, d_out, nullptr, nullptr));
+    CHECK(m5_gdp_o_gate_norm(d_o, d_z, d_w, eps, N, H, V, d_out2, nullptr, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto g1 = d_dn(d_out, N * H * V), g2 = d_dn(d_out2, N * H * V);
+    CHECK(max_abs(g1, ref) < 1e-5f);
+    check_bit_exact(g1, g2, "gdp_o_gate_norm repeatable");
+    d_free(d_o); d_free(d_z); d_free(d_w); d_free(d_out); d_free(d_out2);
+  }
+  printf("PASS gdp_o_gate_norm (V=32/64 reg-cached + V=128 general 0-ULP)\n");
+}
+
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
   test_wide_residual();
   test_activations_ln_router();
   test_gdp();
+  test_o_gate_norm_vdim();
   test_fused_crelu2_mm();
   printf("ALL m5_ops & m5_gdp GPU TESTS PASSED\n");
   return 0;

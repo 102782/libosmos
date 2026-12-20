@@ -213,6 +213,10 @@ typedef struct OsmosSampling
 bool osmos_sampled(const OsmosSampling *s);
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR]);
+/* sample rows row0 .. row0 + rows - 1 with shared (temperature, top_p, top_k, min_p) and per-row (seeds[i], pos[i])
+   (0-ULP identical to calling osmos_sample_batch per lane) */
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR]);
 

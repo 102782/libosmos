@@ -64,7 +64,8 @@ static int state_parts_of(const M5Seq *s, int32_t pos, int32_t mtp_pos, int32_t 
     p[n++] = state_part_paged(f->mtp_ix_pool, (uint64_t)mtp_pos * ix_row, s->kv.h_pages, f->ix_page_stride);
   }
   if (f->has_mtp && mtp_pend_pos >= 0)
-    p[n++] = state_part(s->mtp_pend_h, (uint64_t)g->n_embd * M5_F);
+    p[n++] = state_part(s->mtp_pend_h + (uint64_t)((uint32_t)mtp_pend_pos % M5_RING_SLOTS) * (uint64_t)g->n_embd,
+                        (uint64_t)g->n_embd * M5_F);
   return n;
 }
 
@@ -72,7 +73,9 @@ static int mark_parts_of(const M5Seq *s, int32_t pos, int32_t mtp_pend_pos, Stat
 {
   int n = gdp_parts_of(s, pos, p);
   if (s->f->has_mtp && mtp_pend_pos >= 0)
-    p[n++] = state_part(s->mtp_pend_h, (uint64_t)s->f->w->geo.n_embd * M5_F);
+    p[n++] = state_part(
+        s->mtp_pend_h + (uint64_t)((uint32_t)mtp_pend_pos % M5_RING_SLOTS) * (uint64_t)s->f->w->geo.n_embd,
+        (uint64_t)s->f->w->geo.n_embd * M5_F);
   return n;
 }
 
@@ -119,7 +122,8 @@ bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char
     return refuse(s, err, "m5: state shorter than header or source failed");
   const char *bad = state_head_check(h.magic, M5_STATE_MAGIC, h.version, M5_STATE_VER, h.identity, m5_identity(s->f));
   bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx);
-  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > h.pos || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
+  const int32_t max_mtp = h.pos > 0 ? h.pos - 1 : 0;
+  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > max_mtp || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
                h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
     bad = "m5: invalid MTP position in saved state";
   if (bad)
@@ -142,7 +146,13 @@ bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char
   if (why)
     return refuse(s, err, why);
   s->pos = h.pos, s->mtp_pos = h.mtp_pos, s->mtp_pend_pos = h.mtp_pend_pos;
-  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp);
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
+  if (s->f->has_mtp && h.mtp_pend_pos >= 0)
+    s->mtp_pend_slot[(uint32_t)h.mtp_pend_pos % M5_RING_SLOTS] = h.mtp_pend_pos;
+  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp && h.pos > 0 && h.mtp_pos == h.pos - 1 &&
+                  h.mtp_pend_pos == h.pos - 1);
+  s->f->stream_idle = true;
   s->mtp_seed_from = -1, s->mtp_seed_step = 0, s->step_n = 0;
   s->back = 0, s->prompt_end = 0, s->broken = false;
   return true;
@@ -182,8 +192,9 @@ bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_E
   memcpy(&h, in, sizeof h);
   const char *bad = state_head_check(h.magic, M5_MARK_MAGIC, h.version, M5_MARK_VER, h.identity, m5_identity(s->f));
   bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos);
-  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > h.pos || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
-               h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
+  const int32_t max_mtp = h.pos > 0 ? h.pos - 1 : 0;
+  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > max_mtp || h.mtp_pos > s->mtp_pos || (!s->f->has_mtp && h.mtp_pos > 0) ||
+               h.mtp_pend_pos < -1 || h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
     bad = "m5: invalid MTP position in mark";
   if (bad)
     return osmos_fail(err, "%s", bad);
@@ -198,7 +209,13 @@ bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_E
   }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->mtp_pos = h.mtp_pos, s->mtp_pend_pos = h.mtp_pend_pos;
-  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp);
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
+  if (s->f->has_mtp && h.mtp_pend_pos >= 0)
+    s->mtp_pend_slot[(uint32_t)h.mtp_pend_pos % M5_RING_SLOTS] = h.mtp_pend_pos;
+  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp && h.pos > 0 && h.mtp_pos == h.pos - 1 &&
+                  h.mtp_pend_pos == h.pos - 1);
+  s->f->stream_idle = true;
   s->mtp_seed_from = -1, s->mtp_seed_step = 0, s->step_n = 0;
   s->back = 0, s->prompt_end = 0, s->broken = false;
   return true;

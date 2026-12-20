@@ -385,8 +385,9 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
 
 bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature) && s->temperature > 0; }
 
-static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
-                       const OsmosSampling *s, uint64_t pos0, int32_t *ids, char err[OSMOS_ERR])
+static bool draw_batch_u(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
+                         const OsmosSampling *s, const uint64_t *seeds, const uint64_t *pos, uint64_t pos0,
+                         int32_t *ids, char err[OSMOS_ERR])
 {
   if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
     return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
@@ -396,7 +397,7 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
     const uint32_t nr = rows - off < OSMOS_SAMPLE_MAX ? rows - off : OSMOS_SAMPLE_MAX;
     float u[OSMOS_SAMPLE_MAX];
     for (uint32_t i = 0; i < nr; i++)
-      u[i] = ops_draw_uniform(s->seed, pos0 + off + i);
+      u[i] = ops_draw_uniform(seeds ? seeds[off + i] : s->seed, pos ? pos[off + i] : pos0 + off + i);
     if (!ops_sample_batch(dev + (uint64_t)off * stride, e->vocab, nr, stride, s->temperature, s->top_p, s->top_k,
                           s->min_p, u, e->dpick, e->samp_scr, k ? k->stream : NULL) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
@@ -410,6 +411,17 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
   return true;
 }
 
+static bool kept_contiguous(const Osmos *e, uint32_t row0, uint32_t rows, KeptView *k, char err[OSMOS_ERR])
+{
+  *k = kept_of(e);
+  if (row0 + rows < row0 || row0 + rows > k->rows)
+    return osmos_fail(err, "the row's logits not kept");
+  for (uint32_t r = 0; r < rows; r++)
+    if (k->slot[row0 + r] < 0 || k->slot[row0 + r] != k->slot[row0] + (int32_t)r)
+      return osmos_fail(err, "the row's logits not kept");
+  return true;
+}
+
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR])
 {
@@ -420,13 +432,26 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
     return osmos_greedy(e, row0, rows, ids, err);
   if (!e || !ids || !rows)
     return osmos_fail(err, "no engine or rows");
-  const KeptView k = kept_of(e);
-  if (row0 + rows < row0 || row0 + rows > k.rows)
-    return osmos_fail(err, "the row's logits not kept");
-  for (uint32_t r = 0; r < rows; r++)
-    if (k.slot[row0 + r] < 0 || k.slot[row0 + r] != k.slot[row0] + (int32_t)r)
-      return osmos_fail(err, "the row's logits not kept");
-  return draw_batch(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, pos0, ids, err);
+  KeptView k;
+  if (!kept_contiguous(e, row0, rows, &k, err))
+    return false;
+  return draw_batch_u(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, NULL, NULL, pos0, ids, err);
+}
+
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (s && (!isfinite(s->temperature) || s->temperature < 0))
+    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
+  if (!osmos_sampled(s))
+    return osmos_greedy(e, row0, rows, ids, err);
+  if (!e || !seeds || !pos || !ids || !rows)
+    return osmos_fail(err, "no engine, seeds, positions, or rows");
+  KeptView k;
+  if (!kept_contiguous(e, row0, rows, &k, err))
+    return false;
+  return draw_batch_u(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, seeds, pos, 0, ids, err);
 }
 
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
@@ -454,7 +479,7 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
     if (except[i] >= 0 && (uint32_t)except[i] < e->vocab &&
         hipMemcpyAsync(e->drow + except[i], &ninf, sizeof ninf, hipMemcpyHostToDevice, st) != hipSuccess)
       return osmos_fail(err, "a GPU call failed (a row's copy)");
-  return draw_batch(e, e->drow, 1, e->vocab, &k, s, position, id, err);
+  return draw_batch_u(e, e->drow, 1, e->vocab, &k, s, NULL, NULL, position, id, err);
 }
 
 uint32_t osmos_block(const Osmos *e) { return e ? e->fam->block(e->impl) : 0; }

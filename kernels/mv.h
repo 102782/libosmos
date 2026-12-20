@@ -243,9 +243,11 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
       xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
     }
     const uint32_t c = s + lane;
-    // overlap Q8_0 / Q4_0 DRAM weight fetch (3 VGPRs/row) with the xl LDS write + barrier (0-ULP identical FMA order)
+    // overlap Q8_0 / Q4_0 / MXFP8 / BF16 DRAM weight fetch with the xl LDS write + barrier (0-ULP identical FMA order)
     uint16_t qd[R];
+    uint8_t qm[R];
     uint64_t qq[R];
+    uint4 bf[R];
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
       if (c < chunks) {
         const uint32_t q_off = T == quant::kQ8_0 ? 2u + (uint32_t) (lane & 3) * quant::kChunk
@@ -256,6 +258,26 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           __builtin_memcpy(&qd[q], b, sizeof qd[q]);
           __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+        }
+      }
+    } else if constexpr (T == quant::kMXFP8) {
+      if (c < chunks) {
+        const uint32_t q_off = 1u + (uint32_t) (lane & 3) * quant::kChunk;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          qm[q] = b[0];
+          __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+        }
+      }
+    } else if constexpr (T == quant::kBF16) {
+      if (c < chunks) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          __builtin_memcpy(&bf[q], b, sizeof bf[q]);
         }
       }
     }
@@ -282,6 +304,28 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
           for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
         }
+      } else if constexpr (T == quant::kMXFP8) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float d = quant::e8m0_m127(qm[q]);
+          const uint32_t w0 = (uint32_t) qq[q], w1 = (uint32_t) (qq[q] >> 32);
+#pragma unroll
+          for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+          for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+        }
+      } else if constexpr (T == quant::kBF16) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          v[q][0] = __uint_as_float(bf[q].x << 16);
+          v[q][1] = __uint_as_float(bf[q].x & 0xFFFF0000u);
+          v[q][2] = __uint_as_float(bf[q].y << 16);
+          v[q][3] = __uint_as_float(bf[q].y & 0xFFFF0000u);
+          v[q][4] = __uint_as_float(bf[q].z << 16);
+          v[q][5] = __uint_as_float(bf[q].z & 0xFFFF0000u);
+          v[q][6] = __uint_as_float(bf[q].w << 16);
+          v[q][7] = __uint_as_float(bf[q].w & 0xFFFF0000u);
+        }
       } else {
         for (int q = 0; q < R; q++) {
           int k;
@@ -292,7 +336,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
-        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
+        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kBF16) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);

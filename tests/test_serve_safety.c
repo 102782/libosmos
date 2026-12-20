@@ -54,6 +54,11 @@ struct Osmos
   uint32_t draft_calls;
   uint32_t greedy_calls;
   uint32_t sample_calls;
+  uint32_t sample_rows_calls;
+  bool saw_coalesced_3;
+  uint64_t last_seeds[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  uint64_t last_pos[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  uint32_t last_sample_rows;
 };
 
 static bool g_mock_gpu_alive = true;
@@ -349,6 +354,22 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
 {
   (void)s, (void)pos0;
   e->sample_calls++;
+  return mock_pick_rows(e, row0, rows, ids, err);
+}
+
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR])
+{
+  (void)s;
+  e->sample_rows_calls++;
+  e->last_sample_rows = rows;
+  if (rows <= OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
+  {
+    memcpy(e->last_seeds, seeds, rows * sizeof *seeds);
+    memcpy(e->last_pos, pos, rows * sizeof *pos);
+  }
+  if (rows == 3 && seeds[0] == 11 && seeds[1] == 22 && seeds[2] == 33 && pos[0] >= 4 && pos[1] >= 4 && pos[2] >= 4)
+    e->saw_coalesced_3 = true;
   return mock_pick_rows(e, row0, rows, ids, err);
 }
 
@@ -1088,6 +1109,39 @@ static void test_multi_and_round(void)
     out_s = run_session(&eng_dead, 1, true, dead_in, strlen(dead_in), 1, 0, &rc);
     g_mock_gpu_alive = true;
     assert(rc == 1 && strstr(out_s, "FATAL ") != NULL);
+    free(out_s);
+
+    /* F5: multi-lane sampled coalescing: 3 lanes with identical (temp, top_p, top_k, min_p) & distinct seeds coalesce
+       into 1 osmos_sample_rows launch per decode round while a 4th lane with a different temp stays separate */
+    Osmos eng_samp = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    const char *samp_in =
+        "GEN 20 rid=1 temp=1.0 min_p=0.005 seed=11 5,6,7\n"
+        "GEN 20 rid=2 temp=1.0 min_p=0.005 seed=22 8,9,10\n"
+        "GEN 20 rid=3 temp=1.0 min_p=0.005 seed=33 11,12,13\n"
+        "GEN 20 rid=4 temp=0.7 min_p=0.005 seed=44 14,15,16\n";
+    out_s = run_session(&eng_samp, 4, true, samp_in, strlen(samp_in), 4, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+    /* 4 prefill calls + 19 decode rounds for rid=4 = 23 osmos_sample_batch calls (NOT 4 + 4*19 = 80!),
+       and ~19 coalesced osmos_sample_rows calls covering rid=1..3 with exact per-lane seeds & positions */
+    assert(eng_samp.sample_rows_calls >= 15 && eng_samp.sample_rows_calls <= 22);
+    assert(eng_samp.sample_calls <= 30 && eng_samp.saw_coalesced_3);
+    free(out_s);
+
+    /* F6: coalesced osmos_sample_rows hitting NaN on a rejected draft row falls back per-lane/per-row without failing
+       (rid=1 has GEN 6 so it always holds k=2 -> row 1 is strictly rid=1's rejected draft while rid=2 is active) */
+    Osmos eng_nan = {.apart = true,
+                     .block = 2,
+                     .kv_pages = 16,
+                     .kv_page_tokens = 512,
+                     .inject_rejected_draft_nan = true,
+                     .next_tok = 7,
+                     .draft_toks = {99, 98},
+                     .draft_cnt = 2};
+    const char *nan_in =
+        "GEN 6 rid=1 spec=1 temp=1.0 seed=11 5,6,7\n"
+        "GEN 3 rid=2 spec=1 temp=1.0 seed=22 8,9,10\n";
+    out_s = run_session(&eng_nan, 2, true, nan_in, strlen(nan_in), 2, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_nan.sample_rows_calls >= 1);
     free(out_s);
   }
   printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP draft-cap/seed-skip, greedy coalescing, fatal exit & SRPT ok\n");

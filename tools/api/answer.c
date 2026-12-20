@@ -277,7 +277,7 @@ void answer_advance(Answer *s)
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
     delta(s, said, e);
-    if (which == 0 && s->d->header && (s->d->block_end || s->phase == PHASE_REASONING))
+    if (which == 0 && s->d->header && s->d->block_end)
       s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent, s->boundary = true;
     else if (which == 0 && s->phase == PHASE_REASONING)
       s->phase = PHASE_CONTENT, s->begun = false, s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent;
@@ -345,6 +345,12 @@ void answer_flush(Answer *s)
       const size_t lead = qchat_space_lead(shp + s->sent, n);
       s->sent += lead, n -= lead;
     }
+  }
+  if (s->d->loose && s->d->calls_open && s->d->calls_open[0] && n)
+  {
+    const char *at_call = memmem(shp + s->sent, n, s->d->calls_open, strlen(s->d->calls_open));
+    if (at_call)
+      n = (size_t)(at_call - (shp + s->sent));
   }
   delta(s, s->text.p + s->sent, n);
   s->sent += n;

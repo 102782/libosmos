@@ -548,6 +548,52 @@ static void test_a10_answer_hardening(void)
     answer_free(&s);
   }
 
+  /* 0.34.2 Q3+Q5+Q8b: mistral5 preserves thinking, streaming truncation never leaks [TOOL_CALLS] tail after content,
+     and banned tokens ([THINK] second block, [TOOL_CALLS] in [THINK], [ARGS], [CALL_ID]) stop before streaming */
+  CHECK(dm5->preserves == true);
+  static const struct
+  {
+    const char *text;
+    size_t want_sent;
+  } m5_trunc[] = {
+      {"hello [TOOL_CALLS]fn[ARGS]{\"x\": 1", 6},
+      {"[THINK]plan[/THINK]hello [TOOL_CALLS]fn[ARGS]{\"x\": 1", 25},
+      {"[THINK]plan[/THINK][TOOL_CALLS]fn[ARGS]{\"x\": 1", 19},
+  };
+  for (size_t i = 0; i < sizeof m5_trunc / sizeof *m5_trunc; i++)
+  {
+    s = (Answer){.fd = -1, .stream = false, .d = dm5, .phase = PHASE_CONTENT, .boundary = true};
+    json_puts(&s.text, m5_trunc[i].text);
+    answer_advance(&s);
+    answer_flush(&s);
+    if (s.sent != m5_trunc[i].want_sent)
+      fprintf(stderr, "m5 trunc %zu (%s): sent %zu, want %zu\n", i, m5_trunc[i].text, s.sent, m5_trunc[i].want_sent);
+    CHECK(s.sent == m5_trunc[i].want_sent);
+    answer_free(&s);
+  }
+  static const struct
+  {
+    const char *text;
+    size_t want_sent;
+  } m5_ban[] = {
+      {"[THINK]a[TOOL_CALLS]f[/THINK]b</s>", 8},
+      {"[THINK]a[/THINK][THINK]b[/THINK]c</s>", 16},
+      {"hello [ARGS]bad</s>", 6},
+      {"hello [CALL_ID]bad</s>", 6},
+      {"[THINK]a[THINK]b[/THINK]c</s>", 8},
+  };
+  for (size_t i = 0; i < sizeof m5_ban / sizeof *m5_ban; i++)
+  {
+    s = (Answer){.fd = -1, .stream = false, .d = dm5, .phase = PHASE_CONTENT, .boundary = true};
+    json_puts(&s.text, m5_ban[i].text);
+    answer_advance(&s);
+    if (s.phase != PHASE_DONE || s.sent != m5_ban[i].want_sent)
+      fprintf(stderr, "m5 ban %zu (%s): phase=%d sent=%zu, want DONE/%zu\n", i, m5_ban[i].text, (int)s.phase, s.sent,
+              m5_ban[i].want_sent);
+    CHECK(s.phase == PHASE_DONE && s.sent == m5_ban[i].want_sent);
+    answer_free(&s);
+  }
+
   printf("  A10+0.31.3 answer_advance linear (%lld ms), held prefix, COW shape & marks[] cap guard ok\n", (long long)dt);
 }
 
