@@ -696,15 +696,15 @@ static void test_dsa_1m_and_guards() {
   int32_t *dsel1 = d_alloc<int32_t>(TOPK);
   void* datt_scr = d_alloc<uint8_t>(m5_dsa_attn_scratch(32, HQ, HD));
   M5DsaBatch b_bad = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq1, dpos1, dptrs};
-  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, true, false, dout1, nullptr, datt_scr, nullptr));
-  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, true, true, dout1, nullptr, nullptr, nullptr));
+  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, M5_KV_FP8, false, dout1, nullptr, datt_scr, nullptr));
+  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, M5_KV_FP8, true, dout1, nullptr, nullptr, nullptr));
 
   // 2. Q8c overflow check: prefill WMMA FP16 Q*scale overflow MUST set b.overflow when Q is huge (1e6 * 1/16 > 65504)!
   std::vector<float> huge_q(HQ * HD, 2e6f);
   float* dQ_huge = d_up(huge_q);
   int32_t* dovf = d_up(std::vector<int32_t>{0});
   M5DsaBatch b_ovf = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq1, dpos1, dptrs, 0, 3000, nullptr, nullptr, 0, dovf};
-  CHECK(m5_dsa_attn(&b_ovf, dQ_huge, nullptr, nullptr, HQ, HD, TOPK, true, true, dout1, nullptr, nullptr, nullptr));
+  CHECK(m5_dsa_attn(&b_ovf, dQ_huge, nullptr, nullptr, HQ, HD, TOPK, M5_KV_FP8, true, dout1, nullptr, nullptr, nullptr));
   HIP_CHECK(hipDeviceSynchronize());
   CHECK(d_dn(dovf, 1)[0] != 0);
 
@@ -726,7 +726,7 @@ static void test_dsa_1m_and_guards() {
   CHECK(m5_dsa_ix_q_prep(diq_r, diw_r, NT, IX_H, IX_D, diq, diw, nullptr));
   M5DsaBatch b_mix = {3, NT, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq, dpos, dptrs, 2047u, CTX1M - 1u, dtoff, dtlen, 3u, nullptr};
   CHECK(m5_dsa_ix_select(&b_mix, diq, diw, IX_H, IX_D, TOPK, CTX1M, false, dsel, dnp, dscr, nullptr));
-  CHECK(m5_dsa_attn(&b_mix, dQ, dsel, dnp, HQ, HD, TOPK, true, false, dout, nullptr, datt_scr, nullptr));
+  CHECK(m5_dsa_attn(&b_mix, dQ, dsel, dnp, HQ, HD, TOPK, M5_KV_FP8, false, dout, nullptr, datt_scr, nullptr));
   HIP_CHECK(hipDeviceSynchronize());
   auto np_m = d_dn(dnp, NT), sel_m = d_dn(dsel, NT * TOPK);
   auto out_m = d_dn(dout, NT * HQ * HD);
@@ -739,7 +739,7 @@ static void test_dsa_1m_and_guards() {
     M5DsaBatch bs1 = {3, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds1, dp1, dptrs, poss[ti], poss[ti], nullptr, nullptr, 1u, nullptr};
     CHECK(m5_dsa_ix_select(&bs1, diq + (size_t) ti * IX_H * IX_D, diw + (size_t) ti * IX_H, IX_H, IX_D, TOPK,
                            poss[ti] + 1u, false, dsel1, dnp1, dscr, nullptr));
-    CHECK(m5_dsa_attn(&bs1, dQ + (size_t) ti * HQ * HD, dsel1, dnp1, HQ, HD, TOPK, true, false, dout1, nullptr,
+    CHECK(m5_dsa_attn(&bs1, dQ + (size_t) ti * HQ * HD, dsel1, dnp1, HQ, HD, TOPK, M5_KV_FP8, false, dout1, nullptr,
                       datt_scr, nullptr));
     HIP_CHECK(hipDeviceSynchronize());
     auto s1 = d_dn(dsel1, TOPK);
@@ -785,8 +785,8 @@ static void test_dsa_1m_and_guards() {
     float *do_dyn = d_alloc<float>(HQ * HD), *do_full = d_alloc<float>(HQ * HD);
     M5DsaBatch b_dyn = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds_s, dp_s, dptrs, 300u, 300u};
     M5DsaBatch b_full = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds_s, dp_s, dptrs};
-    CHECK(m5_dsa_attn(&b_dyn, dQ, nullptr, nullptr, HQ, HD, TOPK, true, false, do_dyn, nullptr, datt_scr, nullptr));
-    CHECK(m5_dsa_attn(&b_full, dQ, nullptr, nullptr, HQ, HD, TOPK, true, false, do_full, nullptr, datt_scr, nullptr));
+    CHECK(m5_dsa_attn(&b_dyn, dQ, nullptr, nullptr, HQ, HD, TOPK, M5_KV_FP8, false, do_dyn, nullptr, datt_scr, nullptr));
+    CHECK(m5_dsa_attn(&b_full, dQ, nullptr, nullptr, HQ, HD, TOPK, M5_KV_FP8, false, do_full, nullptr, datt_scr, nullptr));
     HIP_CHECK(hipDeviceSynchronize());
     check_bit_exact(d_dn(do_dyn, HQ * HD), d_dn(do_full, HQ * HD), "dsa_attn dynamic n_chunks short-ctx == full");
     d_free(ds_s); d_free(dp_s); d_free(do_dyn); d_free(do_full);
