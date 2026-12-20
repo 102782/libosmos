@@ -365,7 +365,7 @@ __global__ __launch_bounds__(32) void w4a4_route_one_kernel(
 
 __device__ inline int w4a4_cnt_bucket(int32_t c) { return c > kCntMid ? 0 : (c > kCntSmall ? 1 : (c > 1 ? 2 : 3)); }
 
-// Shared 1024-thread body building 4-bucket count-descending routing tables (33..64, 17..32, 2..16, 1; ties by expert id).
+// Shared 1024-thread body building 4-bucket routing tables, largest bucket first (33..64, 17..32, 2..16, 1; expert id order within each bucket).
 __device__ inline __attribute__((always_inline)) void w4a4_route_body(
     const int32_t* __restrict__ idx, const float* __restrict__ wtok, uint32_t n, uint32_t k, uint32_t E,
     uint32_t chunk, uint32_t max_ent, const void* const* __restrict__ tab, const float* __restrict__ scale_tab,
