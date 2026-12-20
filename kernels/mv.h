@@ -133,23 +133,30 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
     }
   } else {
     float4 xa[U][NT], xb[U][NT];
+#pragma unroll
     for (int u = 0; u < U; u++)
+#pragma unroll
       for (int t = 0; t < NT; t++) {
         const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) (c0 + u * kWave) * quant::kChunk);
         xa[u][t] = xp[0], xb[u][t] = xp[1];
       }
     float v[U][R][quant::kChunk];
+#pragma unroll
     for (int u = 0; u < U; u++) {
       const uint32_t c = c0 + u * kWave;
+#pragma unroll
       for (int q = 0; q < R; q++) {
         int k;
         const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
         quant::decode<T>(b, k, v[u][q]);
       }
     }
+#pragma unroll
     for (int u = 0; u < U; u++)
+#pragma unroll
       for (int t = 0; t < NT; t++) {
         const float4 a = xa[u][t], b = xb[u][t];
+#pragma unroll
         for (int q = 0; q < R; q++) {
           const float* vv = v[u][q];
           float s = acc[q][t];
@@ -172,20 +179,25 @@ __device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t*
   if (row0 >= rows) return;  // the whole wave: no lane of it is left to a shuffle
   const uint8_t* base[R];
   uint32_t rid[R];
+#pragma unroll
   for (int q = 0; q < R; q++)  // past the end: unused
     rid[q] = row0 + q < rows ? row0 + q : row0, base[q] = quant::row_base<T>(w, rid[q], cols);
   const uint32_t chunks = cols / quant::kChunk;
   float acc[R][NT];
+#pragma unroll
   for (int q = 0; q < R; q++)
+#pragma unroll
     for (int t = 0; t < NT; t++) acc[q][t] = 0.0f;
   // whole groups of U chunks, nothing branching inside one, so all U's loads (x's first: they depend on nothing) go
   // out before any is waited for; then the rest one chunk at a time. either way each row's chunks in order
   const uint32_t whole = chunks / (kWave * U) * (kWave * U);
   for (uint32_t c0 = lane; c0 < whole; c0 += kWave * U) step<T, NT, R, U>(base, rid, c0, xs, x, acc);
   for (uint32_t c0 = whole + lane; c0 < chunks; c0 += kWave) step<T, NT, R, 1>(base, rid, c0, xs, x, acc);
+#pragma unroll
   for (int q = 0; q < R; q++) {
     const bool valid = row0 + q < rows;
     const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{nullptr, 0};
+#pragma unroll
     for (int t = 0; t < NT; t++) {
       float s = acc[q][t];
       for (int o = kWave / 2; o > 0; o >>= 1) s += __shfl_xor(s, o, kWave);  // a + b = b + a: every lane the same

@@ -6,6 +6,25 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/run/gpu.h"
 
+uint64_t m5_seq_vram_bytes(const M5Forward *f)
+{
+  if (!f)
+    return 0;
+  const M5Geometry *g = &f->w->geo;
+  int ngdp = 0;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (g->is_gdp[l])
+      ngdp++;
+  const uint64_t conv_each =
+      gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
+  const uint64_t ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
+                                            (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
+  uint64_t b = (uint64_t)ngdp * (conv_each + ssm_each);
+  if (f->has_mtp)
+    b += (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F + GPU_BUFS_PAD;
+  return b + 4u * GPU_BUFS_PAD;
+}
+
 M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
 {
   osmos_clear(err);
@@ -23,23 +42,33 @@ M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
       gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
   const uint64_t ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
                                             (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
+  int ngdp = 0;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (g->is_gdp[l])
+      ngdp++;
 
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS));
-  if (ok && g->n_gdp > 0)
-    ok = m5_alloc(&s->bufs, &s->conv_slab, (uint64_t)g->n_gdp * conv_each) &&
-         m5_alloc(&s->bufs, &s->ssm_slab, (uint64_t)g->n_gdp * ssm_each);
+  if (ok && ngdp > 0)
+    ok = m5_alloc(&s->bufs, &s->conv_slab, (uint64_t)ngdp * conv_each) &&
+         m5_alloc(&s->bufs, &s->ssm_slab, (uint64_t)ngdp * ssm_each);
   if (ok)
   {
-    for (int gi = 0; gi < g->n_gdp; gi++)
-    {
-      s->conv_st[gi] = (float *)(s->conv_slab + (uint64_t)gi * conv_each);
-      s->ssm_st[gi] = (float *)(s->ssm_slab + (uint64_t)gi * ssm_each);
-    }
+    int k = 0;
+    for (int l = f->layer_lo; l < f->layer_hi; l++)
+      if (g->is_gdp[l])
+      {
+        const int gi = g->gdp_idx[l];
+        s->conv_st[gi] = (float *)(s->conv_slab + (uint64_t)k * conv_each);
+        s->ssm_st[gi] = (float *)(s->ssm_slab + (uint64_t)k * ssm_each);
+        k++;
+      }
   }
   if (ok && f->has_mtp)
     ok = m5_alloc(&s->bufs, &s->mtp_pend_h, (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F);
   if (!ok)
     return m5_seq_destroy(s), gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (sequence state)"), NULL;
+  if (!m5_mgpu_seq_create(f, s, err))
+    return m5_seq_destroy(s), NULL;
   return s;
 }
 
@@ -47,6 +76,7 @@ void m5_seq_destroy(M5Seq *s)
 {
   if (!s)
     return;
+  m5_mgpu_seq_destroy(s);
   if (s->f)
   {
     if (s->f->st)
@@ -62,13 +92,16 @@ bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR])
   osmos_clear(err);
   if (!s)
     return osmos_fail(err, "m5: no sequence");
-  if (!s->f->stream_idle && !gpu_stream_drain(s->f->st))
+  if ((!s->f->stream_idle || s->broken) && !m5_mgpu_drain_all(s->f))
   {
     s->broken = true;
     return osmos_fail(err, "m5: GPU call failed before sequence reset");
   }
   s->f->stream_idle = true;
   kv_pool_release(s->f->kv_pool, &s->kv);
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+      s->stage_seq[d]->kv_synced = 0;
   s->pos = 0, s->mtp_pos = 0, s->mtp_pend_pos = -1, s->mtp_seed_from = -1, s->mtp_seed_step = 0;
   for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
     s->mtp_pend_slot[k] = -1;
@@ -95,7 +128,7 @@ bool m5_seq_rollback(M5Seq *s, uint32_t n)
     return false;
   if (n && !s->f->stream_idle)
   {
-    if (!gpu_stream_drain(s->f->st))
+    if (!m5_mgpu_drain_all(s->f))
       return s->broken = true, false;
     s->f->stream_idle = true;
   }
@@ -113,6 +146,9 @@ bool m5_seq_rollback(M5Seq *s, uint32_t n)
     s->mtp_pend_pos = -1;
   s->mtp_ready = (s->f->has_mtp && s->pos > 0 && s->mtp_pos == s->pos - 1 && s->mtp_pend_pos == s->pos - 1);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
   return true;
 }
 

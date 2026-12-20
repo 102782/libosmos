@@ -960,14 +960,13 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
          mm_group(type, w1, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y1, yoff, ys, stream);
 }
 
-#if defined(__HIP__)
 #define MM_GROUP_SWIGLU_TYPES(F)                                                                           \
   F(kQ8_0) F(kFP8_128) F(kIQ3_XXS) F(kIQ3_S) F(kIQ2_XXS) F(kIQ2_XS) F(kIQ2_S) F(kIQ1_M) F(kIQ1_S)         \
   F(kIQ4_XS) F(kIQ4_NL) F(kQ4_K) F(kQ5_K) F(kQ6_K) F(kQ3_K) F(kQ2_K) F(kNVFP4) F(kMXFP4) F(kMXFP8) F(kQ2_0)
 #define MM_GROUP_SWIGLU_INK2_TYPES(F)                                                                      \
   F(kNVFP4) F(kMXFP8) F(kQ2_0) F(kQ8_0) F(kIQ1_S) F(kQ4_K) F(kIQ3_S) F(kIQ3_XXS) F(kIQ2_XXS) F(kIQ2_XS)   \
   F(kIQ2_S) F(kIQ1_M)
-#define MM_GROUP_CRELU2_TYPES(F) F(kMXFP4) F(kMXFP8) F(kQ8_0)
+#define MM_GROUP_CRELU2_TYPES(F) F(kMXFP4) F(kMXFP8) F(kQ8_0) F(kIQ1_M)
 
 template <quant::Type T, class S>
 bool group_swiglu_shape_ok(uint32_t rows, uint32_t cols) {
@@ -1077,7 +1076,6 @@ bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32
       inv_clamp, (_Float16*) xe16, overflow);
   return hipGetLastError() == hipSuccess;
 }
-#endif
 
 #define MM_DENSE_SWIGLU_TYPES(F) F(kQ8_0) F(kQ5_KR) F(kBF16) F(kBF16R) F(kQ4_0) F(kQ6_K)
 #define MM_DENSE_CRELU2_TYPES(F) F(kMXFP8) F(kQ8_0) F(kQ5_KR) F(kQ5_K) F(kBF16) F(kBF16R)
@@ -1167,24 +1165,18 @@ extern "C" bool mm_tokens_swiglu_x16(uint32_t type, const void* wg, const void* 
 }
 
 extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {
-#if defined(__HIP__)
   switch (type) {
 #define SWOK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
     MM_GROUP_SWIGLU_TYPES(SWOK)
 #undef SWOK
     default: return false;
   }
-#else
-  (void) type; (void) rows; (void) cols;
-  return false;
-#endif
 }
 
 extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
                                 uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
                                 const uint32_t* xoff, const int32_t* gidx, const float* scale, const uint32_t* yoff,
                                 float lim, void* xe16, int32_t* overflow, void* stream) {
-#if defined(__HIP__)
   if (!mm_group_swiglu_ok(type, rows, cols) || !wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt ||
       max_cnt > MM_MAX_TOKENS || !x16 || !xoff || !gidx || !yoff || !xe16 || !overflow)
     return false;
@@ -1198,26 +1190,15 @@ extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void
 #undef SWRUN
     default: return false;
   }
-#else
-  (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
-  (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) lim; (void) xe16; (void) overflow;
-  (void) stream;
-  return false;
-#endif
 }
 
 extern "C" bool mm_group_swiglu_ink2_ok(uint32_t type, uint32_t rows, uint32_t cols) {
-#if defined(__HIP__)
   switch (type) {
 #define SWIOK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
     MM_GROUP_SWIGLU_INK2_TYPES(SWIOK)
 #undef SWIOK
     default: return false;
   }
-#else
-  (void) type; (void) rows; (void) cols;
-  return false;
-#endif
 }
 
 extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
@@ -1225,7 +1206,6 @@ extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const
                                      const uint32_t* xoff, const int32_t* gidx, const float* sg, const float* su,
                                      const uint32_t* yoff, float gcap, float ucap, void* xe16, int32_t* overflow,
                                      void* stream) {
-#if defined(__HIP__)
   if (!wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
       !gidx || !sg || !su || !yoff || !xe16 || !overflow || !std::isfinite(gcap) || !(gcap > 0.0f) ||
       !std::isfinite(ucap) || !(ucap > 0.0f))
@@ -1241,12 +1221,6 @@ extern "C" bool mm_group_swiglu_ink2(uint32_t type, const void* const* wg, const
 #undef SWINK
     default: return false;
   }
-#else
-  (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
-  (void) x16; (void) xoff; (void) gidx; (void) sg; (void) su; (void) yoff; (void) gcap; (void) ucap; (void) xe16;
-  (void) overflow; (void) stream;
-  return false;
-#endif
 }
 
 extern "C" bool mm_clamped_relu2_x16_ok(uint32_t type, uint32_t rows, uint32_t cols) {
@@ -1274,17 +1248,12 @@ extern "C" bool mm_tokens_clamped_relu2_x16(uint32_t type, const void* w, uint32
 }
 
 extern "C" bool mm_group_clamped_relu2_ok(uint32_t type, uint32_t rows, uint32_t cols) {
-#if defined(__HIP__)
   switch (type) {
 #define CROK(t) case quant::t: return group_swiglu_type_ok<quant::t>(rows, cols);
     MM_GROUP_CRELU2_TYPES(CROK)
 #undef CROK
     default: return false;
   }
-#else
-  (void) type; (void) rows; (void) cols;
-  return false;
-#endif
 }
 
 extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
@@ -1292,7 +1261,6 @@ extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, con
                                        const uint32_t* xoff, const int32_t* gidx, const float* scale,
                                        const uint32_t* yoff, float clamp_scale, void* xe16, int32_t* overflow,
                                        void* stream) {
-#if defined(__HIP__)
   if (!wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt || max_cnt > MM_MAX_TOKENS || !x16 || !xoff ||
       !gidx || !yoff || !xe16 || !overflow || !std::isfinite(clamp_scale) || !(clamp_scale > 0.0f))
     return false;
@@ -1307,10 +1275,4 @@ extern "C" bool mm_group_clamped_relu2(uint32_t type, const void* const* wu, con
 #undef CRRUN
     default: return false;
   }
-#else
-  (void) type; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
-  (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) clamp_scale; (void) xe16;
-  (void) overflow; (void) stream;
-  return false;
-#endif
 }

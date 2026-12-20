@@ -3,9 +3,14 @@
 #include <string.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/m5_ops.h"
 #include "osmos/m5/forward.h"
 #include "osmos/m5/weights.h"
+#include "osmos/mem/kv_pool.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/gguf.h"
+#include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 
 #define M5_STEP_TOKENS 4096
 
@@ -72,6 +77,79 @@ static void e_destroy(void *p)
   free(e);
 }
 
+static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, bool inline_mtp)
+{
+  const M5Geometry *g = &w->geo;
+  uint64_t b = 0;
+  for (size_t i = 0; i < w->model->n_tensors; i++)
+  {
+    const GgufTensor *t = &w->model->tensors[i];
+    if (w->overlay && gguf_tensor(w->overlay, t->name))
+      continue;
+    b += t->bytes;
+  }
+  if (w->overlay)
+    for (size_t i = 0; i < w->overlay->n_tensors; i++)
+      b += w->overlay->tensors[i].bytes;
+  const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+  const uint32_t kv_pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
+  const M5KvFmt kf = o->kv_q4 ? M5_KV_Q4_0 : (g->fp8_kv_cache ? M5_KV_FP8 : M5_KV_BF16);
+  const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(kf, (uint32_t)g->head_dim);
+  b += (uint64_t)kv_pages * KV_PAGE_TOKENS * (uint64_t)(g->n_dsa + (inline_mtp ? 1 : 0)) * (kv_row + M5_IX_FP8_BYTES);
+  const uint32_t nl = o->lanes ? o->lanes : 1u;
+  b += (uint64_t)nl * (512ull << 20) + (1536ull << 20);
+  return b;
+}
+
+static bool resolve_m5_devices(const M5Weights *w, const OsmosOptions *o, bool inline_mtp, int out_devs[OSMOS_MAX_GPUS],
+                               uint32_t *out_n, char err[OSMOS_ERR])
+{
+  *out_n = 0;
+  if (!o->devices || !o->devices[0])
+    return true;
+  const int ng = gpu_device_count();
+  bool is_auto = false;
+  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
+    return false;
+  if (!is_auto)
+    return true;
+  if (ng <= 0)
+    return osmos_fail(err, "devices: no GPU devices available");
+  GpuDeviceInfo infos[OSMOS_MAX_GPUS];
+  int order[OSMOS_MAX_GPUS];
+  int n_ok = 0;
+  for (int d = 0; d < ng && n_ok < OSMOS_MAX_GPUS; d++)
+    if (gpu_device_info(d, &infos[n_ok]))
+      order[n_ok] = n_ok, n_ok++;
+  if (!n_ok)
+    return osmos_fail(err, "devices: could not query GPU device info");
+  /* Sort descending by bandwidth (tie-break lower device id) */
+  for (int i = 0; i < n_ok; i++)
+    for (int j = i + 1; j < n_ok; j++)
+    {
+      const GpuDeviceInfo *a = &infos[order[i]], *b = &infos[order[j]];
+      if (b->bw_gbps > a->bw_gbps || (b->bw_gbps == a->bw_gbps && b->id < a->id))
+      {
+        const int tmp = order[i];
+        order[i] = order[j], order[j] = tmp;
+      }
+    }
+  const uint64_t need = m5_total_need_est(w, o, inline_mtp);
+  uint64_t cap = 0;
+  uint32_t take = 0;
+  for (int i = 0; i < n_ok; i++)
+  {
+    const GpuDeviceInfo *inf = &infos[order[i]];
+    out_devs[take++] = inf->id;
+    const uint64_t usable = inf->free_bytes > FIT_HEADROOM ? inf->free_bytes - FIT_HEADROOM : 0;
+    cap += usable;
+    if (cap >= need)
+      break;
+  }
+  *out_n = take;
+  return true;
+}
+
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
 {
   const Model *m = pm;
@@ -92,7 +170,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
 
   const uint32_t step = osmos_step_tokens(o, M5_STEP_TOKENS);
-  const M5Options mo = {
+  M5Options mo = {
       .max_ctx = o->max_ctx,
       .max_tokens = step,
       .budget = o->budget,
@@ -107,7 +185,11 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .picks = e->picks,
       .int4 = o->int4,
       .int4_dense = o->int4_dense,
+      .kv_q4 = o->kv_q4,
+      .lanes = o->lanes,
   };
+  if (!resolve_m5_devices(m->w, o, inline_mtp, mo.devices, &mo.n_devices, err))
+    return e_destroy(e), NULL;
   if (!(e->f = m5_forward_create_with(m->w, &mo, err)))
     return e_destroy(e), NULL;
 
@@ -133,6 +215,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = m5_forward_kv_used(f);
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = m5_forward_resident_frac(f);
+  m5_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -196,7 +279,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_m5 = {
     "mistral5",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION |
-        OSMOS_TAKES_INT4,
+        OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES,
     OSMOS_FILES_OVERLAY,
     m_open,
     m_close,

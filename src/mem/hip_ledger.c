@@ -8,6 +8,7 @@
 
 #include "osmos/err_hip.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 
 /* the room's reading (DESIGN.md, "the build ledger"): memory taken is counted at once - HIP's,
    pinned, mapped slots alike - so a reading never overstates the room; memory freed from mapped slots is counted back
@@ -21,16 +22,31 @@ typedef struct
 {
   void *p;
   uint64_t bytes;
+  bool host; /* true: host RAM pool on discrete GPU; false: VRAM pool (unified ignores) */
 } Entry;
 
 struct OsmosLedger
 {
-  uint64_t room, taken, kept; /* the room past what it holds (read, plus taken); what it holds; the RAM kept */
-  bool read;                  /* its room this machine's (false: a test's, never read) */
-  uint32_t n, cap;            /* the table's entries and slots (a power of 2, grown at half full) */
+  uint64_t room, taken, kept;   /* VRAM room/taken on discrete; shared room/taken on unified */
+  uint64_t ram_room, ram_taken; /* discrete host RAM pool room/taken (0 on unified) */
+  bool read;                    /* its room this machine's (false: a test's, never read) */
+  bool discrete;                /* true: VRAM and host RAM tracked independently */
+  uint32_t n, cap;              /* the table's entries and slots (a power of 2, grown at half full) */
   Entry *e;
   char why[192];
 };
+
+static uint64_t vram_now(void)
+{
+  size_t f = 0, t = 0;
+  return hipMemGetInfo(&f, &t) == hipSuccess ? (uint64_t)f : 0;
+}
+
+static uint64_t ram_now(uint64_t kept)
+{
+  const uint64_t a = fit_ram_available();
+  return a > kept ? a - kept : 0;
+}
 
 static uint64_t room_now(uint64_t kept)
 {
@@ -60,6 +76,26 @@ static uint64_t room_settled(uint64_t kept)
   return a;
 }
 
+static void discrete_settled(uint64_t kept, uint64_t *v_out, uint64_t *r_out)
+{
+  uint64_t va = vram_now(), ra = ram_now(kept);
+  for (int i = 0; i < LEDGER_WAIT_NAPS; i++)
+  {
+    nap(LEDGER_NAP_MS);
+    const uint64_t vb = vram_now(), rb = ram_now(kept);
+    const uint64_t dv = vb > va ? vb - va : va - vb;
+    const uint64_t dr = rb > ra ? rb - ra : ra - rb;
+    if (dv < LEDGER_STILL && dr < LEDGER_STILL)
+    {
+      *v_out = vb < va ? vb : va;
+      *r_out = rb < ra ? rb : ra;
+      return;
+    }
+    va = vb, ra = rb;
+  }
+  *v_out = va, *r_out = ra;
+}
+
 OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
 {
   size_t f = 0, t = 0;
@@ -70,7 +106,19 @@ OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
   if (!l)
     return osmos_fail(err, "out of memory (the ledger)"), NULL;
   l->kept = ram_kept, l->read = true;
-  l->room = fit_room((uint64_t)f, fit_ram_available(), ram_kept);
+  int dev = 0;
+  GpuDeviceInfo info;
+  if (hipGetDevice(&dev) == hipSuccess && gpu_device_info(dev, &info) && !info.integrated)
+  {
+    l->discrete = true;
+    l->room = (uint64_t)f;
+    l->ram_room = ram_now(ram_kept);
+  }
+  else
+  {
+    l->discrete = false;
+    l->room = fit_room((uint64_t)f, fit_ram_available(), ram_kept);
+  }
   return l;
 }
 
@@ -82,6 +130,14 @@ OsmosLedger *ledger_create_room(uint64_t room, uint64_t ram_kept)
   return l;
 }
 
+OsmosLedger *ledger_create_discrete(uint64_t vram_room, uint64_t ram_room, uint64_t ram_kept)
+{
+  OsmosLedger *l = calloc(1, sizeof *l);
+  if (l)
+    l->room = vram_room, l->ram_room = ram_room, l->kept = ram_kept, l->discrete = true;
+  return l;
+}
+
 void ledger_destroy(OsmosLedger *l)
 {
   if (!l)
@@ -90,36 +146,74 @@ void ledger_destroy(OsmosLedger *l)
   free(l);
 }
 
+bool ledger_is_discrete(const OsmosLedger *l) { return l && l->discrete; }
+
 void ledger_read(OsmosLedger *l)
 {
-  if (l && l->read)
+  if (!l || !l->read)
+    return;
+  if (l->discrete)
+  {
+    l->room = vram_now() + l->taken;
+    l->ram_room = ram_now(l->kept) + l->ram_taken;
+  }
+  else
     l->room = room_now(l->kept) + l->taken;
 }
 
 static void settle(OsmosLedger *l)
 {
-  if (l->read)
+  if (!l || !l->read)
+    return;
+  if (l->discrete)
+  {
+    uint64_t vf = 0, rf = 0;
+    discrete_settled(l->kept, &vf, &rf);
+    l->room = vf + l->taken;
+    l->ram_room = rf + l->ram_taken;
+  }
+  else
     l->room = room_settled(l->kept) + l->taken;
 }
 
-uint64_t ledger_left(const OsmosLedger *l)
+static uint64_t pool_left(uint64_t room, uint64_t taken)
 {
-  if (!l)
-    return UINT64_MAX;
-  if (l->taken > UINT64_MAX - FIT_HEADROOM)
+  if (taken > UINT64_MAX - FIT_HEADROOM)
     return 0;
-  const uint64_t used = l->taken + FIT_HEADROOM;
-  return l->room > used ? l->room - used : 0;
+  const uint64_t used = taken + FIT_HEADROOM;
+  return room > used ? room - used : 0;
 }
 
-uint64_t ledger_left_settled(OsmosLedger *l)
+uint64_t ledger_vram_left(const OsmosLedger *l) { return !l ? UINT64_MAX : pool_left(l->room, l->taken); }
+
+uint64_t ledger_vram_left_settled(OsmosLedger *l)
 {
   if (l)
     settle(l);
-  return ledger_left(l);
+  return ledger_vram_left(l);
 }
 
-uint64_t ledger_taken(const OsmosLedger *l) { return l ? l->taken : 0; }
+uint64_t ledger_ram_left(const OsmosLedger *l)
+{
+  if (!l)
+    return UINT64_MAX;
+  return l->discrete ? pool_left(l->ram_room, l->ram_taken) : pool_left(l->room, l->taken);
+}
+
+uint64_t ledger_ram_left_settled(OsmosLedger *l)
+{
+  if (l)
+    settle(l);
+  return ledger_ram_left(l);
+}
+
+uint64_t ledger_left(const OsmosLedger *l) { return ledger_vram_left(l); }
+
+uint64_t ledger_left_settled(OsmosLedger *l) { return ledger_vram_left_settled(l); }
+
+uint64_t ledger_vram_taken(const OsmosLedger *l) { return l ? l->taken : 0; }
+uint64_t ledger_ram_taken(const OsmosLedger *l) { return !l ? 0 : (l->discrete ? l->ram_taken : l->taken); }
+uint64_t ledger_taken(const OsmosLedger *l) { return !l ? 0 : (l->discrete ? l->taken + l->ram_taken : l->taken); }
 
 const char *ledger_why(const OsmosLedger *l) { return l ? l->why : ""; }
 
@@ -169,31 +263,43 @@ static const char *size_of(char out[24], uint64_t b)
 }
 
 /* the allocation's bytes past the room: refused (why kept), else counted - a refusal only on a settled reading */
-static bool take(OsmosLedger *l, size_t bytes)
+static bool take_pool(OsmosLedger *l, size_t bytes, bool host)
 {
   if (!l)
     return true;
-  if ((uint64_t)bytes > ledger_left(l))
-    settle(l);
-  if ((uint64_t)bytes > ledger_left(l))
+  const bool use_ram = l->discrete && host;
+  uint64_t left = use_ram ? ledger_ram_left(l) : ledger_vram_left(l);
+  if ((uint64_t)bytes > left)
   {
-    char asked[24], left[24];
-    snprintf(l->why, sizeof l->why, "%s asked, %s left (of the GPU's memory or the RAM past %.1f GiB kept)",
-             size_of(asked, bytes), size_of(left, ledger_left(l)), (double)l->kept / (1ull << 30));
+    settle(l);
+    left = use_ram ? ledger_ram_left(l) : ledger_vram_left(l);
+  }
+  if ((uint64_t)bytes > left)
+  {
+    char asked[24], lefts[24];
+    if (l->discrete)
+      snprintf(l->why, sizeof l->why, "%s asked, %s %s left%s", size_of(asked, bytes), size_of(lefts, left),
+               use_ram ? "host RAM" : "VRAM", use_ram ? " (past --fill)" : "");
+    else
+      snprintf(l->why, sizeof l->why, "%s asked, %s left (of the GPU's memory or the RAM past %.1f GiB kept)",
+               size_of(asked, bytes), size_of(lefts, left), (double)l->kept / (1ull << 30));
     return false;
   }
-  l->taken += bytes;
+  if (use_ram)
+    l->ram_taken += bytes;
+  else
+    l->taken += bytes;
   l->why[0] = 0; /* (a refusal said once: never another failure's) */
   return true;
 }
 
 /* the pointer kept with its bytes (no memory for the table: counted, never given back - the ledger stricter, never
    looser) */
-static void note(OsmosLedger *l, void *p, size_t bytes)
+static void note_pool(OsmosLedger *l, void *p, size_t bytes, bool host)
 {
   if (!l || !p || (2 * (l->n + 1) > l->cap && !grow(l)))
     return;
-  place(l->e, l->cap, (Entry){p, bytes});
+  place(l->e, l->cap, (Entry){p, bytes, l->discrete && host});
   l->n++;
 }
 
@@ -205,12 +311,15 @@ static void give_back(OsmosLedger *l, void *p)
   for (uint32_t i = slot(p, l->cap); l->e[i].p; i = (i + 1) & m)
     if (l->e[i].p == p)
     {
-      l->taken -= l->e[i].bytes;
+      if (l->discrete && l->e[i].host)
+        l->ram_taken -= l->e[i].bytes <= l->ram_taken ? l->e[i].bytes : l->ram_taken;
+      else
+        l->taken -= l->e[i].bytes <= l->taken ? l->e[i].bytes : l->taken;
       l->n--;
       uint32_t j = i; /* the run after it re-placed (deletion from open addressing) */
       for (;;)
       {
-        l->e[j] = (Entry){NULL, 0};
+        l->e[j] = (Entry){NULL, 0, false};
         uint32_t k = j;
         for (;;)
         {
@@ -227,13 +336,25 @@ static void give_back(OsmosLedger *l, void *p)
     }
 }
 
-bool ledger_reserve(OsmosLedger *l, size_t bytes) { return take(l, bytes); }
+bool ledger_reserve(OsmosLedger *l, size_t bytes) { return take_pool(l, bytes, false); }
 void ledger_unreserve(OsmosLedger *l, size_t bytes)
 {
   if (l)
     l->taken -= bytes <= l->taken ? bytes : l->taken;
 }
-void ledger_keep(OsmosLedger *l, void *p, size_t bytes) { note(l, p, bytes); }
+void ledger_keep(OsmosLedger *l, void *p, size_t bytes) { note_pool(l, p, bytes, false); }
+
+bool ledger_reserve_host(OsmosLedger *l, size_t bytes) { return take_pool(l, bytes, true); }
+void ledger_unreserve_host(OsmosLedger *l, size_t bytes)
+{
+  if (!l)
+    return;
+  if (l->discrete)
+    l->ram_taken -= bytes <= l->ram_taken ? bytes : l->ram_taken;
+  else
+    l->taken -= bytes <= l->taken ? bytes : l->taken;
+}
+void ledger_keep_host(OsmosLedger *l, void *p, size_t bytes) { note_pool(l, p, bytes, true); }
 void ledger_release(OsmosLedger *l, void *p) { give_back(l, p); }
 
 hipError_t ledger_malloc(OsmosLedger *l, void **p, size_t bytes)
@@ -241,13 +362,13 @@ hipError_t ledger_malloc(OsmosLedger *l, void **p, size_t bytes)
   if (!p)
     return hipErrorInvalidValue;
   *p = NULL;
-  if (!take(l, bytes))
+  if (!take_pool(l, bytes, false))
     return hipErrorOutOfMemory;
   const hipError_t r = hipMalloc(p, bytes);
   if (r != hipSuccess)
     ledger_unreserve(l, bytes), *p = NULL;
   else
-    note(l, *p, bytes);
+    note_pool(l, *p, bytes, false);
   return r;
 }
 
@@ -256,13 +377,13 @@ hipError_t ledger_host_malloc(OsmosLedger *l, void **p, size_t bytes, unsigned i
   if (!p)
     return hipErrorInvalidValue;
   *p = NULL;
-  if (!take(l, bytes))
+  if (!take_pool(l, bytes, true))
     return hipErrorOutOfMemory;
   const hipError_t r = hipHostMalloc(p, bytes, flags);
   if (r != hipSuccess)
-    ledger_unreserve(l, bytes), *p = NULL;
+    ledger_unreserve_host(l, bytes), *p = NULL;
   else
-    note(l, *p, bytes);
+    note_pool(l, *p, bytes, true);
   return r;
 }
 

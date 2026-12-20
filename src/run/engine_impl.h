@@ -57,6 +57,8 @@ enum
   OSMOS_TAKES_DRAFTER_FEATURE = 1u << 13, /* a llama.cpp-layout DFlash2 drafter's feature (Qwen's) */
   OSMOS_TAKES_VISION = 1u << 12, /* image rows (osmos/run/engine.h's vision): its step_spans, its facts' vision */
   OSMOS_TAKES_INT4 = 1u << 14,   /* opt-in whole-engine W4A4 execution (osmos/gpu/w4a4.h) */
+  OSMOS_TAKES_KV_Q4 = 1u << 15,  /* native Q4_0 KV cache (Mistral 5) */
+  OSMOS_TAKES_DEVICES = 1u << 16, /* multi-GPU pipeline split (--devices, Mistral 5) */
 };
 
 typedef struct OsmosFamily

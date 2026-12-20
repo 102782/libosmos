@@ -174,6 +174,24 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
     }
   }
+  // CUDA (170-SM sm_120): saturate SMs on short-row matrices (WPB=4, R=1) and hide GDDR7 latency with U=4 on Q5_KR/MXFP8 (0-ULP).
+  if constexpr (osmos_cuda && T == quant::kQ5_KR) {
+    if constexpr (NT == 1) {
+      if (rows <= 2048u) return call_nt<T, NT, 1, 2, 4>(w, rows, cols, x, xs, out, s);
+      if (cols >= 2048u) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
+      return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
+    } else if constexpr (NT <= 4) {
+      return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
+    }
+  }
+  if constexpr (osmos_cuda && T == quant::kMXFP8 && NT == 1) {
+    if (rows <= 4096u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+    if (cols >= 2048u) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+  }
+  if constexpr (osmos_cuda && T == quant::kQ8_0 && NT == 1) {
+    if (rows <= 512u) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
+    if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+  }
   // MXFP8 matrices on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=2 (+22%), NT=2 U=4 (+12%), NT=3 U=2 (+8%),
   // NT=4 U=1, NT=5..7 U=2 (+15-30%), tall NT=8 U=2 (+18%). Same lane fmaf order.
   if constexpr (T == quant::kMXFP8) {

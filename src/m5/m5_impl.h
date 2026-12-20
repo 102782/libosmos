@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
@@ -13,6 +14,7 @@
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/mem/moe_stage.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
@@ -50,11 +52,12 @@ struct M5Forward
 {
   OsmosLedger *ledger;
   const M5Weights *w;
-  uint32_t max_tokens, max_ctx, logit_rows, x16_tokens;
+  uint32_t max_tokens, max_ctx, logit_rows, x16_tokens, lanes;
   uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
-  bool whole, q8, kv_full, has_mtp, draft_depth, vision;
+  bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4;
+  M5KvFmt kv_fmt, mtp_kv_fmt;
   bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
   int64_t w4_dense_delta;
@@ -187,6 +190,17 @@ struct M5Forward
   OsmosProbe probe;
   void *probe_arg;
   GpuBufs bufs;
+
+  /* Multi-GPU pipeline layer split (single-GPU: is_primary=is_last=true, layer_lo=0, layer_hi=n_layers, n_stages=1) */
+  int device_id;
+  int layer_lo, layer_hi;
+  bool is_primary, is_last;
+  uint32_t moe_slot_base, mtp_moe_slot;
+  uint32_t n_stages;
+  struct M5Forward *stages[OSMOS_MAX_GPUS];
+  float *h_bounce_R, *h_bounce_h;
+  OsmosLedger *stage_ledger;
+  uint64_t stage_moe_bytes;
 };
 
 struct M5Seq
@@ -210,6 +224,8 @@ struct M5Seq
   float *ssm_st[M5_MAX_LAYERS];  /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][H][V][K] */
   float *mtp_pend_h;             /* [M5_RING_SLOTS][D] ring of trunk post-norm hiddens at pos % M5_RING_SLOTS */
   int32_t mtp_pend_slot[M5_RING_SLOTS]; /* trunk position stored in each mtp_pend_h ring slot (-1 = empty) */
+  struct M5Seq *stage_seq[OSMOS_MAX_GPUS]; /* stage_seq[0] = self; secondary GPU stages' sequence state */
+  uint32_t kv_synced;            /* secondary stage: pages already synced to kv.d_pages */
 };
 
 typedef struct M5StepSpan
@@ -275,7 +291,7 @@ static inline const void *m5_dev(const M5Forward *f, const GgufTensor *t)
 bool m5_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool m5_pinned(GpuBufs *b, void *p, uint64_t bytes);
 bool m5_resident_load(M5Forward *f, char *err);
-uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp);
+uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4);
 bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err);
 bool m5_stream_bufs_make(M5Forward *f, char *err);
 bool m5_seen(M5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
@@ -301,7 +317,7 @@ void m5_ahead_issue(M5Forward *f, int layer_id, uint32_t n, uint32_t gk);
 
 /* Layers & MoE (hip_m5_layer.c / hip_m5_moe.c) */
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
-                const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, bool fp8_kv,
+                const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, M5KvFmt kv_fmt,
                 uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, const float *x_in,
                 bool on_x, bool read, float *out, int layer_id);
 bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
@@ -309,6 +325,26 @@ bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_b
 bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
                 uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
                 float *out_sh, int layer_id, const M5MoePrefetch *pf);
+uint64_t m5_seq_vram_bytes(const M5Forward *f);
+bool m5_layer_prep_at(M5Forward *f, int l, uint32_t n, bool read, bool *on_x);
 bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x);
 bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, int l,
               bool read, bool *on_x);
+
+/* Multi-GPU pipeline layer split (hip_m5_mgpu.c / hip_m5_make.c) */
+bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t);
+void m5_stage_init_fields(M5Forward *s, const M5Weights *w, const M5Options *o, OsmosLedger *ledger, int dev, int lo,
+                          int hi, bool primary, bool last);
+bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks, char *err);
+void m5_stage_destroy_body(M5Forward *f);
+bool m5_mgpu_plan(const M5Forward *f, const M5Options *o, uint32_t kv_pages, uint32_t layer_lo[OSMOS_MAX_GPUS],
+                  uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const uint32_t layer_lo[OSMOS_MAX_GPUS],
+                           const uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+void m5_mgpu_destroy_stages(M5Forward *f);
+bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos,
+                  uint32_t max_len, bool read, bool *on_x, char err[OSMOS_ERR]);
+bool m5_mgpu_seq_create(M5Forward *f, M5Seq *s, char err[OSMOS_ERR]);
+void m5_mgpu_seq_destroy(M5Seq *s);
+bool m5_mgpu_drain_all(const M5Forward *f);
+const M5Forward *m5_mgpu_stage_for_layer(const M5Forward *f, int l, uint32_t *idx_out);

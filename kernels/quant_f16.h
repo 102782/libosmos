@@ -432,7 +432,7 @@ constexpr SignMasks make_sign_masks() {
   }
   return t;
 }
-static __constant__ SignMasks kSignMasks = make_sign_masks();
+static QUANT_GRID SignMasks kSignMasks = make_sign_masks();
 
 // any 8 sign bits as f16 sign masks: byte i's bit j negative - bit 15 of half j (IQ2_S's explicit signs)
 struct SignMasks8 {
@@ -445,7 +445,7 @@ constexpr SignMasks8 make_sign_masks8() {
       t.m[i][p] = (uint32_t) ((i >> (2 * p)) & 1) << 15 | (uint32_t) ((i >> (2 * p + 1)) & 1) << 31;
   return t;
 }
-static __constant__ SignMasks8 kSignMasks8 = make_sign_masks8();
+static QUANT_GRID SignMasks8 kSignMasks8 = make_sign_masks8();
 
 // the grid's |values| a chunk rounded to f16, then the signs (db's and the chunk's) one xor a pair:
 // a = |db| >= +0 so a * grid never produces -0, allowing fused v_fma_mixlo_f16 / v_fma_mixhi_f16 with 0-ULP exact bits

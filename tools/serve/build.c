@@ -60,7 +60,10 @@ static bool is_memory_refusal(const char *err)
 static bool build_once(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const OsmosOptions *o,
                        char err[OSMOS_ERR])
 {
-  if (!(sv->e = osmos_create(m, o, err)))
+  OsmosOptions opt = *o;
+  if (!opt.lanes && lanes > 0)
+    opt.lanes = (uint32_t)lanes;
+  if (!(sv->e = osmos_create(m, &opt, err)))
     return false;
   uint64_t room = 0;
   const bool int4_experts = o->int4 && !o->int4_dense && osmos_facts(m).streams;

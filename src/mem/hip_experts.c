@@ -47,6 +47,7 @@ void experts_destroy(Experts *e)
     return;
   membrane_destroy(e->mem); /* its readers stopped, then its memory */
   host_slots_destroy(e->stream), host_slots_destroy(e->slots);
+  dev_experts_destroy(&e->dev);
   w4a4_experts_destroy(&e->w4);
   memset(e, 0, sizeof *e);
 }
@@ -57,6 +58,8 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   const uint32_t ML = s->n_moe_layers, E = s->n_experts;
   if (!ML)
     return true;
+  if (ledger_is_discrete(s->ledger) && s->budget > s->fixed_bytes)
+    return experts_setup_discrete(s, err);
   const size_t n = (size_t)ML * E;
   PoolUnit *units = calloc(n, sizeof *units);
   uint32_t *order = experts_order(ML, E, s->picks, s->picks_per_layer);
@@ -103,8 +106,24 @@ uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)
   OsmosLedger *own = l ? NULL : ledger_create(FIT_RAM_FREE, err); /* (a caller with none: the machine as it stands) */
   if (!l && !own)
     return 1;
-  const uint64_t left = ledger_left_settled(l ? l : own);
+  OsmosLedger *use = l ? l : own;
+  uint64_t avail = 0;
+  if (ledger_is_discrete(use))
+  {
+    const uint64_t vl = ledger_vram_left_settled(use);
+    const uint64_t rl = ledger_ram_left_settled(use);
+    const uint64_t vu = vl > FIT_SLACK ? vl - FIT_SLACK : 0;
+    const uint64_t ru = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+    avail = vu <= UINT64_MAX - ru ? vu + ru : UINT64_MAX;
+  }
+  else
+  {
+    const uint64_t left = ledger_left_settled(use);
+    avail = left > FIT_SLACK ? left - FIT_SLACK : 0;
+  }
   ledger_destroy(own);
+  if (!avail)
+    return 1;
   /* leave FIT_SLACK past FIT_HEADROOM: hipHostRegister page tables (~5 MiB/GiB) plus MemAvailable wobble */
-  return left > FIT_SLACK ? fixed + (left - FIT_SLACK) : 1;
+  return fixed <= UINT64_MAX - avail ? fixed + avail : UINT64_MAX;
 }

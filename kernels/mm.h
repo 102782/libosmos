@@ -383,7 +383,9 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
     }
   };
   f8 acc[RM][RN];
+#pragma unroll
   for (int i = 0; i < RM; i++)
+#pragma unroll
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int cur_step = stage_len(0);
   if constexpr (NR > 1) {
@@ -419,20 +421,26 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       if constexpr (PipeB) {
         osmos_fb bc[RN];
+#pragma unroll
         for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
 #pragma unroll
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
           osmos_fb bn[RN];
+#pragma unroll
           for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           if (g + 1 < G) {
             const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
+#pragma unroll
             for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
           }
+#pragma unroll
           for (int j = 0; j < RN; j++)
             if (live[j])
+#pragma unroll
               for (int i = 0; i < RM; i++) acc[i][j] = osmos_mma(a[i], bc[j], acc[i][j]);
           if (g + 1 < G)
+#pragma unroll
             for (int j = 0; j < RN; j++) bc[j] = bn[j];
         }
       } else {
@@ -440,22 +448,29 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
           osmos_fb b[RN];
+#pragma unroll
           for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           const uint64_t g_off = g_base + (uint64_t) g * kFrag;
+#pragma unroll
           for (int j = 0; j < RN; j++) b[j] = osmos_load_b(xb[j] + g_off);
           // Guarded WMMA keeps per-j vmcnt waits overlapped with b[j+1..RN-1] loads and prevents LLVM from hoisting
           // all G iterations' global loads at once.
+#pragma unroll
           for (int j = 0; j < RN; j++)
             if (live[j])
+#pragma unroll
               for (int i = 0; i < RM; i++) acc[i][j] = osmos_mma(a[i], b[j], acc[i][j]);
         }
       }
     }
     if (!more_p) {  // the partition's sum done: into the running sum, the next from zero
+#pragma unroll
       for (int i = 0; i < RM; i++)
+#pragma unroll
         for (int j = 0; j < RN; j++) {
           if (p == 0) run[i][j] = acc[i][j];
           else
+#pragma unroll
             for (int e = 0; e < 8; e++) run[i][j][e] += acc[i][j][e];
           acc[i][j] = f8{};
         }
@@ -499,6 +514,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -512,9 +528,11 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     __syncthreads();
     float (*epi)[kEpiStride] = (float (*)[kEpiStride]) ((uint8_t*) lds2 + wave * kTile * kEpiStride * sizeof(float));
     const int lane = threadIdx.x & 31, half_w = lane >> 4, dr = lane & 15;
+#pragma unroll
     for (int j = 0; j < RN; j++) {
       const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
       if (t_tile >= n) continue;
+#pragma unroll
       for (int i = 0; i < RM; i++) {
         const uint32_t r = row0 + (wr * RM + i) * kTile;
         if (r >= rows) continue;
@@ -534,10 +552,13 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     }
     return;
   }
+#pragma unroll
   for (int j = 0; j < RN; j++)
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t r = row0 + (wr * RM + i) * kTile;
       if (r >= rows) continue;
+#pragma unroll
       for (int e = 0; e < 8; e++) {
         const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
         if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
@@ -574,6 +595,7 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -661,6 +683,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -711,7 +734,9 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
       }
     }
   };
+#pragma unroll
   for (int i = 0; i < RM; i++)
+#pragma unroll
     for (int j = 0; j < RN; j++) acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
   int p = 0;
   uint32_t sl = 0;
@@ -731,6 +756,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
       const _Float16* lu = lds2[1] + sp * BM * RL;
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       osmos_fb bc[RN];
+#pragma unroll
       for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
 #pragma unroll
       for (int g = 0; g < G; g++) {
@@ -738,8 +764,10 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
         osmos_fa ag[RM], au[RM];
         if (g + 1 < G) {
           const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
+#pragma unroll
           for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
         }
+#pragma unroll
         for (int i = 0; i < RM; i++) {
           if constexpr (kSwiz) {
             const int lr = (wr * RM + i) * kTile + (threadIdx.x & 15);
@@ -751,12 +779,16 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
             au[i] = osmos_load_a(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
           }
         }
+#pragma unroll
         for (int j = 0; j < RN; j++)
           if (live[j]) {
+#pragma unroll
             for (int i = 0; i < RM; i++) acc_g[i][j] = osmos_mma(ag[i], bc[j], acc_g[i][j]);
+#pragma unroll
             for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(au[i], bc[j], acc_u[i][j]);
           }
         if (g + 1 < G)
+#pragma unroll
           for (int j = 0; j < RN; j++) bc[j] = bn[j];
       }
     }
@@ -765,10 +797,13 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
     const int np = more_p ? p : p + 1;
     const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
     if (!more_p) {
+#pragma unroll
       for (int i = 0; i < RM; i++)
+#pragma unroll
         for (int j = 0; j < RN; j++) {
           if (p == 0) run_g[i][j] = acc_g[i][j], run_u[i][j] = acc_u[i][j];
           else
+#pragma unroll
             for (int e = 0; e < 8; e++) run_g[i][j][e] += acc_g[i][j][e], run_u[i][j][e] += acc_u[i][j][e];
           acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
         }
@@ -785,9 +820,11 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) ((uint8_t*) lds2 + wave * kTile * kHStride * sizeof(_Float16));
   const int lane = threadIdx.x & 31;
   bool over = false;
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t_base = c0 + (wc * RN + j) * kTile;
     if (t_base >= n16) continue;
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t r0 = row0 + (wr * RM + i) * kTile;
       if (r0 >= rows) continue;
@@ -944,6 +981,7 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
   const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -965,9 +1003,11 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
     f8 run[RM][RN];
     gemm_body<T, S, RM, RN, WR, WC, true, true>(w, s * gm.dim + d0, (s + 1) * gm.dim, cols, xb, live, wr, smem.lds2, run);
     __syncthreads();  // all waves done reading smem.lds2 in gemm_body
+#pragma unroll
     for (int j = 0; j < RN; j++) {
       const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
       if (t_tile >= n) continue;
+#pragma unroll
       for (int i = 0; i < RM; i++) {
         const uint32_t d_base = d0 + (wr * RM + i) * kTile;
         if (d_base >= gm.dim) continue;
@@ -997,9 +1037,11 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
     if (s + 1 < gm.hc) __syncthreads();  // smem free for the next stream's gemm_body
   }
   bool over = false;
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
     if (t_tile >= n) continue;
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t d_base = d0 + (wr * RM + i) * kTile;
       if (d_base >= gm.dim) continue;

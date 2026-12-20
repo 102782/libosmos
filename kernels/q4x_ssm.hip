@@ -329,6 +329,8 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
   }
 
   const uint32_t n_tok = run.n_tok;
+  float* const qk_base = run.qk + (uint64_t) hh * kHead + j;
+  const uint64_t qk_stride = 2ull * k_heads * kHead;
   float win[kConvRun + H];
 #pragma unroll
   for (uint32_t k = 0; k < H; k++) win[k] = old[k];
@@ -343,7 +345,7 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
     const float cv = silu(sum);
     if (hh < 2u * k_heads) {
       const float r = 1.0f / sqrtf(block_sum<kHead>(cv * cv, lds) / (float) kHead + eps / (float) kHead);
-      run.qk[((uint64_t) t * 2 * k_heads + hh) * kHead + j] = cv * r * (1.0f / sqrtf((float) kHead));
+      qk_base[(uint64_t) t * qk_stride] = cv * r * (1.0f / sqrtf((float) kHead));
     } else {
       run.y[(uint64_t) t * ch + c] = cv;
     }

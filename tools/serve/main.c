@@ -179,6 +179,8 @@ int main(int argc, char **argv)
                           .npu = a.npu,
                           .npu_share = a.npu_share,
                           .kv_q8 = a.kv_q8,
+                          .kv_q4 = a.kv_q4,
+                          .devices = a.devices,
                           .profile = a.profile,
                           .rope_stages = a.rope_stages,
                           .no_int8 = a.no_int8,
@@ -230,6 +232,12 @@ int main(int argc, char **argv)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
           kst.kv_page_tokens);
+    if (kst.vram_held || kst.ram_held)
+      out("NOTE memory: %.2f GiB VRAM + %.2f GiB pinned RAM (whole=%s)\n",
+          (double)kst.vram_held / (double)(1ull << 30), (double)kst.ram_held / (double)(1ull << 30),
+          sv.whole ? "yes" : "no");
+    if (kst.devices_note[0])
+      out("NOTE devices: %s\n", kst.devices_note);
     if (kst.recur[0])
       out("NOTE recur: %s\n", kst.recur);
   }

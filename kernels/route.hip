@@ -223,7 +223,56 @@ __global__ __launch_bounds__(32) void route_scored_one_kernel(
   __shared__ int32_t idx_s[OPS_MAX_TOPK], bad_s;
   __shared__ float wtok_s[OPS_MAX_TOPK];
   if (lane == 0) bad_s = 0;
-  router::token_wave<Score, R>(logits, bias, E, k, scale, 0u, idx, wtok, idx_s, wtok_s);
+  if constexpr (osmos_cuda) {
+    // Conflict-free shared storage for sc & key eliminates 128-256B local-stack spills in single-wave decode router (0-ULP).
+    __shared__ float sc_s[R * 32], key_s[R * 32];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      const uint32_t e = lane + 32u * (uint32_t) r;
+      const float l = e < E ? logits[e] : 0.0f;
+      const float scv =
+          (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(l) : sqrtf(softplus(l));
+      sc_s[r * 32 + lane] = scv;
+      key_s[r * 32 + lane] = e < E ? pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : scv) + bias[e]) : 0.0f;
+    }
+    uint32_t taken = 0;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) {
+      float bv = -INFINITY;
+      int bi = kPickNone;
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        const uint32_t e = lane + 32u * (uint32_t) r;
+        if (32u * (uint32_t) r >= E) break;
+        const float kv = key_s[r * 32 + lane];
+        if (e < E && !((taken >> r) & 1u) && (bi == kPickNone || kv > bv)) bv = kv, bi = (int) e;
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(bv, o, 32);
+        const int oi = __shfl_xor(bi, o, 32);
+        if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+      }
+      if (bi != kPickNone && (uint32_t) bi % 32 == lane) taken |= 1u << ((uint32_t) bi / 32);
+      if (lane == 0) {
+        const float wv = (uint32_t) bi < E ? sc_s[(uint32_t) bi] : 0.0f;
+        if (idx) idx[s] = bi;
+        idx_s[s] = bi;
+        wtok_s[s] = wv;
+        sum += wv;
+      }
+    }
+    if (lane == 0) {
+      const float denom = sum + router::kRouteEps;
+      for (uint32_t s = 0; s < k; s++) {
+        const float ws = wtok_s[s] / denom * scale;
+        if (wtok) wtok[s] = ws;
+        wtok_s[s] = ws;
+      }
+    }
+  } else {
+    router::token_wave<Score, R>(logits, bias, E, k, scale, 0u, idx, wtok, idx_s, wtok_s);
+  }
   __syncthreads();
   int32_t e = -1;
   if (lane < k) {

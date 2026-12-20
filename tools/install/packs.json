@@ -702,6 +702,83 @@
       "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
       "bytes": 1664293760,
       "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+    },
+    "m5-nano-lib-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00001-of-00004.gguf",
+      "bytes": 16729747456,
+      "sha256": "d01fdd8bff28e39e5c86a94c4e7c01294b0a23e7dae3ff1b1eb695d4b010f932"
+    },
+    "m5-nano-lib-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00002-of-00004.gguf",
+      "bytes": 17043206144,
+      "sha256": "dc4adedfe9f688921ee86444b40ae2e40b4181c03d0626556226db5a0ebc19bc"
+    },
+    "m5-nano-lib-3": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00003-of-00004.gguf",
+      "bytes": 16826376192,
+      "sha256": "f4eacb47a360a2f89ebb66c8755de5480c30b8d15ed4e15428df9c478c1a1dd4"
+    },
+    "m5-nano-lib-4": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00004-of-00004.gguf",
+      "bytes": 7925874688,
+      "sha256": "a403deb5fc7f084594cfee84e98249fc2685d870249728a1c89a0635aaeb24b7"
+    },
+    "m5-nano-lib-dense-q5k": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-dense-q5k.gguf",
+      "bytes": 2007482368,
+      "sha256": "d2b283fac96e6c1f3f108047675dfddf98a179ec55bb060b9c888e704fcad440"
+    },
+    "m5-nano-lib-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-dense-q8.gguf",
+      "bytes": 3096887296,
+      "sha256": "7b56506b673ce899f7ffe7a1b78eaa39a8f88d12f5fddad5c09c4c4016cb02d2"
+    },
+    "m5-nano-lib-q1-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-IQ1_M-00001-of-00002.gguf",
+      "bytes": 16403009536,
+      "sha256": "350f4c78d8e25adde43da385fbba729ef3f2f9905db1be7a4eef53f60115b05e"
+    },
+    "m5-nano-lib-q1-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-IQ1_M-00002-of-00002.gguf",
+      "bytes": 14590771200,
+      "sha256": "73795c6bdfc20b5ce6785ee951d5ade56409fea83e0584a753692b18751c9e56"
+    },
+    "m5-nano-lib-q1-dense-q5k": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-dense-q5k.gguf",
+      "bytes": 2007482368,
+      "sha256": "1c94bf889727c19e01cd93aa287b2700017d226537ea6ade07fe56784f3117d4"
+    },
+    "m5-nano-lib-q1-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-dense-q8.gguf",
+      "bytes": 3096887296,
+      "sha256": "0b691a13178477e4aebd5bcbe15093991df451f6acc23f2bffdea0c942a49427"
+    },
+    "m5-nano-lib-mmproj-bf16": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "mmproj-NemoChonk-Nano-95B-BF16.gguf",
+      "bytes": 3341926400,
+      "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"
     }
   },
   "recur": {
@@ -1535,6 +1612,88 @@
         "temperature": 1.0,
         "top_p": 0.95,
         "top_k": 64
+      }
+    },
+    "nemochonk-nano-liberated": {
+      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview Liberated (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q5k-dense, --q8-dense & --vision Pixtral 30L), 1M native context",
+      "shards": [
+        "m5-nano-lib-1",
+        "m5-nano-lib-2",
+        "m5-nano-lib-3",
+        "m5-nano-lib-4"
+      ],
+      "gpu_gib": 22,
+      "table": null,
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q5k": "m5-nano-lib-dense-q5k",
+      "dense_q8": "m5-nano-lib-dense-q8",
+      "mmproj": "m5-nano-lib-mmproj-bf16",
+      "rig": {
+        "id": "nemochonk-nano-liberated",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "nemochonk-lib",
+          "m5-nano-lib"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      }
+    },
+    "nemochonk-nano-liberated-q1": {
+      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview Liberated QAT IQ1_M (QAT IQ1_M + 2 MXFP4 + 4 IQ2_XS sensitive layers, native Q4_0 KV cache, inline MoE MTP drafter; opt-in --q5k-dense, --q8-dense & --vision Pixtral 30L), single-32GB 1M context",
+      "shards": [
+        "m5-nano-lib-q1-1",
+        "m5-nano-lib-q1-2"
+      ],
+      "gpu_gib": 22,
+      "table": null,
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q5k": "m5-nano-lib-q1-dense-q5k",
+      "dense_q8": "m5-nano-lib-q1-dense-q8",
+      "mmproj": "m5-nano-lib-mmproj-bf16",
+      "rig": {
+        "id": "nemochonk-nano-liberated-q1",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "nemochonk-q1",
+          "m5-nano-q1",
+          "nemochonk-lib-q1"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "kv_q4": true,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
       }
     }
   }

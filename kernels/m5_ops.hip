@@ -164,7 +164,7 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_f4_kernel(const float
                                                                      const float* r2, const float* g2, float eps,
                                                                      uint32_t S_arg, uint32_t D, float* out1,
                                                                      Q4xX16 side1, float* out2, Q4xX16 side2) {
-  __shared__ float lds[kThreads];
+  __shared__ float lds[HasR2 ? (2u * kThreads) : kThreads];
   __shared__ float a1[kMaxStreams], a2[kMaxStreams];
   const uint32_t S = FixedS ? FixedS : S_arg;
   const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
@@ -211,8 +211,32 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_f4_kernel(const float
         }
       }
     }
-    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
-    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+    float inv1, inv2 = 0.0f;
+    if constexpr (HasR2) {
+      // Fused 2-channel block_sum<256> (exact same binary reduction tree, 2 __syncthreads() instead of 4, 0-ULP)
+      lds[tid] = ss1;
+      lds[kThreads + tid] = ss2;
+      __syncthreads();
+      if (tid < 32u) {
+        float u1 = ((lds[tid] + lds[tid + 128u]) + (lds[tid + 64u] + lds[tid + 192u])) +
+                   ((lds[tid + 32u] + lds[tid + 160u]) + (lds[tid + 96u] + lds[tid + 224u]));
+        float u2 = ((lds[kThreads + tid] + lds[kThreads + tid + 128u]) +
+                    (lds[kThreads + tid + 64u] + lds[kThreads + tid + 192u])) +
+                   ((lds[kThreads + tid + 32u] + lds[kThreads + tid + 160u]) +
+                    (lds[kThreads + tid + 96u] + lds[kThreads + tid + 224u]));
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+          u1 += __shfl_down(u1, s, 32);
+          u2 += __shfl_down(u2, s, 32);
+        }
+        if (tid == 0u) lds[0] = u1, lds[1] = u2;
+      }
+      __syncthreads();
+      inv1 = rsqrtf(lds[0] / (float) D + eps);
+      inv2 = rsqrtf(lds[1] / (float) D + eps);
+    } else {
+      inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    }
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
@@ -286,7 +310,7 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
     float* R, const float* u, const float* extra_u, const float* wl, const float* rl, float max_forget, const float* r1,
     const float* g1, const float* r2, const float* g2, float eps, uint32_t S_arg, uint32_t D, float* out1, Q4xX16 side1,
     float* out2, Q4xX16 side2) {
-  __shared__ float lds[kThreads];
+  __shared__ float lds[HasR2 ? (2u * kThreads) : kThreads];
   __shared__ float ws[kMaxStreams], rhos[kMaxStreams], a1[kMaxStreams], a2[kMaxStreams];
   const uint32_t S = FixedS ? FixedS : S_arg;
   const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
@@ -346,8 +370,32 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
         }
       }
     }
-    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
-    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+    float inv1, inv2 = 0.0f;
+    if constexpr (HasR2) {
+      // Fused 2-channel block_sum<256> (exact same binary reduction tree, 2 __syncthreads() instead of 4, 0-ULP)
+      lds[tid] = ss1;
+      lds[kThreads + tid] = ss2;
+      __syncthreads();
+      if (tid < 32u) {
+        float u1 = ((lds[tid] + lds[tid + 128u]) + (lds[tid + 64u] + lds[tid + 192u])) +
+                   ((lds[tid + 32u] + lds[tid + 160u]) + (lds[tid + 96u] + lds[tid + 224u]));
+        float u2 = ((lds[kThreads + tid] + lds[kThreads + tid + 128u]) +
+                    (lds[kThreads + tid + 64u] + lds[kThreads + tid + 192u])) +
+                   ((lds[kThreads + tid + 32u] + lds[kThreads + tid + 160u]) +
+                    (lds[kThreads + tid + 96u] + lds[kThreads + tid + 224u]));
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+          u1 += __shfl_down(u1, s, 32);
+          u2 += __shfl_down(u2, s, 32);
+        }
+        if (tid == 0u) lds[0] = u1, lds[1] = u2;
+      }
+      __syncthreads();
+      inv1 = rsqrtf(lds[0] / (float) D + eps);
+      inv2 = rsqrtf(lds[1] / (float) D + eps);
+    } else {
+      inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    }
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;

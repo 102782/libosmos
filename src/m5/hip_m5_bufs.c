@@ -17,16 +17,18 @@ static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 static bool fail_alloc(M5Forward *f, char *err, const char *why) { return gpu_fail_alloc(f->ledger, err, why); }
 
-uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp)
+uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4)
 {
   if (!g)
     return 0;
-  const uint64_t kv_row = g->fp8_kv_cache ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+  const M5KvFmt kf = kv_q4 ? M5_KV_Q4_0 : (g->fp8_kv_cache ? M5_KV_FP8 : M5_KV_BF16);
+  const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(kf, (uint32_t)g->head_dim);
   const uint64_t ix_row = (uint64_t)M5_IX_FP8_BYTES;
   uint64_t per_tok = (uint64_t)g->n_dsa * (kv_row + ix_row);
   if (has_mtp)
   {
-    const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+    const M5KvFmt mf = kv_q4 ? M5_KV_Q4_0 : (g->mtp_fp8_kv ? M5_KV_FP8 : M5_KV_BF16);
+    const uint64_t mtp_kv_row = (uint64_t)m5_kv_row_bytes(mf, (uint32_t)g->head_dim);
     per_tok += mtp_kv_row + ix_row;
   }
   return (uint64_t)KV_PAGE_TOKENS * per_tok;
@@ -77,18 +79,18 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       16 * MOE_STAGE_ALIGN;
   f->moe_dev_cap = max_u64(f->moe_cap, whole_cap);
 
-  /* 1. Persistent step buffers */
+  /* 1. Persistent step buffers (secondary stages skip logits/ids/argmax) */
   const GpuWant persist[] = {
       {&f->R, n * S * D * M5_F},
       {&f->xn, n * D * M5_F},
       {&f->x_sc, n * D * M5_F},
       {&f->h_out, n * D * M5_F},
-      {&f->logits, lr * V * M5_F},
-      {&f->ids, lr * 4},
-      {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
+      {&f->logits, f->is_primary ? lr * V * M5_F : 0},
+      {&f->ids, f->is_primary ? lr * 4 : 0},
+      {&f->argmax, f->is_primary ? ops_argmax_scratch((uint32_t)lr) : 0},
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
-      !m5_pinned(&f->bufs, &f->pin_ids, lr * 4))
+      (f->is_primary && !m5_pinned(&f->bufs, &f->pin_ids, lr * 4)))
     return fail_alloc(f, err, "m5: GPU memory refused (persistent step buffers)");
 
   /* 2. Coherent mapped host/device step controls */
@@ -149,12 +151,16 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->ff_o, g->n_dense ? n * D * M5_F : 0},
       {(void **)&f->x16_dense, g->n_dense ? x16_t * max_u64(D, (uint64_t)g->n_ff) * 2 : 0},
   };
-  const bool has_moe = g->n_moe > 0 || f->has_mtp;
+  bool stage_has_moe = f->has_mtp;
+  for (int l = f->layer_lo; !stage_has_moe && l < f->layer_hi; l++)
+    if (g->ffn_kind[l] == M5_FFN_MOE)
+      stage_has_moe = true;
+  const bool has_moe = stage_has_moe;
   bool need_eg_h = false;
   if (has_moe)
   {
     need_eg_h = !f->q8 || (L % 32u != 0u) || (ffe % 32u != 0u);
-    for (int l = 0; !need_eg_h && l < g->n_layers; l++)
+    for (int l = f->layer_lo; !need_eg_h && l < f->layer_hi; l++)
       if (g->ffn_kind[l] == M5_FFN_MOE &&
           (!q8_takes(f->w->layer[l].moe.exp_up->type) || !q8_takes(f->w->layer[l].moe.exp_down->type)))
         need_eg_h = true;
@@ -269,26 +275,29 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       return fail_alloc(f, err, "m5: GPU memory refused (MTP working buffers)");
   }
 
-  /* 5. Shared paged KV + indexer K pool */
+  /* 5. Shared paged KV + indexer K pool (primary owns logical KvPool; each stage allocates its DSA layers' slabs) */
   const uint32_t kvt = kv_tokens ? kv_tokens : f->max_ctx;
   const uint32_t pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
-  if (!(f->kv_pool = kv_pool_create(pages, KV_PAGE_TOKENS, err)))
+  if (f->is_primary && !(f->kv_pool = kv_pool_create(pages, KV_PAGE_TOKENS, err)))
     return false;
-  const uint64_t kv_row = g->fp8_kv_cache ? (uint64_t)M5_KV_FP8_BYTES : HD * 4u;
+  const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(f->kv_fmt, (uint32_t)HD);
   const uint64_t ix_row = (uint64_t)M5_IX_FP8_BYTES;
   f->kv_page_stride = (uint64_t)KV_PAGE_TOKENS * kv_row;
   f->ix_page_stride = (uint64_t)KV_PAGE_TOKENS * ix_row;
   const uint64_t kv_slab = (uint64_t)pages * f->kv_page_stride;
   const uint64_t ix_slab = (uint64_t)pages * f->ix_page_stride;
-  for (int d = 0; d < g->n_dsa; d++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
+    if (g->is_gdp[l])
+      continue;
+    const int d = g->dsa_idx[l];
     if (!m5_alloc(&f->bufs, &f->kv_pool_dev[d], kv_slab) || !m5_alloc(&f->bufs, &f->ix_pool_dev[d], ix_slab))
       return fail_alloc(f, err, "m5: GPU memory refused (shared KV pool)");
     f->kv_bytes += kv_slab + ix_slab;
   }
-  if (f->has_mtp)
+  if (f->is_primary && f->has_mtp)
   {
-    const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : HD * 4u;
+    const uint64_t mtp_kv_row = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)HD);
     f->mtp_kv_page_stride = (uint64_t)KV_PAGE_TOKENS * mtp_kv_row;
     const uint64_t mtp_kv_slab = (uint64_t)pages * f->mtp_kv_page_stride;
     if (!m5_alloc(&f->bufs, &f->mtp_kv_pool, mtp_kv_slab) || !m5_alloc(&f->bufs, &f->mtp_ix_pool, ix_slab))
@@ -296,7 +305,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
     f->kv_bytes += mtp_kv_slab + ix_slab;
   }
 
-  if (!(f->slot = malloc(n * 4)) || !(f->last_tok = malloc(n * 4)))
+  if (f->is_primary && (!(f->slot = malloc(n * 4)) || !(f->last_tok = malloc(n * 4))))
     return osmos_fail(err, "out of memory (kept slot / token table)");
   return true;
 }
@@ -304,7 +313,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
 bool m5_stream_bufs_make(M5Forward *f, char *err)
 {
   const M5Geometry *g = &f->w->geo;
-  if (f->whole || (!g->n_moe && !f->has_mtp))
+  if (f->whole || !f->n_moe_slots)
     return true;
   const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K;
   const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)g->n_experts);

@@ -45,6 +45,10 @@ typedef struct M5Options
   bool int4;                  /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
+  bool kv_q4;      /* store trunk & MTP DSA KV cache in native planar ggml Q4_0 (288 B/tok: 3.69 GiB @ 1M ctx) */
+  int devices[8];  /* explicit GPU device IDs for multi-GPU layer split (n_devices <= 1: single current device) */
+  uint32_t n_devices;
+  uint32_t lanes;  /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
@@ -69,6 +73,8 @@ bool m5_forward_whole(const M5Forward *f);
 float m5_forward_resident_frac(const M5Forward *f);
 bool m5_forward_has_mtp(const M5Forward *f);
 uint32_t m5_forward_mtp_depth(const M5Forward *f);
+void m5_forward_extra_mem(const M5Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                          size_t note_cap);
 
 M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR]);
 bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR]);

@@ -1,9 +1,63 @@
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/run/gpu.h"
+
+int gpu_device_count(void)
+{
+  int n = 0;
+  return hipGetDeviceCount(&n) == hipSuccess && n > 0 ? n : 0;
+}
+
+bool gpu_device_info(int dev, GpuDeviceInfo *out)
+{
+  if (!out || dev < 0)
+    return false;
+  const int n = gpu_device_count();
+  if (dev >= n)
+    return false;
+  memset(out, 0, sizeof *out);
+  out->id = dev;
+  int integrated = 0, mem_khz = 0, bus_bits = 0;
+  if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess)
+    out->integrated = integrated != 0;
+  (void)hipDeviceGetAttribute(&mem_khz, hipDeviceAttributeMemoryClockRate, dev);
+  (void)hipDeviceGetAttribute(&bus_bits, hipDeviceAttributeMemoryBusWidth, dev);
+  hipDeviceProp_t prop;
+  if (hipGetDeviceProperties(&prop, dev) == hipSuccess)
+  {
+    snprintf(out->name, sizeof out->name, "%.*s", (int)(sizeof out->name - 1), prop.name);
+    out->total_bytes = (uint64_t)prop.totalGlobalMem;
+  }
+  else
+    snprintf(out->name, sizeof out->name, "gpu%d", dev);
+  /* DDR effective rate = 2 * mem_clock_khz (kHz) * bus_width (bits) / 8 / 1e6 -> GB/s */
+  if (mem_khz > 0 && bus_bits > 0)
+    out->bw_gbps = 2.0 * (double)mem_khz * ((double)bus_bits / 8.0) / 1e6;
+  else
+    out->bw_gbps = out->integrated ? 256.0 : 500.0;
+
+  int prev = 0;
+  const bool had_prev = hipGetDevice(&prev) == hipSuccess;
+  if (!had_prev || prev != dev)
+  {
+    if (hipSetDevice(dev) != hipSuccess)
+      return false;
+  }
+  size_t free_b = 0, total_b = 0;
+  const bool got_mem = hipMemGetInfo(&free_b, &total_b) == hipSuccess;
+  if (had_prev && prev != dev)
+    (void)hipSetDevice(prev);
+  if (!got_mem)
+    return false;
+  out->free_bytes = (uint64_t)free_b;
+  if (total_b)
+    out->total_bytes = (uint64_t)total_b;
+  return true;
+}
 
 /* a sleeping wait: polled for its first 50 us (a short wait - an LSA window's copy back - woken no later than the
    runtime's blocking sync woke it), then a backoff from 50 us doubling to 250 us (test_sleep_gpu: ~1% of a core on a

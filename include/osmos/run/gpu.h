@@ -3,7 +3,20 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
+typedef struct GpuDeviceInfo
+{
+  int id;
+  bool integrated;      /* true on unified APU (Strix Halo), false on discrete GPU */
+  uint64_t total_bytes; /* total device VRAM */
+  uint64_t free_bytes;  /* current free device VRAM */
+  double bw_gbps;       /* peak memory bandwidth in GB/s (higher = faster tier) */
+  char name[64];
+} GpuDeviceInfo;
+
+int gpu_device_count(void);
+bool gpu_device_info(int dev, GpuDeviceInfo *out);
 bool gpu_sleep_on_waits(void);
 bool gpu_alive(void);
 bool gpu_identity(char *out, size_t cap);

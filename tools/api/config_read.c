@@ -155,6 +155,10 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return bool_field(v, &c->stream_ngram, false, k, err);
   if (!strcmp(k, "kv_q8"))
     return bool_field(v, &c->kv_q8, false, k, err);
+  if (!strcmp(k, "kv_q4"))
+    return bool_field(v, &c->kv_q4, false, k, err);
+  if (!strcmp(k, "devices"))
+    return config_str_val(v, c->devices, sizeof c->devices, k, err);
   if (!strcmp(k, "int8"))
     return bool_field(v, &c->no_int8, true, k, err);
   if (!strcmp(k, "int4")) /* true: --int4 (a MoE's routed experts too); "dense": --int4-dense */

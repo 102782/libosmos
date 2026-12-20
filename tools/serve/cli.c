@@ -169,6 +169,8 @@ void serve_cli_print_help(FILE *out)
         "  --kv-tokens N[k|m]|auto    Shared GPU KV cache pool size in tokens (>= 512)\n"
         "  --kv-gb GiB                Shared GPU KV cache pool cap in GiB\n"
         "  --kv-q8                    Use Q8 KV values (Inkling)\n"
+        "  --kv-q4                    Use planar Q4_0 KV cache (Mistral 5: 288 B/tok, 3.69 GiB @ 1M ctx)\n"
+        "  --devices <auto|0,1,...>   GPU device list for multi-GPU layer split (Mistral 5)\n"
         "  --fit-cache <dir>          Override auto-fit hint cache directory\n"
         "  --no-fit-hint              Ignore/skip cached auto-fit hint\n\n"
         "Drafting, decoding & vision:\n"
@@ -222,6 +224,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--no-guess", &a->no_guess},
       {"--stream-ngram", &a->stream_ngram},
       {"--kv-q8", &a->kv_q8},
+      {"--kv-q4", &a->kv_q4},
       {"--no-int8", &a->no_int8},
       {"--int4", &a->int4},
       {"--int4-dense", &a->int4_dense},
@@ -252,7 +255,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--slot-days", &slot_days_s},    {"--keep", &keep_s},
       {"--vision-rows", &a->vision_rows}, {"--vision", &a->mmproj},
       {"--vision-tokens", &vision_tok_s}, {"--fit-cache", &a->fit_cache},
-      {"--drafter-feature", &a->drafter_feature},
+      {"--drafter-feature", &a->drafter_feature}, {"--devices", &a->devices},
   };
 
   for (int i = 1; i < argc; i++)

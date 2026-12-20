@@ -61,6 +61,35 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
     key[r] = e < n_exp ? pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : sc[r]) + bias[e]) : 0.0f;
   }
   uint32_t taken = 0;
+  if (w_lds) {
+    // Write picks and raw scores straight to shared memory on the fly (avoids 256B local stack spills on CUDA, 0-ULP)
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) {
+      float best;
+      const int32_t ps = wave_pick<R>(key, n_exp, &taken, &best);
+      const uint32_t p = (uint32_t) ps < n_exp ? (uint32_t) ps : 0u;
+      float mine = 0.0f;
+#pragma unroll
+      for (int r = 0; r < R; r++)
+        if ((uint32_t) r == p / 32) mine = sc[r];
+      const float v = __shfl(mine, (int) (p % 32), 32);
+      const float wv = (uint32_t) ps < n_exp ? v : 0.0f;
+      if (!lane) {
+        if (idx) idx[t * k + s] = ps;
+        if (idx_lds) idx_lds[t * k + s] = ps;
+        w_lds[t * k + s] = wv;
+        sum += wv;
+      }
+    }
+    if (lane) return;
+    const float denom = sum + kRouteEps;
+    for (uint32_t s = 0; s < k; s++) {
+      const float ws = w_lds[t * k + s] / denom * scale;
+      if (w) w[t * k + s] = ws;
+      w_lds[t * k + s] = ws;
+    }
+    return;
+  }
   int32_t pick[OPS_MAX_TOPK];
   float wt[OPS_MAX_TOPK];
   for (uint32_t s = 0; s < k; s++) {
@@ -82,7 +111,6 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
     if (idx) idx[t * k + s] = pick[s];
     if (w) w[t * k + s] = ws;
     if (idx_lds) idx_lds[t * k + s] = pick[s];
-    if (w_lds) w_lds[t * k + s] = ws;
   }
 }
 }  // namespace router

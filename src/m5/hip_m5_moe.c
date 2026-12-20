@@ -84,7 +84,7 @@ bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_b
       !moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, read, &pf->rt, NULL))
     return false;
   count_host_picks(f, moe_slot, nk, E);
-  if (!moe_experts_begin(f->ex.mem, false, moe_slot, E, &pf->rt, nk, NULL))
+  if (!moe_experts_begin(f->ex.mem, false, f->h_tab, moe_slot, E, &pf->rt, nk, NULL))
     return false;
   return (pf->active = true);
 }

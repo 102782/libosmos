@@ -35,13 +35,13 @@ static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_po
             ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, n, f->xn, D, f->st) &&
             (!g->mtp_shortcut_moe || ops_rms(f->mtp_x, D, D, F->sc_norm, g->rms_eps, n, f->x_sc, D, f->st));
   if (ok && !f->whole && g->mtp_shortcut_moe)
-    ok = m5_moe_prefetch(f, &M->moe, F->router_bias, (uint32_t)g->n_moe, -2, n, false, f->x_sc, &pf);
+    ok = m5_moe_prefetch(f, &M->moe, F->router_bias, f->mtp_moe_slot, -2, n, false, f->x_sc, &pf);
   return ok &&
          m5_dsa_run(f, &M->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b, f->mtp_kv_pool,
-                    f->mtp_ix_pool, f->mtp_kv_page_stride, g->mtp_fp8_kv, n_seqs, n, 0u, max_pos, 1u, f->xn, false,
+                    f->mtp_ix_pool, f->mtp_kv_page_stride, f->mtp_kv_fmt, n_seqs, n, 0u, max_pos, 1u, f->xn, false,
                     false, f->dsa_out, -2) &&
          ops_rms_add_rms(f->mtp_x, f->dsa_out, NULL, F->ffn_norm, g->rms_eps, D, n, f->xn, f->st) &&
-         m5_moe_run(f, &M->moe, F->router_bias, F->lat_norm, (uint32_t)g->n_moe, n, false, f->xn, false,
+         m5_moe_run(f, &M->moe, F->router_bias, F->lat_norm, f->mtp_moe_slot, n, false, f->xn, false,
                     g->mtp_shortcut_moe ? f->x_sc : f->xn, false, f->out_moe, f->sh_o, -2, &pf) &&
          ops_add(f->mtp_x, f->out_moe, (uint64_t)n * D, f->st) &&
          ops_rms_add_rms(f->mtp_x, f->sh_o, NULL, F->output_norm, g->rms_eps, D, n, h_out, f->st);

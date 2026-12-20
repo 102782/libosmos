@@ -94,6 +94,7 @@ template <> __device__ inline void decode<kQ8_0>(const uint8_t* b, int k, float*
   uint64_t q;
   __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
   const int8_t* qs = (const int8_t*) &q;
+#pragma unroll
   for (int j = 0; j < kChunk; j++) v[j] = mul((float) qs[j], d);
 }
 
@@ -191,9 +192,10 @@ template <> __device__ inline void decode<kQ5_KR>(const uint8_t* b, int k, float
   const int r = k / 32, c = k % 32, g = c / 4, half = c % 2, gg = (c % 4) / 2, slot = half * kQ5rRows + r;
   const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
   const uint32_t dd = *(const uint32_t*) (b + r * 4);
-  const uint32_t qs = (uint32_t) (*(const uint64_t*) (seg + slot * 8) >> (32 * gg));
-  const uint32_t qh = ld16(seg + kQ5rQh + slot * 2) >> (8 * gg), sm = ld16(seg + kQ5rSm + r * 2);
+  const uint32_t qs = *(const uint32_t*) (seg + slot * 8 + gg * 4);
+  const uint32_t qh = seg[kQ5rQh + slot * 2 + gg], sm = ld16(seg + kQ5rSm + r * 2);
   const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), dm = mul(f16(dd >> 16), (float) (sm >> 8));
+#pragma unroll
   for (int j = 0; j < kChunk; j++) {
     const int q = (int) ((qs >> (4 * j)) & 0x0F) | (int) (((qh >> j) & 1) << 4);
     v[j] = __fsub_rn(mul(d, (float) q), dm);
@@ -381,10 +383,18 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
   const float d = e8m0_m127(b[0]);
   const uint64_t q = ld64_u(b + 1 + k * kChunk);
   const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
+  if constexpr (osmos_cuda) {
+    float f0, f1;
+    rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
+  } else {
 #pragma unroll
-  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
 #pragma unroll
-  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+  }
 }
 
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
@@ -393,8 +403,16 @@ template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, flo
   const float d = __uint_as_float(*(const uint32_t*) b);
   const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
   const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
-  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((uint8_t) (q0 >> (8 * j))));
-  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((uint8_t) (q1 >> (8 * j))));
+  if constexpr (osmos_cuda) {
+    float f0, f1;
+    rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
+    rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
+  } else {
+    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((uint8_t) (q0 >> (8 * j))));
+    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((uint8_t) (q1 >> (8 * j))));
+  }
 }
 
 // (d * (2s + 1)) * (grid + delta); d an f16 in the top nibbles of the four scale words, a 3-bit s each 16 values
@@ -431,16 +449,27 @@ template <> __device__ inline void decode<kIQ1_M>(const uint8_t* b, int k, float
   const uint32_t h = (qh[k / 2] >> (4 * (k % 2))) & 0x0F;
   const float delta = h & 0x08 ? -kIq1Delta : kIq1Delta;
   const uint64_t grid = kIq1sGrid[qs[k] | (h & 0x07) << 8];
+#pragma unroll
   for (int j = 0; j < kChunk; j++) v[j] = mul(dl, (float) (int8_t) (grid >> (8 * j)) + delta);
 }
 
 // upstream's F8_E4M3: a byte a value, no scale (a code 0x7F / 0xFF NaN, as torch's float8_e4m3fn); exact
 template <> __device__ inline void decode<kF8_E4M3>(const uint8_t* b, int k, float* v) {
-  for (int j = 0; j < kChunk; j++) v[j] = rnd::e4m3_value(b[k * kChunk + j]);
+  const uint8_t* p = b + k * kChunk;
+  if constexpr (osmos_cuda) {
+#pragma unroll
+    for (int j = 0; j < kChunk; j += 2) {
+      const uint16_t c2 = (uint16_t) p[j] | ((uint16_t) p[j + 1] << 8);
+      rnd::e4m3x2_to_f32(c2, v[j], v[j + 1]);
+    }
+  } else {
+    for (int j = 0; j < kChunk; j++) v[j] = rnd::e4m3_value(p[j]);
+  }
 }
 
 // the top half of an F32; 8 values a chunk like the others
 template <> __device__ inline void decode<kBF16>(const uint8_t* b, int k, float* v) {
+#pragma unroll
   for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld16(b + 2 * (k * kChunk + j)) << 16);
 }
 template <> __device__ inline void decode<kBF16R>(const uint8_t* b, int k, float* v) { decode<kBF16>(b, k, v); }

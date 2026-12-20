@@ -12,6 +12,7 @@
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 #include "osmos/mem/ledger_hip.h"
+#include "osmos/mem/tier.h"
 #include "osmos/err_hip.h"
 
 /* the dispatch: a model's family by its file's general.architecture, then every call that family's */
@@ -124,6 +125,8 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
        "recur (a looped adapter: DeepSeek-V4.1's R5-A, Qwen4's and Qwen3.8's alesha-v3 and Loop4-HC)"},
       {o->vision, OSMOS_TAKES_VISION, "vision (image rows)"},
       {o->int4, OSMOS_TAKES_INT4, "int4 (opt-in W4A4 execution)"},
+      {o->kv_q4, OSMOS_TAKES_KV_Q4, "kv_q4 (Mistral 5's Q4_0 KV cache)"},
+      {o->devices != NULL, OSMOS_TAKES_DEVICES, "devices (Mistral 5's multi-GPU layer split)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))
@@ -159,6 +162,32 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   if (!(e->row = malloc((size_t)e->vocab * sizeof *e->row)))
     return free(e), osmos_fail(err, "out of memory"), NULL;
   e->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
+  /* When --devices specifies a primary GPU (explicit or highest-BW for "auto"), select it before ledger_create
+     so the engine's ledger and sampling buffers live on devices[0]. */
+  if (o->devices && o->devices[0])
+  {
+    int devs[OSMOS_MAX_GPUS] = {0};
+    uint32_t nd = 0;
+    bool is_auto = false;
+    const int ng = gpu_device_count();
+    if (!mem_parse_devices(o->devices, ng, devs, &nd, &is_auto, err))
+      return osmos_destroy(e), NULL;
+    int primary = -1;
+    if (nd > 0)
+      primary = devs[0];
+    else if (is_auto && ng > 0)
+    {
+      double best_bw = -1.0;
+      for (int d = 0; d < ng; d++)
+      {
+        GpuDeviceInfo info;
+        if (gpu_device_info(d, &info) && info.bw_gbps > best_bw)
+          best_bw = info.bw_gbps, primary = d;
+      }
+    }
+    if (primary >= 0 && hipSetDevice(primary) != hipSuccess)
+      return osmos_destroy(e), osmos_fail(err, "devices: hipSetDevice(%d) failed", primary), NULL;
+  }
   /* the ledger first (the family's build borrows it), then the engine's own buffers - made whole, here */
   if (!(e->ledger = ledger_create(e->ram_kept, err)) ||
       !ledger_check(e->ledger, ledger_malloc(e->ledger, (void **)&e->drow, (size_t)e->vocab * sizeof *e->drow), err,
@@ -190,14 +219,31 @@ void osmos_destroy(Osmos *e)
 
 uint64_t osmos_identity(const Osmos *e) { return e ? e->fam->identity(e->impl) : 0; }
 
-/* the room a build left, every family's one rule: the GPU's free memory, or the system's RAM past what it keeps free,
-   the less (fit_room) - the experts' pinned host slots in RAM, not the GPU's count */
+/* the room a build left: on unified APU, min(gpu_free, ram past ram_kept) (fit_room);
+   on discrete GPU, combined tiered VRAM + host RAM room past each pool's FIT_HEADROOM (if either pool is below
+   FIT_HEADROOM, returns that short value so auto-fit backs off). */
+static uint64_t machine_room_of(uint64_t gpu_free, uint64_t ram_kept, bool discrete)
+{
+  const uint64_t ram_avail = fit_ram_available();
+  if (!discrete)
+    return fit_room(gpu_free, ram_avail, ram_kept);
+  if (gpu_free < FIT_HEADROOM)
+    return gpu_free;
+  const uint64_t r_raw = ram_avail > ram_kept ? ram_avail - ram_kept : 0;
+  if (r_raw < FIT_HEADROOM)
+    return r_raw;
+  const uint64_t v_use = gpu_free - FIT_HEADROOM;
+  const uint64_t r_use = r_raw - FIT_HEADROOM;
+  const uint64_t tot = v_use <= UINT64_MAX - r_use ? v_use + r_use : UINT64_MAX;
+  return tot <= UINT64_MAX - FIT_HEADROOM ? tot + FIT_HEADROOM : UINT64_MAX;
+}
+
 bool osmos_room(const Osmos *e, uint64_t *bytes)
 {
   uint64_t free_b = 0;
   if (!e || !bytes || !osmos_gpu_room(&free_b))
     return false;
-  *bytes = fit_room(free_b, fit_ram_available(), e->ram_kept);
+  *bytes = machine_room_of(free_b, e->ram_kept, ledger_is_discrete(e->ledger));
   return true;
 }
 
@@ -206,7 +252,10 @@ bool osmos_machine_room(uint64_t ram_kept, uint64_t *bytes)
   uint64_t free_b = 0;
   if (!bytes || !osmos_gpu_room(&free_b))
     return false;
-  *bytes = fit_room(free_b, fit_ram_available(), ram_kept);
+  int dev = 0;
+  GpuDeviceInfo info;
+  const bool discrete = hipGetDevice(&dev) == hipSuccess && gpu_device_info(dev, &info) && !info.integrated;
+  *bytes = machine_room_of(free_b, ram_kept, discrete);
   return true;
 }
 
@@ -219,7 +268,9 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
   {
     s->resident_frac = osmos_whole(e) ? 1.0f : 0.0f;
     e->fam->stats(e->impl, s);
-    s->held = ledger_taken(e->ledger);
+    s->held += ledger_taken(e->ledger);
+    if (ledger_is_discrete(e->ledger))
+      s->vram_held += ledger_vram_taken(e->ledger), s->ram_held += ledger_ram_taken(e->ledger);
   }
 }
 

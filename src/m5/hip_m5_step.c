@@ -154,20 +154,24 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
       f->pin_seq_of[run[r].off + t] = r;
       f->pin_pos_of[run[r].off + t] = (uint32_t)(s->pos + (int32_t)t);
     }
-    for (int gi = 0; gi < g->n_gdp; gi++)
-    {
-      f->pin_conv_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->conv_st[gi];
-      f->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->ssm_st[gi];
-    }
+    for (int l = f->layer_lo; l < f->layer_hi; l++)
+      if (g->is_gdp[l])
+      {
+        const int gi = g->gdp_idx[l];
+        f->pin_conv_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->conv_st[gi];
+        f->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->ssm_st[gi];
+      }
   }
 
   /* 1. Embed + vision spans + Wide Residual init + block 0 pre-read */
   bool on_x = false;
   bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
 
-  /* 2. Run all decoder blocks (last block's fused write_next produces final post-norm f->h_out!) */
-  for (int l = 0; ok && l < g->n_layers; l++)
+  /* 2. Run primary stage decoder blocks [layer_lo..layer_hi), then any secondary GPU pipeline stages */
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
     ok = m5_layer(f, n_seqs, n, min_pos, max_pos, max_len, l, read, &on_x);
+  if (ok && f->n_stages > 1u)
+    ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, read, &on_x, err);
 
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
@@ -201,6 +205,21 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     }
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr);
+    if (f->n_stages > 1u)
+    {
+      for (uint32_t d = 1; d < f->n_stages; d++)
+      {
+        M5Forward *st = f->stages[d];
+        if (!st)
+          continue;
+        (void)hipSetDevice(st->device_id);
+        (void)gpu_stream_drain(st->st);
+        if (st->ex.mem)
+          membrane_end(st->ex.mem);
+        overflow_reset(&st->ovf, rerr);
+      }
+      (void)hipSetDevice(f->device_id);
+    }
     if (!err || !*err)
       osmos_fail(err, "%s",
                  over    ? "m5: activation overflowed f16 range (step refused)"

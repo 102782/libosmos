@@ -12,6 +12,7 @@
 #include <hip/hip_fp16.h>
 
 #define osmos_waves_per_eu(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))
+#define osmos_launch_256_2 __launch_bounds__(256, 2)
 #define osmos_sleep(n) __builtin_amdgcn_s_sleep(n)
 // an F32 kept in a register as it is: no fused v_fma_mixlo_f16 across a product and its f16 conversion
 #define osmos_keep(x) asm("" : "+v"(x))
@@ -147,6 +148,8 @@ __device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, 
 #else  // CUDA
 
 #define osmos_waves_per_eu(...)
+// On CUDA (65536 regs/SM), __launch_bounds__(256, 2) caps heavy WMMA kernels to 128 regs/thread and forces stack spills.
+#define osmos_launch_256_2 __launch_bounds__(256)
 #define osmos_sleep(n) __nanosleep(64u * (n))  // s_sleep's unit: 64 clocks (a back-off, not a time)
 #define osmos_keep(x) asm volatile("" : "+f"(x))
 #define osmos_keep3(a, b, c) asm volatile("" : "+f"(a), "+f"(b), "+f"(c))
@@ -165,10 +168,35 @@ __device__ inline uint32_t osmos_cvt_pkrtz_u32(float a, float b) {
 __device__ inline void osmos_wave_fence() { __syncwarp(); }  // __syncwarp orders the warp's shared memory too
 
 // v_perm_b32: each byte of the result chosen by sel's byte from {a, b} as bytes 7..4 = a, 3..0 = b; 8 .. 11 a sign
-// (bytes 1, 3, 5, 7's top bit spread), 12 zero, 13 .. 255 0xFF
+// (bytes 1, 3, 5, 7's top bit spread), 12 zero, 13 .. 255 0xFF. Fast paths lower directly to PTX prmt.b32.
 __device__ inline uint32_t osmos_perm(uint32_t a, uint32_t b, uint32_t sel) {
+  if ((sel & 0xF8F8F8F8u) == 0u) {
+    const uint32_t t = (sel | (sel >> 4)) & 0x00FF00FFu;
+    return __byte_perm(b, a, t | (t >> 8));
+  }
+  if (__builtin_constant_p(sel)) {
+    uint32_t nib = 0u, zmask = 0u;
+    bool fast = true;
+    const bool a_zero = __builtin_constant_p(a) && a == 0u;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const uint32_t s = (sel >> (8 * i)) & 0xFFu;
+      if (s < 8u) nib |= s << (4 * i);
+      else if (s == 12u) {
+        if (a_zero) nib |= 4u << (4 * i);
+        else zmask |= 0xFFu << (8 * i);
+      } else {
+        fast = false;
+      }
+    }
+    if (fast) {
+      const uint32_t p = __byte_perm(b, a, nib);
+      return zmask ? (p & ~zmask) : p;
+    }
+  }
   const uint64_t v = (uint64_t) a << 32 | b;
   uint32_t r = 0;
+#pragma unroll
   for (int i = 0; i < 4; i++) {
     const uint32_t s = sel >> 8 * i & 0xFFu;
     uint32_t byte;
@@ -325,20 +353,21 @@ __device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
   return (uint32_t) scale_bits | ((uint32_t) scale_bits << 16);
 }
 __device__ inline void osmos_q8_dequant4_u32(uint32_t q4, uint32_t d2_bits, uint32_t& lo, uint32_t& hi) {
-  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-  const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) d2_bits);
-  lo = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) (int8_t) (q4 >> 0)),
-                                       (_Float16) (d * (float) (int8_t) (q4 >> 8))});
-  hi = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) (int8_t) (q4 >> 16)),
-                                       (_Float16) (d * (float) (int8_t) (q4 >> 24))});
+  const uint32_t ux = q4 ^ 0x80808080u;
+  uint32_t h0 = __byte_perm(ux, 0x64006400u, 0x5150u);
+  uint32_t h1 = __byte_perm(ux, 0x64006400u, 0x5352u);
+  asm("add.rn.f16x2 %0, %0, %1;" : "+r"(h0) : "r"(0xE480E480u));  // -1152.0h
+  asm("add.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(0xE480E480u));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(lo) : "r"(h0), "r"(d2_bits));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(hi) : "r"(h1), "r"(d2_bits));
 }
 __device__ inline void osmos_q4_dequant4_u32(uint32_t nib4, uint32_t d2_bits, uint32_t& lo, uint32_t& hi) {
-  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
-  const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) d2_bits);
-  lo = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) ((int) ((nib4 >> 0) & 0x0Fu) - 8)),
-                                       (_Float16) (d * (float) ((int) ((nib4 >> 8) & 0x0Fu) - 8))});
-  hi = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) ((int) ((nib4 >> 16) & 0x0Fu) - 8)),
-                                       (_Float16) (d * (float) ((int) ((nib4 >> 24) & 0x0Fu) - 8))});
+  uint32_t h0 = __byte_perm(nib4, 0x64006400u, 0x5150u);
+  uint32_t h1 = __byte_perm(nib4, 0x64006400u, 0x5352u);
+  asm("add.rn.f16x2 %0, %0, %1;" : "+r"(h0) : "r"(0xE408E408u));  // -1032.0h
+  asm("add.rn.f16x2 %0, %0, %1;" : "+r"(h1) : "r"(0xE408E408u));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(lo) : "r"(h0), "r"(d2_bits));
+  asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(hi) : "r"(h1), "r"(d2_bits));
 }
 __device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, uint32_t m2_bits, uint32_t& lo,
                                                uint32_t& hi) {
