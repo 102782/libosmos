@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.35.0]: NVIDIA Blackwell (`sm_120`) CUDA Backend, Multi-GPU Pipeline, Tiered VRAM/RAM/NVMe Offload, M5 Native `Q4_0` KV & Liberated NemoChonk Packs
+
+Full first-class **NVIDIA Blackwell (`sm_120`, CUDA 13.0)** backend and discrete-GPU engine architecture alongside zero-regression AMD Strix Halo (`gfx1151`) HIP parity. Replaces cuBLAS/TensorRT-LLM with native `sm_120` IMMA (`s4`/`s8`) and F16/BF16 Tensor Core kernels, bandwidth-tiered **VRAM → pinned DDR5 → NVMe Membrane** expert placement, bandwidth-weighted multi-GPU pipeline splitting (`--devices 0,1` / `auto`), hybrid AVX-512 CPU offload (`--cpu-threads`), native Mistral 5 `Q4_0` paged KV cache (`--kv-q4`), and two new liberated 95B NemoChonk packs (`nemochonk-nano-liberated` and single-32 GB GPU `nemochonk-nano-liberated-q1`). Strictly **0-ULP bit-exact** across `S=1..8`, `plain == drafted`, DFlash2 vs inline MTP, `1×GPU == 2×GPU`, and SSD slot swaps.
+
+### Track 1: NVIDIA Blackwell (`sm_120`) CUDA Kernel Optimizations (`kernels/`, `include/osmos/gpu/cuda/`, `cuda.mk`)
+
+- **Whole-engine `W4A4` (`W4H32`) native IMMA (`kernels/w4a4.hip`, `kernels/w4a4_group.hip`, `kernels/w4a4_crelu2.hip`):**
+  - Native `mma.sync.aligned.m16n8k32.row.col.s32.s4.s4.s32` for dense GEMMs, grouped MoE SwiGLU/CReLU², and 1-barrier ping-pong K-split + unrolled/parallel MoE router (`qwen4-35b-a3b-fp8 --int4` hits **`916.1 tok/s`** steady / **`801.3`** clean drafted `S=8` on 1×RTX 5090; 95B `nemochonk-nano --q8-dense --int4` hits **`276.0 / 533.2 tok/s`** `S=1/4` on 2×5090).
+- **Muse-Glimmer-1.5 `W4A8` (`FQ4`) & DFlash2 Tensor Core pass (`kernels/fq4.hip`, `kernels/mm.hip`, `kernels/q4x_dflash.hip`, `src/dflash/dflash_impl.h`):**
+  - Enabled `df_ring_f16()` on CUDA (activating F16 Tensor Core `attn_df16` + fused `q4x_df_k_rms_rope_ring_f16`, cutting `S=8` DFlash2 attention ~27× and halving ring VRAM), added CUDA low-grid `CT=4` dispatch in `mm.hip` (`2.4×` faster narrow-row BF16 projections), 1024-thread exact `conv_add_rms_wide_cuda_kernel` (`>3×` faster), coalesced 16-warp `select_lanes_cuda_kernel`, and `RN=4` wide `lm_head` dispatch in `fq4.hip` (`muse-glimmer-1.5` drafted `S=1/2/4/8`: `165.2/258.1/399.0/497.6 →` **`178.6/286.8/492.8/654.4 tok/s`**, plain **`85.3 → 635.4 tok/s`**).
+- **Sub-Q4, codebook, MXFP4, FP8 & BF16 kernels (`kernels/{mv,mm,mm_fp4,q8,q8_experts,q4x_ssm,q4x_qsa,m5_dsa,m5_gdp}.hip`):**
+  - Optimized `IQ1_M`/`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`/`Q2_K`/`Q4_K`/`Q5_K`/`Q5_KR`/`MXFP4`/`FP8_128` decode GEMVs and grouped MoE kernels, register-direct `BF16`/`BF16R` `n<=8` matmuls, `CT=1` sub-slabbing, and enabled QSA + Tier-0 VRAM experts for `q4x` on CUDA.
+
+### Track 2: Discrete-GPU Tiered Memory, Multi-GPU Pipeline & Hybrid CPU Offload (`src/mem/`, `src/m5/`, `src/q4x/`, `src/ds4/`, `tools/serve/`)
+
+- **Bandwidth-tiered VRAM / pinned RAM / NVMe Membrane (`src/mem/{tier.c,hip_ledger.c,hip_experts_dev.c,cuda_slots.c}`):**
+  - Separate discrete-GPU VRAM + host RAM tracking in `OsmosLedger`, bandwidth-ranked tier placement (`Tier 0` VRAM → `Tier 1` portable pinned DDR5 → `Tier 2` NVMe Membrane), and hybrid AVX-512 CPU offload (`--cpu-threads`) for Tier-1 spilled experts.
+- **Bandwidth-weighted multi-GPU pipeline split (`--devices 0,1` / `auto` in `src/{m5,q4x,ds4}/hip_*_mgpu.c`):**
+  - Contiguous layer partitioning across GPUs by `(avail_vram * bw_gbps)` with portable pinned bounce buffers, CUDA graph capture per stage (`!cur->cpu` guarded), and `W4H32`-aware layer sizing.
+- **Serving & multi-GPU hardening (`tools/serve/{main.c,multi.c}`, `src/{m5,q4x,ds4,run}/`):**
+  - Discrete-GPU `kv_vram_room()` + `--stream-ngram` Engram exclusion in `tools/serve/main.c` and exact `w4a4_takes` sizing in `osmos_gguf_bytes` so auto-KV sizes strictly against actual GPU VRAM (with per-lane SSM reserve) without oversizing on host RAM or SSD-streamed Engram tables.
+  - Clamped secondary-stage `kv_synced` after every `kv_pool_trim` across `m5` (`m5_seq_mark_load`, `m5_mtp_draft_all`, `m5_step`), `q4x`, and `ds4`, guaranteeing 0-diff bit-exactness across `prompt-point` and SSD `slot` swaps on multi-GPU.
+  - Capped multi-lane prefill batching to `2048` tokens when `sv->window < 2048` (DS4 DSpark tap buffer) and synced `compact_head` `k0 = 0` in `ds4_mgpu_handoff_back`.
+
+### Track 3: Mistral 5 Native `Q4_0` KV Cache (`--kv-q4`) & Liberated NemoChonk Packs (`src/m5/`, `kernels/m5_dsa.hip`, `tools/install/`)
+
+- **Native `Q4_0` paged KV cache (`--kv-q4`):** added `M5_KV_Q4_0` (`18 B / 32` elements) across DSA + inline MTP attention, paging, and state save/load (`m5_kv_page_bytes_fmt` alongside public `m5_kv_page_bytes`), cutting 1M KV to ~`3.0 GiB`.
+- **New installer packs (`tools/install/packs.json`, `test_install.py`):** added SHA-256-pinned `nemochonk-nano-liberated` (lossless MXFP4 + BF16/Q8/Q5_K) and `nemochonk-nano-liberated-q1` (`QAT-IQ1_M` + `Q5_K` dense + `--kv-q4`, fitting 95B at 1M context on one 32 GB GPU).
+
+### Benchmarks (2× RTX 5090 `sm_120`, Threadripper 7960X, 96 GB DDR5-6400, 990 PRO NVMe, CUDA 13.0, 0-ULP bit-exact)
+
+- **Multi-stream decode (`decode_bench.py`, `S=1/2/4/8`, 2K/128):**
+  - `qwen4-35b-a3b-fp8 --int4` (1×5090): plain `137.5 / 254.1 / 473.8 / 794.7`, drafted **`263.1 / 605.9 / 716.3 / 916.1 tok/s`** (`801.3` clean; DFlash2 `212.4 / 456.5 / 590.9 / 691.3`).
+  - `osmos35b` (1×5090): plain `129.0 / 237.7 / 452.9 / 766.5`, drafted **`223.1 / 497.4 / 673.3 / 779.2 tok/s`** (`742.7` clean).
+  - `muse-glimmer-1.5` (1×5090, 30B dense): plain **`85.3 / 164.8 / 328.5 / 635.4`**, drafted **`178.6 / 286.8 / 492.8 / 654.4 tok/s`** (`608.6` clean).
+  - `nemochonk-nano-liberated-q1 --kv-q4` (1×5090, 95B): plain **`178.3 / 300.3 / 448.8 / 521.7`**, drafted **`216.9 / 293.3 / 416.1 / 391.8 tok/s`**.
+  - `qwen4-35b-a3b-fp8` lossless FP8 (2×5090): plain `114.9 / 210.8 / 360.9 / 605.4`, drafted **`250.8 / 533.5 / 578.0 / 732.0 tok/s`**.
+  - `nemochonk-nano-liberated` (2×5090, 95B): `--q8-dense --int4` **`276.0 / 405.1 / 533.2`** (`S=1/2/4`); `--q8-dense` **`589.5`** plain / **`540.4`** drafted (`S=8`); BF16 lossless **`574.5`** plain / **`457.6`** drafted (`S=8`), BF16 `--int4` **`260.4 / 413.0`** (`S=1/2`).
+  - `ud-q2_k_xl-1214 --q5k-dense` (2×5090 + 24T CPU, 768B): plain `20.7 / 30.8 / 40.0`, drafted **`24.4 / 31.8 / 41.5 tok/s`** (`S=1/2/4`).
+- **4 concurrent coding agents × 8 turns (`agent_bench.py`, `ctx=128K`, 32/32 turns, 28/28 in-place):**
+  - `qwen4-35b-a3b-fp8 --int4` (1×5090): **`42.3 s`** (`p50/p95` TTFT **`0.21 / 3.28 s`**); `osmos35b` (1×5090): **`42.6 s`** (`0.28 / 4.36 s`); `nemochonk-nano --q8-dense --int4 --kv-q4` (2×5090): **`42.6 s`** (`0.22 / 2.75 s`); `qwen4-35b-a3b-fp8` (2×5090): **`45.1 s`** (`0.25 / 3.74 s`); `nemochonk-nano-liberated-q1 --kv-q4` (1×5090): **`46.9 s`** (`0.31 / 3.70 s`); `nemochonk-nano --q8-dense` (2×5090): **`47.7 s`** (`0.26 / 3.40 s`); `nemochonk-nano` BF16 lossless (2×5090): **`53.2 s`** (`0.35 / 3.96 s`); `muse-glimmer-1.5` (1×5090): **`59.5 s`** (`0.32 / 6.06 s`); `ud-q2_k_xl-1214` (2×5090): **`1009.2 s`**.
+- **Multi-conversation SSD-slot throughput (`throughput_bench.py`, `S=1..8`, 0-diff bit-exact):**
+  - `qwen4-35b-a3b-fp8 --int4` (1×5090): **`796.5 tok/s`** drafted (`28.9 s` wall) / **`720.7`** plain; `osmos35b` (1×5090): **`772.6`** (`31.1 s`) / **`722.8`**; `qwen4-35b-a3b-fp8` (2×5090): **`661.9`** (`33.2 s`) / **`551.7`**; `muse-glimmer-1.5` (1×5090): **`585.2`** / **`602.1`** (`46.1 s`); `nemochonk-nano --q8-dense` (2×5090): **`515.9`** (`41.4 s`) / **`511.4`**; `nemochonk-nano-q1 --kv-q4` (1×5090): **`424.6`** (`S=4`) / **`501.6`** plain (`44.3 s`).
+
 ## [0.34.4]: Pixtral 30L Vision Layer-29 SwiGLU Exact Power-of-Two Scaling ([#150](https://github.com/mrsirg97-rgb/libosmos/issues/150))
 
 Focused correctness and determinism fix for Mistral 5's shared Pixtral 30L vision encoder (`mmproj-m5-nano-bf16.gguf` and `mmproj-m5-flash-bf16.gguf`) when real images trigger activations past `f16` range (`65,504.0`). Thanks to [@TheSource81](https://github.com/TheSource81) for reporting [#150](https://github.com/mrsirg97-rgb/libosmos/issues/150)! Strictly **0-ULP bit-exact** with `v0.34.3` on every in-range image, **`0` VGPR/SGPR spills**, **`0` leaked GPU bytes**, and **0 ASan/LSan/UBSan/TSan findings**.
