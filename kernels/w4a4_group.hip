@@ -598,6 +598,9 @@ __global__ __launch_bounds__(1024) void w4a4_route_scored_kernel(
                   sidx, wsel, nullptr, nullptr, cnt, xrow, wptr, fault, picks);
 }
 
+/* the widest token_wave covers W4A4_ROUTE_SCORED_MAX_EXPERTS (32 lanes x kScoredR); w4a4_route_scored_quant refuses more */
+constexpr int kScoredR = (int) (W4A4_ROUTE_SCORED_MAX_EXPERTS / 32u);
+
 template <int Score>
 bool launch_w4a4_route_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
                               float scale, uint32_t chunk, uint32_t max_ent, const void* const* tab, int32_t* idx_out,
@@ -615,7 +618,7 @@ bool launch_w4a4_route_scored(const float* logits, const float* bias, uint32_t n
           logits, bias, k, n_exp, scale, tab, idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr, fault, picks, x,
           cols, xq, xsx);
     else
-      w4a4_route_scored_one_kernel<Score, 16><<<gx1, 32, 0, s>>>(
+      w4a4_route_scored_one_kernel<Score, kScoredR><<<gx1, 32, 0, s>>>(
           logits, bias, k, n_exp, scale, tab, idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr, fault, picks, x,
           cols, xq, xsx);
     return ok();
@@ -629,7 +632,7 @@ bool launch_w4a4_route_scored(const float* logits, const float* bias, uint32_t n
         logits, bias, n_tok, k, n_exp, scale, chunk, max_ent, tab, idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr,
         fault, picks, x, cols, xq, xsx);
   else
-    w4a4_route_scored_kernel<Score, 16><<<gx, 1024, 0, s>>>(
+    w4a4_route_scored_kernel<Score, kScoredR><<<gx, 1024, 0, s>>>(
         logits, bias, n_tok, k, n_exp, scale, chunk, max_ent, tab, idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr,
         fault, picks, x, cols, xq, xsx);
   return ok();
@@ -1151,7 +1154,7 @@ bool w4a4_route_scored_quant(const float* logits, const float* bias, uint32_t n_
                              const void** wptr, int32_t* fault, uint32_t* picks, const float* x, uint32_t cols,
                              const W4a4Act* x_act, void* stream) {
   if (!logits || !bias || !n_tok || !k || k > OPS_MAX_TOPK || k > W4A4_ROUTE_MAX_K || !n_exp ||
-      n_exp > OPS_MAX_EXPERTS || n_exp > W4A4_ROUTE_MAX_EXPERTS || k > n_exp || !std::isfinite(scale) || !chunk ||
+      n_exp > OPS_MAX_EXPERTS || n_exp > W4A4_ROUTE_SCORED_MAX_EXPERTS || k > n_exp || !std::isfinite(scale) || !chunk ||
       chunk > W4A4_GROUP_CHUNK || (uint64_t) n_tok * k > 0xffffffffu || !tab ||
       ((uint64_t) n_tok * k > W4A4_ROUTE_MAX_EXPERTS && (!idx_out || !wtok_out)) || !gidx || !sidx || !cnt || !xrow ||
       !wptr || !fault)

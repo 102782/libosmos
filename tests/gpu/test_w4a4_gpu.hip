@@ -1098,57 +1098,49 @@ static void test_crelu2_and_route_scored() {
     CHECK(hipFree(doq_r) == hipSuccess && hipFree(dosx_r) == hipSuccess);
   }
 
-  // 2. w4a4_group_up_crelu2 + w4a4_route_scored_quant (both LDS path nk<=512 and spill path nk>512) + 4-bucket order
-  constexpr uint32_t E = 64u, K = 6u, R = 128u, C = 352u;
-  constexpr uint32_t kMaxN = 128u, kMaxNK = kMaxN * K;
-  const uint32_t kMaxEnt = w4a4_route_max_entries(kMaxNK, E, W4A4_GROUP_CHUNK);
+  // 2. w4a4_group_up_crelu2 + w4a4_route_scored_quant vs the unfused path, every token_wave width (R = 4 / 8 / 16 at
+  //    E = 64 / 200 / 400..512), LDS (nk <= W4A4_ROUTE_MAX_EXPERTS) and spill (nk past it) picks, all 4 cnt buckets
+  constexpr uint32_t K = 6u, R = 128u, C = 352u, kMaxE = W4A4_ROUTE_SCORED_MAX_EXPERTS;
+  constexpr uint32_t kMaxN = 200u, kMaxNK = kMaxN * K;
+  static_assert(kMaxNK > W4A4_ROUTE_MAX_EXPERTS, "the largest n must take the spill path");
+  constexpr uint32_t kBoostTok = 70u; /* expert 4's count at n >= 70: one full chunk + a 6-row remainder (2..16) */
+  static_assert(kBoostTok > W4A4_GROUP_CHUNK && kBoostTok - W4A4_GROUP_CHUNK < 17u, "a chunk + a small remainder");
+  const uint32_t kMaxEnt = w4a4_route_max_entries(kMaxNK, kMaxE, W4A4_GROUP_CHUNK);
   const uint64_t mat_b = w4a4_mat_bytes(R, C);
-  std::vector<float> hx(kMaxN * C), hlog(kMaxN * E), hbias(E);
+  std::vector<float> hx(kMaxN * C), hlog(kMaxN * kMaxE), hbias(kMaxE);
   for (auto& v : hx) v = randf();
-  for (uint32_t t = 0; t < kMaxN; t++)
-    for (uint32_t e = 0; e < E; e++) {
-      // Skew expert 0 (always picked -> bucket >= 33 at n>=33), expert 1 (half tokens -> 17..32), rest spread (1..16)
-      float v = randf();
-      if (e == 0u) v += 12.0f;
-      else if (e == 1u && (t % 3u) == 0u) v += 10.0f;
-      else if (e == 2u && t < 12u) v += 9.0f;
-      else if (e == 3u && t == 0u) v += 9.0f;
-      hlog[t * E + e] = v;
-    }
-  for (auto& v : hbias) v = randf() * 0.25f;
 
   uint8_t *dw_pool = nullptr, *daq_f = nullptr, *daq_r = nullptr, *doq_f = nullptr, *doq_r = nullptr;
   float *dx = nullptr, *dlog = nullptr, *dbias = nullptr, *dasx_f = nullptr, *dasx_r = nullptr;
-  float *dwtok = nullptr, *dwsel_f = nullptr, *dwsel_r = nullptr, *dy = nullptr, *dosx_f = nullptr, *dosx_r = nullptr;
-  int32_t *didx = nullptr, *dgidx_f = nullptr, *dgidx_r = nullptr, *dsidx_f = nullptr, *dsidx_r = nullptr;
-  int32_t *dcnt_f = nullptr, *dcnt_r = nullptr, *dxrow_f = nullptr, *dxrow_r = nullptr, *dfault = nullptr;
+  float *dwtok = nullptr, *dwtok_f = nullptr, *dwsel_f = nullptr, *dwsel_r = nullptr, *dy = nullptr;
+  float *dosx_f = nullptr, *dosx_r = nullptr;
+  int32_t *didx = nullptr, *didx_f = nullptr, *dgidx_f = nullptr, *dgidx_r = nullptr, *dsidx_f = nullptr;
+  int32_t *dsidx_r = nullptr, *dcnt_f = nullptr, *dcnt_r = nullptr, *dxrow_f = nullptr, *dxrow_r = nullptr;
+  int32_t* dfault = nullptr;
   uint32_t *dpicks_f = nullptr, *dpicks_r = nullptr;
   const void **dtab = nullptr, **dwptr_f = nullptr, **dwptr_r = nullptr;
   uint16_t* dsrc = nullptr;
 
   CHECK(hipMalloc(&dsrc, (size_t) R * C * 2) == hipSuccess);
-  CHECK(hipMalloc(&dw_pool, E * mat_b) == hipSuccess);
-  std::vector<const void*> htab(3 * E);
-  for (uint32_t e = 0; e < E; e++) {
+  CHECK(hipMalloc(&dw_pool, kMaxE * mat_b) == hipSuccess);
+  for (uint32_t e = 0; e < kMaxE; e++) {
     std::vector<uint16_t> hw(R * C);
     for (auto& v : hw) v = f32_to_bf16(randf());
     CHECK(hipMemcpy(dsrc, hw.data(), hw.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
     CHECK(w4a4_repack(QTYPE_BF16, dsrc, R, C, dw_pool + (size_t) e * mat_b, nullptr));
-    htab[e] = htab[E + e] = htab[2 * E + e] = dw_pool + (size_t) e * mat_b;
   }
   CHECK(hipFree(dsrc) == hipSuccess);
 
-  CHECK(hipMalloc(&dtab, 3 * E * sizeof(void*)) == hipSuccess);
-  CHECK(hipMemcpy(dtab, htab.data(), 3 * E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dtab, 3 * kMaxE * sizeof(void*)) == hipSuccess);
   CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(hipMalloc(&dlog, hlog.size() * 4) == hipSuccess && hipMemcpy(dlog, hlog.data(), hlog.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-  CHECK(hipMalloc(&dbias, hbias.size() * 4) == hipSuccess && hipMemcpy(dbias, hbias.data(), hbias.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dlog, hlog.size() * 4) == hipSuccess && hipMalloc(&dbias, hbias.size() * 4) == hipSuccess);
   CHECK(hipMalloc(&daq_f, w4a4_act_q_bytes(kMaxN, C)) == hipSuccess && hipMalloc(&dasx_f, w4a4_act_sx_bytes(kMaxN, C)) == hipSuccess);
   CHECK(hipMalloc(&daq_r, w4a4_act_q_bytes(kMaxN, C)) == hipSuccess && hipMalloc(&dasx_r, w4a4_act_sx_bytes(kMaxN, C)) == hipSuccess);
   CHECK(hipMalloc(&doq_f, w4a4_act_q_bytes(kMaxNK, R)) == hipSuccess && hipMalloc(&dosx_f, w4a4_act_sx_bytes(kMaxNK, R)) == hipSuccess);
   CHECK(hipMalloc(&doq_r, w4a4_act_q_bytes(kMaxNK, R)) == hipSuccess && hipMalloc(&dosx_r, w4a4_act_sx_bytes(kMaxNK, R)) == hipSuccess);
   CHECK(hipMalloc(&dy, (size_t) kMaxNK * R * 4) == hipSuccess);
   CHECK(hipMalloc(&didx, kMaxNK * 4) == hipSuccess && hipMalloc(&dwtok, kMaxNK * 4) == hipSuccess);
+  CHECK(hipMalloc(&didx_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dwtok_f, kMaxNK * 4) == hipSuccess);
   CHECK(hipMalloc(&dgidx_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dgidx_r, kMaxNK * 4) == hipSuccess);
   CHECK(hipMalloc(&dsidx_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dsidx_r, kMaxNK * 4) == hipSuccess);
   CHECK(hipMalloc(&dwsel_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dwsel_r, kMaxNK * 4) == hipSuccess);
@@ -1156,76 +1148,137 @@ static void test_crelu2_and_route_scored() {
   CHECK(hipMalloc(&dxrow_f, kMaxEnt * 4) == hipSuccess && hipMalloc(&dxrow_r, kMaxEnt * 4) == hipSuccess);
   CHECK(hipMalloc(&dwptr_f, 3 * kMaxEnt * sizeof(void*)) == hipSuccess && hipMalloc(&dwptr_r, 3 * kMaxEnt * sizeof(void*)) == hipSuccess);
   CHECK(hipMalloc(&dfault, 4) == hipSuccess);
-  CHECK(hipMalloc(&dpicks_f, E * 4) == hipSuccess && hipMalloc(&dpicks_r, E * 4) == hipSuccess);
+  CHECK(hipMalloc(&dpicks_f, kMaxE * 4) == hipSuccess && hipMalloc(&dpicks_r, kMaxE * 4) == hipSuccess);
 
-  for (OpsScore sc_kind : {OPS_SCORE_SIGMOID, OPS_SCORE_SIGMOID_LOGIT_BIAS}) {
-    for (uint32_t n : {1u, 16u, 48u, 100u}) {
-      const uint32_t nk = n * K;
-      const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
-      const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
-      W4a4Act x_f = {daq_f, dasx_f, C, n}, x_r = {daq_r, dasx_r, C, n};
-      W4a4Act o_f = {doq_f, dosx_f, R, nk}, o_r = {doq_r, dosx_r, R, nk};
-      CHECK(hipMemset(dfault, 0, 4) == hipSuccess);
-      CHECK(hipMemset(dpicks_f, 0, E * 4) == hipSuccess && hipMemset(dpicks_r, 0, E * 4) == hipSuccess);
-      CHECK(hipMemset(doq_f, 0xA5, w4a4_act_q_bytes(nk, R)) == hipSuccess);
-      CHECK(hipMemset(dosx_f, 0xA5, w4a4_act_sx_bytes(nk, R)) == hipSuccess);
+  /* past the fused route's widest token_wave: refused (the caller takes ops_router_scored + w4a4_route) */
+  CHECK(!w4a4_route_scored_quant(dlog, dbias, 1u, K, kMaxE + 1u, 2.5f, (int) OPS_SCORE_SIGMOID, 1u, dtab, nullptr,
+                                 nullptr, dgidx_f, dsidx_f, dwsel_f, dcnt_f, dxrow_f, dwptr_f, dfault, dpicks_f,
+                                 nullptr, C, nullptr, nullptr));
 
-      // Fused route_scored_quant + group_up_crelu2
-      CHECK(w4a4_route_scored_quant(dlog, dbias, n, K, E, 2.5f, (int) sc_kind, chunk, dtab,
-                                    nk > W4A4_ROUTE_MAX_EXPERTS ? didx : nullptr,
-                                    nk > W4A4_ROUTE_MAX_EXPERTS ? dwtok : nullptr, dgidx_f, dsidx_f, dwsel_f, dcnt_f,
-                                    dxrow_f, dwptr_f, dfault, dpicks_f, dx, C, &x_f, nullptr));
-      CHECK(w4a4_group_up_crelu2(dwptr_f, dcnt_f, dxrow_f, dgidx_f, max_ent, chunk, R, C, &x_f, 7.0f, dwsel_f, &o_f,
-                                 nullptr));
+  bool seen_bucket[4] = {false, false, false, false}, seen_split = false;
+  for (uint32_t E : {64u, 200u, 400u, kMaxE}) {
+    std::vector<const void*> htab(3 * E);
+    for (uint32_t e = 0; e < E; e++) htab[e] = htab[E + e] = htab[2 * E + e] = dw_pool + (size_t) e * mat_b;
+    CHECK(hipMemcpy(dtab, htab.data(), 3 * E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    for (uint32_t t = 0; t < kMaxN; t++)
+      for (uint32_t e = 0; e < E; e++) {
+        // At most K boosted experts per token, so each is picked: expert 0 every token (33+ and a chunk remainder at
+        // n = 200), expert 1 every 3rd (17..32 at n = 64), expert 4 the first kBoostTok, the last expert every 5th
+        float v = randf();
+        if (e == 0u) v += 12.0f;
+        else if (e == 1u && (t % 3u) == 0u) v += 10.0f;
+        else if (e == 2u && t < 12u) v += 9.0f;
+        else if (e == 3u && t == 0u) v += 9.0f;
+        else if (e == 4u && t < kBoostTok) v += 9.0f;
+        else if (e == E - 1u && (t % 5u) == 0u) v += 9.0f;
+        hlog[t * E + e] = v;
+      }
+    // sigmoid scores add the bias after the sigmoid: |bias| <= kBias keeps an unboosted expert (sigmoid(1.25) + kBias)
+    // below a boosted one (sigmoid(9 - 1.25) - kBias), so the boosted picks above hold for both score kinds
+    constexpr float kBias = 0.05f;
+    for (uint32_t e = 0; e < E; e++) hbias[e] = randf() * (kBias / 1.25f);
+    CHECK(hipMemcpy(dlog, hlog.data(), (size_t) kMaxN * E * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dbias, hbias.data(), E * 4, hipMemcpyHostToDevice) == hipSuccess);
 
-      // Unfused reference: ops_router_scored + w4a4_route + w4a4_quant_x + w4a4_group + m5_clamped_relu2 + w4a4_quant_x
-      CHECK(ops_router_scored(dlog, dbias, E, K, 2.5f, sc_kind, n, didx, dwtok, nullptr));
-      CHECK(w4a4_route(didx, dwtok, n, K, E, chunk, dtab, nullptr, dgidx_r, dsidx_r, dwsel_r, nullptr, nullptr, dcnt_r,
-                       dxrow_r, dwptr_r, dfault, dpicks_r, nullptr));
-      CHECK(w4a4_quant_x(dx, C, n, C, &x_r, nullptr));
-      CHECK(w4a4_group(dwptr_r, dcnt_r, dxrow_r, dgidx_r, max_ent, chunk, R, C, &x_r, dy, R, nullptr));
-      CHECK(m5_clamped_relu2(dy, nk, R, 7.0f, dwsel_r, dy, nullptr, nullptr));
-      CHECK(w4a4_quant_x(dy, R, nk, R, &o_r, nullptr));
-      CHECK(hipDeviceSynchronize() == hipSuccess);
+    for (OpsScore sc_kind : {OPS_SCORE_SIGMOID, OPS_SCORE_SIGMOID_LOGIT_BIAS}) {
+      for (uint32_t n : {1u, 16u, 48u, 64u, 100u, kMaxN}) {
+        const uint32_t nk = n * K;
+        const bool spill = nk > W4A4_ROUTE_MAX_EXPERTS;
+        const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+        const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
+        W4a4Act x_f = {daq_f, dasx_f, C, n}, x_r = {daq_r, dasx_r, C, n};
+        W4a4Act o_f = {doq_f, dosx_f, R, nk}, o_r = {doq_r, dosx_r, R, nk};
+        CHECK(hipMemset(dfault, 0, 4) == hipSuccess);
+        CHECK(hipMemset(dpicks_f, 0, E * 4) == hipSuccess && hipMemset(dpicks_r, 0, E * 4) == hipSuccess);
+        CHECK(hipMemset(doq_f, 0xA5, w4a4_act_q_bytes(nk, R)) == hipSuccess);
+        CHECK(hipMemset(dosx_f, 0xA5, w4a4_act_sx_bytes(nk, R)) == hipSuccess);
 
-      // Verify 0-ULP identical routing tables, quantized X, picks, and fused group_up_crelu2 output!
-      std::vector<int32_t> cf(max_ent), cr(max_ent), sf(nk), sr(nk), gf(nk), gr(nk);
-      std::vector<uint32_t> pf(E), pr(E);
-      std::vector<uint8_t> xqf(w4a4_act_q_bytes(n, C)), xqr(w4a4_act_q_bytes(n, C));
-      std::vector<float> xsf(n * (C / 32u)), xsr(n * (C / 32u));
-      std::vector<uint8_t> oqf(w4a4_act_q_bytes(nk, R)), oqr(w4a4_act_q_bytes(nk, R));
-      std::vector<float> osf(nk * (R / 32u)), osr(nk * (R / 32u));
-      CHECK(hipMemcpy(cf.data(), dcnt_f, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(cr.data(), dcnt_r, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(sf.data(), dsidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(sr.data(), dsidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(gf.data(), dgidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(gr.data(), dgidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(pf.data(), dpicks_f, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(pr.data(), dpicks_r, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(xqf.data(), daq_f, xqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(xqr.data(), daq_r, xqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(xsf.data(), dasx_f, xsf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(xsr.data(), dasx_r, xsr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(oqf.data(), doq_f, oqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(oqr.data(), doq_r, oqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(osf.data(), dosx_f, osf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(hipMemcpy(osr.data(), dosx_r, osr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
-      CHECK(cf == cr && sf == sr && gf == gr && pf == pr);
-      CHECK(xqf == xqr && std::memcmp(xsf.data(), xsr.data(), xsf.size() * 4) == 0);
-      CHECK(oqf == oqr && std::memcmp(osf.data(), osr.data(), osf.size() * 4) == 0);
+        // Fused route_scored_quant + group_up_crelu2
+        CHECK(w4a4_route_scored_quant(dlog, dbias, n, K, E, 2.5f, (int) sc_kind, chunk, dtab,
+                                      spill ? didx_f : nullptr, spill ? dwtok_f : nullptr, dgidx_f, dsidx_f, dwsel_f,
+                                      dcnt_f, dxrow_f, dwptr_f, dfault, dpicks_f, dx, C, &x_f, nullptr));
+        CHECK(w4a4_group_up_crelu2(dwptr_f, dcnt_f, dxrow_f, dgidx_f, max_ent, chunk, R, C, &x_f, 7.0f, dwsel_f, &o_f,
+                                   nullptr));
 
-      // Verify 4-bucket descending invariant: bucket(cnt[i]) <= bucket(cnt[i+1]) (33+ -> 17..32 -> 2..16 -> 1 -> 0)
-      auto bkt = [](int32_t c) { return c >= 33 ? 0 : c >= 17 ? 1 : c >= 2 ? 2 : c == 1 ? 3 : 4; };
-      for (uint32_t i = 1; i < max_ent; i++) CHECK(bkt(cf[i - 1]) <= bkt(cf[i]));
+        // Unfused reference: ops_router_scored + w4a4_route + w4a4_quant_x + w4a4_group + m5_clamped_relu2 + quant_x
+        CHECK(ops_router_scored(dlog, dbias, E, K, 2.5f, sc_kind, n, didx, dwtok, nullptr));
+        CHECK(w4a4_route(didx, dwtok, n, K, E, chunk, dtab, nullptr, dgidx_r, dsidx_r, dwsel_r, nullptr, nullptr,
+                         dcnt_r, dxrow_r, dwptr_r, dfault, dpicks_r, nullptr));
+        CHECK(w4a4_quant_x(dx, C, n, C, &x_r, nullptr));
+        CHECK(w4a4_group(dwptr_r, dcnt_r, dxrow_r, dgidx_r, max_ent, chunk, R, C, &x_r, dy, R, nullptr));
+        CHECK(m5_clamped_relu2(dy, nk, R, 7.0f, dwsel_r, dy, nullptr, nullptr));
+        CHECK(w4a4_quant_x(dy, R, nk, R, &o_r, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+
+        // Verify 0-ULP identical routing tables, quantized X, picks, and fused group_up_crelu2 output!
+        std::vector<int32_t> cf(max_ent), cr(max_ent), sf(nk), sr(nk), gf(nk), gr(nk), hidx(nk);
+        std::vector<uint32_t> pf(E), pr(E);
+        std::vector<const void*> wf(max_ent);
+        std::vector<uint8_t> xqf(w4a4_act_q_bytes(n, C)), xqr(w4a4_act_q_bytes(n, C));
+        std::vector<float> xsf(n * (C / 32u)), xsr(n * (C / 32u));
+        std::vector<uint8_t> oqf(w4a4_act_q_bytes(nk, R)), oqr(w4a4_act_q_bytes(nk, R));
+        std::vector<float> osf(nk * (R / 32u)), osr(nk * (R / 32u));
+        int32_t fault = 0;
+        CHECK(hipMemcpy(&fault, dfault, 4, hipMemcpyDeviceToHost) == hipSuccess && fault == 0);
+        CHECK(hipMemcpy(cf.data(), dcnt_f, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(cr.data(), dcnt_r, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(wf.data(), dwptr_f, max_ent * sizeof(void*), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(sf.data(), dsidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(sr.data(), dsidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(gf.data(), dgidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(gr.data(), dgidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(hidx.data(), didx, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(pf.data(), dpicks_f, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(pr.data(), dpicks_r, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(xqf.data(), daq_f, xqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(xqr.data(), daq_r, xqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(xsf.data(), dasx_f, xsf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(xsr.data(), dasx_r, xsr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(oqf.data(), doq_f, oqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(oqr.data(), doq_r, oqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(osf.data(), dosx_f, osf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(osr.data(), dosx_r, osr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(cf == cr && sf == sr && gf == gr && pf == pr);
+        CHECK(xqf == xqr && std::memcmp(xsf.data(), xsr.data(), xsf.size() * 4) == 0);
+        CHECK(oqf == oqr && std::memcmp(osf.data(), osr.data(), osf.size() * 4) == 0);
+        if (spill) {
+          std::vector<int32_t> fidx(nk);
+          CHECK(hipMemcpy(fidx.data(), didx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          CHECK(fidx == hidx);
+        }
+
+        // Independent of the bucketing: per expert, the entries' counts are chunks of ops_router_scored's picks
+        std::vector<uint32_t> want(E, 0u), got(E, 0u), ents(E, 0u);
+        for (uint32_t i = 0; i < nk; i++) want[(uint32_t) hidx[i]]++;
+        CHECK(want[E - 1u] > 0u && want[E - 1u] == pf[E - 1u]); /* the widest lane's expert routed */
+        for (uint32_t i = 0; i < max_ent; i++) {
+          if (cf[i] <= 0) continue;
+          CHECK((uint32_t) cf[i] <= chunk);
+          const uint32_t e = (uint32_t) (((const uint8_t*) wf[i] - dw_pool) / mat_b);
+          CHECK(e < E);
+          got[e] += (uint32_t) cf[i], ents[e]++;
+          seen_bucket[cf[i] >= 33 ? 0 : cf[i] >= 17 ? 1 : cf[i] >= 2 ? 2 : 3] = true;
+        }
+        for (uint32_t e = 0; e < E; e++) {
+          CHECK(got[e] == want[e] && ents[e] == (want[e] + chunk - 1u) / chunk);
+          const uint32_t rem = want[e] % chunk;
+          if (want[e] > chunk && rem && rem < 33u) seen_split = true; /* a full chunk + a lower-bucket remainder */
+        }
+
+        // Verify 4-bucket descending invariant: bucket(cnt[i]) <= bucket(cnt[i+1]) (33+ -> 17..32 -> 2..16 -> 1 -> 0)
+        auto bkt = [](int32_t c) { return c >= 33 ? 0 : c >= 17 ? 1 : c >= 2 ? 2 : c == 1 ? 3 : 4; };
+        for (uint32_t i = 1; i < max_ent; i++) CHECK(bkt(cf[i - 1]) <= bkt(cf[i]));
+      }
     }
   }
+  CHECK(seen_bucket[0] && seen_bucket[1] && seen_bucket[2] && seen_bucket[3] && seen_split);
 
   CHECK(hipFree(dw_pool) == hipSuccess && hipFree(dtab) == hipSuccess);
   CHECK(hipFree(dx) == hipSuccess && hipFree(dlog) == hipSuccess && hipFree(dbias) == hipSuccess);
   CHECK(hipFree(daq_f) == hipSuccess && hipFree(dasx_f) == hipSuccess && hipFree(daq_r) == hipSuccess && hipFree(dasx_r) == hipSuccess);
   CHECK(hipFree(doq_f) == hipSuccess && hipFree(dosx_f) == hipSuccess && hipFree(doq_r) == hipSuccess && hipFree(dosx_r) == hipSuccess);
   CHECK(hipFree(dy) == hipSuccess && hipFree(didx) == hipSuccess && hipFree(dwtok) == hipSuccess);
+  CHECK(hipFree(didx_f) == hipSuccess && hipFree(dwtok_f) == hipSuccess);
   CHECK(hipFree(dgidx_f) == hipSuccess && hipFree(dgidx_r) == hipSuccess && hipFree(dsidx_f) == hipSuccess && hipFree(dsidx_r) == hipSuccess);
   CHECK(hipFree(dwsel_f) == hipSuccess && hipFree(dwsel_r) == hipSuccess && hipFree(dcnt_f) == hipSuccess && hipFree(dcnt_r) == hipSuccess);
   CHECK(hipFree(dxrow_f) == hipSuccess && hipFree(dxrow_r) == hipSuccess && hipFree(dwptr_f) == hipSuccess && hipFree(dwptr_r) == hipSuccess);

@@ -52,6 +52,7 @@ extern "C" {
 #define W4A4_GROUP_CHUNK 64u    /* native BN=64 tile width of w4a4_group prefill WMMA */
 #define W4A4_ROUTE_MAX_EXPERTS 1024u
 #define W4A4_ROUTE_MAX_K 64u
+#define W4A4_ROUTE_SCORED_MAX_EXPERTS 512u /* the fused scored route's widest token_wave: 32 lanes x 16 experts each */
 
 /* Exact tight upper bound on w4a4_route non-zero entries (stride of wptr[3][max_ent] and w4a4_group n_mat). */
 static inline uint32_t w4a4_route_max_entries(uint32_t nk, uint32_t n_exp, uint32_t chunk)
@@ -166,7 +167,8 @@ bool w4a4_group_up_crelu2(const void *const *wu, const int32_t *cnt, const int32
 /* Build 0-ULP MoE grouped GEMM routing tables for w4a4_group over resident W4H32 expert table tab[3][n_exp].
    - Works for n_tok = 1..4096, k <= W4A4_ROUTE_MAX_K, n_exp <= W4A4_ROUTE_MAX_EXPERTS, chunk = 1..W4A4_GROUP_CHUNK.
    - wptr has 3 tables of stride max_ent = w4a4_route_max_entries(n_tok * k, n_exp, chunk); cnt and xrow have max_ent.
-   - Non-zero entries are ordered descending by cnt (ties by ascending expert id) for balanced bucketed dispatch.
+   - Non-zero entries are grouped by cnt bucket, largest bucket first (33+, 17..32, 2..16, 1), for bucketed dispatch;
+     order within a bucket is not by cnt.
    - Standard mode (scale_tab == NULL): writes gidx[nk], sidx[nk], and optional wsel[nk] (requires wtok if wsel != NULL).
    - Inkling mode (scale_tab != NULL, [3][n_exp]): writes sg[nk] into wsel, su[nk], and a[nk] = wtok[m]*scale_tab[2*E+e].
    - Optional picks[0..n_exp) (NULL skipped): adds per-expert pick counts (0 atomics).
@@ -178,6 +180,7 @@ bool w4a4_route(const int32_t *idx, const float *wtok, uint32_t n_tok, uint32_t 
 
 /* Fused ops_router_scored + w4a4_route + optional w4a4_quant_x in one launch (0-ULP identical to the 3 calls).
    score_kind takes OpsScore (OPS_SCORE_SQRT_SOFTPLUS / OPS_SCORE_SIGMOID / OPS_SCORE_SIGMOID_LOGIT_BIAS).
+   n_exp <= W4A4_ROUTE_SCORED_MAX_EXPERTS (refused above it: callers take ops_router_scored + w4a4_route).
    idx_out and wtok_out may be NULL when not needed (required only when n_tok * k > W4A4_ROUTE_MAX_EXPERTS or probed);
    when x != NULL, quantizes [n_tok, cols] (stride cols) into x_act in the same launch. */
 bool w4a4_route_scored_quant(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,

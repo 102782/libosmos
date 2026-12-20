@@ -136,7 +136,7 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
     const W4a4Act x_act = {f->w4_q, f->w4_sx, lat, n};
     const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
     *sidx_out = f->sidx;
-    const bool can_fuse_route = !f->probe && K <= OPS_MAX_TOPK && E <= OPS_MAX_EXPERTS;
+    const bool can_fuse_route = !f->probe && K <= OPS_MAX_TOPK && E <= W4A4_ROUTE_SCORED_MAX_EXPERTS;
     const bool can_fuse_up = !f->probe && (ffe % W4A4_GROUP) == 0u;
     const bool route_ok =
         can_fuse_route
