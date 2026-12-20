@@ -256,7 +256,12 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   const bool drained = ok || gpu_stream_drain(f->st);
   for (uint32_t i = 0; i < n_seqs; i++)
     if (drained)
+    {
       kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (seqs[i]->stage_seq[d] && seqs[i]->stage_seq[d]->kv_synced > seqs[i]->kv.n_pages)
+          seqs[i]->stage_seq[d]->kv_synced = seqs[i]->kv.n_pages;
+    }
     else
       seqs[i]->broken = true;
 

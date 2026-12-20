@@ -8,23 +8,40 @@
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 static uint64_t t_bytes(const GgufTensor *t) { return t ? t->bytes : 0; }
 
-static uint64_t dsa_bytes(const M5DsaTensors *d)
+/* Effective resident VRAM bytes for a tensor, accounting for in-place W4H32 repacking under --int4
+   (e.g. MXFP4 4.25 bpw -> W4H32 4.50 bpw grows +5.9%, while Q8_0/BF16 shrinks). */
+static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligible)
 {
-  return t_bytes(d->q) + t_bytes(d->k) + t_bytes(d->v) + t_bytes(d->out) + t_bytes(d->ix_q_norm_w) +
+  if (!t)
+    return 0;
+  if (eligible && f->int4 && t->n_dims >= 2 &&
+      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+  {
+    const uint64_t slices = t->n_dims >= 3 ? (uint64_t)t->dims[2] : 1u;
+    return slices * w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  }
+  return t->bytes;
+}
+
+static uint64_t dsa_bytes(const M5Forward *f, const M5DsaTensors *d)
+{
+  return t_bytes_w4(f, d->q, true) + t_bytes(d->k) + t_bytes(d->v) + t_bytes(d->out) + t_bytes(d->ix_q_norm_w) +
          t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) + t_bytes(d->ix_k) + t_bytes(d->ix_k_norm_w) +
          t_bytes(d->ix_k_norm_b) + t_bytes(d->ix_w);
 }
 
-static uint64_t moe_bytes(const M5MoeTensors *m)
+static uint64_t moe_bytes(const M5Forward *f, const M5MoeTensors *m)
 {
-  return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes(m->lat_down) +
-         t_bytes(m->lat_norm) + t_bytes(m->lat_up) + t_bytes(m->exp_up) + t_bytes(m->exp_down) + t_bytes(m->sh_up) +
-         t_bytes(m->sh_down);
+  const bool w4_exp = f->int4 && !f->int4_dense;
+  return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes_w4(f, m->lat_down, true) +
+         t_bytes(m->lat_norm) + t_bytes_w4(f, m->lat_up, true) + t_bytes_w4(f, m->exp_up, w4_exp) +
+         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_w4(f, m->sh_up, true) + t_bytes_w4(f, m->sh_down, true);
 }
 
 static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages, uint32_t lanes)
@@ -35,9 +52,9 @@ static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages,
   uint64_t b = t_bytes(L->attn_norm) + t_bytes(L->attn_res_read) + t_bytes(L->attn_res_write) + t_bytes(L->attn_res_ret);
   if (g->is_gdp[l])
   {
-    b += t_bytes(L->gdp_qkv) + t_bytes(L->gdp_qkv_conv) + t_bytes(L->gdp_o_gate) + t_bytes(L->gdp_decay) +
-         t_bytes(L->gdp_beta) + t_bytes(L->gdp_a_log) + t_bytes(L->gdp_dt_bias) + t_bytes(L->gdp_o_norm) +
-         t_bytes(L->gdp_out);
+    b += t_bytes_w4(f, L->gdp_qkv, true) + t_bytes(L->gdp_qkv_conv) + t_bytes_w4(f, L->gdp_o_gate, true) +
+         t_bytes(L->gdp_decay) + t_bytes(L->gdp_beta) + t_bytes(L->gdp_a_log) + t_bytes(L->gdp_dt_bias) +
+         t_bytes(L->gdp_o_norm) + t_bytes(L->gdp_out);
     const uint64_t conv_e =
         gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
     const uint64_t ssm_e = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
@@ -47,14 +64,14 @@ static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages,
   else
   {
     const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(f->kv_fmt, (uint32_t)g->head_dim);
-    b += dsa_bytes(&L->dsa) + (uint64_t)kv_pages * KV_PAGE_TOKENS * (kv_row + M5_IX_FP8_BYTES);
+    b += dsa_bytes(f, &L->dsa) + (uint64_t)kv_pages * KV_PAGE_TOKENS * (kv_row + M5_IX_FP8_BYTES);
   }
   if (g->ffn_kind[l] != M5_FFN_NONE)
     b += t_bytes(L->ffn_norm) + t_bytes(L->ffn_res_read) + t_bytes(L->ffn_res_write) + t_bytes(L->ffn_res_ret);
   if (g->ffn_kind[l] == M5_FFN_DENSE)
-    b += t_bytes(L->ffn_up) + t_bytes(L->ffn_down);
+    b += t_bytes_w4(f, L->ffn_up, true) + t_bytes_w4(f, L->ffn_down, true);
   else if (g->ffn_kind[l] == M5_FFN_MOE)
-    b += t_bytes(L->sc_res_read) + moe_bytes(&L->moe);
+    b += t_bytes(L->sc_res_read) + moe_bytes(f, &L->moe);
   return b;
 }
 
@@ -68,7 +85,7 @@ static uint64_t primary_fixed_bytes(const M5Forward *f, uint32_t kv_pages)
     const M5MtpLayer *m = &w->mtp;
     const uint64_t mtp_kv = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)g->head_dim);
     b += t_bytes(m->norm_e) + t_bytes(m->norm_h) + t_bytes(m->linear) + t_bytes(m->output_norm) +
-         t_bytes(m->attn_norm) + t_bytes(m->ffn_norm) + dsa_bytes(&m->dsa) + moe_bytes(&m->moe) +
+         t_bytes(m->attn_norm) + t_bytes(m->ffn_norm) + dsa_bytes(f, &m->dsa) + moe_bytes(f, &m->moe) +
          (uint64_t)kv_pages * KV_PAGE_TOKENS * (mtp_kv + M5_IX_FP8_BYTES) + (128ull << 20);
   }
   return b;
@@ -86,16 +103,18 @@ bool m5_mgpu_plan(const M5Forward *f, const M5Options *o, uint32_t kv_pages, uin
 
   const uint32_t nl = f->lanes ? f->lanes : 1u;
   uint64_t lbytes[M5_MAX_LAYERS];
-  uint64_t total_layers = 0;
+  uint64_t total_layers = 0, max_layer = 0;
   for (int l = 0; l < g->n_layers; l++)
   {
     lbytes[l] = layer_weight_bytes(f, l, kv_pages, nl);
     total_layers += lbytes[l];
+    if (lbytes[l] > max_layer)
+      max_layer = lbytes[l];
   }
 
   uint64_t vram[OSMOS_MAX_GPUS], fixed[OSMOS_MAX_GPUS];
   double bw[OSMOS_MAX_GPUS];
-  const uint64_t stage_scr = (768ull << 20) + FIT_HEADROOM;
+  const uint64_t stage_scr = (1280ull << 20) + FIT_HEADROOM;
   uint64_t total_avail = 0;
   for (uint32_t d = 0; d < ng; d++)
   {
@@ -112,18 +131,27 @@ bool m5_mgpu_plan(const M5Forward *f, const M5Options *o, uint32_t kv_pages, uin
 
   /* If model exceeds sum of VRAM across GPUs, inflate virtual capacity proportionally so mem_gpu_layer_split
      still partitions layers by bandwidth-weighted headroom and each GPU spills its overflow to Tier 1 RAM. */
+  const uint64_t slack = max_layer > (256ull << 20) ? max_layer : (256ull << 20);
   if (total_avail < total_layers)
   {
-    const uint64_t deficit = total_layers - total_avail + (256ull << 20) * ng;
+    const uint64_t deficit = total_layers - total_avail + slack * ng;
     for (uint32_t d = 0; d < ng; d++)
     {
       const uint64_t a = vram[d] - fixed[d];
-      const uint64_t add = total_avail ? (uint64_t)((__uint128_t)deficit * a / total_avail) + (256ull << 20)
-                                       : deficit / ng + (256ull << 20);
+      const uint64_t add = total_avail ? (uint64_t)((__uint128_t)deficit * a / total_avail) + slack
+                                       : deficit / ng + slack;
       vram[d] += add;
     }
   }
-  if (!mem_gpu_layer_split((uint32_t)g->n_layers, lbytes, ng, vram, fixed, bw, layer_lo, layer_hi))
+  /* Retry with discrete-layer granularity slack if a tight fit misses a layer boundary between GPUs. */
+  bool split_ok = mem_gpu_layer_split((uint32_t)g->n_layers, lbytes, ng, vram, fixed, bw, layer_lo, layer_hi);
+  for (int retry = 0; !split_ok && retry < 4; retry++)
+  {
+    for (uint32_t d = 0; d < ng; d++)
+      vram[d] += slack;
+    split_ok = mem_gpu_layer_split((uint32_t)g->n_layers, lbytes, ng, vram, fixed, bw, layer_lo, layer_hi);
+  }
+  if (!split_ok)
     return osmos_fail(err, "m5: could not partition %d layers across %u GPUs", g->n_layers, ng);
   for (uint32_t d = 0; d < ng; d++)
     if (layer_lo[d] >= layer_hi[d])
@@ -367,7 +395,7 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     const uint32_t graph_pos =
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const uint32_t graph_max_len = n - n_seqs + 1u;
-    const bool stage_graph = ok && cur->whole && !read && !cur->probe;
+    const bool stage_graph = ok && cur->whole && !read && !cur->probe && !cur->cpu;
     if (stage_graph)
     {
       void *exec = NULL;

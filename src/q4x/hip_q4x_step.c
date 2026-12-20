@@ -559,7 +559,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   if (!done)
   {
     for (uint32_t i = 0; i < runs; i++)
+    {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
+          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+    }
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr);
     return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (%s)", stage);
@@ -567,7 +572,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   if (!q4x_overflow_ok(f, err))
   {
     for (uint32_t i = 0; i < runs; i++)
+    {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
+          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+    }
     return false;
   }
   if (f->logit_rows < f->max_tokens)

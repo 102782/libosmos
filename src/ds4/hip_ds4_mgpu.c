@@ -550,7 +550,12 @@ bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR])
   const Geometry *g = root->g;
   const uint64_t hc = (uint64_t)g->hc, D = (uint64_t)g->n_embd, F = sizeof(float);
   const uint64_t h_row_b = hc * D * F, fpre_row_b = hc * F;
-  const uint32_t k0 = root->probe ? 0u : last->n_sub - 1u;
+  uint32_t total_want = 0;
+  for (uint32_t k = 0; k < last->n_sub; k++)
+    for (uint32_t j = 0; j < last->sub[k].n; j++)
+      total_want += last->sub[k].want[j];
+  const bool compact_head = !root->probe && (!root->logit_rows || total_want <= root->logit_rows);
+  const uint32_t k0 = (root->probe || compact_head) ? 0u : last->n_sub - 1u;
 
   bool other_taps = false;
   for (uint32_t d = 1; d < last_d; d++)

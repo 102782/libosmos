@@ -497,13 +497,14 @@ static void piece(Multi *m)
   uint32_t n_fin = bl[0]->c->held.n + k0 == bl[0]->g.n ? 1u : 0u;
   bool has_oldest = oldest < 0 || pick == oldest;
 
+  const uint32_t batch_budget = (sv->window && sv->window < 2048u && budget > 2048u) ? 2048u : budget;
   const bool primary_batchable =
       !lane_has_pending_mark(bl[0], k0) && !(bl[0]->g.n_img && conv_piece_has_images(&bl[0]->g, bl[0]->c->held.n, k0));
-  if (primary_batchable && total_tok < budget)
+  if (primary_batchable && total_tok < batch_budget)
   {
     while (nb < OSMOS_MAX_RUNS && n_fin < sv->round_tokens)
     {
-      const uint32_t rem_budget = budget - total_tok;
+      const uint32_t rem_budget = batch_budget - total_tok;
       int best_j = -1;
       uint32_t best_rem = UINT32_MAX, best_need = 0;
       for (int j = 0; j < m->n; j++)

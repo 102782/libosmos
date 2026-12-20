@@ -227,6 +227,9 @@ bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_E
     return osmos_fail(err, "%s", why);
   }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
   s->pos = h.pos, s->mtp_pos = h.mtp_pos, s->mtp_pend_pos = h.mtp_pend_pos;
   for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
     s->mtp_pend_slot[k] = -1;

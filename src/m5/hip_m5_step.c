@@ -278,7 +278,12 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     for (uint32_t r = 0; r < n_seqs; r++)
     {
       if (drained)
+      {
         kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
+        for (uint32_t d = 1; d < f->n_stages; d++)
+          if (run[r].s->stage_seq[d] && run[r].s->stage_seq[d]->kv_synced > run[r].s->kv.n_pages)
+            run[r].s->stage_seq[d]->kv_synced = run[r].s->kv.n_pages;
+      }
       run[r].s->broken = true;
     }
     char rerr[OSMOS_ERR] = "";
