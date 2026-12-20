@@ -277,6 +277,19 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   uint64_t total_fixed = 0, total_moe = 0;
   for (uint32_t d = 0; d < n_stages; d++)
     total_fixed += f->stages[d]->fixed_bytes, total_moe += f->stages[d]->stage_moe_bytes;
+  /* fit-now over several GPUs: each stage's ledger reads the machine's whole host RAM, so the first stage sized alone
+     would pin it all and leave the next none - the RAM split between them up front */
+  uint64_t ram_cap[OSMOS_MAX_GPUS];
+  for (uint32_t d = 0; d < n_stages; d++)
+    ram_cap[d] = UINT64_MAX;
+  if (o->budget == FIT_BUDGET_NOW && n_stages > 1u)
+  {
+    OsmosLedger *sl[OSMOS_MAX_GPUS];
+    uint64_t sm[OSMOS_MAX_GPUS];
+    for (uint32_t d = 0; d < n_stages; d++)
+      sl[d] = f->stages[d]->ledger, sm[d] = f->stages[d]->stage_moe_bytes;
+    experts_fit_now_split(sl, sm, n_stages, ram_cap);
+  }
   for (uint32_t d = 0; d < n_stages; d++)
   {
     Q4xForward *st = f->stages[d];
@@ -285,7 +298,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
              q4x_forward_destroy(f), NULL;
     uint64_t sb = 0;
     if (o->budget == FIT_BUDGET_NOW)
-      sb = experts_fit_now(st->ledger, st->fixed_bytes);
+      sb = experts_fit_now_ram(st->ledger, st->fixed_bytes, ram_cap[d]);
     else if (n_stages == 1u)
       sb = o->budget;
     else if (o->budget > 0u)

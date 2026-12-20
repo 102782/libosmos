@@ -100,7 +100,9 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   return ok;
 }
 
-uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)
+uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed) { return experts_fit_now_ram(l, fixed, UINT64_MAX); }
+
+uint64_t experts_fit_now_ram(OsmosLedger *l, uint64_t fixed, uint64_t ram_cap)
 {
   char err[OSMOS_ERR] = "";
   OsmosLedger *own = l ? NULL : ledger_create(FIT_RAM_FREE, err); /* (a caller with none: the machine as it stands) */
@@ -113,7 +115,8 @@ uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)
     const uint64_t vl = ledger_vram_left_settled(use);
     const uint64_t rl = ledger_ram_left_settled(use);
     const uint64_t vu = vl > FIT_SLACK ? vl - FIT_SLACK : 0;
-    const uint64_t ru = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+    const uint64_t ru0 = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+    const uint64_t ru = ru0 < ram_cap ? ru0 : ram_cap;
     avail = vu <= UINT64_MAX - ru ? vu + ru : UINT64_MAX;
   }
   else
@@ -126,4 +129,25 @@ uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)
     return 1;
   /* leave FIT_SLACK past FIT_HEADROOM: hipHostRegister page tables (~5 MiB/GiB) plus MemAvailable wobble */
   return fixed <= UINT64_MAX - avail ? fixed + avail : UINT64_MAX;
+}
+
+void experts_fit_now_split(OsmosLedger *const *ls, const uint64_t *moe, uint32_t n, uint64_t *ram_caps)
+{
+  /* the machine's host RAM, read once before any stage pins its share (each stage's ledger re-reads the machine, so
+     a stage sized alone sees all of it and the first takes everything) */
+  const uint64_t rl = n && ls[0] ? ledger_ram_left_settled(ls[0]) : 0;
+  const uint64_t ram = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+  uint64_t need_sum = 0, moe_sum = 0;
+  for (uint32_t d = 0; d < n; d++)
+  {
+    const uint64_t vl = ledger_vram_left_settled(ls[d]);
+    const uint64_t vu = vl > FIT_SLACK ? vl - FIT_SLACK : 0;
+    ram_caps[d] = moe[d] > vu ? moe[d] - vu : 0; /* what this stage's experts spill past its GPU */
+    need_sum += ram_caps[d], moe_sum += moe[d];
+  }
+  for (uint32_t d = 0; d < n; d++)
+  {
+    const uint64_t w = need_sum ? ram_caps[d] : moe[d], sum = need_sum ? need_sum : moe_sum;
+    ram_caps[d] = sum ? (uint64_t)((__uint128_t)ram * w / sum) : ram / (n ? n : 1);
+  }
 }

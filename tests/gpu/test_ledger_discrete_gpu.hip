@@ -6,6 +6,7 @@
 
 extern "C" {
 #include "osmos/err.h"
+#include "osmos/mem/experts.h"
 #include "osmos/mem/ledger.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
@@ -109,6 +110,32 @@ int main() {
   CHECK(gpu_device_info(0, &d0));
   CHECK(ledger_is_discrete(live) == !d0.integrated);
   ledger_destroy(live);
+
+  // fit-now over two GPUs (2026-12-20): the host RAM split up front by each stage's spill past its own GPU, never
+  // the first stage's whole - each stage's ledger reads the machine's RAM, so sized alone stage 0 took it all
+  {
+    OsmosLedger* a = ledger_create_discrete(10 * GIB, 40 * GIB, 0);
+    OsmosLedger* b = ledger_create_discrete(10 * GIB, 40 * GIB, 0);
+    CHECK(a && b);
+    OsmosLedger* const ls[2] = {a, b};
+    const uint64_t vu = 10 * GIB - FIT_HEADROOM - FIT_SLACK, ram = 40 * GIB - FIT_HEADROOM - FIT_SLACK;  // (the ledger keeps FIT_HEADROOM)
+    uint64_t cap[2] = {0, 0};
+    const uint64_t spill[2] = {30 * GIB, 12 * GIB};  // spills past VRAM: 30 - vu, 12 - vu
+    experts_fit_now_split(ls, spill, 2, cap);
+    const uint64_t n0 = spill[0] - vu, n1 = spill[1] - vu;
+    CHECK(cap[0] == (uint64_t) ((__uint128_t) ram * n0 / (n0 + n1)));
+    CHECK(cap[1] == (uint64_t) ((__uint128_t) ram * n1 / (n0 + n1)));
+    CHECK(cap[0] + cap[1] <= ram && cap[1] > 0);
+    // each stage's budget: its fixed + its VRAM + only its RAM share (not the machine's)
+    CHECK(experts_fit_now_ram(b, GIB, cap[1]) == GIB + vu + cap[1]);
+    CHECK(experts_fit_now_ram(b, GIB, UINT64_MAX) == experts_fit_now(b, GIB));
+    const uint64_t fits[2] = {4 * GIB, 6 * GIB};  // nothing spills: split by the experts' bytes
+    experts_fit_now_split(ls, fits, 2, cap);
+    CHECK(cap[0] == (uint64_t) ((__uint128_t) ram * 4 / 10) && cap[1] == (uint64_t) ((__uint128_t) ram * 6 / 10));
+    ledger_destroy(a), ledger_destroy(b);
+    printf("  fit-now RAM split: by spill (%.1f / %.1f GiB), by experts when none spills, capped budgets\n",
+           cap[0] / (double) GIB, cap[1] / (double) GIB);
+  }
 
   printf("[test_ledger_discrete_gpu] ok\n");
   return 0;

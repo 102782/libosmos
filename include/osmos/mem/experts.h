@@ -174,3 +174,12 @@ experts_fit_now
   forward's own sizing (a test's, a bench's); osmos-serve sizes the whole engine (fit_sized)
 */
 uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed);
+/* experts_fit_now with the host RAM it counts capped at ram_cap (UINT64_MAX: experts_fit_now) */
+uint64_t experts_fit_now_ram(OsmosLedger *l, uint64_t fixed, uint64_t ram_cap);
+/*
+experts_fit_now_split
+  a multi-GPU build's host-RAM shares under the fit-now budget: the machine's RAM (read once, before any stage pins)
+  split by what each stage's experts spill past its own GPU's room (by its experts' bytes when none spill) -> ram_caps[n],
+  each stage's experts_fit_now_ram cap. ls: the stages' ledgers; moe: their experts' bytes
+*/
+void experts_fit_now_split(OsmosLedger *const *ls, const uint64_t *moe, uint32_t n, uint64_t *ram_caps);
