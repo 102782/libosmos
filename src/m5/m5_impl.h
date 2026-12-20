@@ -112,6 +112,7 @@ struct M5Forward
   int32_t *last_tok; /* [max_tokens] host copy of last step's tokens (for MTP seeding) */
   uint64_t step_id;
   bool last_read;
+  bool stream_idle; /* true once f->st is known synchronized; skips redundant drains on sequential rollbacks */
 
   /* Phase-aliased device scratch arena */
   uint8_t *scratch;
@@ -207,7 +208,8 @@ struct M5Seq
   uint8_t *conv_slab, *ssm_slab;
   float *conv_st[M5_MAX_LAYERS]; /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][d_conv][k_conv-1] */
   float *ssm_st[M5_MAX_LAYERS];  /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][H][V][K] */
-  float *mtp_pend_h;             /* [D] trunk post-norm hidden at mtp_pend_pos (for next seed/draft) */
+  float *mtp_pend_h;             /* [M5_RING_SLOTS][D] ring of trunk post-norm hiddens at pos % M5_RING_SLOTS */
+  int32_t mtp_pend_slot[M5_RING_SLOTS]; /* trunk position stored in each mtp_pend_h ring slot (-1 = empty) */
 };
 
 typedef struct M5StepSpan
@@ -300,12 +302,13 @@ void m5_ahead_issue(M5Forward *f, int layer_id, uint32_t n, uint32_t gk);
 /* Layers & MoE (hip_m5_layer.c / hip_m5_moe.c) */
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
                 const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, bool fp8_kv,
-                uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *x_in, bool on_x, bool read, float *out,
-                int layer_id);
+                uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, const float *x_in,
+                bool on_x, bool read, float *out, int layer_id);
 bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
                      uint32_t n, bool read, const float *x_sc, M5MoePrefetch *pf);
 bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, const float *lat_norm, uint32_t moe_slot,
                 uint32_t n, bool read, const float *x_ffn, bool on_ffn, const float *x_sc, bool on_sc, float *out_moe,
                 float *out_sh, int layer_id, const M5MoePrefetch *pf);
 bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x);
-bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l, bool read, bool *on_x);
+bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, int l,
+              bool read, bool *on_x);

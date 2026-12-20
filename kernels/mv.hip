@@ -53,23 +53,22 @@ struct Wide {
   int r, nw;
 };
 constexpr Wide kWide12 = {3, 12}, kWide16 = {3, 16};
-// Q8_0 multi-token wide tiles tuned on gfx1151: {4,16}, {5,20}, {3,24} minimize DRAM weight passes & maximize FMA/LDS
+// Multi-token wide tiles tuned on gfx1151 (Q8_0: {4,16}/{5,20}/{3,24}; BF16/MXFP8: {3,16}/{3,20}/{3,24})
+// minimize DRAM weight passes (single-pass up to M=24, 2-pass up to M=48) & stay spill-free at high occupancy
 constexpr Wide kWideQ8_16 = {4, 16}, kWideQ8_20 = {5, 20}, kWideQ8_24 = {3, 24};
+constexpr Wide kWideBf_20 = {3, 20};
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
-constexpr int pick_q8_wide(uint32_t n_tok) {
+constexpr int pick_wide_opt(uint32_t n_tok) {
   if (n_tok <= 12) return 12;
   if (n_tok <= 16) return 16;
   if (n_tok <= 20) return 20;
   if (n_tok <= 24) return 24;
-  if (n_tok <= 32) return 16;
-  if (n_tok <= 40) return 20;
-  if (n_tok <= 48) return 24;
-  if (n_tok <= 60) return 20;
-  if (n_tok <= 64) return 16;
-  return (n_tok + 19) / 20 < (n_tok + 15) / 16 ? 20 : 16;
+  const uint32_t p16 = (n_tok + 15) / 16, p20 = (n_tok + 19) / 20, p24 = (n_tok + 23) / 24;
+  if (p16 <= p20 && p16 <= p24) return 16;
+  return p20 <= p24 ? 20 : 24;
 }
 
 constexpr uint64_t kQ8Wide = 4u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
@@ -200,11 +199,19 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, 1, 4>(w, rows, cols, x, xs, n_tok, out.y, out.ys, s);
     }
     if constexpr (T == quant::kF32) return call_wide<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
-    if constexpr (T == quant::kQ8_0) {
-      switch (pick_q8_wide(n_tok)) {
+    if constexpr (T == quant::kQ8_0 || T == quant::kBF16 || T == quant::kMXFP8) {
+      switch (pick_wide_opt(n_tok)) {
         case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
-        case 20: return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
-        case 16: return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20:
+          if constexpr (T == quant::kQ8_0)
+            return call_wide<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+          else
+            return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16:
+          if constexpr (T == quant::kQ8_0)
+            return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+          else
+            return call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
         default: return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
       }
     }

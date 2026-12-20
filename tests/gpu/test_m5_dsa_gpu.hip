@@ -639,6 +639,145 @@ static void test_dsa_wmma_multiseq_and_512k() {
   d_free(dsel256); d_free(dnp256); d_free(dsel4); d_free(dnp4); d_free(dsel_s); d_free(dnp_s); d_free(dscr512);
 }
 
+static void test_dsa_1m_and_guards() {
+  const uint32_t HQ = 16, HD = 256, IX_H = 4, IX_D = 128, TOPK = 2048;
+  const uint32_t PAGE_SHIFT = 9, PAGE_TOKS = 1u << PAGE_SHIFT;
+  const uint64_t KV_ROW = 528u, IX_ROW = 132u;
+  const uint64_t KV_PAGE_STRIDE = (uint64_t) PAGE_TOKS * KV_ROW;
+  const uint64_t IX_PAGE_STRIDE = (uint64_t) PAGE_TOKS * IX_ROW;
+  const uint32_t CTX1M = 1u << 20;  // 1,048,576 tokens!
+  const uint32_t N_PAGES = CTX1M / PAGE_TOKS;
+  // Allocate compact physical pages (32 unique pages, aliased into 2048 logical page slots) so test uses < 12 MiB VRAM
+  // while exercising true uint64_t 1M-context page-table indexing, dynamic Top-K chunking, and mixed-depth batching!
+  const uint32_t PHYS_PAGES = 32;
+  std::vector<uint8_t> ix_phys(PHYS_PAGES * IX_PAGE_STRIDE, 0), kv_phys(PHYS_PAGES * KV_PAGE_STRIDE, 0);
+  for (uint32_t p = 0; p < PHYS_PAGES * PAGE_TOKS; p++) {
+    uint8_t* irow = ix_phys.data() + (size_t) p * IX_ROW;
+    for (uint32_t d = 0; d < IX_D; d++) irow[d] = (uint8_t) ((p * 7u + d * 13u) & 0x3Eu);
+    float sc = 0.05f + 0.002f * (float) (p % 17);
+    memcpy(irow + IX_D, &sc, 4);
+    uint8_t* krow = kv_phys.data() + (size_t) p * KV_ROW;
+    for (uint32_t d = 0; d < 512; d++) krow[d] = (uint8_t) ((p * 3u + d * 5u) & 0x3Eu);
+    float ksc[4] = {0.02f, 0.02f, 0.02f, 0.02f};
+    memcpy(krow + 512, ksc, 16);
+  }
+  uint8_t *dix = d_up(ix_phys), *dkv = d_up(kv_phys);
+  std::vector<int32_t> pg0(N_PAGES), pg1(8), pg2(8);
+  for (uint32_t i = 0; i < N_PAGES; i++) pg0[i] = (int32_t) ((i * 5u + 1u) % PHYS_PAGES);
+  for (uint32_t i = 0; i < 8; i++) pg1[i] = (int32_t) ((i + 3u) % PHYS_PAGES), pg2[i] = (int32_t) ((i + 7u) % PHYS_PAGES);
+  int32_t *dpg0 = d_up(pg0), *dpg1 = d_up(pg1), *dpg2 = d_up(pg2);
+  const int32_t** dptrs = d_up(std::vector<const int32_t*>{dpg0, dpg1, dpg2});
+
+  // 1. Q8c guard: m5_dsa_attn MUST refuse sel != NULL && npick == NULL!
+  uint32_t *dseq1 = d_up(std::vector<uint32_t>{0}), *dpos1 = d_up(std::vector<uint32_t>{3000});
+  float *dQ1 = d_alloc<float>(HQ * HD), *dout1 = d_alloc<float>(HQ * HD);
+  int32_t *dsel1 = d_alloc<int32_t>(TOPK);
+  void* datt_scr = d_alloc<uint8_t>(m5_dsa_attn_scratch(32, HQ, HD));
+  M5DsaBatch b_bad = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq1, dpos1, dptrs};
+  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, true, false, dout1, nullptr, datt_scr, nullptr));
+  CHECK(!m5_dsa_attn(&b_bad, dQ1, dsel1, nullptr, HQ, HD, TOPK, true, true, dout1, nullptr, nullptr, nullptr));
+
+  // 2. Q8c overflow check: prefill WMMA FP16 Q*scale overflow MUST set b.overflow when Q is huge (1e6 * 1/16 > 65504)!
+  std::vector<float> huge_q(HQ * HD, 2e6f);
+  float* dQ_huge = d_up(huge_q);
+  int32_t* dovf = d_up(std::vector<int32_t>{0});
+  M5DsaBatch b_ovf = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq1, dpos1, dptrs, 0, 3000, nullptr, nullptr, 0, dovf};
+  CHECK(m5_dsa_attn(&b_ovf, dQ_huge, nullptr, nullptr, HQ, HD, TOPK, true, true, dout1, nullptr, nullptr, nullptr));
+  HIP_CHECK(hipDeviceSynchronize());
+  CHECK(d_dn(dovf, 1)[0] != 0);
+
+  // 3. 1M-context mixed-depth batch (seq0 @ pos=1M-1, seq1 @ pos=2047 dense, seq2 @ pos=2048 sparse, 24 tokens @ 32K)
+  //    Verify sequence-aligned grouped batch == solo token 0-ULP!
+  const uint32_t NT = 6;
+  std::vector<uint32_t> seqs = {0, 0, 1, 2, 2, 2};
+  std::vector<uint32_t> poss = {CTX1M - 2u, CTX1M - 1u, 2047u, 2048u, 2049u, 2050u};
+  std::vector<uint32_t> toff = {0, 2, 3}, tlen = {2, 1, 3};
+  std::vector<float> iq_raw(NT * IX_H * IX_D), iw_raw(NT * IX_H), Q(NT * HQ * HD);
+  for (auto& v : iq_raw) v = frand(-1.0f, 1.0f);
+  for (auto& v : iw_raw) v = frand(0.1f, 1.0f);
+  for (auto& v : Q) v = frand(-0.5f, 0.5f);
+  uint32_t *dseq = d_up(seqs), *dpos = d_up(poss), *dtoff = d_up(toff), *dtlen = d_up(tlen);
+  float *diq_r = d_up(iq_raw), *diw_r = d_up(iw_raw), *dQ = d_up(Q);
+  float *diq = d_alloc<float>(NT * IX_H * IX_D), *diw = d_alloc<float>(NT * IX_H), *dout = d_alloc<float>(NT * HQ * HD);
+  int32_t *dsel = d_alloc<int32_t>(NT * TOPK), *dnp = d_alloc<int32_t>(NT);
+  void* dscr = d_alloc<uint8_t>(m5_dsa_ix_scratch(NT, CTX1M));
+  CHECK(m5_dsa_ix_q_prep(diq_r, diw_r, NT, IX_H, IX_D, diq, diw, nullptr));
+  M5DsaBatch b_mix = {3, NT, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, dseq, dpos, dptrs, 2047u, CTX1M - 1u, dtoff, dtlen, 3u, nullptr};
+  CHECK(m5_dsa_ix_select(&b_mix, diq, diw, IX_H, IX_D, TOPK, CTX1M, false, dsel, dnp, dscr, nullptr));
+  CHECK(m5_dsa_attn(&b_mix, dQ, dsel, dnp, HQ, HD, TOPK, true, false, dout, nullptr, datt_scr, nullptr));
+  HIP_CHECK(hipDeviceSynchronize());
+  auto np_m = d_dn(dnp, NT), sel_m = d_dn(dsel, NT * TOPK);
+  auto out_m = d_dn(dout, NT * HQ * HD);
+  CHECK(np_m[0] == (int32_t) TOPK && np_m[1] == (int32_t) TOPK && np_m[2] == 0 && np_m[3] == (int32_t) TOPK);
+
+  // Compare token 1 (seq0 @ pos=1M-1) and token 4 (seq2 @ pos=2049) against solo n=1 calls (0-ULP!)
+  for (uint32_t ti : {1u, 4u}) {
+    uint32_t *ds1 = d_up(std::vector<uint32_t>{seqs[ti]}), *dp1 = d_up(std::vector<uint32_t>{poss[ti]});
+    int32_t *dnp1 = d_alloc<int32_t>(1);
+    M5DsaBatch bs1 = {3, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds1, dp1, dptrs, poss[ti], poss[ti], nullptr, nullptr, 1u, nullptr};
+    CHECK(m5_dsa_ix_select(&bs1, diq + (size_t) ti * IX_H * IX_D, diw + (size_t) ti * IX_H, IX_H, IX_D, TOPK,
+                           poss[ti] + 1u, false, dsel1, dnp1, dscr, nullptr));
+    CHECK(m5_dsa_attn(&bs1, dQ + (size_t) ti * HQ * HD, dsel1, dnp1, HQ, HD, TOPK, true, false, dout1, nullptr,
+                      datt_scr, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto s1 = d_dn(dsel1, TOPK);
+    auto o1 = d_dn(dout1, HQ * HD);
+    for (uint32_t i = 0; i < TOPK; i++) CHECK(s1[i] == sel_m[(size_t) ti * TOPK + i]);
+    check_bit_exact(o1, std::vector<float>(out_m.begin() + (size_t) ti * HQ * HD,
+                                           out_m.begin() + (size_t) (ti + 1) * HQ * HD),
+                    "dsa 1M mixed-depth solo==batch");
+    d_free(ds1); d_free(dp1); d_free(dnp1);
+  }
+
+  // 4. Dynamic n_chunks Top-K at 32K (c=4) and 64K (c=5) vs solo/single-chunk + dynamic m5_dsa_attn short-ctx (pos=300)
+  for (uint32_t ctx_len : {32768u, 65536u}) {
+    uint32_t *ds_c = d_up(std::vector<uint32_t>{0, 0}), *dp_c = d_up(std::vector<uint32_t>{ctx_len - 2u, ctx_len - 1u});
+    uint32_t *dt_o = d_up(std::vector<uint32_t>{0}), *dt_l = d_up(std::vector<uint32_t>{2});
+    int32_t *dsel_c = d_alloc<int32_t>(2 * TOPK), *dnp_c = d_alloc<int32_t>(2);
+    int32_t *dsel_r = d_alloc<int32_t>(2 * TOPK), *dnp_r = d_alloc<int32_t>(2);
+    // Chunked dynamic n_chunks (n_tok=2 <= 16) vs single-block path (n_tok=17 > 16) -> MUST be 0-ULP identical!
+    M5DsaBatch bc = {1, 2, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds_c, dp_c, dptrs, ctx_len - 2u,
+                     ctx_len - 1u, dt_o, dt_l, 2u, nullptr};
+    CHECK(m5_dsa_ix_select(&bc, diq, diw, IX_H, IX_D, TOPK, ctx_len, false, dsel_c, dnp_c, dscr, nullptr));
+    // Single-block check via read=true (WMMA score) or n_tok=17: use 17 tokens where tokens 0..1 match bc!
+    std::vector<uint32_t> s17(17, 0u), p17(17, 100u);
+    p17[0] = ctx_len - 2u, p17[1] = ctx_len - 1u;
+    std::vector<float> iq17(17 * IX_H * IX_D, 0.0f), iw17(17 * IX_H, 0.0f);
+    HIP_CHECK(hipMemcpy(iq17.data(), diq, 2 * IX_H * IX_D * 4, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(iw17.data(), diw, 2 * IX_H * 4, hipMemcpyDeviceToHost));
+    uint32_t *ds17 = d_up(s17), *dp17 = d_up(p17);
+    float *diq17 = d_up(iq17), *diw17 = d_up(iw17);
+    int32_t *dsel17 = d_alloc<int32_t>(17 * TOPK), *dnp17 = d_alloc<int32_t>(17);
+    void* dscr17 = d_alloc<uint8_t>(m5_dsa_ix_scratch(17, ctx_len));
+    M5DsaBatch b17 = {1, 17, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds17, dp17, dptrs};
+    CHECK(m5_dsa_ix_select(&b17, diq17, diw17, IX_H, IX_D, TOPK, ctx_len, false, dsel17, dnp17, dscr17, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto sc = d_dn(dsel_c, 2 * TOPK), s17_h = d_dn(dsel17, 2 * TOPK);
+    CHECK(sc == s17_h);
+    d_free(ds_c); d_free(dp_c); d_free(dt_o); d_free(dt_l); d_free(dsel_c); d_free(dnp_c);
+    d_free(dsel_r); d_free(dnp_r); d_free(ds17); d_free(dp17); d_free(diq17); d_free(diw17);
+    d_free(dsel17); d_free(dnp17); d_free(dscr17);
+  }
+  {
+    uint32_t *ds_s = d_up(std::vector<uint32_t>{0}), *dp_s = d_up(std::vector<uint32_t>{300u});
+    float *do_dyn = d_alloc<float>(HQ * HD), *do_full = d_alloc<float>(HQ * HD);
+    M5DsaBatch b_dyn = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds_s, dp_s, dptrs, 300u, 300u};
+    M5DsaBatch b_full = {1, 1, PAGE_SHIFT, KV_PAGE_STRIDE, IX_PAGE_STRIDE, dkv, dix, ds_s, dp_s, dptrs};
+    CHECK(m5_dsa_attn(&b_dyn, dQ, nullptr, nullptr, HQ, HD, TOPK, true, false, do_dyn, nullptr, datt_scr, nullptr));
+    CHECK(m5_dsa_attn(&b_full, dQ, nullptr, nullptr, HQ, HD, TOPK, true, false, do_full, nullptr, datt_scr, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    check_bit_exact(d_dn(do_dyn, HQ * HD), d_dn(do_full, HQ * HD), "dsa_attn dynamic n_chunks short-ctx == full");
+    d_free(ds_s); d_free(dp_s); d_free(do_dyn); d_free(do_full);
+  }
+  printf("PASS 0.34.2 dsa_1m_and_guards (1M mixed-depth 0-ULP + 32K/64K dynamic chunks + short-ctx attn + guards)\n");
+
+  d_free(dix); d_free(dkv); d_free(dpg0); d_free(dpg1); d_free(dpg2); d_free(dptrs);
+  d_free(dseq1); d_free(dpos1); d_free(dQ1); d_free(dout1); d_free(dsel1); d_free(datt_scr);
+  d_free(dQ_huge); d_free(dovf); d_free(dseq); d_free(dpos); d_free(dtoff); d_free(dtlen);
+  d_free(diq_r); d_free(diw_r); d_free(dQ); d_free(diq); d_free(diw); d_free(dout);
+  d_free(dsel); d_free(dnp); d_free(dscr);
+}
+
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
@@ -647,6 +786,7 @@ int main() {
   test_dsa_dense_and_sparse(true, 32, 8);   // Flash-422B trunk (HQ=32, IX_H=8, FP8 KV)
   test_dsa_dense_and_sparse(false, 32, 8);  // Flash-422B MTP (HQ=32, IX_H=8, BF16 KV)
   test_dsa_wmma_multiseq_and_512k();
+  test_dsa_1m_and_guards();
   printf("ALL m5_dsa GPU TESTS PASSED\n");
   return 0;
 }

@@ -73,7 +73,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     return false;
 
   const M5Geometry *g = &f->w->geo;
-  uint32_t n = 0, kept = 0, max_pos = 0;
+  uint32_t n = 0, kept = 0, min_pos = UINT32_MAX, max_pos = 0, max_len = 0;
   M5Run run[M5_MAX_RUNS];
   for (uint32_t r = 0; r < n_seqs; r++)
   {
@@ -88,9 +88,14 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     if ((uint64_t)n + lens[r] > f->max_tokens || (uint64_t)s->pos + lens[r] > f->max_ctx)
       return osmos_fail(err, "m5: step exceeds max_tokens or sequence max_ctx");
     run[r] = (M5Run){s, n, lens[r]};
+    const uint32_t start_pos = (uint32_t)s->pos;
     const uint32_t end_pos = (uint32_t)(s->pos + (int32_t)lens[r] - 1);
+    if (start_pos < min_pos)
+      min_pos = start_pos;
     if (end_pos > max_pos)
       max_pos = end_pos;
+    if (lens[r] > max_len)
+      max_len = lens[r];
     n += lens[r];
   }
   for (uint32_t i = 0; i < n_spans; i++)
@@ -124,6 +129,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     return osmos_fail(err, "m5: decode routed picks exceed MV_MAX_GROUP");
 
   /* Reserve paged KV across all sequences */
+  f->stream_idle = false;
   {
     KvSeqPages *sp[M5_MAX_RUNS];
     uint64_t need[M5_MAX_RUNS];
@@ -156,12 +162,13 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   }
 
   /* 1. Embed + vision spans + Wide Residual init + block 0 pre-read */
+  f->stream_idle = false;
   bool on_x = false;
   bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
 
   /* 2. Run all decoder blocks (last block's fused write_next produces final post-norm f->h_out!) */
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = m5_layer(f, n_seqs, n, max_pos, l, read, &on_x);
+    ok = m5_layer(f, n_seqs, n, min_pos, max_pos, max_len, l, read, &on_x);
 
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
@@ -170,22 +177,15 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   if (ok && kept)
   {
     f->x16 = f->x16_head;
-    const bool dense_kept = (kept == n);
-    const float *h_src = f->h_out;
-    if (!dense_kept)
-    {
-      for (uint32_t row = 0; ok && row < n; row++)
-        if (f->slot[row] >= 0)
-          ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * D, f->h_out + (uint64_t)row * D, (size_t)D * M5_F,
-                              hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
-      h_src = f->hx;
-    }
-    ok = ok && m5_mat(f, f->w->output, V, D, h_src, kept, f->logits, read);
+    const float *h_src = kept == n ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
+    ok = h_src != NULL && m5_mat(f, f->w->output, V, D, h_src, kept, f->logits, read);
   }
 
   bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (!drained)
     drained = gpu_stream_drain(f->st);
+  if (drained)
+    f->stream_idle = true;
   ok = ok && drained;
   if (f->ex.mem && drained)
     membrane_end(f->ex.mem);

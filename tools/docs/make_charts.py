@@ -173,9 +173,9 @@ def make_multi_stream(mode):
         "DS-1214\n502GB Lossless*",
         "Nemo-Flash Q5\n422B Q5_KR*",
     ]
-    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 52.2, 48.1, 48.0, 39.3, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 16.0, 13.6, 8.3, 9.6]
-    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 122.8, 99.1, 92.5, 87.1, 73.9, 61.5, 53.7, 48.8, 49.4, 41.6, 44.7, 30.9, 28.9, 12.4, 11.6]
-    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 167.1, 130.0, 124.6, 110.6, 99.4, 74.4, 70.7, 65.4, 63.4, 55.4, 54.3, 31.2, 24.7, 8.2, 0.0]
+    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 52.2, 49.3, 48.0, 39.3, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 16.0, 13.6, 8.3, 9.6]
+    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 122.8, 106.9, 92.5, 91.6, 73.9, 61.5, 53.7, 48.8, 49.4, 41.6, 44.7, 30.9, 28.9, 12.4, 11.6]
+    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 167.1, 140.0, 124.6, 123.3, 99.4, 74.4, 70.7, 65.4, 63.4, 55.4, 54.3, 31.2, 24.7, 8.2, 0.0]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -236,8 +236,8 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.34.1 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
-        "*Muse-Glimmer (30B dense W4A8, FQ4 DFlash2 B=16): 134.5 clean S=8 (99.4 plain S=8); Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
+        "AMD Strix Halo 128 GB (performance) · osmos v0.34.2 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
+        "*Muse-Glimmer (30B dense W4A8, FQ4 DFlash2 B=16): 134.5 clean S=8 (99.4 plain S=8); NemoChonk Q8 reaches 169.6 @ S=16 (opt-in --int4: 154.0 @ S=8, 198.8 @ S=16); Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
         ha="center", va="bottom", fontsize=7.2, color=t["muted"],
     )
 
@@ -265,7 +265,7 @@ def make_depth_scaling(mode):
         "Qwen4-GSQ":  (d_base, [2351.9, 2316.4, 2297.3, 2250.3, 2150.3]),
         "Qwen4-Q4":   (d_base, [2301.9, 2277.5, 2247.4, 2204.4, 2120.7]),
         "Ink2-Mini":  (d_base, [1516.4, 1548.4, 1476.9, 1336.0, 1094.8]),
-        "NemoChonk-Q8": (d_base, [2017.9, 1996.8, 1964.7, 1897.9, 1751.1]),
+        "NemoChonk-Q8": (d_base, [2007.4, 2008.0, 1968.0, 1890.1, 1722.0]),
         "Qwen3.8":    (d_base, [1320.2, 1312.2, 1297.9, 1273.1, 1230.7]),
         "Hy4-flash":  (d_base, [657.5,  643.0,  646.2,  635.4,  612.7]),
         "DS-1214-s":  (d_base, [182.7,  464.1,  594.7,  651.7,  636.9]),
@@ -282,7 +282,7 @@ def make_depth_scaling(mode):
         "Qwen4-GSQ":  ([128, 256, 512, 1024], [2150.3, 1952.2, 1699.5, 1340.5]),
         "Qwen4-Q4":   ([128, 256, 512, 1024], [2120.7, 1929.4, 1701.8, 1333.6]),
         "Ink2-Mini":  ([128, 256, 512],       [1094.8, 811.9,  522.9]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [1751.1, 1493.7, 1093.3, 707.2]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [1722.0, 1499.8, 1107.5, 720.6]),
         "Qwen3.8":    ([128, 508],            [1230.7, 639.4]),
         "DS-1214-s":  ([128, 256],            [636.9,  570.7]),
         "Hy4-flash":  ([128, 1014],           [612.7,  406.6]),
@@ -300,7 +300,7 @@ def make_depth_scaling(mode):
         "osmos35b":   (d_base, [51.13, 50.52, 50.76, 49.47, 47.14]),
         "Qwen4-Q4":   (d_base, [47.25, 47.27, 47.08, 46.47, 44.53]),
         "Qwen4-FP8":  (d_base, [29.84, 29.59, 29.57, 29.23, 28.50]),
-        "NemoChonk-Q8": (d_base, [34.73, 34.60, 34.30, 33.59, 32.42]),
+        "NemoChonk-Q8": (d_base, [34.62, 34.66, 34.45, 34.02, 33.26]),
         "Qwen3.8":    (d_base, [31.05, 30.86, 30.57, 30.20, 28.91]),
         "Ink2-Mini":  (d_base, [28.85, 27.59, 26.24, 23.68, 19.76]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
@@ -315,7 +315,7 @@ def make_depth_scaling(mode):
         "osmos35b":   ([128, 256, 512, 1024], [47.14, 43.89, 39.33, 33.94]),
         "Qwen4-Q4":   ([128, 256, 512, 1024], [44.53, 42.12, 38.44, 33.63]),
         "Qwen4-FP8":  ([128, 256, 512, 1024], [28.50, 27.27, 25.52, 23.09]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [32.42, 31.10, 29.18, 25.87]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [33.26, 31.10, 29.18, 25.87]),
         "Ink2-Mini":  ([128, 256],            [19.76, 14.91]),
         "DS-1214-s":  ([128, 256],            [18.15, 17.00]),
         "Muse-Glimmer": ([128, 256, 340],     [12.97, 12.30, 12.18]),
@@ -367,7 +367,7 @@ def make_depth_scaling(mode):
         "Qwen4-FP8":  (1024, 1379.4, "1,379 (FP8)",      (6, 4)),
         "Qwen4-GSQ":  (1024, 1340.5, "1,341 (GSQ)",      (6, -5)),
         "Qwen4-Q4":   (1024, 1333.6, "1,334 (Q4)",       (6, -14)),
-        "NemoChonk-Q8": (1024, 707.2, "707 (NemoChonk)", (6, 0)),
+        "NemoChonk-Q8": (1024, 720.6, "721 (NemoChonk)", (6, 0)),
         "Ink2-Mini":  (512,  522.9,  "523",              (6, -2)),
         "Qwen3.8":    (508,  639.4,  "639",              (6, 2)),
         "Hy4-flash":  (1014, 406.6,  "407",              (6, 0)),
@@ -532,7 +532,7 @@ def make_depth_scaling(mode):
     fig.text(
         0.5, 0.014,
         "Solid lines: uniform osmos sweep (4K–128K; 4K–508K for osmos1.7b-q4/q8 v0.31.1, shipped KV/budget; performance mode)  ·  "
-        "Dashed: 256K–1M endpoints (Qwen4 512K & 1M v0.30.1; NemoChonk-Q8 4K–1M v0.32.1; Muse-Glimmer 4K–340K v0.34.1)\n"
+        "Dashed: 256K–1M endpoints (Qwen4 512K & 1M v0.30.1; NemoChonk-Q8 4K–1M v0.34.2; Muse-Glimmer 4K–340K v0.34.1)\n"
         "Plain decode isolates per-architecture KV scaling without draft acceptance variance (see table below for drafted decode)",
         ha="center", va="bottom", fontsize=7.5, color=t["muted"], linespacing=1.4,
     )
@@ -564,8 +564,8 @@ def make_session_speed(mode):
         ("Qwen4-FP8 (35B)",   "Qwen4-FP8",   82.3, 53.5, "82.3 tok/s   ·  1M · lossless FP8 · MTP (85.9 greedy · 22.7 GiB)  |  --dflash2: 53.5"),
         ("MiniCPM5 (15B)",    "MiniCPM5",    76.3, None, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
         ("Qwen3.8 (177B)",    "Qwen3.8",     72.9, None, "72.9 tok/s   ·  512K · 100% resident · MTP"),
-        ("NemoChonk Q8 (95B)","NemoChonk-Q8",64.8, None, "64.8 tok/s   ·  1M · --q8-dense · 35.6 plain · 20.4 s · 59.8 GiB · MTP"),
-        ("NemoChonk (95B)",   "NemoChonk",   48.8, None, "48.8 tok/s   ·  1M · lossless MXFP4+MXFP8 · 25.3 plain · 24.5 s · 62.4 GiB · MTP"),
+        ("NemoChonk Q8 (95B)","NemoChonk-Q8",63.2, None, "63.2 tok/s   ·  1M · --q8-dense · 35.5 plain · 20.7 s · 59.8 GiB · MTP (opt-in --int4: 63.8 sampled / 19.5 s greedy)"),
+        ("NemoChonk (95B)",   "NemoChonk",   48.9, None, "48.9 tok/s   ·  1M · lossless MXFP4+MXFP8 · 25.3 plain · 25.3 s · 62.4 GiB · MTP"),
         ("DS-GSQ (Coder)",    "DS-GSQ",      48.3, None, "48.3 tok/s   ·  1M · 192e all-resident (50.5 greedy) · DSpark"),
         ("DS-1214-s Q5 (768B)","DS-1214-s",  48.1, None, "48.1 tok/s   ·  1M · --q5k-dense · greedy (39.2 sampled; 63.2 s) · 17.3 GiB · DSpark"),
         ("DS-1214-UD (768B)", "DS-1214-UD",  43.0, None, "43.0 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled; 44.4 Q5) · DSpark"),
@@ -616,7 +616,7 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "osmos v0.34.1 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        "osmos v0.34.2 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 

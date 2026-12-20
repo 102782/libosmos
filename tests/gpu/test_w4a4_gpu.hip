@@ -18,6 +18,7 @@
 #include <vector>
 
 extern "C" {
+#include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/w4a4.h"
@@ -1038,6 +1039,199 @@ static void test_moe_group_gate_up_swiglu(uint32_t R, uint32_t C, float lim, boo
   CHECK(hipFree(dosx_ref) == hipSuccess);
 }
 
+// Verify 0.34.2 w4a4_mat_crelu2, w4a4_group_up_crelu2, w4a4_route_scored_quant, and 4-bucket descending ordering
+static void test_crelu2_and_route_scored() {
+  std::printf("  testing w4a4_mat_crelu2, w4a4_group_up_crelu2 & w4a4_route_scored_quant 0-ULP...\n");
+  // 1. Dense w4a4_mat_crelu2 across M=1..128, aligned & non-256-aligned cols, clamped & unclamped
+  for (uint32_t C : {352u, 768u}) {
+    const uint32_t R = 256u, kMaxM = 128u;
+    std::vector<uint16_t> hw(R * C);
+    for (auto& v : hw) v = f32_to_bf16(randf());
+    std::vector<float> hx(kMaxM * C);
+    for (auto& v : hx) v = randf();
+    uint16_t* dsrc = nullptr;
+    uint8_t *dw = nullptr, *daq = nullptr, *doq_f = nullptr, *doq_r = nullptr;
+    float *dx = nullptr, *dasx = nullptr, *dy = nullptr, *dosx_f = nullptr, *dosx_r = nullptr;
+    CHECK(hipMalloc(&dsrc, hw.size() * 2) == hipSuccess);
+    CHECK(hipMalloc(&dw, w4a4_mat_bytes(R, C)) == hipSuccess);
+    CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&daq, w4a4_act_q_bytes(kMaxM, C)) == hipSuccess);
+    CHECK(hipMalloc(&dasx, w4a4_act_sx_bytes(kMaxM, C)) == hipSuccess);
+    CHECK(hipMalloc(&dy, (size_t) kMaxM * R * 4) == hipSuccess);
+    CHECK(hipMalloc(&doq_f, w4a4_act_q_bytes(kMaxM, R)) == hipSuccess);
+    CHECK(hipMalloc(&dosx_f, w4a4_act_sx_bytes(kMaxM, R)) == hipSuccess);
+    CHECK(hipMalloc(&doq_r, w4a4_act_q_bytes(kMaxM, R)) == hipSuccess);
+    CHECK(hipMalloc(&dosx_r, w4a4_act_sx_bytes(kMaxM, R)) == hipSuccess);
+    CHECK(hipMemcpy(dsrc, hw.data(), hw.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(w4a4_repack(QTYPE_BF16, dsrc, R, C, dw, nullptr));
+    W4a4Act in_act = {daq, dasx, C, kMaxM};
+    CHECK(w4a4_quant_x(dx, C, kMaxM, C, &in_act, nullptr));
+
+    // Alias refusal
+    W4a4Act alias_out = {daq, dosx_f, R, kMaxM};
+    CHECK(!w4a4_mat_crelu2(dw, R, C, &in_act, 1, 7.0f, &alias_out, nullptr));
+
+    for (float clamp_v : {7.0f, INFINITY}) {
+      for (uint32_t M : {1u, 2u, 7u, 16u, 17u, 32u, 33u, 64u, 128u}) {
+        W4a4Act out_f = {doq_f, dosx_f, R, M}, out_r = {doq_r, dosx_r, R, M};
+        CHECK(hipMemset(doq_f, 0xA5, w4a4_act_q_bytes(M, R)) == hipSuccess);
+        CHECK(hipMemset(dosx_f, 0xA5, w4a4_act_sx_bytes(M, R)) == hipSuccess);
+        CHECK(w4a4_mat_crelu2(dw, R, C, &in_act, M, clamp_v, &out_f, nullptr));
+        CHECK(w4a4_mat(dw, R, C, &in_act, M, dy, R, nullptr));
+        CHECK(m5_clamped_relu2(dy, M, R, clamp_v, nullptr, dy, nullptr, nullptr));
+        CHECK(w4a4_quant_x(dy, R, M, R, &out_r, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        std::vector<uint8_t> qf(w4a4_act_q_bytes(M, R)), qr(w4a4_act_q_bytes(M, R));
+        std::vector<float> sf(M * (R / 32u)), sr(M * (R / 32u));
+        CHECK(hipMemcpy(qf.data(), doq_f, qf.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(qr.data(), doq_r, qr.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(sf.data(), dosx_f, sf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hipMemcpy(sr.data(), dosx_r, sr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(std::memcmp(qf.data(), qr.data(), qf.size()) == 0);
+        CHECK(std::memcmp(sf.data(), sr.data(), sf.size() * 4) == 0);
+      }
+    }
+    CHECK(hipFree(dsrc) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dx) == hipSuccess);
+    CHECK(hipFree(daq) == hipSuccess && hipFree(dasx) == hipSuccess && hipFree(dy) == hipSuccess);
+    CHECK(hipFree(doq_f) == hipSuccess && hipFree(dosx_f) == hipSuccess);
+    CHECK(hipFree(doq_r) == hipSuccess && hipFree(dosx_r) == hipSuccess);
+  }
+
+  // 2. w4a4_group_up_crelu2 + w4a4_route_scored_quant (both LDS path nk<=512 and spill path nk>512) + 4-bucket order
+  constexpr uint32_t E = 64u, K = 6u, R = 128u, C = 352u;
+  constexpr uint32_t kMaxN = 128u, kMaxNK = kMaxN * K;
+  const uint32_t kMaxEnt = w4a4_route_max_entries(kMaxNK, E, W4A4_GROUP_CHUNK);
+  const uint64_t mat_b = w4a4_mat_bytes(R, C);
+  std::vector<float> hx(kMaxN * C), hlog(kMaxN * E), hbias(E);
+  for (auto& v : hx) v = randf();
+  for (uint32_t t = 0; t < kMaxN; t++)
+    for (uint32_t e = 0; e < E; e++) {
+      // Skew expert 0 (always picked -> bucket >= 33 at n>=33), expert 1 (half tokens -> 17..32), rest spread (1..16)
+      float v = randf();
+      if (e == 0u) v += 12.0f;
+      else if (e == 1u && (t % 3u) == 0u) v += 10.0f;
+      else if (e == 2u && t < 12u) v += 9.0f;
+      else if (e == 3u && t == 0u) v += 9.0f;
+      hlog[t * E + e] = v;
+    }
+  for (auto& v : hbias) v = randf() * 0.25f;
+
+  uint8_t *dw_pool = nullptr, *daq_f = nullptr, *daq_r = nullptr, *doq_f = nullptr, *doq_r = nullptr;
+  float *dx = nullptr, *dlog = nullptr, *dbias = nullptr, *dasx_f = nullptr, *dasx_r = nullptr;
+  float *dwtok = nullptr, *dwsel_f = nullptr, *dwsel_r = nullptr, *dy = nullptr, *dosx_f = nullptr, *dosx_r = nullptr;
+  int32_t *didx = nullptr, *dgidx_f = nullptr, *dgidx_r = nullptr, *dsidx_f = nullptr, *dsidx_r = nullptr;
+  int32_t *dcnt_f = nullptr, *dcnt_r = nullptr, *dxrow_f = nullptr, *dxrow_r = nullptr, *dfault = nullptr;
+  uint32_t *dpicks_f = nullptr, *dpicks_r = nullptr;
+  const void **dtab = nullptr, **dwptr_f = nullptr, **dwptr_r = nullptr;
+  uint16_t* dsrc = nullptr;
+
+  CHECK(hipMalloc(&dsrc, (size_t) R * C * 2) == hipSuccess);
+  CHECK(hipMalloc(&dw_pool, E * mat_b) == hipSuccess);
+  std::vector<const void*> htab(3 * E);
+  for (uint32_t e = 0; e < E; e++) {
+    std::vector<uint16_t> hw(R * C);
+    for (auto& v : hw) v = f32_to_bf16(randf());
+    CHECK(hipMemcpy(dsrc, hw.data(), hw.size() * 2, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(w4a4_repack(QTYPE_BF16, dsrc, R, C, dw_pool + (size_t) e * mat_b, nullptr));
+    htab[e] = htab[E + e] = htab[2 * E + e] = dw_pool + (size_t) e * mat_b;
+  }
+  CHECK(hipFree(dsrc) == hipSuccess);
+
+  CHECK(hipMalloc(&dtab, 3 * E * sizeof(void*)) == hipSuccess);
+  CHECK(hipMemcpy(dtab, htab.data(), 3 * E * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dlog, hlog.size() * 4) == hipSuccess && hipMemcpy(dlog, hlog.data(), hlog.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dbias, hbias.size() * 4) == hipSuccess && hipMemcpy(dbias, hbias.data(), hbias.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&daq_f, w4a4_act_q_bytes(kMaxN, C)) == hipSuccess && hipMalloc(&dasx_f, w4a4_act_sx_bytes(kMaxN, C)) == hipSuccess);
+  CHECK(hipMalloc(&daq_r, w4a4_act_q_bytes(kMaxN, C)) == hipSuccess && hipMalloc(&dasx_r, w4a4_act_sx_bytes(kMaxN, C)) == hipSuccess);
+  CHECK(hipMalloc(&doq_f, w4a4_act_q_bytes(kMaxNK, R)) == hipSuccess && hipMalloc(&dosx_f, w4a4_act_sx_bytes(kMaxNK, R)) == hipSuccess);
+  CHECK(hipMalloc(&doq_r, w4a4_act_q_bytes(kMaxNK, R)) == hipSuccess && hipMalloc(&dosx_r, w4a4_act_sx_bytes(kMaxNK, R)) == hipSuccess);
+  CHECK(hipMalloc(&dy, (size_t) kMaxNK * R * 4) == hipSuccess);
+  CHECK(hipMalloc(&didx, kMaxNK * 4) == hipSuccess && hipMalloc(&dwtok, kMaxNK * 4) == hipSuccess);
+  CHECK(hipMalloc(&dgidx_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dgidx_r, kMaxNK * 4) == hipSuccess);
+  CHECK(hipMalloc(&dsidx_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dsidx_r, kMaxNK * 4) == hipSuccess);
+  CHECK(hipMalloc(&dwsel_f, kMaxNK * 4) == hipSuccess && hipMalloc(&dwsel_r, kMaxNK * 4) == hipSuccess);
+  CHECK(hipMalloc(&dcnt_f, kMaxEnt * 4) == hipSuccess && hipMalloc(&dcnt_r, kMaxEnt * 4) == hipSuccess);
+  CHECK(hipMalloc(&dxrow_f, kMaxEnt * 4) == hipSuccess && hipMalloc(&dxrow_r, kMaxEnt * 4) == hipSuccess);
+  CHECK(hipMalloc(&dwptr_f, 3 * kMaxEnt * sizeof(void*)) == hipSuccess && hipMalloc(&dwptr_r, 3 * kMaxEnt * sizeof(void*)) == hipSuccess);
+  CHECK(hipMalloc(&dfault, 4) == hipSuccess);
+  CHECK(hipMalloc(&dpicks_f, E * 4) == hipSuccess && hipMalloc(&dpicks_r, E * 4) == hipSuccess);
+
+  for (OpsScore sc_kind : {OPS_SCORE_SIGMOID, OPS_SCORE_SIGMOID_LOGIT_BIAS}) {
+    for (uint32_t n : {1u, 16u, 48u, 100u}) {
+      const uint32_t nk = n * K;
+      const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+      const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
+      W4a4Act x_f = {daq_f, dasx_f, C, n}, x_r = {daq_r, dasx_r, C, n};
+      W4a4Act o_f = {doq_f, dosx_f, R, nk}, o_r = {doq_r, dosx_r, R, nk};
+      CHECK(hipMemset(dfault, 0, 4) == hipSuccess);
+      CHECK(hipMemset(dpicks_f, 0, E * 4) == hipSuccess && hipMemset(dpicks_r, 0, E * 4) == hipSuccess);
+      CHECK(hipMemset(doq_f, 0xA5, w4a4_act_q_bytes(nk, R)) == hipSuccess);
+      CHECK(hipMemset(dosx_f, 0xA5, w4a4_act_sx_bytes(nk, R)) == hipSuccess);
+
+      // Fused route_scored_quant + group_up_crelu2
+      CHECK(w4a4_route_scored_quant(dlog, dbias, n, K, E, 2.5f, (int) sc_kind, chunk, dtab,
+                                    nk > W4A4_ROUTE_MAX_EXPERTS ? didx : nullptr,
+                                    nk > W4A4_ROUTE_MAX_EXPERTS ? dwtok : nullptr, dgidx_f, dsidx_f, dwsel_f, dcnt_f,
+                                    dxrow_f, dwptr_f, dfault, dpicks_f, dx, C, &x_f, nullptr));
+      CHECK(w4a4_group_up_crelu2(dwptr_f, dcnt_f, dxrow_f, dgidx_f, max_ent, chunk, R, C, &x_f, 7.0f, dwsel_f, &o_f,
+                                 nullptr));
+
+      // Unfused reference: ops_router_scored + w4a4_route + w4a4_quant_x + w4a4_group + m5_clamped_relu2 + w4a4_quant_x
+      CHECK(ops_router_scored(dlog, dbias, E, K, 2.5f, sc_kind, n, didx, dwtok, nullptr));
+      CHECK(w4a4_route(didx, dwtok, n, K, E, chunk, dtab, nullptr, dgidx_r, dsidx_r, dwsel_r, nullptr, nullptr, dcnt_r,
+                       dxrow_r, dwptr_r, dfault, dpicks_r, nullptr));
+      CHECK(w4a4_quant_x(dx, C, n, C, &x_r, nullptr));
+      CHECK(w4a4_group(dwptr_r, dcnt_r, dxrow_r, dgidx_r, max_ent, chunk, R, C, &x_r, dy, R, nullptr));
+      CHECK(m5_clamped_relu2(dy, nk, R, 7.0f, dwsel_r, dy, nullptr, nullptr));
+      CHECK(w4a4_quant_x(dy, R, nk, R, &o_r, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+
+      // Verify 0-ULP identical routing tables, quantized X, picks, and fused group_up_crelu2 output!
+      std::vector<int32_t> cf(max_ent), cr(max_ent), sf(nk), sr(nk), gf(nk), gr(nk);
+      std::vector<uint32_t> pf(E), pr(E);
+      std::vector<uint8_t> xqf(w4a4_act_q_bytes(n, C)), xqr(w4a4_act_q_bytes(n, C));
+      std::vector<float> xsf(n * (C / 32u)), xsr(n * (C / 32u));
+      std::vector<uint8_t> oqf(w4a4_act_q_bytes(nk, R)), oqr(w4a4_act_q_bytes(nk, R));
+      std::vector<float> osf(nk * (R / 32u)), osr(nk * (R / 32u));
+      CHECK(hipMemcpy(cf.data(), dcnt_f, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(cr.data(), dcnt_r, max_ent * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(sf.data(), dsidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(sr.data(), dsidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(gf.data(), dgidx_f, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(gr.data(), dgidx_r, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(pf.data(), dpicks_f, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(pr.data(), dpicks_r, E * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(xqf.data(), daq_f, xqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(xqr.data(), daq_r, xqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(xsf.data(), dasx_f, xsf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(xsr.data(), dasx_r, xsr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(oqf.data(), doq_f, oqf.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(oqr.data(), doq_r, oqr.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(osf.data(), dosx_f, osf.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(hipMemcpy(osr.data(), dosx_r, osr.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(cf == cr && sf == sr && gf == gr && pf == pr);
+      CHECK(xqf == xqr && std::memcmp(xsf.data(), xsr.data(), xsf.size() * 4) == 0);
+      CHECK(oqf == oqr && std::memcmp(osf.data(), osr.data(), osf.size() * 4) == 0);
+
+      // Verify 4-bucket descending invariant: bucket(cnt[i]) <= bucket(cnt[i+1]) (33+ -> 17..32 -> 2..16 -> 1 -> 0)
+      auto bkt = [](int32_t c) { return c >= 33 ? 0 : c >= 17 ? 1 : c >= 2 ? 2 : c == 1 ? 3 : 4; };
+      for (uint32_t i = 1; i < max_ent; i++) CHECK(bkt(cf[i - 1]) <= bkt(cf[i]));
+    }
+  }
+
+  CHECK(hipFree(dw_pool) == hipSuccess && hipFree(dtab) == hipSuccess);
+  CHECK(hipFree(dx) == hipSuccess && hipFree(dlog) == hipSuccess && hipFree(dbias) == hipSuccess);
+  CHECK(hipFree(daq_f) == hipSuccess && hipFree(dasx_f) == hipSuccess && hipFree(daq_r) == hipSuccess && hipFree(dasx_r) == hipSuccess);
+  CHECK(hipFree(doq_f) == hipSuccess && hipFree(dosx_f) == hipSuccess && hipFree(doq_r) == hipSuccess && hipFree(dosx_r) == hipSuccess);
+  CHECK(hipFree(dy) == hipSuccess && hipFree(didx) == hipSuccess && hipFree(dwtok) == hipSuccess);
+  CHECK(hipFree(dgidx_f) == hipSuccess && hipFree(dgidx_r) == hipSuccess && hipFree(dsidx_f) == hipSuccess && hipFree(dsidx_r) == hipSuccess);
+  CHECK(hipFree(dwsel_f) == hipSuccess && hipFree(dwsel_r) == hipSuccess && hipFree(dcnt_f) == hipSuccess && hipFree(dcnt_r) == hipSuccess);
+  CHECK(hipFree(dxrow_f) == hipSuccess && hipFree(dxrow_r) == hipSuccess && hipFree(dwptr_f) == hipSuccess && hipFree(dwptr_r) == hipSuccess);
+  CHECK(hipFree(dfault) == hipSuccess && hipFree(dpicks_f) == hipSuccess && hipFree(dpicks_r) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_w4a4_gpu] start\n");
   int devs = 0;
@@ -1058,6 +1252,7 @@ int main() {
   test_moe_group_gate_up_swiglu(64, 128, INFINITY, true);
   test_moe_group_gate_up_swiglu(128, 1408, 7.0f, true);
   test_w4a4_route_and_group();
+  test_crelu2_and_route_scored();
   std::printf("[test_w4a4_gpu] PASS\n");
   return 0;
 }

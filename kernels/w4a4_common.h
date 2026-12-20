@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "m5_act.h"
 #include "port.h"
 
 extern "C" {
@@ -114,6 +115,62 @@ __device__ inline float swiglu_act(float gi, float ui, float lim, bool has_scale
   const float uv = u1 > lim ? lim : u1;
   const float v = __fmul_rn(silu_f(gv), uv);
   return has_scale ? __fmul_rn(v, sc) : v;
+}
+
+__device__ inline float crelu2_act(float u, float clamp_scale, float inv_clamp, bool has_scale, float sc) {
+  const float v = m5act::clamped_relu2(u, clamp_scale, inv_clamp);
+  return has_scale ? __fmul_rn(v, sc) : v;
+}
+
+// Shared 1-token burst-pipelined (8 groups in flight) dot16_i4 helper (0-ULP ascending g order).
+__device__ inline float tile_dot1(const uint8_t* wp, uint32_t ng, const uint8_t* aqp, const float* sxp, uint32_t r,
+                                  uint32_t hf) {
+  const uint32_t sc_off = 256u + ((r & 1u) * 8u + (r >> 1)) * 2u;
+  float acc = 0.0f;
+  uint32_t g0 = 0u;
+  for (; g0 + 8u <= ng; g0 += 8u) {
+    uint4 ww[4], xx[4];
+    float dw[4], sx[4];
+#pragma unroll
+    for (uint32_t p = 0u; p < 4u; p++) {
+      const uint32_t g = g0 + p * 2u + hf;
+      const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+      ww[p] = *(const uint4*) (sub + r * 16u);
+      dw[p] = (float) (*(const _Float16*) (sub + sc_off));
+      xx[p] = *(const uint4*) (aqp + g * 16u);
+      sx[p] = sxp[g];
+    }
+#pragma unroll
+    for (uint32_t p = 0u; p < 4u; p++) {
+      const int32_t tot = dot16_i4(make_uint2(ww[p].x, ww[p].y), make_uint2(xx[p].x, xx[p].y)) +
+                          dot16_i4(make_uint2(ww[p].z, ww[p].w), make_uint2(xx[p].z, xx[p].w));
+      const float pv = __fmul_rn((float) tot, sx[p]);
+      const float dw1 = osmos_shfl_xor_f(dw[p], 16), p1 = osmos_shfl_xor_f(pv, 16);
+      if (hf == 0u) {
+        acc = fmaf(dw[p], pv, acc);
+        acc = fmaf(dw1, p1, acc);
+      }
+    }
+  }
+  for (; g0 < ng; g0 += 2u) {
+    const uint32_t g = g0 + hf;
+    float dw = 0.0f, p = 0.0f;
+    if (g < ng) {
+      const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+      const uint4 ww = *(const uint4*) (sub + r * 16u);
+      const uint4 xx = *(const uint4*) (aqp + g * 16u);
+      const int32_t tot = dot16_i4(make_uint2(ww.x, ww.y), make_uint2(xx.x, xx.y)) +
+                          dot16_i4(make_uint2(ww.z, ww.w), make_uint2(xx.z, xx.w));
+      dw = (float) (*(const _Float16*) (sub + sc_off));
+      p = __fmul_rn((float) tot, sxp[g]);
+    }
+    const float dw1 = osmos_shfl_xor_f(dw, 16), p1 = osmos_shfl_xor_f(p, 16);
+    if (hf == 0u) {
+      acc = fmaf(dw, p, acc);
+      if (g0 + 1u < ng) acc = fmaf(dw1, p1, acc);
+    }
+  }
+  return acc;
 }
 
 template <int SWIZ>

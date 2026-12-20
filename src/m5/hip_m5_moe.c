@@ -136,14 +136,27 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
     const W4a4Act x_act = {f->w4_q, f->w4_sx, lat, n};
     const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
     *sidx_out = f->sidx;
-    return ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
-           w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
-                      f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) &&
-           w4a4_quant_x(rin, lat, n, lat, &x_act, f->st) &&
-           w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act, f->eg_u, ffe,
-                      f->st) &&
-           m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, f->wsel, f->eg_u, NULL, f->st) &&
-           w4a4_quant_x(f->eg_u, ffe, nk, ffe, &h_act, f->st) &&
+    const bool can_fuse_route = !f->probe && K <= OPS_MAX_TOPK && E <= OPS_MAX_EXPERTS;
+    const bool can_fuse_up = !f->probe && (ffe % W4A4_GROUP) == 0u;
+    const bool route_ok =
+        can_fuse_route
+            ? w4a4_route_scored_quant(logit, router_bias, n, K, E, g->routed_scale, (int)rscore, chunk, tab,
+                                      nk > W4A4_ROUTE_MAX_EXPERTS ? f->idx : NULL,
+                                      nk > W4A4_ROUTE_MAX_EXPERTS ? f->wtok : NULL, f->w4_gidx, f->sidx, f->wsel,
+                                      f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, rin, lat, &x_act, f->st)
+            : (ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
+               w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
+                          f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) &&
+               w4a4_quant_x(rin, lat, n, lat, &x_act, f->st));
+    const bool up_ok =
+        can_fuse_up
+            ? w4a4_group_up_crelu2(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act,
+                                   g->clamp_scale, f->wsel, &h_act, f->st)
+            : (w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act, f->eg_u, ffe,
+                          f->st) &&
+               m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, f->wsel, f->eg_u, NULL, f->st) &&
+               w4a4_quant_x(f->eg_u, ffe, nk, ffe, &h_act, f->st));
+    return route_ok && up_ok &&
            w4a4_group(f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, NULL, max_ent, chunk, lat, ffe, &h_act, f->eg_y,
                       lat, f->st);
   }
@@ -237,6 +250,21 @@ static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool re
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, sh = (uint32_t)(g->ff_exp * g->n_shared);
   const uint32_t sut = m5_type(f, mt->sh_up), sdt = m5_type(f, mt->sh_down);
+  if (f->int4 && !f->probe && m5_is_w4a4(f, mt->sh_up) && m5_is_w4a4(f, mt->sh_down) && (sh % W4A4_GROUP) == 0u &&
+      (D % W4A4_GROUP) == 0u && f->w4_hq && f->w4_hsx)
+  {
+    const uint64_t nk = (uint64_t)n * (uint64_t)g->n_used;
+    const uint64_t w4_ffe = ((uint64_t)g->ff_exp + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    if (w4a4_act_q_bytes(n, sh) <= w4a4_act_q_bytes((uint32_t)nk, (uint32_t)w4_ffe) &&
+        w4a4_act_sx_bytes(n, sh) <= w4a4_act_sx_bytes((uint32_t)nk, (uint32_t)w4_ffe))
+    {
+      const W4a4Act in_act = {f->w4_q, f->w4_sx, D, n};
+      const W4a4Act mid_act = {f->w4_hq, f->w4_hsx, sh, n};
+      return w4a4_quant_x(x_ffn, D, n, D, &in_act, f->st) &&
+             w4a4_mat_crelu2(m5_dev(f, mt->sh_up), sh, D, &in_act, n, g->clamp_scale, &mid_act, f->st) &&
+             w4a4_mat(m5_dev(f, mt->sh_down), D, sh, &mid_act, n, out_sh, D, f->st);
+    }
+  }
   const bool sh_dn_side = read && n <= f->x16_tokens && m5_mm_known(sdt) && mm_fits(sdt, D, sh);
   const bool sh_fused = on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
   if (sh_fused)
