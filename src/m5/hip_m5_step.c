@@ -162,7 +162,6 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   }
 
   /* 1. Embed + vision spans + Wide Residual init + block 0 pre-read */
-  f->stream_idle = false;
   bool on_x = false;
   bool ok = embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
 

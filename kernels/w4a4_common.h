@@ -22,6 +22,10 @@ constexpr uint32_t kSubTileBytes = W4A4_SUBTILE_BYTES;  // 288 B = 256 B nibbles
 
 static_assert(kTile == 16u && kGroup == 32u && kSubTileBytes == 288u, "W4H32 sub-tile geometry");
 
+// MoE group count buckets (w4a4_route orders entries by these; the group launches split at the same bounds):
+// counts 2..kCntSmall take the small kernel, kCntSmall+1..kCntMid the BN=32 blds, past kCntMid the BN=64 blds
+constexpr int32_t kCntSmall = 16;
+constexpr int32_t kCntMid = 32;
 constexpr float kF16Max = 65504.0f;                // f16's largest finite
 constexpr float kF16MinSub = 5.9604644775390625e-8f;  // f16's least subnormal, 2^-24
 

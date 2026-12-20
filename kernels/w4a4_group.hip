@@ -363,7 +363,7 @@ __global__ __launch_bounds__(32) void w4a4_route_one_kernel(
   }
 }
 
-__device__ inline int w4a4_cnt_bucket(int32_t c) { return c > 32 ? 0 : (c > 16 ? 1 : (c > 1 ? 2 : 3)); }
+__device__ inline int w4a4_cnt_bucket(int32_t c) { return c > kCntMid ? 0 : (c > kCntSmall ? 1 : (c > 1 ? 2 : 3)); }
 
 // Shared 1024-thread body building 4-bucket count-descending routing tables (33..64, 17..32, 2..16, 1; ties by expert id).
 __device__ inline __attribute__((always_inline)) void w4a4_route_body(
@@ -1199,20 +1199,20 @@ bool w4a4_group(const void* const* w, const int32_t* cnt, const int32_t* xrow, c
         w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys);
     return ok();
   }
-  if (max_cnt <= 16u) {
+  if (max_cnt <= (uint32_t) kCntSmall) {
     w4a4_group_small_kernel<<<dim3((n_tiles + 3u) / 4u, n_mat), dim3(128), 0, s>>>(
         w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, (int32_t) max_cnt);
     return ok();
   }
   w4a4_group_small_kernel<<<dim3((n_tiles + 3u) / 4u, n_mat), dim3(128), 0, s>>>(
-      w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, 16);
+      w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, kCntSmall);
   if (!ok()) return false;
   w4a4_group_blds_kernel<2, 4><<<dim3((n_tiles + 7u) / 8u, 1u, n_mat), dim3(256), 0, s>>>(
-      w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, 17, 32);
+      w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, kCntSmall + 1, kCntMid);
   if (!ok()) return false;
-  if (max_cnt > 32u) {
+  if (max_cnt > (uint32_t) kCntMid) {
     w4a4_group_blds_kernel<4, 4><<<dim3((n_tiles + 7u) / 8u, (max_cnt + 63u) / 64u, n_mat), dim3(256), 0, s>>>(
-        w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, 33, INT_MAX);
+        w, cnt, xrow, xin, n_tiles, ng, act->q, act->sx, y, ys, kCntMid + 1, INT_MAX);
     return ok();
   }
   return true;
@@ -1239,17 +1239,17 @@ bool w4a4_group_gate_up_swiglu(const void* const* wg, const void* const* wu, con
         wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx);
     return ok();
   }
-  if (max_cnt <= 16u) {
+  if (max_cnt <= (uint32_t) kCntSmall) {
     w4a4_group_gus_small_kernel<<<dim3(gx, n_mat), dim3(256), 0, s>>>(
         wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx,
         (int32_t) max_cnt);
     return ok();
   }
   w4a4_group_gus_small_kernel<<<dim3(gx, n_mat), dim3(256), 0, s>>>(
-      wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx, 16);
+      wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx, kCntSmall);
   if (!ok()) return false;
   w4a4_group_gus_blds_kernel<2, 4><<<dim3(gx, (max_cnt + 31u) / 32u, n_mat), dim3(256), 0, s>>>(
-      wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx, 17, INT_MAX);
+      wg, wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, lim, scale, out_act->q, out_act->sx, kCntSmall + 1, INT_MAX);
   return ok();
 }
 

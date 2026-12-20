@@ -747,7 +747,7 @@ bool w4a4_group_up_crelu2(const void* const* wu, const int32_t* cnt, const int32
         out_act->sx);
     return ok();
   }
-  if (max_cnt <= 16u) {
+  if (max_cnt <= (uint32_t) kCntSmall) {
     w4a4_group_crelu2_small_kernel<<<dim3(gx, n_mat), dim3(256), 0, s>>>(
         wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, scale, out_act->q,
         out_act->sx, (int32_t) max_cnt);
@@ -755,16 +755,16 @@ bool w4a4_group_up_crelu2(const void* const* wu, const int32_t* cnt, const int32
   }
   w4a4_group_crelu2_small_kernel<<<dim3(gx, n_mat), dim3(256), 0, s>>>(
       wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, scale, out_act->q, out_act->sx,
-      16);
+      kCntSmall);
   if (!ok()) return false;
   w4a4_group_crelu2_blds_kernel<2, 4><<<dim3(gx, 1u, n_mat), dim3(256), 0, s>>>(
       wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, scale, out_act->q, out_act->sx,
-      17, 32);
+      kCntSmall + 1, kCntMid);
   if (!ok()) return false;
-  if (max_cnt > 32u) {
+  if (max_cnt > (uint32_t) kCntMid) {
     w4a4_group_crelu2_blds_kernel<4, 4><<<dim3(gx, (max_cnt + 63u) / 64u, n_mat), dim3(256), 0, s>>>(
         wu, cnt, xrow, xin, in_ng, out_ng, in_act->q, in_act->sx, clamp_scale, inv_clamp, scale, out_act->q,
-        out_act->sx, 33, INT_MAX);
+        out_act->sx, kCntMid + 1, INT_MAX);
     return ok();
   }
   return true;
