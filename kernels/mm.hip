@@ -409,10 +409,13 @@ struct Mats {
 // below kShortCols; every partition a slab) and more than 64 tokens (CT 8's: below, tile's own); the same bits as tile
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
-constexpr bool kGemm = T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 ||
-                       T == quant::kNVFP4 || T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 ||
-                       T == quant::kFP8_128 || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ4_K ||
-                       T == quant::kIQ4_XS;
+constexpr bool kGemm =
+    T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 || T == quant::kNVFP4 ||
+    T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ5_K ||
+    T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS ||
+    (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS ||
+                    T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K || T == quant::kIQ3_XXS ||
+                    T == quant::kIQ3_S || T == quant::kQ3_K || T == quant::kIQ4_NL || T == quant::kMXFP4));
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
 template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };

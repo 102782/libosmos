@@ -203,6 +203,31 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
       return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
     }
   }
+  if constexpr (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS ||
+                               T == quant::kIQ2_XS || T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K ||
+                               T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ3_K ||
+                               T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4)) {
+    if constexpr (NT == 1) {
+      if constexpr (T == quant::kQ2_0 || T == quant::kIQ4_NL || T == quant::kIQ1_S) {
+        if (rows <= 32768u && (cols & 1023u) == 0u) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+      }
+      if constexpr (T == quant::kIQ2_S || T == quant::kIQ1_M) {
+        if (rows <= 2048u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
+      } else {
+        if (rows <= 32768u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
+      }
+    } else if constexpr (NT <= 4) {
+      if constexpr (T == quant::kIQ2_S) {
+        if (rows <= 2048u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
+      } else {
+        if (rows <= 32768u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
+      }
+    }
+  }
   if constexpr (osmos_cuda && T == quant::kMXFP8 && NT == 1) {
     if (rows <= 4096u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
     if (cols >= 2048u) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
@@ -289,6 +314,18 @@ bool group(const void* const* w, uint32_t n, uint32_t rows, uint32_t cols, const
   if (!w || !x || !y || !rows || !cols || (uintptr_t) x % 16 || cols % quant::Block<T>::values ||
       cols % quant::kChunk || x_mat % quant::kChunk || !x_div)
     return false;
+  if constexpr (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS ||
+                               T == quant::kIQ2_XS || T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K ||
+                               T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ3_K ||
+                               T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4)) {
+    if constexpr (T == quant::kIQ2_S || T == quant::kIQ1_M)
+      return mv::group_launch<T, 2, 2, 8>(w, n, rows, cols, x, x_mat, x_div, y, s);
+    if constexpr (T == quant::kMXFP4) {
+      if ((cols & 1023u) == 0u) return mv::group_launch<T, 1, 4, 8>(w, n, rows, cols, x, x_mat, x_div, y, s);
+      return mv::group_launch<T, 1, 2, 8>(w, n, rows, cols, x, x_mat, x_div, y, s);
+    }
+    return mv::group_launch<T, 2, 2, 4>(w, n, rows, cols, x, x_mat, x_div, y, s);
+  }
   constexpr Tune k = tune(T, 1);
   return mv::group_launch<T, k.r, k.u>(w, n, rows, cols, x, x_mat, x_div, y, s);
 }
@@ -319,16 +356,16 @@ constexpr Tune tune_group1(quant::Type t, bool short_row) {
   }
 }
 
-template <quant::Type T, int NT, int R, int U, bool EXACT>
+template <quant::Type T, int NT, int R, int U, bool EXACT, int WPB = mv::kWavesPerBlock>
 bool group_tok_k(const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n, uint32_t rows,
                  uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys, hipStream_t s) {
-  const uint32_t per_block = mv::kWavesPerBlock * R;
+  const uint32_t per_block = WPB * R;
   const dim3 grid((rows + per_block - 1) / per_block, n);
   if constexpr (EXACT)
-    mv::group_tok_exact_kernel<T, NT, R, U><<<grid, mv::kWave * mv::kWavesPerBlock, 0, s>>>(
+    mv::group_tok_exact_kernel<T, NT, R, U, WPB><<<grid, mv::kWave * WPB, 0, s>>>(
         (const uint8_t* const*) w, cnt, xrow, rows, cols, x, xs, y, ys);
   else
-    mv::group_tok_kernel<T, NT, R, U><<<grid, mv::kWave * mv::kWavesPerBlock, 0, s>>>(
+    mv::group_tok_kernel<T, NT, R, U, WPB><<<grid, mv::kWave * WPB, 0, s>>>(
         (const uint8_t* const*) w, cnt, xrow, rows, cols, x, xs, y, ys);
   return hipGetLastError() == hipSuccess;
 }
@@ -336,6 +373,28 @@ bool group_tok_k(const void* const* w, const int32_t* cnt, const int32_t* xrow, 
 template <quant::Type T, int NT, bool EXACT>
 bool group_tok_nt(const void* const* w, const int32_t* cnt, const int32_t* xrow, uint32_t n, uint32_t rows,
                   uint32_t cols, const float* x, uint32_t xs, float* y, uint32_t ys, hipStream_t s) {
+  if constexpr (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS ||
+                               T == quant::kIQ2_XS || T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K ||
+                               T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ3_K ||
+                               T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4)) {
+    if constexpr (NT == 1) {
+      if constexpr (T == quant::kIQ2_S || T == quant::kIQ1_M)
+        return group_tok_k<T, 1, 2, 2, EXACT, 8>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+      if constexpr (T == quant::kMXFP4) {
+        if ((cols & 1023u) == 0u) return group_tok_k<T, 1, 1, 4, EXACT, 8>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+        return group_tok_k<T, 1, 1, 2, EXACT, 8>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+      }
+      if constexpr (T == quant::kIQ4_XS) {
+        if (cols >= kShortCols && (cols & 1023u) == 0u)
+          return group_tok_k<T, 1, 1, 4, EXACT, 8>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+      }
+      return group_tok_k<T, 1, 2, 2, EXACT, 4>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+    } else if constexpr (NT <= 4) {
+      if constexpr (T == quant::kIQ2_S)
+        return group_tok_k<T, NT, 2, 2, EXACT, 8>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+      return group_tok_k<T, NT, 2, 2, EXACT, 4>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);
+    }
+  }
   if constexpr (NT == 1) {
     constexpr Tune a = tune_group1(T, true), b = tune_group1(T, false);
     if (cols < kShortCols) return group_tok_k<T, 1, a.r, a.u, EXACT>(w, cnt, xrow, n, rows, cols, x, xs, y, ys, s);

@@ -94,10 +94,11 @@ struct Silu {
 #endif
 template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ2_K ||
-                       T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kIQ2_S || T == quant::kIQ2_XXS ||
-                       T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ4_NL ||
-                       T == quant::kIQ4_XS || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
-                       T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ2_0;
+                       (osmos_cuda && T == quant::kQ3_K) || T == quant::kIQ3_XXS || T == quant::kIQ3_S ||
+                       T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
+                       T == quant::kIQ1_S || T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4 ||
+                       T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ8_0 || T == quant::kQ4_0 ||
+                       T == quant::kQ2_0;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
