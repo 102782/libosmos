@@ -28,7 +28,7 @@ static uint64_t max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 static bool fail_alloc(M5Forward *f, char *err, const char *why) { return gpu_fail_alloc(f->ledger, err, why); }
 
-uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4)
+uint64_t m5_kv_page_bytes_fmt(const M5Geometry *g, bool has_mtp, bool kv_q4)
 {
   if (!g)
     return 0;
@@ -44,6 +44,8 @@ uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4)
   }
   return (uint64_t)KV_PAGE_TOKENS * per_tok;
 }
+
+uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp) { return m5_kv_page_bytes_fmt(g, has_mtp, false); }
 
 bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
 {

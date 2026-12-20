@@ -337,7 +337,7 @@ static inline const void *m5_dev(const M5Forward *f, const GgufTensor *t)
 bool m5_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool m5_pinned(GpuBufs *b, void *p, uint64_t bytes);
 bool m5_resident_load(M5Forward *f, char *err);
-uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp, bool kv_q4);
+uint64_t m5_kv_page_bytes_fmt(const M5Geometry *g, bool has_mtp, bool kv_q4);
 bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err);
 bool m5_ctrl_sync(const M5Forward *f);
 bool m5_stream_bufs_make(M5Forward *f, char *err);

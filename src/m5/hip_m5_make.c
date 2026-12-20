@@ -316,7 +316,7 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   m5_stage_init_fields(f, w, o, o->ledger, dev0, 0, g->n_layers, true, n_stages == 1u);
 
   uint32_t kvt = o->kv_tokens;
-  if (o->kv_bytes && !kv_tokens_from_bytes(o->kv_bytes, m5_kv_page_bytes(g, f->has_mtp, f->kv_q4), &kvt, err))
+  if (o->kv_bytes && !kv_tokens_from_bytes(o->kv_bytes, m5_kv_page_bytes_fmt(g, f->has_mtp, f->kv_q4), &kvt, err))
     return m5_forward_destroy(f), NULL;
   const uint32_t kv_pages = kv_pages_for(kvt ? kvt : f->max_ctx, KV_PAGE_TOKENS);
 
