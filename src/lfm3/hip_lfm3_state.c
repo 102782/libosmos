@@ -106,7 +106,7 @@ bool lfm3_seq_save_to(const Lfm3Seq *s, StateSink sink, void *ctx, char err[OSMO
   h.pos = s->pos, h.closed = s->closed, h.stage = s->stage;
   StatePart p[MAX_PARTS];
   const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, s->cur, s->closed, p), sink, ctx,
-                                     (void *)s->f->st);
+                                     (void *)s->f->st, s->f->ledger);
   if (!why)
     s->f->st_busy = false;
   return !why || osmos_fail(err, "%s", why);
@@ -149,7 +149,7 @@ bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, 
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)lfm3_seq_reset(s, NULL), false;
   const int m = parts(s, h.pos, load_cur, h.closed, p); /* refresh page pointers after reservation */
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   s->f->st_busy = false;

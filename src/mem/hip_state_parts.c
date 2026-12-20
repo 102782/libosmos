@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "osmos/gpu/state_parts.h"
+#include "osmos/mem/ledger_hip.h"
 #include "osmos/run/gpu.h"
 
 uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n)
@@ -40,10 +41,11 @@ static bool validate_parts(const StatePart *p, int n, uint64_t *total_out)
   return true;
 }
 
-static uint8_t *alloc_bounce(bool *pinned)
+/* the STATE_CHUNK host bounce: pinned on the ledger (async DMA), else (refused) pageable - the copies then staged */
+static uint8_t *alloc_bounce(OsmosLedger *ledger, bool *pinned)
 {
   void *buf = NULL;
-  if (hipHostMalloc(&buf, STATE_CHUNK, hipHostMallocDefault) == hipSuccess && buf)
+  if (ledger_host_malloc(ledger, &buf, STATE_CHUNK, hipHostMallocDefault) == hipSuccess && buf)
   {
     *pinned = true;
     return (uint8_t *)buf;
@@ -52,12 +54,12 @@ static uint8_t *alloc_bounce(bool *pinned)
   return (uint8_t *)malloc(STATE_CHUNK);
 }
 
-static void free_bounce(uint8_t *buf, bool pinned)
+static void free_bounce(OsmosLedger *ledger, uint8_t *buf, bool pinned)
 {
   if (!buf)
     return;
   if (pinned)
-    (void)hipHostFree(buf);
+    (void)ledger_host_free(ledger, buf);
   else
     free(buf);
 }
@@ -96,12 +98,12 @@ static bool save_span(const uint8_t *dev, uint64_t bytes, uint8_t *bounce, uint6
 }
 
 const char *state_parts_save(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSink sink,
-                             void *ctx, void *stream)
+                             void *ctx, void *stream, OsmosLedger *ledger)
 {
   if (!validate_parts(p, n, NULL))
     return "a GPU copy or the sink failed (the state's save)";
   bool pinned = false;
-  uint8_t *bounce = alloc_bounce(&pinned);
+  uint8_t *bounce = alloc_bounce(ledger, &pinned);
   if (!bounce)
     return "out of memory (the save)";
   StatePartsHash hash;
@@ -138,7 +140,7 @@ const char *state_parts_save(const void *head, uint64_t head_bytes, const StateP
     (void)gpu_stream_drain(stream); /* ensure no in-flight async D2H reads/writes bounce before free */
   const uint64_t sum = state_parts_hash_final(&hash);
   ok = ok && sink(ctx, &sum, sizeof sum);
-  free_bounce(bounce, pinned);
+  free_bounce(ledger, bounce, pinned);
   return ok ? NULL : "a GPU copy or the sink failed (the state's save)";
 }
 
@@ -191,13 +193,13 @@ static bool load_batch_to_dev(const StatePart *p, int n, PartCur *c, const uint8
 }
 
 const char *state_parts_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSource src,
-                             void *ctx, void *stream)
+                             void *ctx, void *stream, OsmosLedger *ledger)
 {
   uint64_t total = 0;
   if (!validate_parts(p, n, &total))
     return "a GPU copy or the source failed (the state's load)";
   bool pinned = false;
-  uint8_t *bounce = alloc_bounce(&pinned);
+  uint8_t *bounce = alloc_bounce(ledger, &pinned);
   if (!bounce)
     return "out of memory (the state's load)";
   StatePartsHash hash;
@@ -223,7 +225,7 @@ const char *state_parts_load(const void *head, uint64_t head_bytes, const StateP
   }
   if (ok && total == 0)
     ok = gpu_stream_drain(stream);
-  free_bounce(bounce, pinned);
+  free_bounce(ledger, bounce, pinned);
   uint64_t sum = 0;
   if (!ok || !src(ctx, &sum, sizeof sum))
     return "a GPU copy or the source failed (the state's load)";
@@ -258,6 +260,9 @@ static const char *move_host_stream(const StatePart *p, int n, uint8_t *host, bo
   const char *fail = to_host ? "a GPU copy failed (the mark's save)" : "a GPU copy failed (the mark's load)";
   const enum hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
   const hipStream_t st = (hipStream_t)stream;
+  /* every part checked before the first copy: a load refused here wrote nothing (the caller's sequence untouched) */
+  if (!validate_parts(p, n, NULL))
+    return "a paged state part without page_bytes, or a page unmapped (nothing moved)";
   for (int i = 0; i < n; i++)
   {
     if (!p[i].bytes)
@@ -271,13 +276,9 @@ static const char *move_host_stream(const StatePart *p, int n, uint8_t *host, bo
       host += p[i].bytes;
       continue;
     }
-    if (!p[i].page_bytes)
-      return (void)gpu_stream_drain(stream), "a paged state part without page_bytes";
     for (uint64_t done = 0, pg = 0; done < p[i].bytes; pg++)
     {
       const int32_t phys = p[i].pages[pg];
-      if (phys < 0)
-        return (void)gpu_stream_drain(stream), fail;
       const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
       uint8_t *dev = (uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes;
       const hipError_t e = to_host ? hipMemcpyAsync(host, dev, m, kind, st) : hipMemcpyAsync(dev, host, m, kind, st);

@@ -180,7 +180,7 @@ bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
   Header h;
   header_fill(s, STATE_MAGIC, &h);
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL, s->f->ledger);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -221,7 +221,7 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   kv_pool_trim(f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &f->kv_full, err))
     return fwd_seq_reset(s), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, NULL);
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, NULL, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   header_restore(s, &h);

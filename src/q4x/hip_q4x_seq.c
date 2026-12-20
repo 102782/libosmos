@@ -199,7 +199,7 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
   h.magic = STATE_MAGIC, h.version = STATE_VERSION, h.identity = q4x_identity(s->f);
   fill_meta(s, &h.pos, &h.n_last, h.last, &h.pend_pos, &h.mring);
   Part p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, NULL);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, NULL, s->f->ledger);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -243,7 +243,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
     return (void)q4x_seq_reset(s), false;
   Part p[MAX_PARTS];
   s->cur = 0, s->back = 0; /* loaded into slot 0, nothing behind it */
-  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx, NULL);
+  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx, NULL, s->f->ledger);
   if (why) /* (the parts part written: the reset makes the sequence empty) */
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;

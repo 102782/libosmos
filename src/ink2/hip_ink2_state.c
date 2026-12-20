@@ -94,7 +94,8 @@ bool ink2_seq_save_to(const Ink2Seq *s, StateSink sink, void *ctx, char err[OSMO
     return osmos_fail(err, "no sequence, no sink, or a failed sequence");
   const Head h = {STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st,
+                                     s->f->ledger);
   if (!why)
     ((Ink2Forward *)s->f)->st_busy = false;
   return why ? osmos_fail(err, "%s (the save)", why) : true;
@@ -127,7 +128,8 @@ bool ink2_seq_load_from(Ink2Seq *s, uint64_t bytes, StateSource src, void *ctx, 
     return (void)ink2_seq_reset(s, NULL), false;
   s->f->st_busy = true;
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st,
+                                     s->f->ledger);
   if (!why)
   {
     s->f->st_busy = false;
