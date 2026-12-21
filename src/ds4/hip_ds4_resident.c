@@ -17,7 +17,6 @@
 #include "osmos/run/fit.h"
 
 #define FWD_REPACK_STAGE (64u << 20)
-#define FWD_FETCH_THREADS 12
 #define DS4_GUESS_NORM_EPS 1e-6f
 #define DS4_DISCRETE_VRAM_SLACK (512ull << 20)
 #define DS4_DISCRETE_RAM_SLACK (64ull << 20)
@@ -228,11 +227,11 @@ bool fwd_dense(Forward *f, char *err)
   char perr[OSMOS_ERR] = "";
   if (ledger_is_discrete(f->ledger))
   {
-    if (!(f->res = resident_create_upload(res, n_t, fwd_vram_slots(f->ledger), fwd_vram_upload, FWD_FETCH_THREADS, perr)))
+    if (!(f->res = resident_create_upload(res, n_t, fwd_vram_slots(f->ledger), fwd_vram_upload, OSMOS_EXPERT_READERS, perr)))
       ok = osmos_fail(err, "%s", perr);
   }
   else if (!(f->gpu_slots = hip_slots_create(f->ledger, perr)) ||
-           !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), FWD_FETCH_THREADS, perr)))
+           !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), OSMOS_EXPERT_READERS, perr)))
     ok = osmos_fail(err, "%s", perr);
   for (size_t i = 0; ok && i < n_t; i++)
   {
@@ -543,7 +542,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
     plan.huge_pages = huge_pages;
     const membrane_copy_fn copy_fn = ledger_is_discrete(f->ledger) ? experts_host_copy : copy_on_stream;
     ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, plan_order, &plan, ARENA_GRAIN,
-                        FWD_FETCH_THREADS, copy_fn, NULL, f->ahead_limit, false, &ex, err);
+                        OSMOS_EXPERT_READERS, copy_fn, NULL, f->ahead_limit, false, &ex, err);
     f->mem = ex.mem, f->hs = ex.slots, f->hs_stream = ex.stream;
     if (ok && ns > 1u)
       for (uint32_t d = 1; d < ns; d++)

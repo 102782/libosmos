@@ -573,3 +573,74 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   }
   return true;
 }
+
+static bool bridge_make_host(void *ctx, bool use_mm, DfHost *out)
+{
+  DfStdBridge *br = ctx;
+  br->std = br->proto;
+  br->std.mm = br->mm_gate_all ? (use_mm && br->proto.all_mm) : use_mm;
+  br->std.ovf_hit = false;
+  df_std_host_init(&br->std);
+  *out = br->std.host;
+  if (br->customize_host)
+    br->customize_host(br->proto.fam_ctx, out);
+  return true;
+}
+
+static bool bridge_ovf_hit(void *ctx) { return ((const DfStdBridge *)ctx)->std.ovf_hit; }
+
+static bool bridge_settle_ovf(void *ctx, char err[OSMOS_ERR])
+{
+  return overflow_settle(((DfStdBridge *)ctx)->df_ovf, err);
+}
+
+static bool bridge_reset_ovf(void *ctx, char err[OSMOS_ERR])
+{
+  return overflow_reset(((DfStdBridge *)ctx)->df_ovf, err);
+}
+
+static void bridge_cleanup_err(void *ctx)
+{
+  DfStdBridge *br = ctx;
+  if (gpu_stream_drain(br->proto.stream))
+  {
+    if (br->st_busy)
+      *br->st_busy = false;
+    if (br->tok_busy)
+      *br->tok_busy = false;
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(br->df_ovf, rerr);
+  }
+  else
+  {
+    br->df_ovf->owed = true;
+  }
+}
+
+static uint64_t bridge_next_gen(void *ctx) { return ++(*((DfStdBridge *)ctx)->df_gen); }
+
+void df_std_batch_bind(DfBatchCtx *b, DfStdBridge *br)
+{
+  b->host_ctx = br;
+  b->make_host = bridge_make_host;
+  b->ovf_hit = bridge_ovf_hit;
+  b->settle_ovf = bridge_settle_ovf;
+  b->reset_ovf = bridge_reset_ovf;
+  b->cleanup_err = bridge_cleanup_err;
+  b->next_gen = bridge_next_gen;
+}
+
+bool df_common_bufs_init(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *gw, uint32_t max_tokens,
+                         uint32_t max_ctx, uint32_t df_ring, void *scratch, uint64_t scratch_bytes, float **taps_out,
+                         int32_t **pin_ovf_out, int32_t **dev_ovf_out, OverflowFlag *ovf_out, DfBuf *d_out,
+                         char err[OSMOS_ERR])
+{
+  const uint64_t T = (uint64_t)gw->n_taps * (uint64_t)gw->n_embd;
+  if (!gpu_bufs_one(bufs, l, taps_out, (uint64_t)max_tokens * T * sizeof(float)) ||
+      !gpu_bufs_mapped_ptr(bufs, l, pin_ovf_out, dev_ovf_out, sizeof(int32_t)) ||
+      !df_buffers_on(d_out, l, gw, max_tokens, max_ctx, df_ring, scratch, scratch_bytes))
+    return gpu_fail_alloc(l, err, "GPU memory refused (the drafter's buffers)");
+  **pin_ovf_out = 0;
+  *ovf_out = (OverflowFlag){*dev_ovf_out, sizeof(int32_t), false, NULL};
+  return overflow_reset(ovf_out, err);
+}

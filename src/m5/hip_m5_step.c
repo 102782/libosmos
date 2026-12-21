@@ -355,27 +355,18 @@ const float *m5_logits(const M5Forward *f, uint32_t row)
   if (!f || row >= f->rows || f->slot[row] < 0)
     return NULL;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
-  if (!f->pin_logits)
-  {
-    M5Forward *fm = (M5Forward *)f;
-    const uint64_t before = fm->bufs.bytes;
-    if (!m5_pinned(&fm->bufs, &fm->pin_logits, (uint64_t)fm->logit_rows * V * M5_F))
-      return NULL;
-    fm->fixed_bytes += fm->bufs.bytes - before;
-  }
+  M5Forward *fm = (M5Forward *)f;
+  if (!kept_ensure_pin_logits(&fm->bufs, fm->ledger, &fm->pin_logits, &fm->fixed_bytes, fm->logit_rows, V, NULL))
+    return NULL;
   const int32_t sl = f->slot[row];
   float *dst = f->pin_logits + (uint64_t)sl * V;
-  if (hipMemcpy(dst, f->logits + (uint64_t)sl * V, (size_t)V * M5_F, hipMemcpyDeviceToHost) != hipSuccess)
-    return NULL;
-  return dst;
+  return kept_copy_host_logits(dst, f->logits + (uint64_t)sl * V, 1u, V, NULL) ? dst : NULL;
 }
 
 bool m5_greedy(M5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
   KeptView k = m5_kept(f);
-  const char *why = kept_greedy(&k, row0, rows, ids);
-  return !why || osmos_fail(err, "%s", why);
+  return kept_greedy_err(&k, row0, rows, ids, err);
 }
 
 void *m5_stream(const M5Forward *f) { return f ? f->st : NULL; }

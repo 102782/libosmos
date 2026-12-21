@@ -87,7 +87,7 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
       return true;
     }
   }
-  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, HY4_EXPERT_READERS, f->ledger, &f->bufs,
+  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
                           0};
   return experts_setup_tensors(&s, err);
@@ -135,47 +135,6 @@ bool hy4_upload(Hy4Forward *f, char *err)
          repack_dense_w4a4(f, err);
 }
 
-static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t *rows, int k, Hy4Joint *j,
-                       uint32_t *n_joints)
-{
-  const Gguf *g = f->w->model;
-  memset(j, 0, sizeof *j);
-  bool done[HY4_JOINT_MAX] = {false};
-  for (int a = 0; a < k; a++)
-  {
-    if (!m[a] || done[a])
-      continue;
-    const uint32_t type = hy4_mat_type(f, m[a]);
-    uint32_t sum = 0;
-    const GgufTensor *grp[HY4_JOINT_MAX];
-    int count = 0;
-    for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
-        j->off[b] = j->total + sum, sum += rows[b], grp[count++] = m[b];
-    const void *w = hy4_dev(f, m[a]);
-    if (type != HY4_TYPE_W4A4 && count > 1 &&
-        !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count, &f->joints[(*n_joints)++])))
-      return false;
-    uint32_t n_mem = 0;
-    uint8_t mem[HY4_JOINT_MAX] = {0};
-    uint32_t m_rows[HY4_JOINT_MAX] = {0};
-    const void *m_w[HY4_JOINT_MAX] = {NULL};
-    for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
-      {
-        mem[n_mem] = (uint8_t)b, m_rows[n_mem] = rows[b], m_w[n_mem++] = hy4_dev(f, m[b]);
-        done[b] = true;
-      }
-    j->run[j->n_runs] = (typeof(j->run[0])){type, sum, j->total, w, n_mem, {0}, {0}, {NULL}};
-    memcpy(j->run[j->n_runs].mem, mem, n_mem);
-    memcpy(j->run[j->n_runs].m_rows, m_rows, n_mem * sizeof(uint32_t));
-    memcpy(j->run[j->n_runs].m_w, m_w, n_mem * sizeof(const void *));
-    j->n_runs++;
-    j->total += sum;
-  }
-  return true;
-}
-
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
 {
   const Hy4Geometry *g = &f->w->geo;
@@ -183,7 +142,7 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
   const uint32_t qk = (uint32_t)(g->nope_dim + g->rope_dim);
   const uint32_t ID = (uint32_t)g->ix_dim, IH = (uint32_t)g->ix_heads, E = (uint32_t)g->n_experts;
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)(g->ff_exp * g->n_shexp), ff = (uint32_t)g->n_ff;
-  if (!(f->joints = calloc(3 * (size_t)g->n_layers * HY4_JOINT_MAX, sizeof *f->joints)))
+  if (!(f->joints = calloc(3 * (size_t)g->n_layers * GPU_JOINT_MAX, sizeof *f->joints)))
     return false;
   uint32_t n_joints = 0;
   for (int l = 0; l < g->n_layers; l++)
@@ -199,10 +158,14 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
     const uint32_t dr[4] = {E, lat, sh, sh};
     const GgufTensor *dd[2] = {L->ffn_gate, L->ffn_up};
     const uint32_t ddr[2] = {ff, ff};
-    if (!joint_make(f, a, ar, 5, &f->j_attn[l], &n_joints) ||
-        (!sw && !joint_make(f, qb, qbr, 2, &f->j_qb[l], &n_joints)) ||
-        !(l < g->n_dense ? joint_make(f, dd, ddr, 2, &f->j_ffn[l], &n_joints)
-                         : joint_make(f, d, dr, 4, &f->j_ffn[l], &n_joints)))
+    if (!gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, a, ar, 5, &f->j_attn[l],
+                         f->joints, &n_joints) ||
+        (!sw && !gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, qb, qbr, 2,
+                                 &f->j_qb[l], f->joints, &n_joints)) ||
+        !(l < g->n_dense ? gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, dd, ddr, 2,
+                                           &f->j_ffn[l], f->joints, &n_joints)
+                         : gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, d, dr, 4,
+                                           &f->j_ffn[l], f->joints, &n_joints)))
       return false;
     *most = f->j_attn[l].total > *most ? f->j_attn[l].total : *most;
     *most = f->j_ffn[l].total > *most ? f->j_ffn[l].total : *most;

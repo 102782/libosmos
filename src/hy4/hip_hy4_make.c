@@ -65,9 +65,8 @@ void hy4_forward_destroy(Hy4Forward *f)
   gpu_bufs_free(&f->bufs);
   free(f->joints), free(f->in_joint);
   engram_destroy(f->eg);
-  free(f->eg_off), free(f->slot), free(f->h_sidx);
-  free(f->h_rcnt);
-  free(f->h_rgidx), free(f->h_rhidx), free(f->moe_build), free(f->h_estart), free(f->h_by), free(f->h_run), free(f->h_ent);
+  free(f->eg_off), free(f->slot);
+  moe_stage_host_free(&f->moe_sc);
   free(f);
 }
 

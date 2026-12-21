@@ -18,7 +18,7 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = H * hd, kv = KV * hd;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_attn_x16(f, l);
   const bool batch4 = ready && n <= MM_BATCH_TOKENS && L->gate->type == L->q->type && L->k->type == L->q->type &&
                       L->v->type == L->q->type && mc5_mm_takes(f, L->q, q, D) && mc5_mm_takes(f, L->gate, q, D) &&
@@ -84,7 +84,7 @@ static bool dense(Mc5Forward *f, uint32_t n, int l)
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(f, L->ffn_down, D, ff);
   if (f->int4 && !f->probe && mc5_is_w4a4(f, L->ffn_gate) && mc5_is_w4a4(f, L->ffn_up) && mc5_is_w4a4(f, L->ffn_down))
@@ -119,7 +119,7 @@ static bool residual(Mc5Forward *f, uint32_t n, const GgufTensor *w, bool read, 
 {
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   const bool use_q8 = !f->probe && !read && w && make_q8;
   const bool use_x16 = !f->probe && w && make_x16 && n <= f->x16_rows;
   float *xn_dst = (use_x16 && !use_q8 && skip_xn) ? NULL : f->xn;

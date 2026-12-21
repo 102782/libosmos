@@ -6,9 +6,12 @@
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/m5/forward.h"
@@ -27,7 +30,6 @@ static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_
 
 #define M5_F sizeof(float)
 #define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
-#define M5_EXPERT_READERS 12
 #define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
 #define M5_CPU_MAX_ROWS 256u /* max decode (token * topk) rows for CPU-offload lane */
 
@@ -173,13 +175,9 @@ struct M5Forward
   void *mtp_top_scr;
 
   /* Streamed-MoE host/pinned buffers (allocated ONLY when !f->whole) */
-  int32_t *h_rgidx, *h_rhidx, *h_rcnt, *h_sidx;
-  uint32_t *h_estart, *h_by, *h_run;
-  MoeEntry *h_ent;
-  uint8_t *moe_build, *moe_pin;
+  MoeHostScratch moe_sc;
   uint64_t moe_cap;
-  int32_t *pin_idx, *pin_gidx;
-  float *pin_w;
+  int32_t *pin_gidx;
 
   /* Routed experts behind membrane (trunk n_moe slots + optional MTP slot n_moe) */
   Experts ex;

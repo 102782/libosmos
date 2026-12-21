@@ -84,7 +84,6 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t x16_t = (f->x16_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
   const uint64_t x16_h = ((n < MM_MAX_TOKENS ? n : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
   const uint64_t nk = n * K;
-  const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)E);
   const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)E);
   const uint64_t xe = L > ffe ? L : ffe;
   const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
@@ -114,13 +113,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   }
 
   /* MoE staging cap (covers both streamed host-routed and whole GPU-tiled) */
-  f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-  Q4xExpertBounds bd;
-  q4x_expert_bounds((uint32_t)nk, (uint32_t)E, &bd);
-  const uint64_t whole_moe_cap =
-      (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + 3 * E) * 4 + 3 * (uint64_t)bd.entries * sizeof(void *) +
-      16 * MOE_STAGE_ALIGN;
-  f->moe_dev_cap = max_u64(f->moe_cap, whole_moe_cap);
+  moe_stage_caps(n, (uint32_t)K, (uint32_t)E, &f->moe_cap, &f->moe_dev_cap);
 
   /* 1. Persistent step buffers (live across sublayers or read after step) */
   const uint64_t w4_d0 = max_u64(max_u64(D, (uint64_t)g->n_ff), max_u64(ql, max_u64(sh, L)));
@@ -383,15 +376,6 @@ bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
   const Hy4Geometry *g = &f->w->geo;
   if (f->whole || g->n_dense >= g->n_layers)
     return true;
-  const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K;
-  const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)g->n_experts);
-  const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)g->n_experts);
-  const bool ok = (f->h_rcnt = malloc(ecap * 4)) &&
-                  (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
-                  (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc(((size_t)g->n_experts + 1) * 4)) &&
-                  (f->h_run = malloc((size_t)g->n_experts * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
-                  (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) &&
-                  hy4_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && hy4_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
-                  hy4_pinned(&f->bufs, &f->pin_w, nk * F);
-  return ok || fail_alloc(f, err, "out of memory (streamed MoE staging)");
+  return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->max_tokens, (uint32_t)g->n_used,
+                              (uint32_t)g->n_experts, f->moe_cap, err);
 }

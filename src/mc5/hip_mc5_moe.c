@@ -31,8 +31,9 @@ uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g)
 
 static MoeHostScratch host_scratch(Mc5Forward *f)
 {
-  return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
-                          f->h_estart, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
+  MoeHostScratch sc = f->moe_sc;
+  sc.moe_dev = f->moe_dev, sc.h_ex = f->h_ex;
+  return sc;
 }
 
 bool mc5_moe_q8(const Mc5Forward *f, int l)
@@ -99,7 +100,7 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
                          .max_cnt = chunk,
                          .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
                          .by_count = f->whole,
-                         .h_cnt = f->whole ? NULL : f->h_rcnt,
+                         .h_cnt = f->whole ? NULL : f->moe_sc.h_rcnt,
                          .d = D,
                          .ff = ffe,
                          .x = q8_ready ? NULL : f->xn,
@@ -174,17 +175,17 @@ static bool read_experts(Mc5Forward *f, int l, uint32_t n, bool x16_ready, const
   const bool fused_gu = x16_ready && L->exp_gate->type == L->exp_up->type &&
                         mm_group_swiglu_ok(L->exp_gate->type, ffe, D);
   return (fused_gu
-              ? mm_group_runs_swiglu(L->exp_gate->type, tab.wg, tab.wu, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->x16,
+              ? mm_group_runs_swiglu(L->exp_gate->type, tab.wg, tab.wu, f->moe_sc.h_rcnt, tab.rcnt, e_n, ffe, D, f->x16,
                                      tab.rx, tab.rgidx, tab.wsel, tab.ry, INFINITY, f->xe16, f->overflow, f->st)
               : (mm_x16_rows(f->xn, D, tab.rgidx, rt.slots, D, f->xe16, f->overflow, f->st) &&
-                 mm_group_runs(L->exp_gate->type, tab.wg, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_g_rd,
-                               tab.ry, ffe, f->st) &&
-                 mm_group_runs(L->exp_up->type, tab.wu, f->h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx, f->eg_u_rd,
-                               tab.ry, ffe, f->st) &&
+                 mm_group_runs(L->exp_gate->type, tab.wg, f->moe_sc.h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx,
+                               f->eg_g_rd, tab.ry, ffe, f->st) &&
+                 mm_group_runs(L->exp_up->type, tab.wu, f->moe_sc.h_rcnt, tab.rcnt, e_n, ffe, D, f->xe16, tab.rx,
+                               f->eg_u_rd, tab.ry, ffe, f->st) &&
                  ops_swiglu_x16_rows(f->eg_g_rd, f->eg_u_rd, ffe, INFINITY, tab.wsel, tab.rhidx, rt.slots, f->xe16,
                                      f->overflow, f->st))) &&
-         mm_group_runs(L->exp_down->type, tab.wd, f->h_rcnt, tab.rcnt, e_n, D, ffe, f->xe16, tab.rxd, f->eg_y, tab.ryd,
-                       D, f->st);
+         mm_group_runs(L->exp_down->type, tab.wd, f->moe_sc.h_rcnt, tab.rcnt, e_n, D, ffe, f->xe16, tab.rxd, f->eg_y,
+                       tab.ryd, D, f->st);
 }
 
 static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx, bool fused_router)
@@ -224,7 +225,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, cons
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t sh = (uint32_t)(g->ff_exp * g->n_shexp);
   const int32_t *sidx = f->sidx;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(f, L->sh_down, D, sh);
   const bool sh_w4 = f->int4 && !f->probe && mc5_is_w4a4(f, L->sh_gate) && mc5_is_w4a4(f, L->sh_up) &&

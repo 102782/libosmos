@@ -53,12 +53,9 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
   if (!df_join_kv(&f->bufs, f->ledger, df, f->df_dev, NULL, f->df_in_joint, f->df_joints,
                   (uint32_t)(sizeof f->df_joints / sizeof *f->df_joints), err))
     return false;
-  if (!lfm3_alloc(&f->bufs, &f->taps, (uint64_t)f->max_tokens * T * F) ||
-      !lfm3_mapped(&f->bufs, &f->df_pin_overflow, &f->df_overflow, 4) ||
-      !df_buffers_on(&f->d, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the drafter's buffers)");
-  *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
+  if (!df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
+                           f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err))
+    return false;
   /* the drafter's Q4_0 head: a speed-up alone - skip proactively when VRAM is tight to avoid settle() stalls
      and sticky ledger->why pollution on best-effort fallback */
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
@@ -77,5 +74,5 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
         ledger_free(f->ledger, f->df_head), f->df_head = NULL;
     }
   }
-  return overflow_reset(&f->df_ovf, err);
+  return true;
 }

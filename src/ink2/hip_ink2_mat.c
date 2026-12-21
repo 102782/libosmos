@@ -44,15 +44,16 @@ bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, flo
 
 bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
 {
-  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0], type = ink2_mat_type(f, t);
-  if (type == INK2_TYPE_W4A4)
-  {
-    const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
-    return w4a4_quant_x(x, cols, n, cols, &act, f->st) && w4a4_mat(w, rows, cols, &act, n, y, rows, f->st);
-  }
-  if (!ink2_mm_takes(f, type, rows, cols))
-    return mv_strided(type, w, rows, cols, x, cols, n, y, rows, f->st);
-  return mm_tokens(type, w, rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow, false, f->st);
+  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0];
+  const bool w4 = ink2_is_w4(f, t);
+  const GpuMatCtx c = {.stream = f->st,
+                       .x16 = f->x16,
+                       .overflow = f->overflow,
+                       .x16_tokens = f->x16_rows,
+                       .allow_bf16_mm = f->bf16_mm,
+                       .prefer_mm_tile = false,
+                       .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens}};
+  return gpu_mat_one(&c, w4 ? t->type : ink2_type(t), w4, w, rows, cols, x, cols, n, y, rows, true);
 }
 
 bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,

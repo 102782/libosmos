@@ -318,7 +318,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
     const uint32_t nl = f->lanes ? f->lanes : 1u;
     const uint64_t vres = (uint64_t)nl * (q4x_seq_vram_bytes(f) + Q4X_DISCRETE_VRAM_SLACK) + post +
                           Q4X_DISCRETE_VRAM_SLACK;
-    const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, Q4X_EXPERT_READERS, f->ledger, &f->bufs,
+    const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->exp_fds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL,
                             false, vres};
     if (!experts_setup_discrete(&s, err))
@@ -341,7 +341,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (ok && !experts_plan(units, L, E, warm, NULL, 0, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
   plan.huge_pages = huge_pages;
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, Q4X_EXPERT_READERS, experts_host_copy,
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, OSMOS_EXPERT_READERS, experts_host_copy,
                             NULL, 0, true, &f->ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)

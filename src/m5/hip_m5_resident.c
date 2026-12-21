@@ -10,8 +10,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define M5_READ_PIECE (64ull << 20)
-
 static bool is_routed_expert(const M5Forward *f, const GgufTensor *t)
 {
   const M5Weights *w = f->w;
@@ -338,9 +336,9 @@ bool m5_resident_load(M5Forward *f, char *err)
   const M5Weights *w = f->w;
   /* repack_w4a4_dense runs BEFORE build_joints so joints never pack W4H32 tensors; build_mtp_head runs before
      repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
-  return gpu_upload_table(f->ledger, w->model, M5_READ_PIECE, not_resident_model, f, &f->dev, err) &&
+  return gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, not_resident_model, f, &f->dev, err) &&
          (!w->overlay ||
-          gpu_upload_table(f->ledger, w->overlay, M5_READ_PIECE, not_resident_ov, f, &f->ov_dev, err)) &&
+          gpu_upload_table(f->ledger, w->overlay, GPU_READ_PIECE, not_resident_ov, f, &f->ov_dev, err)) &&
          convert_f32_params(f, err) && repack_w4a4_dense(f, err) && build_joints(f, err) && build_mtp_head(f, err) &&
          repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
          repack_q5k_table(f, w->overlay, f->ov_dev, f->in_joint_ov, err);

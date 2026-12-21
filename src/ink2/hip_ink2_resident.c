@@ -353,7 +353,7 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   char merr[OSMOS_ERR] = "";
   if (ok && !experts_plan(units, L, E, warm, NULL, room, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, INK2_EXPERT_READERS, experts_host_copy,
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, OSMOS_EXPERT_READERS, experts_host_copy,
                             NULL, 0, true, &ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)

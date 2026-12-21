@@ -597,19 +597,13 @@ uint64_t fwd_guess_router_bytes(const Forward *f);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);
 bool fwd_oa_tables(Forward *f, char *err);
 /* DS4_PROFILE: the part just queued, to a device sync, into its sum (its kind's) */
-#include <time.h>
-static inline double fwd_now(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
-}
+#include "osmos/gpu/step_common.h"
 static inline bool fwd_part(Forward *f, int k, double *t)
 {
   if (!f->pf.on)
     return true;
   const bool ok = hipDeviceSynchronize() == hipSuccess;
-  const double now = fwd_now();
+  const double now = osmos_now_s();
   f->pf.s[f->pf.kind][k] += now - *t, *t = now;
   return ok;
 }

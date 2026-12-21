@@ -73,7 +73,7 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
     if (f->w4a4_experts)
       return f->whole = true, true;
   }
-  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, MC5_EXPERT_READERS, f->ledger, &f->bufs,
+  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
                           0};
   return experts_setup_tensors(&s, err);
@@ -157,9 +157,8 @@ void mc5_forward_destroy(Mc5Forward *f)
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->joints), free(f->in_joint), free(f->w4_m), free(f->df_type), free(f->df_in_joint);
-  free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->h_rgidx), free(f->h_rhidx);
-  free(f->moe_build), free(f->h_estart), free(f->h_run), free(f->h_ent);
+  free(f->joints), free(f->in_joint), free(f->w4_m), free(f->df_type), free(f->df_in_joint), free(f->slot);
+  moe_stage_host_free(&f->moe_sc);
   free(f);
 }
 

@@ -107,8 +107,6 @@ typedef struct Q4xVspan
 #define Q4X_ROW_BUFS 96 /* b's buffers at most (hip_q4x_make.c's table) */
 #define Q4X_ROW_THREADS 64 /* stream_ngram's readers */
 
-#define Q4X_EXPERT_READERS 12 /* the experts' membrane's readers: FWD_FETCH_THREADS (DESIGN.md, the fetcher) */
-
 struct Q4xForward
 {
   OsmosLedger *ledger; /* borrowed (Q4xOptions'): every allocation of the forward and its sequences */
