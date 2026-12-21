@@ -276,20 +276,21 @@ __global__ __launch_bounds__(32) void fa_df16_merge_kernel(DfMergeBatch<N> b, co
   const uint32_t ti = blockIdx.y;
   const uint32_t lane = threadIdx.x, hf = lane >> 4, lid = lane & 15u;
   const uint32_t sub = lid / g_heads, hrow = lid % g_heads;
-  if (sub >= dims_per_blk) return;
-  const uint32_t dim = d0 + sub;
+  const bool lane_ok = sub < dims_per_blk;
+  const uint32_t dim = d0 + (lane_ok ? sub : 0u);
+  const uint32_t hr = lane_ok ? hrow : 0u;
   const DfMergeItem& it = b.t[ti];
-  const uint32_t oh = kvh * g_heads + hrow;
+  const uint32_t oh = kvh * g_heads + hr;
   const uint32_t hi = oh * kHead + dim;
   if (it.nc == 0u) {
-    if (!hf && it.x16) {
+    if (!hf && lane_ok && it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
       x16_side_rc(side, 0u, hi, 0.0f);
     }
     return;
   }
-  const float val = merge_wave_g(ml, po, kv_heads, g_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
-  if (!hf) {
+  const float val = merge_wave_g(ml, po, kv_heads, g_heads, kvh, dim, it.chunk_base, it.nc, hr, hf);
+  if (!hf && lane_ok) {
     if (it.out) it.out[hi] = val;
     if (it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};

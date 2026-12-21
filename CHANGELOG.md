@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.35.1]: Defensive `FQ4` W4A8 WMMA & Draft Attention Split-K Merge Hardening
+
+Focused defensive hardening across the `FQ4` `W4A8` (`v_wmma_i32_16x16x16_iu8`) and `attn_df16` split-K merge kernels alongside expanded partial-tile GPU test coverage, motivated by [#153](https://github.com/mrsirg97-rgb/libosmos/issues/153). Strictly **0-ULP bit-exact** with `v0.35.0` across `M = 1..520` and `plain == drafted`, with **`0` spills** across every kernel in `fq4.o` and `attn_core.o` and lower VGPR pressure on `fq4_wmma_kernel` (`69 → 66`) and `fq4_gate_up_swiglu_wmma` (`141 → 113` at `RN=1`, `184 → 166` at `RN=2`).
+
+### Hardening (`kernels/fq4.hip`, `kernels/attn_core_draft_g16.h`, `tests/gpu/test_fq4_gpu.hip`)
+
+- **Uniform-wave WMMA loops & aligned LDS in `kernels/fq4.hip`:**
+  - Removed per-lane `if (tok_ok[rn])` / `if (!tok_ok[rn]) continue;` guards from the inner K-loops of `fq4_wmma_kernel` and `fq4_gate_up_swiglu_wmma` (inactive lanes already hold zeroed activations/scales and skip global stores), eliminating divergent `s_and_saveexec_b32` transitions immediately around `v_wmma_i32_16x16x16_iu8` on partial tiles (`n_tok < 16`).
+  - Changed `fq4_gate_up_swiglu_wmma`'s `__shared__ int sB[16][BN][4]` (4-byte aligned, cast to 16-byte-aligned `osmos_i4`) to `__shared__ int4 sB[16][BN]` for guaranteed 16-byte `ds_load_b128` alignment, replaced the epilogue `if (!tok_ok[rn]) continue;` beside `osmos_other_half` with `if (tok_ok[rn]) { ... }`, and rolled the `g` sub-block loop (`#pragma unroll 1`) to drop `RN=1` from `141 → 113` VGPRs (`0` spills; Muse-Glimmer-1.5 DFlash-2 `test_mg_dflash_gpu`: **`59.37 tok/s`** `4.33×` over `13.72 tok/s` plain, `S=4` **`139.53 agg tok/s`**, 0-ULP exact).
+  - Double-buffered `sXs[2][BN + 1]` in `fq4_wmma_blds_kernel` and `fq4_gate_up_swiglu_split` to match the CUDA B-in-LDS kernels and eliminate the latent `GSTEP == 8` WAR hazard.
+- **Full-wave `merge_wave_g` in `kernels/attn_core_draft_g16.h`:**
+  - Replaced the early `if (sub >= dims_per_blk) return;` before `merge_wave_g` (`osmos_other_half` / `__shfl_xor_sync(0xFFFFFFFFu, ..., 16)`) in `fa_df16_merge_kernel` with clamped inactive indices and a store-only `if (!hf && lane_ok)` guard so all 32 lanes stay active across non-power-of-two GQA ratios (e.g. `G=6`).
+- **Exhaustive partial-tile & adversarial poisoned-tail tests (`tests/gpu/test_fq4_gpu.hip`):**
+  - Expanded `fq4_mat`, `fq4_mat_multi`, and `fq4_gate_up_swiglu` 0-ULP invariance sweeps to cover every `M = 2..17` plus `31, 32, 33, 63, 64, 65, 128, 513` (`part == NULL` and `part != NULL`).
+  - Added poisoned-tail (`q=127, sx=NaN, xsum=NaN` in rows `>= m`) and output canary checks across `M = 2, 3, 7, 13, 14, 15, 17, 31, 33, 63` verifying zero `NaN` leakage into active rows and zero out-of-bounds writes past row `m`.
+
 ## [0.35.0]: NVIDIA Blackwell (`sm_120`) CUDA Backend, Multi-GPU Pipeline, Tiered VRAM/RAM/NVMe Offload, M5 Native `Q4_0` KV & Liberated NemoChonk Packs
 
 Full first-class **NVIDIA Blackwell (`sm_120`, CUDA 13.0)** backend and discrete-GPU engine architecture alongside zero-regression AMD Strix Halo (`gfx1151`) HIP parity. Replaces cuBLAS/TensorRT-LLM with native `sm_120` IMMA (`s4`/`s8`) and F16/BF16 Tensor Core kernels, bandwidth-tiered **VRAM → pinned DDR5 → NVMe Membrane** expert placement, bandwidth-weighted multi-GPU pipeline splitting (`--devices 0,1` / `auto`), hybrid AVX-512 CPU offload (`--cpu-threads`), native Mistral 5 `Q4_0` paged KV cache (`--kv-q4`), and two new liberated 95B NemoChonk packs (`nemochonk-nano-liberated` and single-32 GB GPU `nemochonk-nano-liberated-q1`). Strictly **0-ULP bit-exact** across `S=1..8`, `plain == drafted`, DFlash2 vs inline MTP, `1×GPU == 2×GPU`, and SSD slot swaps.
