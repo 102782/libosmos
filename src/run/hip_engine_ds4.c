@@ -77,9 +77,11 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = ds4_kv_page_bytes(geo);
+  facts->lane_state_bytes = 512ull << 20;
+  facts->read_batch_cap = MM_MAX_TOKENS; /* DSpark tap ring holds last FWD_MAX_BATCH rows per step */
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;

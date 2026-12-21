@@ -39,6 +39,7 @@ static int g_marks = 0, g_marks_full = 0; /* points saved; of them, with the ful
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
 static int g_mark_load_calls = 0;
+static int g_save_calls = 0;
 
 bool gpu_alive(void) { return true; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
@@ -143,6 +144,7 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
 bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   (void)err;
+  g_save_calls++;
   assert(bytes == sizeof(int32_t) * 2);
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   memcpy(out, v, sizeof v);
@@ -152,6 +154,7 @@ bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]
 bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
   (void)err;
+  g_save_calls++;
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   return sink(ctx, v, sizeof v);
 }
@@ -586,6 +589,65 @@ int main(void)
     }
     conv_destroy(&c2);
     eng.apart = true;
+  }
+
+  /* 16) 0.35.2 hardening: P1-4 conv_set_aside skips oseq_mark_load / oseq_save / eviction when already cached,
+         and P2-1 conv_continue skips eager oseq_mark_load on --no-slots switch and avoids double mark load on user branch */
+  {
+    /* P1-4: exact cached prefix already in Slots -> conv_set_aside touches recency without mark_load, save, or eviction */
+    eng.apart = true;
+    SlotsOptions so1 = {NULL, 1, 1 << 20, 0, 16, 0, 42, false};
+    Slots *sl1 = slots_create(&so1, err);
+    assert(sl1);
+    Server sv1 = {.e = &eng, .slots = sl1, .max_tokens = 64, .max_ctx = 4096};
+    Conv c16;
+    assert(conv_create(&c16, &sv1));
+    int32_t p16[30];
+    for (int i = 0; i < 30; i++)
+      p16[i] = 16000 + i;
+    assert(conv_continue(&c16, &sv1, p16, 30));
+    assert(conv_read(&c16, &sv1, G(p16), 30, 30, 0, false, &row));
+    append_decoded(&c16, 16999);
+    g_save_calls = 0;
+    conv_set_aside(&c16, &sv1);
+    assert(g_save_calls == 1 && slots_in_ram(sl1) == 1 && slots_evictions(sl1) == 0);
+    /* Re-read same prompt + decoded token: exact 29-token prompt already in Slots -> zero mark_load, zero save, zero evict */
+    assert(conv_restart(&c16, &sv1));
+    assert(conv_continue(&c16, &sv1, p16, 30));
+    assert(c16.held.n == 29 && !strcmp(c16.via, "slot"));
+    assert(conv_read(&c16, &sv1, G(p16), 1, 30, 0, false, &row));
+    append_decoded(&c16, 16998);
+    g_mark_load_calls = 0, g_save_calls = 0;
+    conv_set_aside(&c16, &sv1);
+    assert(g_mark_load_calls == 0 && g_save_calls == 0 && slots_evictions(sl1) == 0 && slots_in_ram(sl1) == 1);
+    conv_destroy(&c16);
+    slots_destroy(sl1);
+
+    /* P2-1a: --no-slots conversation switch after decoded turn must NOT call oseq_mark_load */
+    Server sv_ns = {.e = &eng, .slots = NULL, .max_tokens = 64, .max_ctx = 4096};
+    assert(conv_restart(&c, &sv_ns));
+    int32_t pa[24], pb[24];
+    for (int i = 0; i < 24; i++)
+      pa[i] = 17000 + i, pb[i] = 18000 + i;
+    assert(conv_continue(&c, &sv_ns, pa, 24));
+    assert(conv_read(&c, &sv_ns, G(pa), 24, 24, 12, false, &row));
+    append_decoded(&c, 17999);
+    g_mark_load_calls = 0;
+    assert(conv_continue(&c, &sv_ns, pb, 24));
+    assert(g_mark_load_calls == 0 && c.held.n == 0 && !strcmp(c.via, "none"));
+
+    /* P2-1b: branch/regenerate to c->user after decoded turn must call oseq_mark_load ONCE (not prompt then user) */
+    assert(conv_restart(&c, &sv_ns));
+    assert(conv_continue(&c, &sv_ns, pa, 24));
+    assert(conv_read(&c, &sv_ns, G(pa), 24, 24, 12, false, &row));
+    append_decoded(&c, 17999);
+    int32_t pa_branch[20];
+    memcpy(pa_branch, pa, 12 * sizeof(int32_t));
+    for (int i = 12; i < 20; i++)
+      pa_branch[i] = 19000 + i;
+    g_mark_load_calls = 0;
+    assert(conv_continue(&c, &sv_ns, pa_branch, 20));
+    assert(g_mark_load_calls == 1 && c.held.n == 12 && !strcmp(c.via, "user-point"));
   }
 
   conv_destroy(&c);

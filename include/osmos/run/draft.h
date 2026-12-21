@@ -170,6 +170,10 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
        Ink2 Small S=4 improves through 0.70 (21.8 vs 21.4 at 0.50). */
 #define DRAFT_HEAVY_STREAM_FRAC 0.50f
 #define DRAFT_HEAVY_STREAM_CUM_MIN 0.45f
+/* B=16 whole-resident drafters (Muse-Glimmer DFlash-2): S=1 (16 rows) and S=2 (~14 rows at 1e-3) fit inside a single
+   16-row WMMA tile for free; S>=3 spill into multiple tiles where draft_lane_cum_min (0.30) peaks */
+#define DRAFT_WMMA_BLOCK_MIN 15u
+#define DRAFT_WMMA_S2_CUM_MIN 0.001f
 
 static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float resident_frac, float base)
 {
@@ -182,6 +186,18 @@ static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float residen
   else
     floor_ = whole ? 0.30f : (lanes < 4 ? 0.55f : 0.70f);
   return floor_ > base ? floor_ : base;
+}
+
+static inline float draft_lane_cum_min_for(uint32_t lanes, uint32_t block, bool whole, float resident_frac, float base)
+{
+  if (block >= DRAFT_WMMA_BLOCK_MIN && whole)
+  {
+    if (lanes <= 1)
+      return 0.0f;
+    if (lanes == 2)
+      return DRAFT_WMMA_S2_CUM_MIN;
+  }
+  return draft_lane_cum_min(lanes, whole, resident_frac, base);
 }
 
 #endif

@@ -68,7 +68,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
@@ -76,6 +76,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   for (int l = 0; l < geo->n_layers; l++)
     n_attn += !geo->recurrent[l];
   facts->kv_page_bytes = q4x_kv_page_bytes(geo, geo->has_mtp, n_attn);
+  facts->lane_state_bytes = 600ull << 20; /* DeltaNet recurrent state + QSA per lane */
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;
   return m;

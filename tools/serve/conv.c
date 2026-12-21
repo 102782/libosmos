@@ -37,7 +37,7 @@ void conv_take_point(Conv *c, Point *pt, const char *what)
     if (!q)
     {
       out("NOTE a conversation's %s point (%.2f GiB) not kept: no memory for it\n", what,
-          bytes / (double)(1ull << 30));
+          (double)bytes / SERVE_GIB);
       return;
     }
     pt->buf = q, pt->cap = bytes;
@@ -70,30 +70,6 @@ static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
     return true;
   }
   out("NOTE a conversation's point not loaded back (%s): read again from its start\n", c->err);
-  return conv_restart(c, sv);
-}
-
-/* a conversation past its prompt's end on decoded tokens (osmos_reads_apart): return to prompt/user point or restart */
-static bool back_to_prompt(Conv *c, const Server *sv, const char **via)
-{
-  *via = NULL;
-  if (!osmos_reads_apart(sv->e) || c->held.n <= c->prompt_len)
-    return true;
-  bool loaded = false;
-  if (c->prompt.n)
-  {
-    const bool ok = go_back(c, sv, &c->prompt, &loaded);
-    if (ok && loaded)
-      *via = "prompt-point";
-    return ok;
-  }
-  if (c->user.n && c->user.n <= c->prompt_len)
-  {
-    const bool ok = go_back(c, sv, &c->user, &loaded);
-    if (ok && loaded)
-      *via = "user-point";
-    return ok;
-  }
   return conv_restart(c, sv);
 }
 
@@ -149,7 +125,7 @@ void conv_set_aside(Conv *c, const Server *sv)
   {
     if (c->prompt.n && c->held.n > c->prompt.n)
     {
-      if (!slots_keeps(sv->slots, c->prompt.n))
+      if (!slots_keeps(sv->slots, c->prompt.n) || slots_touch(sv->slots, c->held.v, c->prompt.n))
         return;
       bool loaded = false;
       if (!go_back(c, sv, &c->prompt, &loaded) || !loaded)
@@ -157,14 +133,15 @@ void conv_set_aside(Conv *c, const Server *sv)
     }
     else if (c->held.n > c->prompt_len)
     {
-      if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n))
+      if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n) ||
+          slots_touch(sv->slots, c->held.v, c->user.n))
         return;
       bool loaded = false;
       if (!go_back(c, sv, &c->user, &loaded) || !loaded)
         return;
     }
   }
-  if (!c->held.n || !slots_keeps(sv->slots, c->held.n))
+  if (!c->held.n || !slots_keeps(sv->slots, c->held.n) || slots_touch(sv->slots, c->held.v, c->held.n))
     return;
   const uint64_t bytes = oseq_state_bytes(c->s);
   char serr[OSMOS_ERR] = "";
@@ -221,27 +198,54 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
   return a >= b ? a : b;
 }
 
-bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
+bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,
+                         uint32_t slot_len)
 {
-  const char *back_via = NULL;
-  if (!back_to_prompt(c, sv, &back_via))
-    return false;
-  const uint32_t k = common(&c->held, p, n - 1);
+  /* Resolve effective local prefix without mutating GPU state (avoids wasted oseq_mark_load on --no-slots switches
+     and double oseq_mark_load when branching to c->user) */
+  const bool apart = osmos_reads_apart(sv->e);
+  const bool need_back = apart && c->held.n > c->prompt_len;
+  uint32_t held_n = c->held.n;
+  Point *back_pt = NULL;
+  if (need_back)
+  {
+    if (c->prompt.n)
+      back_pt = &c->prompt, held_n = c->prompt.n;
+    else if (c->user.n && c->user.n <= c->prompt_len)
+      back_pt = &c->user, held_n = c->user.n;
+    else
+      held_n = 0;
+  }
+  const Ids held_view = {c->held.v, held_n, 0};
+  const uint32_t k = common(&held_view, p, n - 1);
   enum { LOC_NONE, LOC_HELD, LOC_ROLL, LOC_POINT } loc = LOC_NONE;
   Point *pt = NULL;
   uint32_t local = 0;
-  if (k == c->held.n && k)
-    loc = LOC_HELD, local = k;
-  else if (k && c->held.n - k <= oseq_reach(c->s))
+  if (k == held_n && k)
+  {
+    if (back_pt)
+      loc = LOC_POINT, pt = back_pt, local = held_n;
+    else
+      loc = LOC_HELD, local = k;
+  }
+  else if (!need_back && k && held_n - k <= oseq_reach(c->s))
     loc = LOC_ROLL, local = k;
   else if ((pt = furthest_point(c, k)) != NULL)
     loc = LOC_POINT, local = pt->n;
-  uint32_t slot_len = 0;
-  const int64_t better_id = sv->slots ? slots_find(sv->slots, p, n - 1, local, &slot_len) : -1;
+
+  uint32_t found_len = have_slot ? slot_len : 0;
+  int64_t better_id = -1;
+  if (sv->slots)
+  {
+    if (have_slot)
+      better_id = (slot_id >= 0 && slot_len > local) ? slot_id : -1;
+    else
+      better_id = slots_find(sv->slots, p, n - 1, local, &found_len);
+  }
   if (better_id < 0 && loc != LOC_NONE)
   {
     if (loc == LOC_HELD)
-      return c->via = back_via ? back_via : "held", true;
+      return c->via = "held", true;
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {
       c->via = "rollback";
@@ -270,7 +274,7 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   if (sv->slots)
   {
     if (better_id >= 0)
-      id = slots_pinned(sv->slots), len = slot_len;
+      id = slots_pinned(sv->slots), len = found_len;
     slots_pin(sv->slots, -1);
     if (id < 0 && local > 0)
       id = slots_find(sv->slots, p, n - 1, 0, &len);
@@ -297,7 +301,12 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   if (!ids_push_n(&c->held, p, len))
     return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
-  if (osmos_reads_apart(sv->e))
+  if (apart)
     conv_take_point(c, &c->prompt, "prompt's");
   return true;
+}
+
+bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
+{
+  return conv_continue_match(c, sv, p, n, false, -1, 0);
 }
