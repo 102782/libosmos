@@ -15,6 +15,7 @@ extern "C" {
 #include "osmos/vision/pixtral.h"
 #include "osmos/vision/qwen3vl.h"
 #include "osmos/vision/vision.h"
+#include "../../src/vision/hip_vision_impl.h"
 }
 
 #define CHECK(cond)                                                              \
@@ -142,10 +143,13 @@ int main() {
   vision_image_destroy(im);
 
   // Issue #150 regression: real PNGs whose Pixtral Layer 29 SwiGLU exceeds f16 max (65504) must encode cleanly,
-  // deterministically (0-ULP across repeats and multi-image sequences), and allocate 0 extra GPU bytes.
-  const char* chart_path = "docs/charts/session_speed-dark.png";
+  // deterministically (0-ULP across repeats and multi-image sequences), and allocate 0 extra GPU bytes. The chart is a
+  // frozen copy (docs/charts is regenerated each release, and a new one may not overflow); the last layer's row_scale
+  // is checked to have scaled a token, so the test cannot pass without the scaled path running
+  const char* chart_path = "tests/fixtures/vision_pixtral_l29_overflow.png";
   FILE* cf = fopen(chart_path, "rb");
-  if (cf) {
+  CHECK(cf != nullptr);
+  {
     fseek(cf, 0, SEEK_END);
     const long clen = ftell(cf);
     fseek(cf, 0, SEEK_SET);
@@ -172,6 +176,21 @@ int main() {
       return 1;
     }
     for (size_t i = 0; i < (size_t) ce1.n_tokens * ce1.n_embd; i++) CHECK(std::isfinite(ce1.rows[i]));
+    {
+      // the last block (layer 29) left its per-token scales in row_scale: one past 1.0 means a token went past f16's
+      // range and the scaled path carried it; every scale a power of two, at least 1.0
+      std::vector<float> scales((size_t) cgh * cgw);
+      CHECK(v->row_scale && hipMemcpy(scales.data(), v->row_scale, scales.size() * sizeof(float),
+                                      hipMemcpyDeviceToHost) == hipSuccess);
+      uint32_t scaled = 0;
+      for (const float sc : scales) {
+        int ex = 0;
+        CHECK(sc >= 1.0f && std::frexp(sc, &ex) == 0.5f);
+        scaled += sc > 1.0f;
+      }
+      CHECK(scaled > 0);
+      printf("  layer 29: %u of %zu tokens scaled past f16's range\n", scaled, scales.size());
+    }
     // Interleave a different full-resolution PNG encode, then repeat both -> must remain 0-ULP bit-identical
     CHECK(osmos_vision_encode(v, cbytes.data(), cbytes.size(), &orig1, err));
     CHECK(osmos_vision_encode_patches(v, cpx.data(), cgh, cgw, nullptr, &ce2, err));
