@@ -59,8 +59,12 @@ static bool render_prompt(Api *a, const Request *rq, RenderedPrompt *out, bool *
     if (sh.response_format && !oom && !budget_fail)
       out->changed += prompt_defuse_json(sh.response_format, a->tok, &rem, false, &oom, &budget_fail);
     if (!oom && !budget_fail && out->changed && !a->d->render(a->d, &sh, &out->shape, cerr))
-      oom = false, out->changed = 0, out->shape.oom = false, free(out->shape.p), out->shape.p = NULL,
-      out->shape.n = (size_t)-1;
+    {
+      if (out->shape.oom || !strcmp(cerr, "out of memory"))
+        oom = true;
+      else
+        out->changed = 0, out->shape.oom = false, free(out->shape.p), out->shape.p = NULL, out->shape.n = (size_t)-1;
+    }
     json_free(sh.messages), json_free(sh.tools), json_free(sh.response_format);
   }
   const bool is_oom = oom || (out->changed && out->shape.oom);
@@ -118,7 +122,7 @@ static bool render_next_prompt(Api *a, const Request *rq, RenderedPrompt *nxt)
   items[mn] = &user_msg;
   Json next = {.type = JSON_ARRAY, .n = mn + 1, .item = items};
   Request nx = *rq;
-  nx.messages = &next, nx.branch = NULL, nx.branch_tools = NULL;
+  nx.messages = &next, nx.branch = NULL, nx.branch_tools = NULL, nx.branch_response_format = NULL;
   char err[OSMOS_ERR] = "";
   const bool rok = render_prompt(a, &nx, nxt, NULL, err);
   free(items);
