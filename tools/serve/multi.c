@@ -497,7 +497,8 @@ static void piece(Multi *m)
   uint32_t n_fin = bl[0]->c->held.n + k0 == bl[0]->g.n ? 1u : 0u;
   bool has_oldest = oldest < 0 || pick == oldest;
 
-  const uint32_t batch_budget = (sv->window && sv->window < 2048u && budget > 2048u) ? 2048u : budget;
+  const uint32_t batch_budget =
+      (osmos_block(sv->e) && sv->window && sv->window < 2048u && budget > 2048u) ? 2048u : budget;
   const bool primary_batchable =
       !lane_has_pending_mark(bl[0], k0) && !(bl[0]->g.n_img && conv_piece_has_images(&bl[0]->g, bl[0]->c->held.n, k0));
   if (primary_batchable && total_tok < batch_budget)

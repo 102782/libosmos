@@ -109,6 +109,12 @@ int main() {
   GpuDeviceInfo d0 = {};
   CHECK(gpu_device_info(0, &d0));
   CHECK(ledger_is_discrete(live) == !d0.integrated);
+  CHECK(ledger_ram_kept(live) == FIT_RAM_FREE);
+#ifdef __HIP_PLATFORM_AMD__
+  if (d0.integrated) CHECK(!ledger_is_discrete(live));
+#endif
+  printf("  live ledger[0]: %s (ram_kept=%.1f GiB)\n", ledger_is_discrete(live) ? "discrete" : "unified",
+         (double) ledger_ram_kept(live) / GIB);
   ledger_destroy(live);
 
   // fit-now over two GPUs (2026-12-20): the host RAM split up front by each stage's spill past its own GPU, never

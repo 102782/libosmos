@@ -248,6 +248,8 @@ bool ds4_mgpu_drain_all(const Forward *f)
   if (!f)
     return true;
   bool ok = gpu_stream_drain(NULL);
+  if (f->s2 && !gpu_stream_drain(f->s2))
+    ok = false;
   if (f->n_stages <= 1u)
     return ok;
   for (uint32_t d = 1; d < f->n_stages; d++)
@@ -255,7 +257,8 @@ bool ds4_mgpu_drain_all(const Forward *f)
     const Forward *s = f->stages[d];
     if (!s)
       continue;
-    if (hipSetDevice(s->device_id) != hipSuccess || !gpu_stream_drain(NULL))
+    if (hipSetDevice(s->device_id) != hipSuccess || !gpu_stream_drain(NULL) ||
+        (s->s2 && !gpu_stream_drain(s->s2)))
       ok = false;
   }
   (void)hipSetDevice(f->device_id);

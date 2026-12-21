@@ -321,7 +321,7 @@ static bool submit_impl(CpuLane *c, const CpuLaneJob *job, bool m5)
 {
   if (!c || !job || !valid(c, job, m5))
     return false;
-  if (__atomic_load_n(&c->busy, __ATOMIC_ACQUIRE))
+  if (__atomic_exchange_n(&c->busy, true, __ATOMIC_ACQ_REL))
     return false;
   uint32_t total_rows = 0;
   for (uint32_t k = 0; k < job->n_e; k++)
@@ -336,13 +336,21 @@ static bool submit_impl(CpuLane *c, const CpuLaneJob *job, bool m5)
         const uint32_t r = job->e[k].row0 + t;
         if (!cpu_q8_round(job->x + (uint64_t)r * D, 1, D, D, c->q + (uint64_t)r * D,
                           c->qd + (uint64_t)r * (D / LANE_Q8_VALUES)))
+        {
+          __atomic_store_n(&c->busy, false, __ATOMIC_SEQ_CST);
+          if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) > 0)
+          {
+            pthread_mutex_lock(&c->mu);
+            pthread_cond_broadcast(&c->idle);
+            pthread_mutex_unlock(&c->mu);
+          }
           return false;
+        }
       }
   }
   c->job = *job, c->job_m5 = m5, c->x_pre_rounded = pre_round;
   __atomic_store_n(&c->failed, false, __ATOMIC_RELAXED);
   __atomic_store_n(&c->left, c->n, __ATOMIC_RELEASE);
-  __atomic_store_n(&c->busy, true, __ATOMIC_RELEASE);
   __atomic_store_n(&c->gen, c->gen + 1, __ATOMIC_SEQ_CST);
   if (__atomic_load_n(&c->sleeping, __ATOMIC_SEQ_CST) > 0)
   {

@@ -94,6 +94,10 @@ bool gpu_device_info(int dev, GpuDeviceInfo *out)
   memset(out, 0, sizeof *out);
   out->id = dev;
   int integrated = 0, mem_khz = 0, bus_bits = 0;
+#ifndef OSMOS_CUDA_HIP_RUNTIME_API_H
+  /* HIP: fail-safe to unified/integrated if the attribute query fails so an APU never double-counts RAM+VRAM */
+  out->integrated = true;
+#endif
   if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) == hipSuccess)
     out->integrated = integrated != 0;
   (void)hipDeviceGetAttribute(&mem_khz, hipDeviceAttributeMemoryClockRate, dev);
