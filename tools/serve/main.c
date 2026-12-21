@@ -99,6 +99,9 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, 
     uint64_t room = 0;
     return osmos_machine_room(ram_kept, &room) ? room : 0;
   }
+  /* Reserve per-lane recurrent/SSM sequence state + step scratch so auto-KV never crowds out lanes on discrete VRAM
+     (Qwen4 DeltaNet + QSA is ~566 MiB/lane). */
+  const uint64_t lane_res = (uint64_t)(lanes > 0 ? lanes : 1) * (600ull << 20);
   uint64_t tot = info.free_bytes;
   int devs[OSMOS_MAX_GPUS] = {0};
   uint32_t nd = 0;
@@ -106,9 +109,10 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, 
   char derr[OSMOS_ERR] = "";
   if (devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr))
   {
-    /* auto: the GPUs the engine will pick (the same rule, gpu_auto_devices, its need the weights plus the engines'
-       ~3 GiB margin) - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
-    if (is_auto && !gpu_auto_devices(weight_est + (3ull << 30), devs, OSMOS_MAX_GPUS, &nd))
+    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane state + ~2 GiB margin)
+       - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
+    const uint64_t need = weight_est + lane_res + (2ull << 30);
+    if (is_auto && !gpu_auto_devices(need, devs, OSMOS_MAX_GPUS, &nd))
       nd = 0;
     uint64_t sum = 0;
     for (uint32_t i = 0; i < nd; i++)
@@ -120,9 +124,8 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, 
     if (sum > 0)
       tot = sum;
   }
-  /* Reserve per-lane recurrent/SSM sequence state + step scratch so auto-KV never crowds out lanes on discrete VRAM. */
-  const uint64_t lane_res = (uint64_t)(lanes > 0 ? lanes : 1) * (384ull << 20);
-  return tot > lane_res ? tot - lane_res : 0;
+  const uint64_t reserve = lane_res + (1ull << 30); /* +1 GiB discrete forward/MTP scratch past FIT_FIRST_COST */
+  return tot > reserve ? tot - reserve : 0;
 }
 
 int main(int argc, char **argv)

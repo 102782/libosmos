@@ -20,8 +20,8 @@ int gpu_device_count(void)
    GPU with no primary context yet (cuDevicePrimaryCtxGetState): one with a context is read as before, exactly. NVML's
    free then counts the context this process will make on the GPU when it uses it, which cudaMemGetInfo's never did -
    so a context's allowance off it: 2026-12-20 on 2x RTX 5090 (170 SMs) a context took 503 and 517 MiB and NVML's
-   free after one equals cudaMemGetInfo's to the MiB; the allowance max(512 MiB, 3 MiB an SM) is at least that, so the
-   reading is never above the old one. false (the caller reads it the old way): no NVML, no driver entry point, a GPU
+   free after one equals cudaMemGetInfo's to the MiB; the allowance 200 MiB + 2 MiB an SM (540 MiB on a 5090) covers
+   both 503 and 517 MiB contexts without over-penalizing smaller-SM GPUs, so the reading is never above the old one. false (the caller reads it the old way): no NVML, no driver entry point, a GPU
    with a context, or any call failing */
 #include <dlfcn.h>
 #include <pthread.h>
@@ -76,8 +76,7 @@ static bool cuda_free_without_context(int dev, uint64_t *free_b, uint64_t *total
   if (cudaDeviceGetPCIBusId(bus, (int)sizeof bus, dev) != cudaSuccess || g_nv.by_bus(bus, &nd) != NVML_SUCCESS ||
       g_nv.mem(nd, &m) != NVML_SUCCESS || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
     return false;
-  const uint64_t per_sm = (uint64_t)(sms > 0 ? sms : 0) * (3ull << 20);
-  const uint64_t ctx = per_sm > (512ull << 20) ? per_sm : (512ull << 20);
+  const uint64_t ctx = (200ull << 20) + (uint64_t)(sms > 0 ? sms : 0) * (2ull << 20);
   *free_b = m.free > ctx ? m.free - ctx : 0;
   *total_b = m.total > m.reserved ? m.total - m.reserved : m.total; /* (v2's total counts the driver's reserve;
                                                                      cudaMemGetInfo's, read before, doesn't) */
@@ -148,13 +147,15 @@ bool gpu_device_info(int dev, GpuDeviceInfo *out)
 
 bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
 {
+  if (!out || !n || !cap)
+    return false;
   enum { MAX = 16 };
   GpuDeviceInfo infos[MAX];
   int order[MAX];
   int n_ok = 0;
   const int ng = gpu_device_count();
   *n = 0;
-  for (int d = 0; d < ng && n_ok < MAX && (uint32_t)n_ok < cap; d++)
+  for (int d = 0; d < ng && n_ok < MAX; d++)
     if (gpu_device_info(d, &infos[n_ok]))
       order[n_ok] = n_ok, n_ok++;
   if (!n_ok)
@@ -170,7 +171,7 @@ bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
       }
     }
   uint64_t got = 0;
-  for (int i = 0; i < n_ok; i++)
+  for (int i = 0; i < n_ok && *n < cap; i++)
   {
     const GpuDeviceInfo *inf = &infos[order[i]];
     out[(*n)++] = inf->id;

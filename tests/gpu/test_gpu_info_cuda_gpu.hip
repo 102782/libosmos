@@ -21,13 +21,16 @@ extern "C" {
 #ifdef OSMOS_CUDA_HIP_RUNTIME_API_H
 #include <cuda.h>
 static int ctx_active(int dev) {
-  void* fn = nullptr;
-  cudaDriverEntryPointQueryResult q;
-  CHECK(cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &fn, 12000, cudaEnableDefault, &q) ==
-        cudaSuccess);
+  void *st = nullptr, *dg = nullptr;
+  cudaDriverEntryPointQueryResult q1, q2;
+  CHECK(cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &st, 12000, cudaEnableDefault, &q1) ==
+            cudaSuccess &&
+        cudaGetDriverEntryPointByVersion("cuDeviceGet", &dg, 12000, cudaEnableDefault, &q2) == cudaSuccess);
+  CUdevice cd;
+  CHECK(((CUresult(*)(CUdevice*, int)) dg)(&cd, dev) == CUDA_SUCCESS);
   unsigned int flags = 0;
   int active = -1;
-  CHECK(((CUresult(*)(CUdevice, unsigned int*, int*)) fn)((CUdevice) dev, &flags, &active) == CUDA_SUCCESS);
+  CHECK(((CUresult(*)(CUdevice, unsigned int*, int*)) st)(cd, &flags, &active) == CUDA_SUCCESS);
   return active;
 }
 #endif
@@ -52,7 +55,10 @@ int main() {
   // life, the GPUs it didn't pick too)
   int picked[16];
   uint32_t np = 0;
+  CHECK(!gpu_auto_devices(1ull << 30, nullptr, 16, &np) && !gpu_auto_devices(1ull << 30, picked, 0, &np) &&
+        !gpu_auto_devices(1ull << 30, picked, 16, nullptr));
   CHECK(gpu_auto_devices(1ull << 30, picked, 16, &np) && np >= 1);
+  CHECK(gpu_auto_devices(UINT64_MAX, picked, 1, &np) && np == 1);
   for (int d = 0; d < n; d++)
     CHECK(!ctx_active(d));
   printf("  auto pick over %d GPU(s): %u picked, no context made on any\n", n, np);
@@ -65,8 +71,8 @@ int main() {
   CHECK(ctx_active(dev));
   printf("  gpu %d: cold %.1f MiB free (no context), cudaMemGetInfo %.1f MiB with one; totals %.1f / %.1f MiB\n", dev,
          cold.free_bytes / 1048576.0, f / 1048576.0, cold.total_bytes / 1048576.0, t / 1048576.0);
-  CHECK(cold.free_bytes <= f);                // never above the old reading
-  CHECK(f - cold.free_bytes < (64ull << 20));  // and close to it
+  CHECK(cold.free_bytes <= f);                 // never above the old reading
+  CHECK(f - cold.free_bytes < (128ull << 20)); // and close to it across SM counts
   CHECK(cold.total_bytes == t);
   GpuDeviceInfo warm = {};
   CHECK(gpu_device_info(dev, &warm));

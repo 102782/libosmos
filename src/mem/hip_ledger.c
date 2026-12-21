@@ -29,6 +29,7 @@ struct OsmosLedger
 {
   uint64_t room, taken, kept;   /* VRAM room/taken on discrete; shared room/taken on unified */
   uint64_t ram_room, ram_taken; /* discrete host RAM pool room/taken (0 on unified) */
+  int dev;                      /* discrete ledger's GPU id (-1: unified or synthetic test ledger) */
   bool read;                    /* its room this machine's (false: a test's, never read) */
   bool discrete;                /* true: VRAM and host RAM tracked independently */
   uint32_t n, cap;              /* the table's entries and slots (a power of 2, grown at half full) */
@@ -40,6 +41,18 @@ static uint64_t vram_now(void)
 {
   size_t f = 0, t = 0;
   return hipMemGetInfo(&f, &t) == hipSuccess ? (uint64_t)f : 0;
+}
+
+static uint64_t vram_now_dev(int dev)
+{
+  int prev = 0;
+  const bool sw = dev >= 0 && hipGetDevice(&prev) == hipSuccess && prev != dev;
+  if (sw && hipSetDevice(dev) != hipSuccess)
+    return 0;
+  const uint64_t f = vram_now();
+  if (sw)
+    (void)hipSetDevice(prev);
+  return f;
 }
 
 static uint64_t ram_now(uint64_t kept)
@@ -96,6 +109,20 @@ static void discrete_settled(uint64_t kept, uint64_t *v_out, uint64_t *r_out)
   *v_out = va, *r_out = ra;
 }
 
+static void discrete_settled_dev(int dev, uint64_t kept, uint64_t *v_out, uint64_t *r_out)
+{
+  int prev = 0;
+  const bool sw = dev >= 0 && hipGetDevice(&prev) == hipSuccess && prev != dev;
+  if (sw && hipSetDevice(dev) != hipSuccess)
+  {
+    *v_out = 0, *r_out = ram_now(kept);
+    return;
+  }
+  discrete_settled(kept, v_out, r_out);
+  if (sw)
+    (void)hipSetDevice(prev);
+}
+
 OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
 {
   size_t f = 0, t = 0;
@@ -105,12 +132,13 @@ OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
   OsmosLedger *l = calloc(1, sizeof *l);
   if (!l)
     return osmos_fail(err, "out of memory (the ledger)"), NULL;
-  l->kept = ram_kept, l->read = true;
+  l->kept = ram_kept, l->read = true, l->dev = -1;
   int dev = 0;
   GpuDeviceInfo info;
   if (hipGetDevice(&dev) == hipSuccess && gpu_device_info(dev, &info) && !info.integrated)
   {
     l->discrete = true;
+    l->dev = dev;
     l->room = (uint64_t)f;
     l->ram_room = ram_now(ram_kept);
   }
@@ -126,7 +154,7 @@ OsmosLedger *ledger_create_room(uint64_t room, uint64_t ram_kept)
 {
   OsmosLedger *l = calloc(1, sizeof *l);
   if (l)
-    l->room = room, l->kept = ram_kept;
+    l->room = room, l->kept = ram_kept, l->dev = -1;
   return l;
 }
 
@@ -134,7 +162,7 @@ OsmosLedger *ledger_create_discrete(uint64_t vram_room, uint64_t ram_room, uint6
 {
   OsmosLedger *l = calloc(1, sizeof *l);
   if (l)
-    l->room = vram_room, l->ram_room = ram_room, l->kept = ram_kept, l->discrete = true;
+    l->room = vram_room, l->ram_room = ram_room, l->kept = ram_kept, l->discrete = true, l->dev = -1;
   return l;
 }
 
@@ -154,7 +182,7 @@ void ledger_read(OsmosLedger *l)
     return;
   if (l->discrete)
   {
-    l->room = vram_now() + l->taken;
+    l->room = vram_now_dev(l->dev) + l->taken;
     l->ram_room = ram_now(l->kept) + l->ram_taken;
   }
   else
@@ -168,7 +196,7 @@ static void settle(OsmosLedger *l)
   if (l->discrete)
   {
     uint64_t vf = 0, rf = 0;
-    discrete_settled(l->kept, &vf, &rf);
+    discrete_settled_dev(l->dev, l->kept, &vf, &rf);
     l->room = vf + l->taken;
     l->ram_room = rf + l->ram_taken;
   }

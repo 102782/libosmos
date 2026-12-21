@@ -95,12 +95,11 @@ static void e_destroy(void *p)
 
 static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o)
 {
-  uint64_t bytes = 0;
-  for (size_t i = 0; i < m->g->n_tensors; i++)
-    bytes += m->g->tensors[i].bytes;
-  if (o->int4 && !o->int4_dense)
-    bytes = bytes * 6u / 10u;
-  return bytes + (3ull << 30);
+  uint64_t raw_b = 0, w4_b = 0;
+  osmos_gguf_bytes(m->g, NULL, &raw_b, &w4_b);
+  const uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  const uint32_t nl = o->lanes ? o->lanes : 1u;
+  return bytes + (uint64_t)nl * (600ull << 20) + (2ull << 30);
 }
 
 static bool resolve_q4x_devices(const Model *m, const OsmosOptions *o, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,

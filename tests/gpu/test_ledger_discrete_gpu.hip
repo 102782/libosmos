@@ -137,6 +137,39 @@ int main() {
            cap[0] / (double) GIB, cap[1] / (double) GIB);
   }
 
+  // Multi-GPU live ledger check: ledger_vram_left_settled(l1) must query GPU 1's own VRAM even when GPU 0 is current,
+  // and restore current device back to GPU 0 afterward (regression test for experts_fit_now_split).
+  if (ndev >= 2 && !d0.integrated) {
+    CHECK(hipSetDevice(0) == hipSuccess);
+    OsmosLedger* l0 = ledger_create(FIT_RAM_FREE, err);
+    CHECK(l0 != nullptr);
+    CHECK(hipSetDevice(1) == hipSuccess);
+    OsmosLedger* l1 = ledger_create(FIT_RAM_FREE, err);
+    CHECK(l1 != nullptr);
+    CHECK(hipSetDevice(0) == hipSuccess);
+    void* hog = nullptr;
+    const uint64_t hog_b = 1024ull << 20;  // 1 GiB held on GPU 0 only
+    CHECK(hipMalloc(&hog, hog_b) == hipSuccess);
+    const uint64_t v0 = ledger_vram_left_settled(l0);
+    const uint64_t v1_from_g0 = ledger_vram_left_settled(l1);
+    int cur = -1;
+    CHECK(hipGetDevice(&cur) == hipSuccess && cur == 0);
+    CHECK(hipSetDevice(1) == hipSuccess);
+    const uint64_t v1_from_g1 = ledger_vram_left_settled(l1);
+    CHECK(hipSetDevice(0) == hipSuccess);
+    const uint64_t diff_v1 = v1_from_g0 > v1_from_g1 ? v1_from_g0 - v1_from_g1 : v1_from_g1 - v1_from_g0;
+    CHECK(diff_v1 < (64ull << 20));  // settled l1 from GPU 0 matches l1 from GPU 1
+    // Also verify GPU 0 and GPU 1 readings diverge by at least ~512 MiB (same-size GPUs differ by our 1 GiB hog)
+    GpuDeviceInfo i0 = {}, i1 = {};
+    CHECK(gpu_device_info(0, &i0) && gpu_device_info(1, &i1));
+    if (i0.total_bytes == i1.total_bytes || (i0.total_bytes > i1.total_bytes ? i0.total_bytes - i1.total_bytes : i1.total_bytes - i0.total_bytes) < (128ull << 20))
+      CHECK(v1_from_g0 > v0 + (512ull << 20));
+    CHECK(hipFree(hog) == hipSuccess);
+    ledger_destroy(l0), ledger_destroy(l1);
+    printf("  multi-GPU live ledger settle: GPU 0 %.2f GiB vs GPU 1 %.2f GiB (queried from GPU 0, device restored)\n",
+           v0 / (double) GIB, v1_from_g0 / (double) GIB);
+  }
+
   printf("[test_ledger_discrete_gpu] ok\n");
   return 0;
 }

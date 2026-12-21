@@ -13,6 +13,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/fnv.h"
@@ -59,6 +60,7 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
   f->mtp_depth = f->has_mtp ? M5_MTP_BLOCK : 0u;
   f->d_conv = (uint32_t)(g->gdp_qk_heads * g->gdp_qk_dim + g->gdp_qk_heads * g->gdp_householder * g->gdp_qk_dim +
                          g->gdp_v_heads * g->gdp_householder * g->gdp_v_dim);
+  const bool w4_exp = f->int4 && !f->int4_dense;
   uint32_t base = UINT32_MAX, n_moe_local = 0;
   uint64_t moe_b = 0;
   for (int l = lo; l < hi; l++)
@@ -67,12 +69,26 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
       if (base == UINT32_MAX)
         base = (uint32_t)g->moe_idx[l];
       n_moe_local++;
-      moe_b += w->layer[l].moe.exp_up->bytes + w->layer[l].moe.exp_down->bytes;
+      const GgufTensor *up = w->layer[l].moe.exp_up, *dn = w->layer[l].moe.exp_down;
+      moe_b += (w4_exp && up->n_dims >= 3 && w4a4_takes(up->type, (uint32_t)up->dims[1], (uint32_t)up->dims[0]))
+                   ? (uint64_t)up->dims[2] * w4a4_mat_bytes((uint32_t)up->dims[1], (uint32_t)up->dims[0])
+                   : up->bytes;
+      moe_b += (w4_exp && dn->n_dims >= 3 && w4a4_takes(dn->type, (uint32_t)dn->dims[1], (uint32_t)dn->dims[0]))
+                   ? (uint64_t)dn->dims[2] * w4a4_mat_bytes((uint32_t)dn->dims[1], (uint32_t)dn->dims[0])
+                   : dn->bytes;
     }
   f->moe_slot_base = base == UINT32_MAX ? 0u : base;
   f->mtp_moe_slot = n_moe_local;
   if (f->has_mtp)
-    moe_b += w->mtp.moe.exp_up->bytes + w->mtp.moe.exp_down->bytes;
+  {
+    const GgufTensor *up = w->mtp.moe.exp_up, *dn = w->mtp.moe.exp_down;
+    moe_b += (w4_exp && up->n_dims >= 3 && w4a4_takes(up->type, (uint32_t)up->dims[1], (uint32_t)up->dims[0]))
+                 ? (uint64_t)up->dims[2] * w4a4_mat_bytes((uint32_t)up->dims[1], (uint32_t)up->dims[0])
+                 : up->bytes;
+    moe_b += (w4_exp && dn->n_dims >= 3 && w4a4_takes(dn->type, (uint32_t)dn->dims[1], (uint32_t)dn->dims[0]))
+                 ? (uint64_t)dn->dims[2] * w4a4_mat_bytes((uint32_t)dn->dims[1], (uint32_t)dn->dims[0])
+                 : dn->bytes;
+  }
   f->stage_moe_bytes = moe_b;
 }
 
