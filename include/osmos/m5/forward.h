@@ -65,6 +65,7 @@ void m5_forward_destroy(M5Forward *f);
 void m5_forward_probe(M5Forward *f, OsmosProbe fn, void *arg);
 
 uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp);
+uint64_t m5_kv_page_bytes_fmt(const M5Geometry *g, bool has_mtp, bool kv_q4);
 uint64_t m5_forward_bytes(const M5Forward *f);
 uint64_t m5_forward_kv_bytes(const M5Forward *f);
 uint32_t m5_forward_kv_pages(const M5Forward *f);

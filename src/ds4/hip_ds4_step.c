@@ -418,7 +418,8 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   for (uint32_t k = 0; k < f->n_sub; k++)
     for (uint32_t j = 0; j < f->sub[k].n; j++)
       total_want += f->sub[k].want[j];
-  const bool compact_head = !f->probe && (!f->logit_rows || total_want <= f->logit_rows);
+  const uint32_t vocab_cap = (f->logit_rows && f->logit_rows < FWD_MAX_BATCH) ? f->logit_rows : FWD_MAX_BATCH;
+  const bool compact_head = !f->probe && f->logit_rows && total_want <= vocab_cap;
   for (uint32_t k = (f->probe || compact_head) ? 0 : f->n_sub - 1;
        ok && !f->ovf_host[0] && !f->ovf_host[1] && k < f->n_sub; k++)
   {

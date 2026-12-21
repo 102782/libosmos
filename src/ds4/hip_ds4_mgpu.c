@@ -554,7 +554,8 @@ bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR])
   for (uint32_t k = 0; k < last->n_sub; k++)
     for (uint32_t j = 0; j < last->sub[k].n; j++)
       total_want += last->sub[k].want[j];
-  const bool compact_head = !root->probe && (!root->logit_rows || total_want <= root->logit_rows);
+  const uint32_t vocab_cap = (root->logit_rows && root->logit_rows < FWD_MAX_BATCH) ? root->logit_rows : FWD_MAX_BATCH;
+  const bool compact_head = !root->probe && root->logit_rows && total_want <= vocab_cap;
   const uint32_t k0 = (root->probe || compact_head) ? 0u : last->n_sub - 1u;
 
   bool other_taps = false;

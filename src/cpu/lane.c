@@ -207,7 +207,7 @@ static void *worker(void *p)
     {
       pthread_mutex_lock(&c->mu);
       __atomic_fetch_add(&c->sleeping, 1, __ATOMIC_SEQ_CST);
-      while (__atomic_load_n(&c->gen, __ATOMIC_ACQUIRE) == seen && !__atomic_load_n(&c->quit, __ATOMIC_ACQUIRE))
+      while (__atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) == seen && !__atomic_load_n(&c->quit, __ATOMIC_ACQUIRE))
         pthread_cond_wait(&c->wake, &c->mu);
       __atomic_fetch_sub(&c->sleeping, 1, __ATOMIC_RELAXED);
       const bool quit = __atomic_load_n(&c->quit, __ATOMIC_ACQUIRE);
@@ -366,7 +366,7 @@ bool cpu_lane_wait(CpuLane *c)
   {
     pthread_mutex_lock(&c->mu);
     __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&c->busy, __ATOMIC_ACQUIRE))
+    while (__atomic_load_n(&c->busy, __ATOMIC_SEQ_CST))
       pthread_cond_wait(&c->idle, &c->mu);
     __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&c->mu);

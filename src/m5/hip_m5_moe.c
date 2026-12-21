@@ -20,14 +20,21 @@ static MoeHostScratch host_scratch(M5Forward *f)
                           f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
 }
 
-static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
+static void count_host_picks_buf(M5Forward *f, uint32_t moe_slot, const int32_t *idx, uint32_t nk, uint32_t E)
 {
   if (!f->picks_all || moe_slot >= f->n_moe_slots)
     return;
-  uint64_t *dst = f->picks_all + (size_t)moe_slot * E;
+  const uint32_t dst_slot =
+      (f->is_primary && f->has_mtp && moe_slot == f->mtp_moe_slot) ? (uint32_t)f->w->geo.n_moe : moe_slot;
+  uint64_t *dst = f->picks_all + (size_t)dst_slot * E;
   for (uint32_t i = 0; i < nk; i++)
-    if ((uint32_t)f->pin_idx[i] < E)
-      dst[(uint32_t)f->pin_idx[i]]++;
+    if ((uint32_t)idx[i] < E)
+      dst[(uint32_t)idx[i]]++;
+}
+
+static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
+{
+  count_host_picks_buf(f, moe_slot, f->pin_idx, nk, E);
 }
 
 static bool stage_decode(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t chunk, const M5MoePrefetch *pf,
@@ -302,13 +309,7 @@ static bool m5_moe_cpu_decode(M5Forward *f, const M5MoeTensors *mt, const float 
   if (!ok || !gpu_event_wait(f->wait_ev, true))
     return false;
 
-  if (f->picks_all && moe_slot < f->n_moe_slots)
-  {
-    uint64_t *dst = f->picks_all + (size_t)moe_slot * E;
-    for (uint32_t i = 0; i < nk; i++)
-      if ((uint32_t)f->cpu_idx[i] < E)
-        dst[(uint32_t)f->cpu_idx[i]]++;
-  }
+  count_host_picks_buf(f, moe_slot, f->cpu_idx, nk, E);
 
   /* Sort (expert_id, pair) ascending (nk <= 256: tiny insertion sort, ~0.2 us) */
   int32_t rows[M5_CPU_MAX_ROWS][2];

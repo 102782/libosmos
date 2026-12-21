@@ -175,6 +175,7 @@ void ledger_destroy(OsmosLedger *l)
 }
 
 bool ledger_is_discrete(const OsmosLedger *l) { return l && l->discrete; }
+uint64_t ledger_ram_kept(const OsmosLedger *l) { return l ? l->kept : FIT_RAM_FREE; }
 
 void ledger_read(OsmosLedger *l)
 {

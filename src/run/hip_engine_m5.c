@@ -59,11 +59,12 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return osmos_fail(err, "mistral5.context_length: missing"), m_close(m), NULL;
   const uint32_t sr = geo->n_moe > 0 ? osmos_stream_round_tokens(geo->n_experts, geo->n_used) : OSMOS_LOGIT_ROWS;
   *facts = (OsmosFacts){"mistral5", (uint32_t)geo->n_vocab, ctx, sr, 0, geo->n_moe > 0, (uint32_t)geo->n_experts,
-                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0};
+                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
   facts->seed_window = ctx;
   facts->vision = true, facts->embd = (uint32_t)geo->n_embd;
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = m5_kv_page_bytes(geo, geo->mtp_layers > 0);
+  facts->kv_q4_page_bytes = m5_kv_page_bytes_fmt(geo, geo->mtp_layers > 0, true);
   return m;
 }
 

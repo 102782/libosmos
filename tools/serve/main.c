@@ -212,7 +212,8 @@ int main(int argc, char **argv)
   }
   const uint64_t start_room =
       (!a.kv_bytes && !a.kv_tokens && a.lanes > 1) ? kv_vram_room(a.devices, build_fill, a.lanes, weight_est) : 0;
-  const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, fx.kv_page_bytes,
+  const uint64_t kv_page_b = (a.kv_q4 && fx.kv_q4_page_bytes) ? fx.kv_q4_page_bytes : fx.kv_page_bytes;
+  const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, kv_page_b,
                                                 a.budget_bytes, fx.streams);
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,

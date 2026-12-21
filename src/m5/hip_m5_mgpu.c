@@ -176,7 +176,7 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
     if (!s)
       return (void)hipSetDevice(f->device_id), osmos_fail(err, "out of memory (multi-GPU stage)");
     f->stages[d] = s;
-    if (!(s->stage_ledger = ledger_create(FIT_RAM_FREE, err)))
+    if (!(s->stage_ledger = ledger_create(ledger_ram_kept(f->ledger), err)))
       return (void)hipSetDevice(f->device_id), false;
     m5_stage_init_fields(s, f->w, o, s->stage_ledger, o->devices[d], (int)layer_lo[d], (int)layer_hi[d], false,
                          d + 1u == f->n_stages);

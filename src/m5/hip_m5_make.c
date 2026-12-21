@@ -156,8 +156,8 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
     return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (expert pick counters)");
 
   /* Optional CPU offload lane for Tier-1 pinned-RAM routed experts on discrete GPUs (--cpu-threads N) */
-  if (f->cpu_threads > 0 && f->whole && f->ex.slots && f->h_tab && f->q8 && !f->w4a4_experts &&
-      (uint32_t)g->latent_dim % 256u == 0u && (uint32_t)g->ff_exp % 256u == 0u && cpu_q8_ready())
+  if (f->cpu_threads > 0 && ledger_is_discrete(f->ledger) && f->whole && f->ex.slots && f->h_tab && f->q8 &&
+      !f->w4a4_experts && (uint32_t)g->latent_dim % 256u == 0u && (uint32_t)g->ff_exp % 256u == 0u && cpu_q8_ready())
   {
     const uintptr_t rlo = (uintptr_t)host_slots_base(f->ex.slots);
     const uintptr_t rhi = rlo + (uintptr_t)host_slots_bytes(f->ex.slots);
@@ -548,7 +548,7 @@ const uint64_t *m5_forward_picks(const M5Forward *f)
       }
       free(tmp);
     }
-    else if (d > 0u && st->picks_all)
+    if (d > 0u && st->picks_all)
     {
       uint32_t s = 0;
       for (int l = st->layer_lo; l < st->layer_hi; l++)

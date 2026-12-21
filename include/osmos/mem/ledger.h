@@ -29,6 +29,8 @@ void ledger_destroy(OsmosLedger *l);
 
 /* true when VRAM and host RAM are independent physical pools (discrete GPU); false on unified APU */
 bool ledger_is_discrete(const OsmosLedger *l);
+/* host RAM kept free (--fill; FIT_RAM_FREE for a NULL ledger) */
+uint64_t ledger_ram_kept(const OsmosLedger *l);
 /* the room read again, what this ledger holds added back: a build's start counts what others took since */
 void ledger_read(OsmosLedger *l);
 /* what an allocation may still take past FIT_HEADROOM (UINT64_MAX: a NULL ledger); _settled: read once it stands

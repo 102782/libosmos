@@ -214,7 +214,7 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
     if (!s)
       return (void)hipSetDevice(f->device_id), osmos_fail(err, "out of memory (multi-GPU stage)");
     f->stages[d] = s;
-    if (!(s->stage_ledger = ledger_create(FIT_RAM_FREE, err)))
+    if (!(s->stage_ledger = ledger_create(ledger_ram_kept(f->ledger), err)))
       return (void)hipSetDevice(f->device_id), false;
     s->w = w;
     s->max_ctx = f->max_ctx;
