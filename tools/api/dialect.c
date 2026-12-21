@@ -150,6 +150,7 @@ static bool muse_render(const Dialect *d, const Request *r, JsonBuf *out, char e
   (void)d;
   return musechat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools,
                               r->branch_tools ? r->branch_tools : r->tools, r->response_format,
+                              r->branch_response_format ? r->branch_response_format : r->response_format,
                               r->level[0] ? r->level : NULL, out, err);
 }
 

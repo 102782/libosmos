@@ -28,6 +28,7 @@ typedef struct Request
   Json *tools;    /* OpenAI function tools apart from them (owned; NULL: none, or the template's own place) */
   const Json *branch;       /* the messages the template's choices read (NULL: messages) - the text's, for shape render */
   const Json *branch_tools; /* the tools the template's choices read (NULL: tools) - the text's, for shape render */
+  const Json *branch_response_format; /* un-defused response_format guide for shape render (NULL: response_format) */
   ChatMode mode;
   int effort;             /* DeepSeek's reasoning budget */
   char level[16];         /* Qwen/Hy4's reasoning effort as asked ("": the template's default) */

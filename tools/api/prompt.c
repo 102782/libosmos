@@ -43,20 +43,25 @@ static bool render_prompt(Api *a, const Request *rq, RenderedPrompt *out, bool *
   }
   bool oom = out->text.oom, budget_fail = false;
   size_t rem = rq->tree_budget ? rq->tree_budget : API_TREE_MAX;
-  if (!oom &&
-      (prompt_needs_defuse(rq->messages, a->tok, false, false) || prompt_needs_defuse(rq->tools, a->tok, false, false)))
+  if (!oom && (prompt_needs_defuse(rq->messages, a->tok, false, false) ||
+               prompt_needs_defuse(rq->tools, a->tok, false, false) ||
+               prompt_needs_defuse(rq->response_format, a->tok, false, false)))
   {
     Request sh = *rq;
-    sh.messages = copy_json(rq->messages, &oom), sh.tools = copy_json(rq->tools, &oom);
-    sh.branch = rq->messages, sh.branch_tools = rq->tools;
+    sh.messages = copy_json(rq->messages, &oom);
+    sh.tools = copy_json(rq->tools, &oom);
+    sh.response_format = copy_json(rq->response_format, &oom);
+    sh.branch = rq->messages, sh.branch_tools = rq->tools, sh.branch_response_format = rq->response_format;
     if (sh.messages && !oom && !budget_fail)
       out->changed += prompt_defuse_json(sh.messages, a->tok, &rem, false, &oom, &budget_fail);
     if (sh.tools && !oom && !budget_fail)
       out->changed += prompt_defuse_json(sh.tools, a->tok, &rem, false, &oom, &budget_fail);
+    if (sh.response_format && !oom && !budget_fail)
+      out->changed += prompt_defuse_json(sh.response_format, a->tok, &rem, false, &oom, &budget_fail);
     if (!oom && !budget_fail && out->changed && !a->d->render(a->d, &sh, &out->shape, cerr))
       oom = false, out->changed = 0, out->shape.oom = false, free(out->shape.p), out->shape.p = NULL,
       out->shape.n = (size_t)-1;
-    json_free(sh.messages), json_free(sh.tools);
+    json_free(sh.messages), json_free(sh.tools), json_free(sh.response_format);
   }
   const bool is_oom = oom || (out->changed && out->shape.oom);
   const char *why = is_oom        ? "out of memory"
