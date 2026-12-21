@@ -55,7 +55,8 @@ __global__ __launch_bounds__(kThreads) void ple_gate_kernel(const float* key, co
     float dot = 0;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += key[at + d] * query[at + d];
     const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-    const float sg = (x > 0) - (x < 0), gv = sigmoid(sg * sqrtf(fmaxf(fabsf(x), kDotFloor)));
+    const float ax = fabsf(x);
+    const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
     if (!threadIdx.x) gate[(uint64_t) t * hc + s] = gv;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) gated[at + d] = value[(uint64_t) t * dim + d] * gv;
   }
@@ -102,7 +103,8 @@ __global__ __launch_bounds__(kThreads) void ple_gate_norm_kernel(
         if (d < dim) dot += (kv[i] * rk * wk[d]) * (qv[i] * rq * wq[d]);
       }
       const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-      const float sg = (x > 0) - (x < 0), gv = sigmoid(sg * sqrtf(fmaxf(fabsf(x), kDotFloor)));
+      const float ax = fabsf(x);
+      const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
       if (!threadIdx.x && gate) gate[(uint64_t) t * hc + s] = gv;
       float ssg = 0.0f;
 #pragma unroll
@@ -133,7 +135,8 @@ __global__ __launch_bounds__(kThreads) void ple_gate_norm_kernel(
     float dot = 0.0f;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += (kp[d] * rk * wk[d]) * (qp[d] * rq * wq[d]);
     const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-    const float sg = (x > 0) - (x < 0), gv = sigmoid(sg * sqrtf(fmaxf(fabsf(x), kDotFloor)));
+    const float ax = fabsf(x);
+    const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
     if (!threadIdx.x && gate) gate[(uint64_t) t * hc + s] = gv;
     float ssg = 0.0f;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {
@@ -227,7 +230,7 @@ extern "C" bool q4x_ple_gate_norm(const float* key, const float* query, const fl
                                   const float* w_query, const float* w_conv, uint32_t n_tok, uint32_t hc, uint32_t dim,
                                   float eps, float* gate, float* gated, float* nrm, void* stream) {
   if (!key || !query || !value || !w_key || !w_query || !w_conv || !gated || !nrm || !n_tok || !hc || hc > kMaxHc ||
-      !dim)
+      !dim || !launches::eps_ok(eps))
     return false;
   ple_gate_norm_kernel<<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       key, query, value, w_key, w_query, w_conv, n_tok, hc, dim, eps, gate, gated, nrm);
