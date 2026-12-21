@@ -189,9 +189,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->ring = (uint32_t)g->window + o->max_tokens + HY4_MAX_BACK;
   f->kring = (o->max_tokens + (uint32_t)g->ix_pool + HY4_MAX_BACK + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool *
              (uint32_t)g->ix_pool;
-  const char *pe = getenv("HY4_PROFILE");
-  const int pv = pe ? atoi(pe) : 0;
-  f->pf.on = pv > 3 ? 3 : pv > 0 ? pv : 0;
+  f->pf.on = osmos_env_int("HY4_PROFILE", 0, 0, 3);
   f->q8 = !o->no_int8;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;

@@ -251,6 +251,8 @@ static inline uint64_t ink2_table_bytes(uint64_t P, uint64_t E)
 double ink2_pf_now(void);
 void ink2_pf(Ink2Forward *f, int b);
 
+#define INK2_SPIN_TOKENS 64u /* max tokens per step for busy-spin stream wait (else sleep-backoff) */
+
 /* hip_ink2_bufs.c */
 bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);
 bool ink2_room_left_past(Ink2Forward *f, uint64_t more, const char *after, char *err);
@@ -258,6 +260,7 @@ bool ink2_room_left(Ink2Forward *f, const char *after, char *err);
 bool ink2_buffers(Ink2Forward *f, char *err);
 bool ink2_kv_pool_make(Ink2Forward *f, uint32_t kv_tokens, char *err);
 bool ink2_stream_bufs_make(Ink2Forward *f, char *err);
+uint64_t ink2_mtp_attn_scratch_one(const Ink2Forward *f, uint32_t B);
 uint64_t ink2_mtp_scratch_bytes(const Ink2Forward *f);
 void ink2_mtp_bind_scratch(Ink2Forward *f);
 

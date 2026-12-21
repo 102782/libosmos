@@ -190,7 +190,7 @@ static bool try_join(M5Forward *f, const GgufTensor *const *t, int k, void **slo
     return true; /* Q5_K / W4H32 dense matrices repack individually (mv_joint takes row-major types only) */
   const bool ov0 = in_gguf(f->w->overlay, t[0]);
   for (int i = 1; i < k; i++)
-    if (t[i]->type != ty || m5_is_w4a4(f, t[i]) || in_gguf(f->w->overlay, t[i]) != ov0)
+    if (t[i]->type != ty || m5_repacks_q5k(f, t[i]) || m5_is_w4a4(f, t[i]) || in_gguf(f->w->overlay, t[i]) != ov0)
       return true;
   const Gguf *g = ov0 ? f->w->overlay : f->w->model;
   void **dev = ov0 ? f->ov_dev : f->dev;
@@ -270,61 +270,28 @@ static bool repack_q5k_table(M5Forward *f, const Gguf *g, void **dev, const bool
 {
   if (!g || !dev)
     return true;
+  int64_t delta = 0;
   for (size_t i = 0; i < g->n_tensors; i++)
   {
     const GgufTensor *t = &g->tensors[i];
     if (!dev[i] || (in_joint && in_joint[i]) || !m5_repacks_q5k(f, t))
       continue;
-    void *src = dev[i], *dst = NULL;
-    const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
-    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
-      return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (Q5_K repack)");
-    if (!quant_repack_q5k(src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) ||
-        hipDeviceSynchronize() != hipSuccess)
-    {
-      (void)hipDeviceSynchronize();
-      ledger_free(f->ledger, dst);
-      return osmos_fail(err, "m5: %s Q5_K repack failed", t->name);
-    }
-    ledger_free(f->ledger, src);
-    dev[i] = dst;
-    f->repack_extra += packed - t->bytes;
+    if (!gpu_repack_q5k_one(f->ledger, g, dev, t, &delta, f->st, err))
+      return false;
   }
+  f->repack_extra = (uint64_t)((int64_t)f->repack_extra + delta);
   return true;
 }
 
 static bool repack_one_w4a4(M5Forward *f, const GgufTensor *t, char *err)
 {
-  if (!t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
-    return true;
-  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
-  if (!w4a4_takes(t->type, rows, cols))
+  if (!t)
     return true;
   const bool ov = in_gguf(f->w->overlay, t);
   const Gguf *g = ov ? f->w->overlay : f->w->model;
   void **dev = ov ? f->ov_dev : f->dev;
   uint8_t *flags = ov ? f->w4_ov : f->w4_m;
-  if (!g || !dev || !flags)
-    return true;
-  const size_t idx = (size_t)(t - g->tensors);
-  if (!dev[idx] || flags[idx])
-    return true;
-  const uint64_t w4_bytes = w4a4_mat_bytes(rows, cols);
-  void *dst = NULL;
-  if (ledger_malloc(f->ledger, &dst, w4_bytes) != hipSuccess)
-    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (W4H32 dense repack)");
-  const bool ok = w4a4_repack(t->type, dev[idx], rows, cols, dst, NULL) && hipDeviceSynchronize() == hipSuccess;
-  if (!ok)
-  {
-    (void)hipDeviceSynchronize();
-    ledger_free(f->ledger, dst);
-    return osmos_fail(err, "m5: W4H32 repack failed for %s", t->name);
-  }
-  ledger_free(f->ledger, dev[idx]);
-  dev[idx] = dst;
-  flags[idx] = 1;
-  f->w4_dense_delta += (int64_t)w4_bytes - (int64_t)t->bytes;
-  return true;
+  return gpu_repack_w4a4_one(f->ledger, g, dev, flags, t, &f->w4_dense_delta, f->st, err);
 }
 
 static bool repack_w4a4_dense(M5Forward *f, char *err)

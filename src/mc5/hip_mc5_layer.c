@@ -147,8 +147,9 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   const bool next_x16 = !f->probe && next != NULL && n <= f->x16_rows && (last ? head_x16 : mc5_attn_x16(f, l + 1));
   const bool next_all_mm = next != NULL && (last ? !head_rem : mc5_attn_all_mm(f, l + 1));
   const bool moe_q8 = !f->w4a4_experts && l >= g->n_dense && mc5_moe_q8(f, l);
-  /* on resident non-probe/non-profile decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
-  const bool defer_q8 = moe_q8 && !read && !f->probe && f->pf.on < 2 && f->whole;
+  /* on overlapped resident decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
+  const bool defer_q8 = moe_q8 && f->whole && mc5_moe_side(f, n, read);
+  const bool xq_prepared = !f->probe && !read && moe_q8 && !defer_q8;
   if (tap_done)
     *tap_done = false;
   if (!attention(f, run, runs, n, l, read) ||
@@ -162,7 +163,7 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   /* next_xn uses persistent f->xn (never f->xf, which aliases f->sh in Phase C!) */
   float *next_xn = (!next || (next_x16 && next_all_mm)) ? NULL : f->xn;
   bool post_done = false;
-  if (!mc5_moe(f, n, l, read, next, next_xn, next_x16, tap_dst, tap_stride, &post_done))
+  if (!mc5_moe(f, n, l, read, xq_prepared, next, next_xn, next_x16, tap_dst, tap_stride, &post_done))
     return false;
   if (post_done)
   {

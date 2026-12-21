@@ -234,7 +234,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->steps++;
   f->st_busy = true;
   bool ok = run(f, seqs, lens, runs, tokens, (uint32_t)total, err);
-  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= 64u) || osmos_fail(err, "a GPU call failed"));
+  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= INK2_SPIN_TOKENS) || osmos_fail(err, "a GPU call failed"));
   bool drained = ok;
   if (!ok)
     drained = gpu_stream_drain((void *)f->st);

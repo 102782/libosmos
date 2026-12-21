@@ -46,7 +46,7 @@ bool mc5_moe_q8(const Mc5Forward *f, int l)
 
 /* a decode's routed experts: the tables (route_tok / route_tok_scored on the GPU, whole; else the host's over the
    membrane), then the int8 experts or the matvecs - into eg_y by slot */
-static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx, bool fused_router)
+static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx, bool fused_router, bool xq_prepared)
 {
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
@@ -84,7 +84,8 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   if (use_q8)
   {
     const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, ffe, Q8_ACT_LANE);
-    /* under f->probe, residual skipped writing xq/xqd so q8_experts rounds the probe-visible f->xn */
+    /* xq/xqd are ready iff residual() rounded them (xq_prepared) or fused whole route_tok_scored_q8 just rounded them */
+    const bool q8_ready = xq_prepared || (f->whole && fused_router);
     const Q8Experts e = {.gate_type = L->exp_gate->type,
                          .up_type = L->exp_up->type,
                          .down_type = L->exp_down->type,
@@ -101,7 +102,7 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
                          .h_cnt = f->whole ? NULL : f->h_rcnt,
                          .d = D,
                          .ff = ffe,
-                         .x = f->probe ? f->xn : NULL,
+                         .x = q8_ready ? NULL : f->xn,
                          .x_rows = n,
                          .xq = f->xq,
                          .xqd = f->xqd,
@@ -215,8 +216,8 @@ static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t 
                     &h_act, f->eg_y, D, f->st);
 }
 
-bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
-             float *tap_dst, uint32_t tap_stride, bool *post_done)
+bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, const GgufTensor *next_w, float *next_xn,
+             bool next_x16, float *tap_dst, uint32_t tap_stride, bool *post_done)
 {
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
@@ -239,7 +240,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
   /* on decode (no probe/part-profiling): run the shared expert on s2 beside the router and routed experts - same
      kernels, same read-only xn, disjoint buffers (x16/ga_sh/up_sh/act_sh/sh vs router F32 & q8 xq/xqd), bit-exact
      with st (including mixed-type shared experts via mc5_mat_pair_on) */
-  const bool side = !read && !f->probe && f->pf.on < 2 && (!f->int4 || n <= MC5_W4_SIDE_TOKENS);
+  const bool side = mc5_moe_side(f, n, read);
   const bool w4_fused_ok = f->w4a4_experts && !f->probe && E <= OPS_MAX_EXPERTS &&
                            E <= W4A4_ROUTE_SCORED_MAX_EXPERTS && K <= OPS_MAX_TOPK && K <= W4A4_ROUTE_MAX_K;
   if (side)
@@ -274,7 +275,8 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
                                            OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st)) &&
-        (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx, fused_router) : decode_experts(f, l, n, &sidx, fused_router)) &&
+        (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx, fused_router)
+                         : decode_experts(f, l, n, &sidx, fused_router, xq_prepared)) &&
         hipStreamWaitEvent((hipStream_t)f->st, f->e_sh_out, 0) == hipSuccess &&
         (fuse_post ? ops_gather_sum_add_rms_x16(f->h, f->eg_y, sidx, K, n, D, f->sh,
                                                 next_w ? mc5_fv(f, next_w) : NULL, g->rms_eps, next_xn,
@@ -292,7 +294,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
          mc5_part(f, 5, &t) &&
          (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx, w4_fused_ok)
           : read          ? read_experts(f, l, n, ready, &sidx)
-                          : decode_experts(f, l, n, &sidx, false)) &&
+                          : decode_experts(f, l, n, &sidx, false, xq_prepared)) &&
          mc5_part(f, 6, &t) &&
          (sh_w4 ? ((f->w4a4_experts || w4a4_quant_x(f->xn, D, n, D, &sh_in, f->st)) &&
                    w4a4_gate_up_swiglu(mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, &sh_in, n, &sh_mid, f->st) &&

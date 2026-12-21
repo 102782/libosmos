@@ -343,9 +343,7 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
       if (synced)
       {
         kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
-        for (uint32_t d = 1; d < f->n_stages; d++)
-          if (seqs[i]->stage_seq[d] && seqs[i]->stage_seq[d]->kv_synced > seqs[i]->kv.n_pages)
-            seqs[i]->stage_seq[d]->kv_synced = seqs[i]->kv.n_pages;
+        ds4_clamp_kv_synced(seqs[i]);
       }
       seqs[i]->broken = true;
     }
@@ -362,7 +360,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   {
     if (ns > 1u)
       (void)hipSetDevice(f->stages[d]->device_id);
-    fwd_whole_init(f->stages[d]);
+    (void)fwd_whole_init(f->stages[d], NULL);
   }
   if (ns > 1u)
     (void)hipSetDevice(f->device_id);

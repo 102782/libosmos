@@ -273,6 +273,12 @@ uint64_t ledger_taken(const OsmosLedger *l) { return !l ? 0 : (l->discrete ? l->
 
 const char *ledger_why(const OsmosLedger *l) { return l ? l->why : ""; }
 
+void ledger_clear_why(OsmosLedger *l)
+{
+  if (l)
+    l->why[0] = 0;
+}
+
 bool ledger_check(const OsmosLedger *l, hipError_t e, char err[OSMOS_ERR], const char *what)
 {
   if (e == hipErrorOutOfMemory && l && l->why[0])

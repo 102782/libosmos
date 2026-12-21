@@ -18,7 +18,7 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
-#define READ_PIECE (64ull << 20)
+#define MC5_ID_W4A4_TAG 0x5734413400000001ull /* "W4A4" identity salt (bit 1: w4a4_experts) */
 
 static bool routed_expert(const Mc5Weights *w, const GgufTensor *t)
 {
@@ -49,7 +49,7 @@ static uint64_t compute_identity(const Mc5Forward *f)
   for (int i = 0; i < w->model->n_files; i++)
     h = fnv_file(w->model->paths[i], h);
   if (f->int4)
-    h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
+    h = fnv_u64(MC5_ID_W4A4_TAG | (f->w4a4_experts ? 2ull : 0ull), h);
   return h;
 }
 
@@ -188,7 +188,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
     return osmos_fail(err, "out of memory"), NULL;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8, f->int4 = o->int4,
   f->int4_dense = o->int4_dense;
-  f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0;
+  f->pf.on = osmos_env_int("MC5_PROFILE", 0, 0, 2);
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
 
@@ -204,7 +204,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
                hipEventCreateWithFlags(&f->e_sh_out, hipEventDisableTiming) == hipSuccess) ||
               osmos_fail(err, "the step's streams or events not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
-  ok = ok && gpu_upload_table(f->ledger, w->model, READ_PIECE, not_resident, f, &f->dev, err);
+  ok = ok && gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, not_resident, f, &f->dev, err);
   ok = ok && mc5_repack_w4a4(f, err);
   ok = ok && (mc5_joints_make(f) || osmos_fail(err, "the joint matrices not made (GPU memory)"));
   ok = ok && mc5_kv_make(f, o->kv_tokens, err);

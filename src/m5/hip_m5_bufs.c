@@ -63,7 +63,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t lr16 = ((lr < MM_MAX_TOKENS ? lr : MM_MAX_TOKENS) + MM_TILE - 1u) / MM_TILE * MM_TILE;
 
   /* Indexer score scratch aliases dsa_attn_scr (disjoint lifetimes): floor at <= 128 MiB when attn_scr is smaller */
-  const uint64_t row_bytes = (uint64_t)f->max_ctx * M5_F + 2304u;
+  const uint64_t row_bytes = m5_dsa_ix_scratch(1u, f->max_ctx);
   uint64_t ixc = M5_IX_SCORE_CAP_BYTES / (row_bytes ? row_bytes : 1u);
   if (ixc < 1u)
     ixc = 1u;

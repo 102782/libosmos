@@ -30,6 +30,9 @@ bool meta_flag_set(GgufMeta *m, const char *key);
 bool meta_real(GgufMeta *m, const char *key, float *out);        /* a finite positive float */
 bool meta_real_nonneg(GgufMeta *m, const char *key, float *out); /* a finite non-negative float (0 disables) */
 bool meta_rope_base_ok(GgufMeta *m, const char *key, float *out); /* a finite float > 1.0f */
+/* validate rotary base > 1.0f and finite inv-freq pow(base, (rope_dim-2)/rope_dim) */
+bool meta_rope_base_valid(float base, int rope_dim);
+bool meta_rope_base_for(GgufMeta *m, const char *key, int rope_dim, float *out);
 bool meta_floats_pos(GgufMeta *m, const char *key, size_t n, float *out); /* array of >= n finite positive floats */
 bool meta_text_is(GgufMeta *m, const char *key, const char *want);
 /* an array of integers: n (at least min, at most cap) into out, each read at its own width */

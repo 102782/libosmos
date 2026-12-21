@@ -29,7 +29,7 @@
 /* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
    side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
 #define MC5_ATT_X16_DECODE 64
-#define MC5_W4_SIDE_TOKENS 64u
+#define MC5_W4_SIDE_TOKENS 64u /* max tokens for overlapped W4A4 shared-expert s2 side stream (scratch cap) */
 
 /* matrices on one input, for a non-WMMA shared expert on decode: each type's members concatenated into one matrix */
 typedef struct Mc5Joint
@@ -208,9 +208,14 @@ bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n,
 /* hip_mc5_layer.c & hip_mc5_moe.c */
 bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out,
                bool head_x16, bool head_rem, bool *tap_done);
-bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
-             float *tap_dst, uint32_t tap_stride, bool *post_done);
+bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, const GgufTensor *next_w, float *next_xn,
+             bool next_x16, float *tap_dst, uint32_t tap_stride, bool *post_done);
 bool mc5_moe_q8(const Mc5Forward *f, int l);
+/* true iff decode_experts runs overlapped s2 side stream (shared predicate between residual defer_q8 and mc5_moe) */
+static inline bool mc5_moe_side(const Mc5Forward *f, uint32_t n, bool read)
+{
+  return !read && !f->probe && f->pf.on < 2 && (!f->int4 || n <= MC5_W4_SIDE_TOKENS);
+}
 uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
 uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
 

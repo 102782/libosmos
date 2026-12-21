@@ -128,7 +128,7 @@ static void prefetch(Forward *f, int l, uint32_t picks)
   bool named[OPS_MAX_EXPERTS];
   if (fwd_prompt_ahead(f, l)) /* the experts the next router picks for these tokens (fwd_guess_queue's), not all */
   {
-    const uint32_t pk = (uint32_t)f->g->n_used < 6u ? (uint32_t)f->g->n_used : 6u;
+    const uint32_t pk = (uint32_t)f->g->n_used < FWD_GUESS_K ? (uint32_t)f->g->n_used : FWD_GUESS_K;
     ahead_union(f->r_guess, f->n, pk, pk, E, named);
   }
   else /* the last layer's: the next step's first, no guess for it */

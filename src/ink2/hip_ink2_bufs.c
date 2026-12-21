@@ -88,7 +88,22 @@ static AttnCoreDesc attn_desc(const Ink2Forward *f, bool full)
                         .page_size = full ? KV_PAGE_TOKENS : 0u};
 }
 
-static void mtp_slices(const Ink2Forward *f, GpuArenaSlice seed[3], GpuArenaSlice draft[23])
+uint64_t ink2_mtp_attn_scratch_one(const Ink2Forward *f, uint32_t B)
+{
+  if (!f || !f->mtp)
+    return 0;
+  uint64_t need = 0;
+  for (int l = 0; l < f->mtp->n_layers; l++)
+  {
+    const AttnCoreDesc ad = ink2_mtp_desc(f, l, B);
+    const uint64_t s = attn_core_scratch(&ad);
+    if (s > need)
+      need = s;
+  }
+  return need;
+}
+
+static void mtp_slices(const Ink2Forward *f, GpuArenaSlice seed[3], GpuArenaSlice draft[22])
 {
   const Ink2Mtp *m = f->mtp;
   Ink2MtpDev *d = (Ink2MtpDev *)&f->md;
@@ -97,11 +112,10 @@ static void mtp_slices(const Ink2Forward *f, GpuArenaSlice seed[3], GpuArenaSlic
                  Q = (uint64_t)m->n_heads * INK2_MTP_HEAD, F = (uint64_t)m->ff,
                  wide = max_u64(max_u64(F, Q), C), N = INK2_DRAFT_LANES, NB = N * B, NS = N * (B - 1),
                  X16 = (NB + MM_TILE - 1) / MM_TILE * MM_TILE;
-  const AttnCoreDesc ad = ink2_mtp_desc(f, 0, (uint32_t)B);
   seed[0] = (GpuArenaSlice){(void **)&d->mix, T * C * 4};
   seed[1] = (GpuArenaSlice){(void **)&d->kctx, T * KV * 4};
   seed[2] = (GpuArenaSlice){(void **)&d->vctx, T * KV * 4};
-  const GpuArenaSlice dr[23] = {
+  const GpuArenaSlice dr[22] = {
       {(void **)&d->x, NB * C * 4},
       {(void **)&d->res, NB * C * 4},
       {(void **)&d->nrm, NB * C * 4},
@@ -121,21 +135,19 @@ static void mtp_slices(const Ink2Forward *f, GpuArenaSlice seed[3], GpuArenaSlic
       {(void **)&d->corr, N * VR * 4},
       {(void **)&d->base, NS * VR * 4},
       {(void **)&d->lg, N * ink2_mtp_pick_scratch()},
-      {(void **)&d->scr, N * attn_core_scratch(&ad)},
+      {(void **)&d->scr, N * ink2_mtp_attn_scratch_one(f, (uint32_t)B)},
       {(void **)&d->f_rnn, N * C * 4},
       {&d->x16, X16 * wide * 2},
-      {(void **)&d->taps, 0}, /* sentinel unused; taps is persistent */
   };
   for (int i = 0; i < 22; i++)
     draft[i] = dr[i];
-  draft[22] = (GpuArenaSlice){NULL, 0};
 }
 
 uint64_t ink2_mtp_scratch_bytes(const Ink2Forward *f)
 {
   if (!f->mtp)
     return 0;
-  GpuArenaSlice seed[3], draft[23];
+  GpuArenaSlice seed[3], draft[22];
   mtp_slices(f, seed, draft);
   return max_u64(gpu_arena_bytes(0, seed, 3), gpu_arena_bytes(0, draft, 22));
 }
@@ -144,7 +156,7 @@ void ink2_mtp_bind_scratch(Ink2Forward *f)
 {
   if (!f->mtp)
     return;
-  GpuArenaSlice seed[3], draft[23];
+  GpuArenaSlice seed[3], draft[22];
   mtp_slices(f, seed, draft);
   (void)gpu_arena_carve(f->scratch, 0, seed, 3);
   (void)gpu_arena_carve(f->scratch, 0, draft, 22);

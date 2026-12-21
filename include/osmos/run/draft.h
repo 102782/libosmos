@@ -49,12 +49,13 @@ static inline DraftRound draft_round_start_at(float base_cost)
 #define DRAFT_DS4_WC 0.6607f
 #define DRAFT_DS4_WM 0.4208f
 #define DRAFT_DS4_BIAS (-0.8429f)
+#define DRAFT_MARGIN_CLAMP 12.0f
 
 static inline float draft_margin_prob(float cval, float margin, float wc, float wm, float bias)
 {
   if (!(cval == cval && margin >= 0.0f && wc == wc && wm == wm && bias == bias))
     return NAN;
-  const float m = margin > 12.0f ? 12.0f : margin;
+  const float m = margin > DRAFT_MARGIN_CLAMP ? DRAFT_MARGIN_CLAMP : margin;
   return 1.0f / (1.0f + expf(-(wc * cval + wm * m + bias)));
 }
 

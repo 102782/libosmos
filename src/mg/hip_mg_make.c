@@ -254,7 +254,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->kv_type = o->kv_type, f->vision = o->vision;
-  f->pf.on = getenv("MG_PROFILE") ? atoi(getenv("MG_PROFILE")) : 0;
+  f->pf.on = osmos_env_int("MG_PROFILE", 0, 0, 2);
   const uint32_t pad_ring = o->max_tokens > MG_MAX_BACK ? o->max_tokens : MG_MAX_BACK;
   f->swa_ring = (uint32_t)g->window + pad_ring;
 

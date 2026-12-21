@@ -15,7 +15,9 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/gpu.h"
 
 static const char *read_tensor_fd(OsmosLedger *l, int fd, const GgufTensor *t, void *pin, uint64_t piece, void **dev)
 {
@@ -361,4 +363,91 @@ bool gpu_head_quant_up(GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, 
   free(raw);
   free(qbuf);
   return ok;
+}
+
+bool gpu_repack_w4a4_one(OsmosLedger *l, const Gguf *g, void **dev, uint8_t *w4_mask, const GgufTensor *t,
+                         int64_t *delta_bytes, void *stream, char err[OSMOS_ERR])
+{
+  if (!g || !dev || !w4_mask || !t || t < g->tensors || (size_t)(t - g->tensors) >= g->n_tensors)
+    return true;
+  const size_t idx = (size_t)(t - g->tensors);
+  if (w4_mask[idx] || !dev[idx] || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return true;
+  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
+  if (!w4a4_takes(t->type, rows, cols))
+    return true;
+  const uint64_t nb = w4a4_mat_bytes(rows, cols);
+  if (!nb)
+    return true;
+  void *dst = NULL;
+  if (ledger_malloc(l, &dst, nb) != hipSuccess)
+    return gpu_fail_alloc(l, err, "GPU memory refused (W4A4 dense repack)");
+  if (!w4a4_repack(t->type, dev[idx], rows, cols, dst, stream) || !gpu_stream_drain(stream))
+  {
+    (void)ledger_free(l, dst);
+    return osmos_fail(err, "%s: W4A4 repack failed", t->name);
+  }
+  (void)ledger_free(l, dev[idx]);
+  dev[idx] = dst;
+  w4_mask[idx] = 1u;
+  if (delta_bytes)
+    *delta_bytes += (int64_t)nb - (int64_t)t->bytes;
+  return true;
+}
+
+bool gpu_repack_w4a4_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *want, const uint8_t *skip_mask,
+                           uint8_t *w4_mask, int64_t *delta_bytes, void *stream, char err[OSMOS_ERR])
+{
+  if (!g || !dev || !w4_mask)
+    return true;
+  for (size_t i = 0; i < g->n_tensors; i++)
+  {
+    if ((want && !want[i]) || (skip_mask && skip_mask[i]))
+      continue;
+    if (!gpu_repack_w4a4_one(l, g, dev, w4_mask, &g->tensors[i], delta_bytes, stream, err))
+      return false;
+  }
+  return true;
+}
+
+bool gpu_repack_q5k_one(OsmosLedger *l, const Gguf *g, void **dev, const GgufTensor *t, int64_t *delta_bytes,
+                        void *stream, char err[OSMOS_ERR])
+{
+  if (!g || !dev || !t || t < g->tensors || (size_t)(t - g->tensors) >= g->n_tensors)
+    return true;
+  const size_t idx = (size_t)(t - g->tensors);
+  if (!dev[idx] || t->type != QUANT_Q5_K || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return true;
+  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
+  if (cols % QUANT_Q5_K_VALUES != 0 || rows % 16u != 0)
+    return true;
+  const uint64_t nb = QUANT_Q5_KR_BYTES(rows, cols);
+  void *dst = NULL;
+  if (ledger_malloc(l, &dst, nb) != hipSuccess)
+    return gpu_fail_alloc(l, err, "GPU memory refused (Q5_K repack)");
+  if (!quant_repack_q5k(dev[idx], rows, cols, dst, stream) || !gpu_stream_drain(stream))
+  {
+    (void)ledger_free(l, dst);
+    return osmos_fail(err, "%s: Q5_K repack failed", t->name);
+  }
+  (void)ledger_free(l, dev[idx]);
+  dev[idx] = dst;
+  if (delta_bytes)
+    *delta_bytes += (int64_t)nb - (int64_t)t->bytes;
+  return true;
+}
+
+bool gpu_repack_q5k_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *want, const bool *skip_mask,
+                          int64_t *delta_bytes, void *stream, char err[OSMOS_ERR])
+{
+  if (!g || !dev)
+    return true;
+  for (size_t i = 0; i < g->n_tensors; i++)
+  {
+    if ((want && !want[i]) || (skip_mask && skip_mask[i]))
+      continue;
+    if (!gpu_repack_q5k_one(l, g, dev, &g->tensors[i], delta_bytes, stream, err))
+      return false;
+  }
+  return true;
 }

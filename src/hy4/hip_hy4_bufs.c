@@ -58,7 +58,7 @@ AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l)
                         .gate = ATTN_GATE_NONE,
                         .block = ATTN_BLOCK_HEADS,
                         .ratio = sw ? 0 : (uint32_t)g->ix_pool,
-                        .unit = 32,
+                        .unit = ATTN_UNIT_MLA,
                         .slots = sw ? f->ring : 0,
                         .apart = true,
                         .max_tokens = f->max_tokens,
@@ -273,10 +273,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->eg_y, slot0_b},
       {(void **)&f->eg_u, slot1_b},
       {(void **)&f->eg_h, slot2_b},
+      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_read[] = {
       {(void **)&f->xe16, has_moe ? scap * xe * 2 : 0},
-      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_dec[] = {
       {(void **)&f->xq, has_moe ? n * L : 0},
@@ -303,8 +303,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->w4_wptr, w4_moe ? 3 * w4_ent * sizeof(void *) : 0},
   };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(max_u64(gpu_arena_bytes(moe_b1, moe_read, 2), gpu_arena_bytes(moe_b1, moe_dec, 8)),
-                                   gpu_arena_bytes(moe_b1, moe_w4, 6));
+  const uint64_t moe_end =
+      max_u64(max_u64(gpu_arena_bytes(moe_b1, moe_read, sizeof moe_read / sizeof *moe_read),
+                      gpu_arena_bytes(moe_b1, moe_dec, sizeof moe_dec / sizeof *moe_dec)),
+              gpu_arena_bytes(moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4));
 
   uint64_t peak = gpu_arena_bytes(0, ph_engram, 4);
   peak = max_u64(peak, gpu_arena_bytes(0, ph_head, 2));
@@ -337,9 +339,9 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   f->attn_part_sp_end =
       f->attn_part_sp ? gpu_arena_align(f->attn_part_sp_off + f->attn_part_sp_bytes) : f->scratch_bytes;
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
-  gpu_arena_carve(f->scratch, moe_b1, moe_read, 2);
-  gpu_arena_carve(f->scratch, moe_b1, moe_dec, 8);
-  gpu_arena_carve(f->scratch, moe_b1, moe_w4, 6);
+  gpu_arena_carve(f->scratch, moe_b1, moe_read, sizeof moe_read / sizeof *moe_read);
+  gpu_arena_carve(f->scratch, moe_b1, moe_dec, sizeof moe_dec / sizeof *moe_dec);
+  gpu_arena_carve(f->scratch, moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4);
   f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
 

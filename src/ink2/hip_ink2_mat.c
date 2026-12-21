@@ -4,6 +4,7 @@
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
 /* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR;
@@ -19,10 +20,7 @@ uint32_t ink2_type(const GgufTensor *t) { return ink2_repacks_q5k(t) ? QUANT_Q5_
 
 bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t)
 {
-  if (!f || !f->w4_m || !t)
-    return false;
-  const Gguf *m = f->w->model;
-  return t >= m->tensors && t < m->tensors + m->n_tensors && f->w4_m[t - m->tensors] != 0;
+  return f && gpu_tensor_flagged(f->w->model, f->w4_m, t);
 }
 
 uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t)

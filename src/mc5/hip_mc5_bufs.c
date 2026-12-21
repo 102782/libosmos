@@ -36,7 +36,7 @@ AttnCoreDesc mc5_attn_desc(const Mc5Forward *f)
                         .term = ATTN_TERM_NONE,
                         .gate = ATTN_GATE_VALUE,
                         .block = ATTN_BLOCK_HEADS,
-                        .unit = 128,
+                        .unit = ATTN_UNIT_HEADS,
                         .apart = false,
                         .max_tokens = f->max_tokens,
                         .max_keys = f->max_ctx,

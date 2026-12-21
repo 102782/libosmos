@@ -144,6 +144,24 @@ bool meta_rope_base_ok(GgufMeta *m, const char *key, float *out)
   return true;
 }
 
+bool meta_rope_base_valid(float base, int rope_dim)
+{
+  if (!isfinite(base) || !(base > 1.0f) || rope_dim < 2 || (rope_dim & 1))
+    return false;
+  const double p = pow((double)base, (double)(rope_dim - 2) / (double)rope_dim);
+  const float inv = (float)(1.0 / p);
+  return isfinite(p) && p > 0.0 && isfinite(inv) && inv > 0.0f;
+}
+
+bool meta_rope_base_for(GgufMeta *m, const char *key, int rope_dim, float *out)
+{
+  if (!meta_real(m, key, out))
+    return false;
+  if (!meta_rope_base_valid(*out, rope_dim))
+    return meta_fail(m, key, "not > 1 or overflows rotary frequencies");
+  return true;
+}
+
 bool meta_floats_pos(GgufMeta *m, const char *key, size_t n, float *out)
 {
   const GgufKv *kv = meta_find(m, key, GGUF_ARRAY);

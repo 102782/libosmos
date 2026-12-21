@@ -48,7 +48,7 @@ static uint32_t df_act_max_rows(uint64_t avail, uint32_t cols, bool need_part)
     return 0u;
   const uint64_t per_row = (uint64_t)cols + (need_part ? 2ull : 1ull) * (cols / FQ4_ACT_GROUP) * MG_F +
                            (cols / FQ4_GROUP) * MG_F;
-  const uint64_t pad = need_part ? 1024ull : 768ull;
+  const uint64_t pad = (need_part ? 4ull : 3ull) * GPU_ARENA_ALIGN;
   return avail > pad ? (uint32_t)((avail - pad) / per_row) : 0u;
 }
 
@@ -156,7 +156,8 @@ static bool h_df_ffn(void *c, const Q4xDflashLayer *L, uint32_t D, uint32_t ff, 
   /* General chunked path (e.g. n > f->act_d.cap_rows): carve both act_in and act_ff disjointly inside f->x16 */
   const uint64_t per_row = (uint64_t)D + (D / FQ4_ACT_GROUP) * MG_F + (D / FQ4_GROUP) * MG_F +
                            (uint64_t)ff + 2ull * (ff / FQ4_ACT_GROUP) * MG_F + (ff / FQ4_GROUP) * MG_F;
-  const uint32_t cap = f->x16_bytes > 2048ull ? (uint32_t)((f->x16_bytes - 2048ull) / per_row) : 0u;
+  const uint64_t pad = 8ull * GPU_ARENA_ALIGN;
+  const uint32_t cap = f->x16_bytes > pad ? (uint32_t)((f->x16_bytes - pad) / per_row) : 0u;
   if (!cap)
     return false;
   for (uint32_t off = 0; off < n; off += cap)

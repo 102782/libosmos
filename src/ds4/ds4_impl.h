@@ -578,7 +578,16 @@ Slots fwd_vram_slots(OsmosLedger *ledger);
 bool fwd_vram_upload(void *dev, const void *host, uint64_t bytes, void *ctx);
 bool fwd_dense(Forward *f, char *err);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
-void fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
+bool fwd_whole_init(Forward *f, char *err); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
+
+static inline void ds4_clamp_kv_synced(Seq *s)
+{
+  if (!s || !s->f)
+    return;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
+}
 /* keep (hip_ds4_keep.c; engine.h's contract): forward.h's checks before a build; a build's live experts, then their
    routers masked once the resident set holds the biases */
 bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);

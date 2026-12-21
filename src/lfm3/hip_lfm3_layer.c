@@ -256,9 +256,11 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   const bool fused_ffn = !ffn_any_w4 && !wd && !f->npu && read && ffn16 && dn16 &&
                          L->ffn_gate->type == L->ffn_up->type && mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) &&
                          n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
+  /* For Q8_0 decode/verify, mv_joint is faster at n = 1..4 while fused mv_gate_up_swiglu wins at n >= 5 */
+  enum { LFM3_Q8_SWIGLU_MIN_TOK = 5u };
   const bool fused_mv = !ffn_any_w4 && !wd && !f->npu && !read && L->ffn_gate->type == L->ffn_up->type &&
                         mv_gate_up_swiglu_ok(L->ffn_gate->type) &&
-                        (L->ffn_gate->type != QTYPE_Q8_0 || n >= 5u);
+                        (L->ffn_gate->type != QTYPE_Q8_0 || n >= LFM3_Q8_SWIGLU_MIN_TOK);
   double t0 = f->prof.level >= 2 ? now_us() : 0.0;
   bool ok = g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read, *xn16)
                                     : attention(f, run, runs, l, n, read, *xn16);

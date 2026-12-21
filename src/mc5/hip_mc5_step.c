@@ -120,6 +120,11 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
   }
   if (kept > f->logit_rows)
     return osmos_fail(err, "a step's kept rows past the logits' (Mc5Options' logit_rows)");
+  if (!read && !f->w4a4_experts && f->w->geo.n_layers > f->w->geo.n_dense &&
+      (uint64_t)n * (uint64_t)f->w->geo.n_used > MV_MAX_GROUP)
+    for (int l = f->w->geo.n_dense; l < f->w->geo.n_layers; l++)
+      if (!mc5_moe_q8(f, l))
+        return osmos_fail(err, "tokens * expert_used_count past MV_MAX_GROUP (use mc5_step_read or int8 experts)");
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");

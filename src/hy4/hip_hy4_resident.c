@@ -14,8 +14,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define READ_PIECE (64ull << 20)
-
 bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
@@ -126,39 +124,14 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
       mark_w4(m, want, L->sh_gate), mark_w4(m, want, L->sh_up), mark_w4(m, want, L->sh_down);
     }
   }
-  bool ok = true;
-  for (size_t i = 0; ok && i < m->n_tensors; i++)
-  {
-    const GgufTensor *t = &m->tensors[i];
-    if (!want[i] || !f->dev[i] || t->n_dims != 2 || !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
-      continue;
-    void *src = f->dev[i], *dst = NULL;
-    const uint64_t packed = w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
-    {
-      ok = gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 dense repack)");
-      break;
-    }
-    if (!w4a4_repack(t->type, src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, f->st) ||
-        !gpu_stream_drain(f->st))
-    {
-      (void)gpu_stream_drain(f->st);
-      ledger_free(f->ledger, dst);
-      ok = osmos_fail(err, "%s: W4A4 repack failed", t->name);
-      break;
-    }
-    ledger_free(f->ledger, src);
-    f->dev[i] = dst;
-    f->w4_m[i] = 1;
-    f->w4_dense_delta += (int64_t)packed - (int64_t)t->bytes;
-  }
+  const bool ok = gpu_repack_w4a4_table(f->ledger, m, f->dev, want, NULL, f->w4_m, &f->w4_dense_delta, f->st, err);
   free(want);
   return ok;
 }
 
 bool hy4_upload(Hy4Forward *f, char *err)
 {
-  return gpu_upload_table(f->ledger, f->w->model, READ_PIECE, not_resident, f, &f->dev, err) &&
+  return gpu_upload_table(f->ledger, f->w->model, GPU_READ_PIECE, not_resident, f, &f->dev, err) &&
          repack_dense_w4a4(f, err);
 }
 
@@ -256,8 +229,8 @@ bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_syn
 
 bool hy4_freqs(Hy4Forward *f, float base, uint32_t dim, float **out)
 {
-  float h[256];
-  if (!dim || (dim & 1u) || dim / 2 > 256 || !(base > 0.0f) || !isfinite(base))
+  float h[HY4_GEO_MAX_ROPE];
+  if (!dim || (dim & 1u) || dim / 2 > HY4_GEO_MAX_ROPE || !(base > 0.0f) || !isfinite(base))
     return false;
   for (uint32_t i = 0; i < dim / 2; i++)
   {

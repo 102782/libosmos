@@ -11,7 +11,7 @@ bool hy4_engram_offsets(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_
   const Hy4Geometry *g = &f->w->geo;
   const int L = g->n_engram, cols = engram_cols(f->eg), ng = engram_ngram(f->eg);
   const GgufTensor *t = f->w->engram_table;
-  int64_t rows[HY4_MAX_ENGRAM * 64];
+  int64_t rows[HY4_MAX_ENGRAM * HY4_MAX_ENGRAM_COLS];
   int32_t last[ENGRAM_MAX_NGRAM];
   if (L * cols > (int)(sizeof rows / sizeof *rows))
     return false;

@@ -152,13 +152,14 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     f->prof.t_head += t1 - part_t0;
     part_t0 = t1;
   }
-  /* Defer host sync on decode/verify steps (!read && honor_prompt && kept) so osmos_greedy / osmos_sample_batch
-     run back-to-back on f->st with a single wait; coherent mapped overflow still checked synchronously on read */
-  const bool need_sync = read || !honor_prompt || !kept || f->prof.level != 0;
-  if (ok && need_sync)
-    ok = gpu_stream_wait(f->wait_ev, f->st, !read);
+  /* Synchronize f->st before checking overflow or committing sequence state so osmos_logits() never reads
+     in-flight GPU buffers and any async GPU failure poisons the originating batch rather than the next step */
   if (ok)
-    f->st_busy = !need_sync, f->tok_busy = !need_sync;
+  {
+    ok = gpu_stream_wait(f->wait_ev, f->st, !read);
+    if (ok)
+      f->st_busy = false, f->tok_busy = false;
+  }
   if (f->prof.level >= 2)
     f->prof.t_wait += now_us() - part_t0;
   const int32_t over = ok && read ? *f->pin_overflow : 0;
