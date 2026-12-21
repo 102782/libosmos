@@ -92,6 +92,7 @@ int main() {
     OsmosLedger* stage = ledger_create_discrete(32 * GIB, 80 * GIB, 8 * GIB);
     CHECK(root != nullptr && stage != nullptr);
     ledger_share_ram(stage, root);
+    ledger_share_ram(root, stage);   // reversed call ignored (no self-cycle)
 
     CHECK(ledger_reserve_host(stage, 50 * GIB));
     void* ps = (void*) 0x4000;

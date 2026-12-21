@@ -180,10 +180,12 @@ void ledger_destroy(OsmosLedger *l)
 
 void ledger_share_ram(OsmosLedger *stage, OsmosLedger *primary)
 {
-  if (!stage || !primary || stage == primary || !stage->discrete || !primary->discrete || stage->ram_of)
+  if (!stage || !primary || !stage->discrete || !primary->discrete || stage->ram_of || stage->ram_others)
     return;
   if (primary->ram_of)
     primary = primary->ram_of;
+  if (stage == primary)
+    return;
   stage->ram_of = primary;
   primary->ram_others += stage->ram_taken;
 }
