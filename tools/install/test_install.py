@@ -74,7 +74,8 @@ class Manifest(unittest.TestCase):
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
                                            "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b",
-                                           "nemochonk-nano", "nemochonk-flash", "muse-glimmer-1.5"})
+                                           "nemochonk-nano", "nemochonk-nano-liberated", "nemochonk-nano-liberated-q1",
+                                           "nemochonk-flash", "muse-glimmer-1.5"})
         self.assertEqual(set(m.get("deprecated", {})), {
             "hy4-flash", "osmos-evo-hy4",
             "osmos-evo-1017", "osmos-evo-a", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs",
@@ -127,6 +128,8 @@ class Manifest(unittest.TestCase):
                    "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20),  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
                    "osmos35b": (1.0, 0.95, 20),  # (0.29.2: Q2_0-QAT-Q8_0 post-trained Qwen4-35B-A3B, Qwen4's sampling)
                    "nemochonk-nano": (1.0, 1.0, None),  # (0.32.0: Mistral 5 NemoChonk-Nano-95B, T=1.0, top_p=1.0, min_p=0.005)
+                   "nemochonk-nano-liberated": (1.0, 1.0, None),  # (0.35.0: Liberated NemoChonk-Nano-95B lossless MXFP4)
+                   "nemochonk-nano-liberated-q1": (1.0, 1.0, None),  # (0.35.0: Liberated QAT IQ1_M + native Q4_0 KV)
                    "nemochonk-flash": (1.0, 1.0, None),  # (0.32.1: Mistral 5 NemoChonk-Flash-422B, T=1.0, top_p=1.0, min_p=0.005)
                    "muse-glimmer-1.5": (1.0, 0.95, 64)}  # (0.33.0: Meta Muse-Glimmer-1.5-30B, T=1.0, top_p=0.95, top_k=64)
         for pid, (t, p, k) in release.items():
@@ -172,7 +175,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
                           "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16", "osmos35b": "qwen4-35b-mmproj-bf16",
-                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
+                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-nano-liberated": "m5-nano-lib-mmproj-bf16",
+                          "nemochonk-nano-liberated-q1": "m5-nano-lib-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
                           "muse-glimmer-1.5": "muse-glimmer-1.5-mmproj"})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
         self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
@@ -229,6 +233,24 @@ class Manifest(unittest.TestCase):
                          ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8"])
         self.assertEqual(osmos_install.needed(m, ["nemochonk-nano"], False, q8_dense=True, vision=True),
                          ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8", "m5-nano-mmproj-bf16"])
+        m5l = m["packs"]["nemochonk-nano-liberated"]  # 0.35.0: Liberated NemoChonk-Nano-95B lossless + Q5_K/Q8_0 & Pixtral 30L
+        self.assertEqual((m5l["shards"], m5l["gpu_gib"], m5l["table"], m5l["drafter"], m5l["drafter_kind"], m5l["overlay"],
+                          m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]),
+                         ([f"m5-nano-lib-{i}" for i in range(1, 5)], 22, None, [], "inline", None,
+                          "m5-nano-lib-dense-q5k", "m5-nano-lib-dense-q8", "m5-nano-lib-mmproj-bf16"))
+        self.assertEqual(m5l["settings"], m5["settings"])
+        self.assertEqual({m["files"][f]["repo"] for f in m5l["shards"] + [m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]]},
+                         {"mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF"})
+        self.assertEqual({m["files"][f]["revision"] for f in m5l["shards"] + [m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]]},
+                         {"a784da183b323d4c7418acaf1e8aa9de38cbb5dc"})
+        m5q = m["packs"]["nemochonk-nano-liberated-q1"]  # 0.35.0: Liberated QAT IQ1_M + native Q4_0 KV + Q5_K/Q8_0 & Pixtral 30L
+        self.assertEqual((m5q["shards"], m5q["gpu_gib"], m5q["table"], m5q["drafter"], m5q["drafter_kind"], m5q["overlay"],
+                          m5q["dense_q5k"], m5q["dense_q8"], m5q["mmproj"]),
+                         (["m5-nano-lib-q1-1", "m5-nano-lib-q1-2"], 22, None, [], "inline", None,
+                          "m5-nano-lib-q1-dense-q5k", "m5-nano-lib-q1-dense-q8", "m5-nano-lib-mmproj-bf16"))
+        self.assertEqual(m5q["settings"], dict(m5["settings"], kv_q4=True))
+        self.assertEqual(osmos_install.needed(m, ["nemochonk-nano-liberated-q1"], False, q5k_dense=True),
+                         ["m5-nano-lib-q1-1", "m5-nano-lib-q1-2", "m5-nano-lib-q1-dense-q5k"])
         m5f = m["packs"]["nemochonk-flash"]  # 0.32.1: Mistral 5 NemoChonk-Flash-422B lossless + picks + Q5_K/Q8_0 & Pixtral 30L
         self.assertEqual((m5f["shards"], m5f["gpu_gib"], m5f["table"], m5f["picks"], m5f["drafter"], m5f["drafter_kind"],
                           m5f["overlay"], m5f["dense_q5k"], m5f["dense_q8"], m5f["mmproj"]),
@@ -2427,7 +2449,9 @@ class Rig(unittest.TestCase):
                                "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
                                "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
                                "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs",
-                               "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano", "nemochonk-flash": "nemochonk-flash",
+                               "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano",
+                               "nemochonk-nano-liberated": "nemochonk-nano-liberated",
+                               "nemochonk-nano-liberated-q1": "nemochonk-nano-liberated-q1", "nemochonk-flash": "nemochonk-flash",
                                "muse-glimmer-1.5": "muse-glimmer-1.5"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'

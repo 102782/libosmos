@@ -101,7 +101,7 @@ static bool mtp_seed_kv(M5Forward *f, M5Seq *const *seqs, const int32_t *pstart,
                  : ops_rms(f->mtp_x, D, D, F->attn_norm, g->rms_eps, total_kv, f->xn, D, f->st)) &&
        m5_mat_pair(f, M->dsa.k, HD, f->dsa_k, M->dsa.v, HD, f->dsa_v, f->xn, D, total_kv, read, &dsa_ready) &&
        m5_mat_on(f, M->dsa.ix_k, ID, f->dsa_ik, f->xn, D, total_kv, read, &dsa_ready) &&
-       m5_dsa_kv_store(&db, f->dsa_k, f->dsa_v, HD, g->mtp_fp8_kv, f->st) &&
+       m5_dsa_kv_store(&db, f->dsa_k, f->dsa_v, HD, f->mtp_kv_fmt, f->st) &&
        m5_dsa_ix_k_store(&db, f->dsa_ik, F->ix_k_norm_w, F->ix_k_norm_b, g->ix_eps, ID, f->st);
   return ok;
 }
@@ -142,7 +142,7 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
 
   const M5Geometry *g = &f->w->geo;
   const uint64_t D = (uint64_t)g->n_embd;
-  const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+  const uint64_t mtp_kv_row = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)g->head_dim);
   bool ok = true;
   uint32_t kv_seq = 0, off = 0;
   for (uint32_t i = 0; ok && i < ntodo; i++)
@@ -181,7 +181,7 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   const bool read = f->last_read;
   bool launched = (off > 0);
   if (ok && off > 0)
-    ok = mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
+    ok = m5_ctrl_sync(f) && mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
   /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring in batched GPU launches */
   M5TailCopy tail_batch[M5_TAIL_BATCH_MAX];
   uint32_t n_tail = 0;

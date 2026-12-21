@@ -69,6 +69,9 @@ typedef struct Q4xOptions
   bool int4;         /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
+  uint32_t lanes;  /* planned concurrent sequence lanes for discrete-GPU VRAM reserve sizing (0: 1 lane) */
+  int devices[8];  /* explicit GPU device IDs for multi-GPU layer split (n_devices <= 1: single current device) */
+  uint32_t n_devices;
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32
@@ -96,6 +99,8 @@ bool q4x_forward_kv_full(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
 float q4x_forward_resident_frac(const Q4xForward *f);
+void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                           size_t note_cap);
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us);
 /* npu_run's calls, launches and the host's time in them; the parts wanted, and those the tables' whole entries gave */
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,

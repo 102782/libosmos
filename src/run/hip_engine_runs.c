@@ -1,6 +1,7 @@
 /* the families' shared engine glue (engine_impl.h): a batch's runs, the GPU's room, picks files */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -82,11 +83,13 @@ void osmos_gguf_bytes(const Gguf *g, const Gguf *extra, uint64_t *raw_out, uint6
     {
       const GgufTensor *t = &x->tensors[i];
       uint64_t tb = t->bytes;
-      if (t->n_dims >= 2 && (t->dims[0] % W4A4_GROUP) == 0 && (t->dims[1] % W4A4_TILE_ROWS) == 0)
+      if (k == 0 && t->n_dims >= 2 && (t->dims[0] % W4A4_GROUP) == 0 && (t->dims[1] % W4A4_TILE_ROWS) == 0 &&
+          strcmp(t->name, "token_embd.weight") != 0 && strcmp(t->name, "output.weight") != 0 &&
+          w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
       {
         const uint64_t v = gguf_values(t);
         const uint64_t packed = (v / ((uint64_t)W4A4_TILE_ROWS * W4A4_GROUP)) * W4A4_SUBTILE_BYTES;
-        if (packed && packed < tb)
+        if (packed)
           tb = packed;
       }
       w4 += tb;

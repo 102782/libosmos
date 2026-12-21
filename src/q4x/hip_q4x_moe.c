@@ -46,7 +46,7 @@ static bool host_route(Q4xForward *f, int l, uint32_t e, MoeRoute *rt)
   *rt = (MoeRoute){f->h_by, f->h_row, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E, f->h_gidx, f->h_hidx,
                    f->h_est, 0, 0};
   return moe_route(f->h_pin_ids, e, k, E, MM_TILE, rt) &&
-         moe_experts_in_memory(f->mem, false, NULL, (uint32_t)l, E, rt, e, f->h_ex, NULL);
+         moe_experts_in_memory(f->ex.mem, false, f->h_tab, (uint32_t)l, E, rt, e, f->h_ex, NULL);
 }
 
 static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4xExpertTiles *et, uint32_t D, uint32_t ff)
@@ -162,12 +162,13 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   const bool model_layer = L >= f->w->layer && L < f->w->layer + g->n_layers;
   const bool mtp_layer = f->mtp && L == &f->mtp->layer;
   const bool tab = (f->exp_tab && model_layer) || (f->mtp_exp_tab && mtp_layer);
-  const bool streamed = f->mem && !f->exp_tab && model_layer;
+  const bool streamed = f->ex.mem && !f->exp_tab && model_layer;
   for (int i = 0; i < Q4X_GROUP_TENSORS; i++)
   {
     et.ptr[i] = b->ptr + (uint64_t)i * bd.entries;
     if (f->exp_tab && model_layer)
-      et.tab[i] = (const void *const *)f->exp_tab + ((uint64_t)(L - f->w->layer) * Q4X_GROUP_TENSORS + (uint64_t)i) * E;
+      et.tab[i] = (const void *const *)f->exp_tab +
+                  ((uint64_t)((int)(L - f->w->layer) - f->layer_lo) * Q4X_GROUP_TENSORS + (uint64_t)i) * E;
     else if (f->mtp_exp_tab && mtp_layer)
       et.tab[i] = f->mtp_exp_tab + (uint64_t)i * E;
     else if (!streamed)
@@ -260,7 +261,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
                  : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
                     (tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
                                      b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
-                         : host_q8(f, (int)(L - f->w->layer), chunk, e, &q8n, &sidx)));
+                         : host_q8(f, (int)(L - f->w->layer) - f->layer_lo, chunk, e, &q8n, &sidx)));
     const bool wait_sh = f->moe_side;
     f->moe_side = false;
     return tables && q8_experts(&q8n, NULL) &&
@@ -270,7 +271,7 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   if (!q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL))
     return false;
   /* each expert read once for up to 128 of the step's tokens that picked it (q4x_expert_tiles, mm_group) */
-  if ((streamed ? !host_tiles(f, (int)(L - f->w->layer), e, &bd, &et, D, ff)
+  if ((streamed ? !host_tiles(f, (int)(L - f->w->layer) - f->layer_lo, e, &bd, &et, D, ff)
                 : !q4x_expert_tiles(b->ids, e, k, E, D, ff, &et, NULL)))
     return false;
   /* the NPU's share of a prompt step's whole entries, taken from the step's tables (et: b's, or a streamed layer's

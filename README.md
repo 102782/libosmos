@@ -1,6 +1,6 @@
 # libosmos
 
-Local AI inference engine in C and HIP for **AMD Strix Halo (128 GB)**. No Python at runtime.
+Local AI inference engine in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. No Python at runtime.
 
 Run 1.7B–768B models at 256K–1M context — including multiple concurrent coding agents — behind a single OpenAI-compatible HTTP server (`osmos-api`). Every output is **bit-exact** across 1–16 concurrent streams, plain or speculatively drafted.
 
@@ -35,6 +35,8 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | --- | --- | --- | --- |
 | `muse-glimmer-1.5` | Muse-Glimmer-1.5-30B *(Meta dense W4A8 + DFlash2 + ViT-G/14)* | 17.6 GB · 1M | `python3 tools/install/osmos_install.py muse-glimmer-1.5 --serve` |
 | `nemochonk-nano --q8-dense` | NemoChonk-Nano-95B *(Mistral 5, Q8_0 dense + MXFP4/MXFP8)* | 61.6 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-nano --q8-dense --serve` |
+| `nemochonk-nano-liberated` | NemoChonk-Nano-95B-liberated *(Mistral 5, lossless MXFP4 + BF16/Q8/Q5_K)* | 58.5 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-nano-liberated --serve` |
+| `nemochonk-nano-liberated-q1` | NemoChonk-Nano-95B-liberated *(QAT `IQ1_M` + `--kv-q4`, fits 1×32 GB GPU)* | 31.0 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-nano-liberated-q1 --serve` |
 | `nemochonk-flash --q5k-dense` | NemoChonk-Flash-422B *(Mistral 5, 24B active, Q5_KR + MXFP4)* | 265 GB · 1M | `python3 tools/install/osmos_install.py nemochonk-flash --q5k-dense --serve` |
 | `osmos35b` | osmos35b (Q2 QAT + Q8 dense) | 57.5 GB · 1M | `python3 tools/install/osmos_install.py osmos35b --serve` |
 | `qwen4-35b-a3b-gsq-iq3xxs` | Qwen4-35B-A3B (GSQ-RCO) | 56.5 GB · 1M | `python3 tools/install/osmos_install.py qwen4-35b-a3b-gsq-iq3xxs --serve` |
@@ -61,12 +63,14 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 > **Whole-engine opt-in W4A4 (`--int4` / `--int4-dense`):** pass `--int4` to any pack (all 8 families) to repack eligible dense projections and routed MoE experts in-place on GPU to `W4H32` (`RHT32` Walsh-Hadamard rotation + `gs=32` signed INT4, native `gfx1151` `iu4` WMMA, 0-ULP bit-exact across `S=1..16` and drafted/plain) while keeping state-boundary projections (`K/V`, post-mixer outputs, and residual/indexer/control gates) in source precision — cutting VRAM up to **1.70×–1.83×**, lifting decode **+28–72%**, and lifting long-context prefill up to **+28%** (`qwen4-35b-a3b-fp8 --int4`: `37.8 → 22.2 GiB`, **`102.4 / 115.8 tok/s`** coding session, **`87.1 / 324.3 tok/s`** drafted `S=1/8`, **`2,901 / 2,576 tok/s`** 4K/128K prefill, **`99.0%` GSM8K / `92.1%` HE**; `minicpm5 --int4`: `16.3 → 9.6 GiB`, **`91.0 / 97.9 tok/s`** session, **`131.5 / 410.5 tok/s`** drafted `S=1/8`, **`4,997 tok/s`** 4K prefill, **`97.0%` GSM8K / `78.7%` HE**; `nemochonk-nano --int4`: **`63.8 / 61.4 tok/s`** session, **`54.9 / 154.0 / 198.8 tok/s`** drafted `S=1/8/16`, **`2,067 / 1,794 / 800 tok/s`** 4K/128K/1M prefill, **10/10 · 1/1 @ 1M needle recall**, **`99.0%` GSM8K / `95.1%` HE**). On oversized MoEs whose W4H32 experts don't fit in RAM, `--int4` refuses cleanly with exact byte counts; pass **`--int4-dense`** to keep routed experts in source precision.
 
 <details>
-<summary>All 18 packs &amp; installer flags (<code>--int4</code>, <code>--int4-dense</code>, <code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
+<summary>All 20 packs &amp; installer flags (<code>--int4</code>, <code>--int4-dense</code>, <code>--q5k-dense</code>, <code>--q8-dense</code>, <code>--dflash2</code>, <code>--vision</code>, <code>--recur</code>, <code>--liberated</code>, <code>--npu</code>)</summary>
 
 | Pack | Size | Context | Notes |
 | --- | --- | ---: | --- |
 | `muse-glimmer-1.5` | 15.7 GB + 1.88 GB DFlash2 *(+1.66 GB `--vision`)* | 1M | Official Meta dense 30B INT4-QAT (`W4A8` `FQ4` trunk + `FQ4` DFlash-2 `B=16` + hybrid F16 SWA-2048 & `Q4_1` paged global KV; **23.1 GiB all-resident @ 1M**, **106.0** greedy / **90.4** sampled session, **167.1 tok/s** `S=8`, **613 / 413 / 329 / 291 tok/s** 4K/128K/256K/340K prefill, **98.0% GSM8K**); supports `--vision` (ViT-G/14) |
 | `nemochonk-nano` | 58.5 GB *(+3.1 GB `--q8-dense`, +3.3 GB `--vision`)* | 1M | Lossless Mistral 5 95B-A7B (`MXFP4` experts + `MXFP8` attn/shared + `BF16` GDP/dense + inline MoE MTP; **59.8–64.2 GiB all-resident @ 1M**, **63.8 tok/s** session / **154.0** (`198.8` @ `S=16`) drafted / **2,067 / 800 tok/s** 4K/1M prefill w/ `--int4`, **10/10 · 1/1 @ 1M needle recall**, **97.6% HumanEval**); supports `--int4`, `--q8-dense`, `--vision` |
+| `nemochonk-nano-liberated` | 58.5 GB *(+3.1 GB `--q8-dense`, +2.0 GB `--q5k-dense`, +3.3 GB `--vision`)* | 1M | Liberated lossless Mistral 5 95B-A7B (`MXFP4` routed experts + `BF16` dense + inline MoE MTP); supports `--int4`, `--q8-dense`, `--q5k-dense`, `--vision` |
+| `nemochonk-nano-liberated-q1` | 31.0 GB *(+2.0 GB `--q5k-dense`, +3.1 GB `--q8-dense`, +3.3 GB `--vision`)* | 1M | Single-32 GB GPU 95B-A7B (`QAT-IQ1_M` routed experts + `Q5_K` dense overlay + native `--kv-q4` paged KV: **28.4 GiB @ 128K** on 1×RTX 5090, **216.9** drafted `S=1` / **521.7 tok/s** plain `S=8`, **46.9 s** 4×8 agents; on Strix Halo **30.6 GiB all-resident @ 1M**, **156.0** (`181.5` @ `S=16`) drafted / **135.2** (`176.3` @ `S=16`) plain, **137.2 s** 4×8 agents, **144.5 tok/s** SSD tput `S=8`) |
 | `nemochonk-flash` | 254.9 GB *(+10.3 GB `--q5k-dense`, +15.9 GB `--q8-dense`, +3.4 GB `--vision`)* | 1M | Lossless Mistral 5 422B-A24B (512 experts × 10 active, `MXFP4` experts + `BF16` attn/shared/GDP/dense + inline MoE MTP + `osmos-picks.bin`; **11.7 tok/s** session / **188 tok/s** TTFT w/ `--q5k-dense`, `KLD 0.016`); supports `--q5k-dense`, `--q8-dense`, `--vision` |
 | `osmos35b` | 16.6 GB + 41 GB Engram (SSD) | 1M | Q2_0-QAT + 6 FP8 layers + Q8_0 dense (~34 GiB all-resident); liberated + post-trained; supports `--dflash2`, `--vision`, `--recur` |
 | `qwen4-35b-a3b-gsq-iq3xxs` | 15.5 GB + 41 GB Engram (SSD) | 1M | Fastest 35B MoE (~29 GiB RAM); supports `--dflash2`, `--vision`, `--recur` |
@@ -97,6 +101,7 @@ Installer flags:
   (DeepSeek-V4.1-Flash, or a small GPU).
 - `--q5k-dense`: apply an opt-in `Q5_K` dense overlay (repacked in-place to tiled `Q5_KR` on GPU) without modifying base shards: on **Mistral 5 Flash** (`nemochonk-flash` 10.3 GB: **KLD 0.0160** vs BF16, `−18.3 GiB` VRAM -> `+1,675` resident experts, **11.7 tok/s** session / **+45% to +72%** over lossless); on **DeepSeek-V4.1-Flash-1214** (4.25 GB: `−0.8 GiB` VRAM, best on `osmos-evo-1214-s`, `ud-q2_k_xl-1214`, and greedy/multi-stream `ud-iq1_m-1214`).
 - `--q8-dense`: apply an opt-in `Q8_0` dense overlay on **Mistral 5** (`nemochonk-nano` 3.1 GB / `nemochonk-flash` 15.9 GB: GDP, latent MoE, and `lm_head` tensors; **KLD 0.0033 / 0.0041** vs BF16, `−2.5 / −13.1 GiB` VRAM, lossless `token_embd`, routers, DSA indexers, convs, and norms).
+- `kv_q4` (not an installer flag: `osmos-serve --kv-q4`, or `"kv_q4": true` in a pack's `osmos.json`; `nemochonk-nano-liberated-q1` ships with it on): native `Q4_0` paged KV cache on **Mistral 5** (`m5`, `18 B / 32` elements — cuts DSA + MTP KV cache memory to ~`3.0 GiB @ 1M`, enabling 95B `nemochonk-nano-liberated-q1` at 1M context on a single 32 GB GPU).
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4, Mistral 5 (Pixtral 30L), and Muse-Glimmer-1.5 (ViT-G/14) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
@@ -150,7 +155,7 @@ Common options:
 Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
 - **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`, `min_p`
-- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
+- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
 - **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
 </details>
@@ -187,6 +192,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen4-35b-a3b-fp8` | 32K | 30.0 / 52.2 / 86.3 / **136.1 tok/s** | 63.9 / 99.9 / 159.9 / **213.0 tok/s** |
 | `muse-glimmer-1.5` *(30B dense)* | 32K | 13.7 / 26.3 / 51.6 / **99.4 tok/s** *(97.6 clean)* | 52.2 / 80.0 / 122.8 / **167.1 tok/s** *(134.5 clean)* |
 | `muse-glimmer-1.5 --int4` *(30B W4A4+FQ4)* | 32K | 12.7 / 24.7 / 48.7 / **94.1 tok/s** *(92.4 clean)* | 26.0 / 60.0 / 97.9 / **159.8 tok/s** *(133.8 clean)* |
+| `nemochonk-nano-liberated-q1 --q5k-dense` *(95B `IQ1_M`, `--kv-q4`)* | 32K *(64K S=16)* | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(148.0 clean · **181.5** / 168.1 S=16)* |
 | `nemochonk-nano --int4` *(95B W4A4)* | 32K *(64K S=16)* | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(145.4 clean · **198.8** / 185.6 S=16)* |
 | `nemochonk-nano --q8-dense` *(95B)* | 32K *(64K S=16)* | 34.4 / 57.7 / 90.7 / **121.2 tok/s** *(158.9 S=16)* | 49.3 / 81.5 / 106.9 / **140.0 tok/s** *(133.7 clean · **169.6** / 160.5 S=16)* |
 | `nemochonk-nano` *(95B lossless)* | 32K *(64K S=16)* | 24.5 / 43.3 / 72.8 / **104.6 tok/s** *(133.5 S=16)* | 39.3 / 65.8 / 91.6 / **123.3 tok/s** *(112.7 clean · **148.5** / 138.3 S=16)* |
@@ -220,9 +226,9 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 | Metric | `osmos1.7b-q4` | `osmos1.7b-q8` | `osmos35b` | `qwen4-gsq` | `qwen4-q4` | `qwen4-fp8` | `minicpm5` | `inkling-2-mini` | `muse-glimmer-1.5` | `nemochonk-nano` (`Q8`) | `1214-s` (`--q5k-dense`) | `ud-iq1_m-1214` | `1214` (`--q5k-dense`) | `ud-q2_k_xl-1214` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (32 turns) | **48.5 s** (`48.4 s` plain) | **55.2 s** (`56.7 s` plain) | **83.4 s** | **86.6 s** | **93.5 s** | **98.0 s** | **97.4 s** | **143.5 s** | **269.1 s** (`380.5 s` plain) | **292.9 s** (**291.5 s** / `132.5 s` `--int4`) | **333.6 s** (**334.7 s**) | **380.8 s** | **498.0 s** (**505.5 s**) | **932.2 s** |
-| First token, p50 / p95 | **0.21 / 3.02 s** | 0.25 / 3.00 s | **0.71 / 8.08 s** | 0.73 / 9.37 s | 0.98 / 9.55 s | 0.73 / 9.00 s | **0.70 / 6.99 s** | 1.31 / 15.86 s | **2.67 / 39.97 s** | 2.75 / 30.38 s (**0.78 / 12.00 s** `--int4`) | 4.51 / 36.90 s (**4.77 / 36.69 s**) | 6.57 / 47.33 s | 8.29 / 50.63 s (9.53 / 64.06 s) | 14.19 / 84.54 s |
-| Turn done, p50 / p95 | **2.63 / 6.58 s** | 3.86 / 7.45 s | **5.81 / 15.35 s** | 6.28 / 16.73 s | 7.67 / 17.15 s | 7.53 / 18.10 s | **7.57 / 15.82 s** | 12.12 / 29.68 s | **18.34 / 70.13 s** | 25.42 / 75.39 s (**9.51 / 24.41 s** `--int4`) | 37.41 / 74.99 s (**31.38 / 74.67 s**) | 35.25 / 91.03 s | 52.66 / 106.56 s (52.35 / 119.18 s) | 104.43 / 202.17 s |
+| Wall time (32 turns) | **48.5 s** (`48.4 s` plain) | **55.2 s** (`56.7 s` plain) | **83.4 s** | **86.6 s** | **93.5 s** | **98.0 s** | **97.4 s** | **143.5 s** | **269.1 s** (`380.5 s` plain) | **292.9 s** (**291.5 s** / `132.5 s` `--int4` / `137.2 s` `Q1`) | **333.6 s** (**334.7 s**) | **380.8 s** | **498.0 s** (**505.5 s**) | **932.2 s** |
+| First token, p50 / p95 | **0.21 / 3.02 s** | 0.25 / 3.00 s | **0.71 / 8.08 s** | 0.73 / 9.37 s | 0.98 / 9.55 s | 0.73 / 9.00 s | **0.70 / 6.99 s** | 1.31 / 15.86 s | **2.67 / 39.97 s** | 2.75 / 30.38 s (**0.78 / 12.00 s** `--int4` · **0.84 / 10.99 s** `Q1`) | 4.51 / 36.90 s (**4.77 / 36.69 s**) | 6.57 / 47.33 s | 8.29 / 50.63 s (9.53 / 64.06 s) | 14.19 / 84.54 s |
+| Turn done, p50 / p95 | **2.63 / 6.58 s** | 3.86 / 7.45 s | **5.81 / 15.35 s** | 6.28 / 16.73 s | 7.67 / 17.15 s | 7.53 / 18.10 s | **7.57 / 15.82 s** | 12.12 / 29.68 s | **18.34 / 70.13 s** | 25.42 / 75.39 s (**9.51 / 24.41 s** `--int4` · **14.42 / 21.80 s** `Q1`) | 37.41 / 74.99 s (**31.38 / 74.67 s**) | 35.25 / 91.03 s | 52.66 / 106.56 s (52.35 / 119.18 s) | 104.43 / 202.17 s |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
@@ -236,6 +242,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen4-35b-a3b-fp8` | 108.4 / 136.2 / 187.8 / **233.4 tok/s** | 30.1 / 52.2 / 75.4 / **105.3 tok/s** | **106.9 s** |
 | `minicpm5` *(v0.34.3)* | 122.4 / 153.0 / 169.8 / **207.9 tok/s** | 67.5 / 98.4 / 126.7 / **160.8 tok/s** | **84.1 s** |
 | `muse-glimmer-1.5` *(30B dense, v0.34.3)* | 62.8 / 90.1 / 102.8 / **156.2 tok/s** | 13.7 / 26.0 / 42.3 / **65.9 tok/s** | **242.8 s** |
+| `nemochonk-nano-liberated-q1 --q5k-dense` *(95B `IQ1_M`, `--kv-q4`)* | 65.1 / 93.7 / 127.8 / **144.5 tok/s** | 44.1 / 74.7 / 120.7 / **136.0 tok/s** | **139.2 s** (`143.8 s` plain) |
 | `nemochonk-nano --q8-dense` | 54.8 / 75.4 / 91.9 / **112.2 tok/s** | 32.2 / 53.1 / 75.1 / **94.4 tok/s** | **220.2 s** |
 | `nemochonk-nano` *(lossless)* | 44.8 / 64.7 / 83.2 / **94.1 tok/s** | 23.4 / 40.6 / 59.2 / **78.7 tok/s** | **239.8 s** |
 | `inkling-2-mini` | 37.4 / 44.9 / 69.2 / **82.6 tok/s** | 28.9 / 36.2 / 53.8 / **65.5 tok/s** | **170.7 s** |
@@ -462,6 +469,55 @@ Drafted decode on `nemochonk-nano` across `4K / 16K / 32K / 64K / 128K` (`calib1
 
 ---
 
+## Performance (NVIDIA Blackwell — 1× & 2× RTX 5090)
+
+Measured on **2× NVIDIA GeForce RTX 5090** (`sm_120`, 32 GB GDDR7 each, PCIe 5.0 ×16, driver `580.178.04`), **AMD Ryzen Threadripper 7960X** (24C/48T), **96 GB quad-channel DDR5-6400**, **Samsung 990 PRO 4 TB** NVMe, **CUDA 13.0** (`clang 20.1.2`, Linux `7.0`). Built with `make -j12 cuda cuda-serve` (zero cuBLAS / TensorRT-LLM dependency, native `sm_120` IMMA `s4`/`s8` & F16/BF16 WMMA kernels, bandwidth-tiered VRAM → pinned DDR5 → NVMe Membrane, and multi-GPU pipeline split via `--devices 0,1`). Every run below is **0-ULP bit-exact** (0 token diffs across stream counts, plain vs drafted, DFlash2 vs inline MTP, and SSD slot swaps).
+
+### Multi-stream decode (`tools/serve/decode_bench.py`, 2K prompt / 128 decode)
+
+| Pack · Config | GPUs | Plain: 1 / 2 / 4 / 8 streams | Drafted: 1 / 2 / 4 / 8 streams *(S=max clean)* |
+| --- | --- | ---: | ---: |
+| `qwen4-35b-a3b-fp8 --int4` *(inline MTP)* | 1×5090 | 137.5 / 254.1 / 473.8 / **794.7 tok/s** | 263.1 / 605.9 / 716.3 / **916.1 tok/s** *(801.3 clean)* |
+| `qwen4-35b-a3b-fp8 --int4 --dflash2` *(Q8_0)* | 1×5090 | *(same hashes as MTP)* | 212.4 / 456.5 / 590.9 / **691.3 tok/s** *(639.8 clean)* |
+| `osmos35b` *(inline MTP)* | 1×5090 | 129.0 / 237.7 / 452.9 / **766.5 tok/s** | 223.1 / 497.4 / 673.3 / **779.2 tok/s** *(742.7 clean)* |
+| `muse-glimmer-1.5` *(30B dense W4A8 + DFlash2)* | 1×5090 | 85.3 / 164.8 / 328.5 / **635.4 tok/s** | 178.6 / 286.8 / 492.8 / **654.4 tok/s** *(608.6 clean)* |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B `IQ1_M`)* | 1×5090 | 178.3 / 300.3 / 448.8 / **521.7 tok/s** | **216.9** / 293.3 / 416.1 / 391.8 tok/s *(384.8 clean)* |
+| `qwen4-35b-a3b-fp8` *(lossless FP8, inline MTP)* | 2×5090 | 114.9 / 210.8 / 360.9 / **605.4 tok/s** | 250.8 / 533.5 / 578.0 / **732.0 tok/s** *(605.3 clean)* |
+| `nemochonk-nano-liberated --q8-dense --int4` *(95B)* | 2×5090 | 194.4 / 352.9 / **483.8 tok/s** *(S=1/2/4)* | 276.0 / 405.1 / **533.2 tok/s** *(516.7 clean, S=1/2/4)* |
+| `nemochonk-nano-liberated --q8-dense` *(95B MXFP4)* | 2×5090 | 161.2 / 306.5 / 448.1 / **589.5 tok/s** | 212.0 / 360.4 / 453.6 / **540.4 tok/s** *(531.8 clean)* |
+| `nemochonk-nano-liberated --int4` *(95B BF16)* | 2×5090 | 177.3 / **328.0 tok/s** *(S=1/2 · 486.3 S=4)* | 260.4 / **413.0 tok/s** *(377.9 clean, S=1/2)* |
+| `nemochonk-nano-liberated` *(95B BF16 lossless)* | 2×5090 | 131.2 / 258.8 / 416.7 / **574.5 tok/s** | 177.7 / 299.2 / 394.6 / **457.6 tok/s** *(450.5 clean)* |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T CPU)* | 2×5090 | 20.7 / 30.8 / **40.0 tok/s** *(S=1/2/4)* | 24.4 / 31.8 / **41.5 tok/s** *(39.5 clean, S=1/2/4)* |
+
+### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, `ctx=128K`, 32/32 turns, 28/28 in-place)
+
+| Pack · Config | GPUs | VRAM (+ RAM) | Wall (`32 turns`) | TTFT `p50 / p95` | Turn done `p50 / p95` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `qwen4-35b-a3b-fp8 --int4` | 1×5090 | `28.9 GiB` *(281K KV)* | **42.3 s** | **0.21 / 3.28 s** | **2.03 / 6.01 s** |
+| `osmos35b` | 1×5090 | `20.0 GiB` | **42.6 s** | **0.28 / 4.36 s** | **1.86 / 6.71 s** |
+| `nemochonk-nano-liberated --q8-dense --int4 --kv-q4` | 2×5090 | `57.3 GiB` *(128K KV)* | **42.6 s** | **0.22 / 2.75 s** | **1.99 / 5.22 s** |
+| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | `48.2 GiB` *(512K KV)* | **45.1 s** | **0.25 / 3.74 s** | **2.45 / 6.54 s** |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | `28.4 GiB` *(128K KV)* | **46.9 s** | **0.31 / 3.70 s** | **2.44 / 7.09 s** |
+| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | `56.2 GiB` *(128K KV)* | **47.7 s** | **0.26 / 3.40 s** | **2.49 / 6.32 s** |
+| `nemochonk-nano-liberated` *(95B BF16 lossless)* | 2×5090 | `58.1 + 0.7 GiB` *(24T CPU)* | **53.2 s** | **0.35 / 3.96 s** | **3.32 / 7.50 s** |
+| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | `18.8 GiB` *(256K KV)* | **59.5 s** | **0.32 / 6.06 s** | **2.66 / 10.08 s** |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T CPU)* | 2×5090 | `58.5 + 79.5 GiB` | **1009.2 s** | 26.86 / 109.14 s | 104.13 / 229.59 s |
+
+*(The `agent_bench.py` seed-1 workload includes ~20 s of simulated per-agent tool sleep across 7 pauses; 35B–95B models clear all 32 turns on 1–2× RTX 5090 in 42–53 s total wall time with 0.21–0.35 s median TTFT and 28/28 in-place KV hits.)*
+
+### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`, `S=1..8`, 0-diff bit-exact)
+
+| Pack · Config | GPUs | Drafted: 1 / 2 / 4 / 8 streams | Plain: 1 / 2 / 4 / 8 streams | `S=8` wall | Prefill · SSD TTFT p50 (`S=8`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `qwen4-35b-a3b-fp8 --int4` *(64K KV)* | 1×5090 | 288.8 / 411.9 / 606.5 / **796.5 tok/s** | 136.3 / 230.8 / 437.2 / **720.7 tok/s** | **28.9 s** *(30.1 s plain)* | **6,171 tok/s** · **2.97 s** |
+| `osmos35b` | 1×5090 | 302.8 / 410.9 / 637.5 / **772.6 tok/s** | 136.1 / 210.9 / 425.1 / **722.8 tok/s** | **31.1 s** *(32.0 s plain)* | **5,320 tok/s** · **3.21 s** |
+| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | 262.4 / 398.7 / 536.8 / **661.9 tok/s** | 116.6 / 193.1 / 354.3 / **551.7 tok/s** | **33.2 s** *(36.3 s plain)* | **5,448 tok/s** · **3.04 s** |
+| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | 166.4 / 276.8 / 411.1 / **585.2 tok/s** | 81.5 / 158.1 / 312.6 / **602.1 tok/s** | **46.1 s** *(46.8 s drafted)* | **3,566 tok/s** · **4.67 s** |
+| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | 262.6 / 376.0 / 450.5 / **515.9 tok/s** | 183.4 / 306.9 / 411.3 / **511.4 tok/s** | **41.4 s** *(42.2 s plain)* | **5,267 tok/s** · **5.54 s** |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | 290.4 / 381.0 / **424.6** / 391.3 tok/s | 209.1 / 350.7 / 450.7 / **501.6 tok/s** | **44.3 s** *(54.3 s drafted)* | **5,207 tok/s** · **3.33 s** |
+
+---
+
 ## How it works
 
 `libosmos` is built from scratch in C11 and HIP for **unified-memory APUs** (AMD Strix Halo, 128 GB LPDDR5X shared between CPU and Radeon 8060S), eliminating discrete-GPU host/device copy overhead and keeping Python completely out of the serving path.
@@ -478,13 +534,21 @@ Drafted decode on `nemochonk-nano` across `4K / 16K / 32K / 64K / 128K` (`calib1
 
 ## Build & test
 
-Requires Linux on AMD Strix Halo (`gfx1151`), **ROCm / HIP 7.15+** *(avoid ROCm 7.2, which triggers false f16 range overflows)*, and NVMe SSD with `O_DIRECT`.
+**AMD Strix Halo (`gfx1151`, ROCm / HIP 7.15+)** *(avoid ROCm 7.2, which triggers false f16 range overflows)*:
 
 ```sh
 make -j16 && make -j16 serve api       # libosmos.a, libosmos_hip.a, bin/osmos-serve, bin/osmos-api
 make tests && make asan && make tsan   # host unit tests & sanitizers
 make api-test && python3 tools/install/test_install.py
 make gpu-tests                         # GPU & whole-model bit-exactness suites
+```
+
+**NVIDIA Blackwell / CUDA (`sm_120`, CUDA 13.0 + Clang 20+):**
+
+```sh
+make -j12 cuda cuda-serve api          # libosmos.a, libosmos_cuda.a, bin/cuda/osmos-serve, bin/osmos-api
+CUDA_VISIBLE_DEVICES=0 make -j12 cuda-tests  # CUDA kernel & engine bit-exactness suites
+# Serve multi-GPU / tiered CPU offload: pass --devices 0,1 (or auto) and --cpu-threads <N>
 ```
 
 <details>

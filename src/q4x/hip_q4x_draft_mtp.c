@@ -525,7 +525,12 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   }
   for (uint32_t i = 0; i < n; i++)
     if (drained)
+    {
       kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (s[i]->stage_seq[d] && s[i]->stage_seq[d]->kv_synced > s[i]->kv.n_pages)
+          s[i]->stage_seq[d]->kv_synced = s[i]->kv.n_pages;
+    }
     else
       s[i]->broken = true;
   if (ovf_hit)

@@ -43,14 +43,20 @@ static int parts(const Q4xSeq *s, int32_t pos, Part *p)
   int n = 0;
   p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
   for (int k = 0; k < f->n_slots; k++)
-    if (g->recurrent[q4x_slot_layer(f, k)])
-      p[n++] = state_part((uint8_t *)s->ssm[k] + s->cur * sb.ssm, sb.ssm),
-      p[n++] = state_part((uint8_t *)s->conv[k] + s->cur * sb.conv, sb.conv);
+  {
+    const int l = q4x_slot_layer(f, k);
+    uint32_t sd = 0;
+    const Q4xForward *st = q4x_mgpu_stage_for_layer(f, l, &sd);
+    const Q4xSeq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    if (g->recurrent[l])
+      p[n++] = state_part((uint8_t *)ss->ssm[k] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)ss->conv[k] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = state_part_paged(f->kc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
-      p[n++] = state_part_paged(f->vc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
-      p[n++] = state_part_paged(f->ixk_pool[k], (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
-      p[n++] = state_part(s->ixr[k], sb.ix_ring);
+      p[n++] = state_part_paged(st->kc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(st->vc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(st->ixk_pool[k], (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
+      p[n++] = state_part(ss->ixr[k], sb.ix_ring);
+  }
   /* the MTP head's: its cache, indexer and pending h - a state taken back drafts as the conversation never set aside
      did. without them the head's attention reads the rows another conversation's seeding left (it has no lower bound:
      every position from 0) */
@@ -107,7 +113,22 @@ uint64_t q4x_identity(const Q4xForward *f) { return f ? f->identity : 0; }
 
 bool q4x_drain_streams(const Q4xForward *f)
 {
-  const bool ok = gpu_stream_drain(NULL) && (!f || !f->s2 || gpu_stream_drain(f->s2));
+  bool ok = gpu_stream_drain(NULL) && (!f || !f->s2 || gpu_stream_drain(f->s2));
+  if (f && f->n_stages > 1u)
+  {
+    for (uint32_t d = 1; d < f->n_stages; d++)
+    {
+      const Q4xForward *st = f->stages[d];
+      if (!st)
+        continue;
+      if (hipSetDevice(st->device_id) != hipSuccess || !gpu_stream_drain(NULL) ||
+          (st->s2 && !gpu_stream_drain(st->s2)))
+        ok = false;
+      else
+        ((Q4xForward *)st)->st_busy = false;
+    }
+    (void)hipSetDevice(f->device_id);
+  }
   if (ok && f)
     ((Q4xForward *)f)->st_busy = false;
   return ok;
@@ -115,18 +136,38 @@ bool q4x_drain_streams(const Q4xForward *f)
 
 bool q4x_seq_reset(Q4xSeq *s)
 {
-  const Q4xGeometry *g = &s->f->w->geo;
+  const Q4xForward *f = s->f;
+  const Q4xGeometry *g = &f->w->geo;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
-  bool ok = q4x_drain_streams(s->f); /* wait for any async GPU seed before releasing pages or zeroing state */
-  kv_pool_release(s->f->kv_pool, &s->kv);
+  bool ok = q4x_drain_streams(f); /* wait for any async GPU seed before releasing pages or zeroing state */
+  kv_pool_release(f->kv_pool, &s->kv);
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
   ok = ok && hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess &&
        (!s->mixr || hipMemset(s->mixr, 0, sb.ix_ring) == hipSuccess) &&
        (!s->pend || hipMemset(s->pend, 0, (uint64_t)g->hc * (uint64_t)g->n_embd * sizeof(float)) == hipSuccess);
-  for (int k = 0; ok && k < s->f->n_slots; k++)
-    ok = g->recurrent[q4x_slot_layer(s->f, k)]
-             ? (hipMemset(s->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[k], 0, sb.conv) == hipSuccess)
-             : (hipMemset(s->ixr[k], 0, sb.ix_ring) == hipSuccess);
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; ok && d < ns; d++)
+  {
+    const Q4xForward *st = f->stages[d] ? f->stages[d] : f;
+    Q4xSeq *ss = s->stage_seq[d] ? s->stage_seq[d] : s;
+    if (ns > 1u && hipSetDevice(st->device_id) != hipSuccess)
+    {
+      ok = false;
+      break;
+    }
+    ss->pos = 0, ss->cur = 0, ss->back = 0, ss->kv_synced = 0;
+    for (int k = 0; ok && k < st->n_slots; k++)
+    {
+      const int l = q4x_slot_layer(st, k);
+      if (l < st->layer_lo || l >= st->layer_hi)
+        continue;
+      ok = g->recurrent[l]
+               ? (hipMemset(ss->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(ss->conv[k], 0, sb.conv) == hipSuccess)
+               : (hipMemset(ss->ixr[k], 0, sb.ix_ring) == hipSuccess);
+    }
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
   memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
@@ -247,6 +288,10 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   if (why) /* (the parts part written: the reset makes the sequence empty) */
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+      s->stage_seq[d]->pos = s->pos, s->stage_seq[d]->cur = 0, s->stage_seq[d]->back = 0,
+      s->stage_seq[d]->kv_synced = 0;
   s->pend_pos = h.pend_pos, s->step_n = 0; /* the head's cache the state's (parts()); its last step's taps not */
   s->mtp_own = s->f->mtp ? h.pos : 0, s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
   df_cursor_reset(&s->df, s->pos, ++s->f->df_gen_next); /* the drafter's rings are not the state's: its context starts here */
@@ -286,6 +331,13 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
     s->mtp_own = s->pos;
   s->mtp_seed_from = -1, s->mtp_seed_gen = 0;
   s->cur = (s->cur + Q4X_SLOTS - n) % Q4X_SLOTS;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+    {
+      s->stage_seq[d]->pos = s->pos, s->stage_seq[d]->cur = s->cur, s->stage_seq[d]->back = s->back;
+      if (s->stage_seq[d]->kv_synced > s->kv.n_pages)
+        s->stage_seq[d]->kv_synced = s->kv.n_pages;
+    }
   return true;
 }
 
@@ -311,11 +363,17 @@ static int mark_parts(const Q4xSeq *s, Part *p)
   int n = 0;
   p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
   for (int k = 0; k < s->f->n_slots; k++)
-    if (g->recurrent[q4x_slot_layer(s->f, k)])
-      p[n++] = state_part((uint8_t *)s->ssm[k] + s->cur * sb.ssm, sb.ssm),
-      p[n++] = state_part((uint8_t *)s->conv[k] + s->cur * sb.conv, sb.conv);
+  {
+    const int l = q4x_slot_layer(s->f, k);
+    uint32_t sd = 0;
+    (void)q4x_mgpu_stage_for_layer(s->f, l, &sd);
+    const Q4xSeq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    if (g->recurrent[l])
+      p[n++] = state_part((uint8_t *)ss->ssm[k] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)ss->conv[k] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = state_part(s->ixr[k], sb.ix_ring);
+      p[n++] = state_part(ss->ixr[k], sb.ix_ring);
+  }
   if (s->f->mtp) /* the head's raw keys' ring and pending h: later tokens change them (its cache rows below the mark they
                     do not - the same conversation's) */
     p[n++] = state_part(s->mixr, sb.ix_ring), p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
@@ -374,6 +432,13 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->n_last = h.n_last, s->prompt_end = 0;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+    {
+      s->stage_seq[d]->pos = s->pos, s->stage_seq[d]->cur = 0, s->stage_seq[d]->back = 0;
+      if (s->stage_seq[d]->kv_synced > s->kv.n_pages)
+        s->stage_seq[d]->kv_synced = s->kv.n_pages;
+    }
   memcpy(s->last, h.last, sizeof h.last);
   s->mring = h.mring, s->step_mpos = NULL;
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */

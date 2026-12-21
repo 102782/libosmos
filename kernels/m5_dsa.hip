@@ -25,8 +25,13 @@ using launches::st;
 
 constexpr uint32_t kFp8RowBytes = 528u;
 constexpr uint32_t kBf16RowBytes = 1024u;
+constexpr uint32_t kQ4RowBytes = 288u;
 constexpr uint32_t kIxRowBytes = 132u;
 constexpr float kIxAmaxFloor = 1e-10f;
+
+constexpr uint32_t kv_fmt_row_bytes(int fmt) {
+  return fmt == M5_KV_FP8 ? kFp8RowBytes : (fmt == M5_KV_Q4_0 ? kQ4RowBytes : kBf16RowBytes);
+}
 
 // Upward power-of-two UE8M0 scale matching indexer.py:_ue8m0_scale_from_amax & sparse_mqa_fp8_cache.py
 __device__ inline void ue8m0_from_amax(float amax, float amax_floor, float* scale_out, float* qscale_out) {
@@ -96,6 +101,41 @@ __global__ __launch_bounds__(256) void dsa_kv_store_bf16_kernel(const uint32_t* 
   uint16_t* row = (uint16_t*) (kv_base + paged_off(pages, seq_of[t], pos_of[t], page_shift, page_stride, kBf16RowBytes));
   row[tid] = f32_to_bf16_u16(k[(uint64_t) t * 256u + tid]);
   row[256u + tid] = f32_to_bf16_u16(v[(uint64_t) t * 256u + tid]);
+}
+
+// Planar ggml Q4_0 paged KV store (288 B/tok, 16-byte aligned): 8 warps = 8 blocks of 32 dims, zero LDS, zero syncs
+__global__ __launch_bounds__(256) void dsa_kv_store_q4_0_kernel(const uint32_t* seq_of, const uint32_t* pos_of,
+                                                                const int32_t* const* pages, uint32_t page_shift,
+                                                                uint64_t page_stride, uint8_t* kv_base, const float* k,
+                                                                const float* v) {
+  const uint32_t t = blockIdx.x, tid = threadIdx.x;
+  const uint32_t blk = tid >> 5, lane = tid & 31u;
+  uint8_t* row = kv_base + paged_off(pages, seq_of[t], pos_of[t], page_shift, page_stride, kQ4RowBytes);
+  _Float16* scales = (_Float16*) (row + 256u);
+  const float* srcs[2] = {k + (uint64_t) t * 256u, v + (uint64_t) t * 256u};
+#pragma unroll
+  for (uint32_t part = 0u; part < 2u; part++) {
+    const float x = srcs[part][blk * 32u + lane];
+    float amax = fabsf(x), vmax = x;
+    uint32_t win = lane;
+    int has_nan = isnan(x) ? 1 : 0;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float oa = osmos_shfl_xor_f(amax, off);
+      const float ov = osmos_shfl_xor_f(vmax, off);
+      const uint32_t ow = osmos_shfl_xor_u32(win, off);
+      has_nan |= __shfl_xor(has_nan, off, 32);
+      if (oa > amax || (oa == amax && ow < win)) amax = oa, vmax = ov, win = ow;
+    }
+    const _Float16 dh = has_nan ? (_Float16) NAN : (_Float16) (vmax / -8.0f);
+    const float d = (float) dh;
+    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+    int qi = (int) floorf(x * id + 8.5f);
+    qi = qi < 0 ? 0 : (qi > 15 ? 15 : qi);
+    const int qi_hi = __shfl_xor(qi, 1, 32);
+    if ((lane & 1u) == 0u) row[part * 128u + blk * 16u + (lane >> 1)] = (uint8_t) (qi | (qi_hi << 4));
+    if (lane == 0u) scales[part * 8u + blk] = dh;
+  }
 }
 
 // ---- Indexer K LayerNorm + BF16 round + FP8 UE8M0 paged store (132 B/tok) ----
@@ -602,11 +642,11 @@ inline uint64_t dsa_ix_meta_bytes(uint32_t n_tokens, uint32_t max_ctx) {
 // 256 threads = kHQ Q heads x (256/kHQ) lanes per Q head (16x16 for HQ=16; 32x8 for HQ=32, sub-warps inside 32-lane wave!).
 // Reading K[256] and V[256] ONCE into 2 KB LDS serves all kHQ Q heads simultaneously!
 
-constexpr uint32_t kAttnChunk = 128u;
-constexpr uint32_t kAttnMaxChunks = 16u;  // 16 * 128 = 2048 = max topk!
+constexpr uint32_t kAttnChunk = osmos_cuda ? 32u : 128u;
+constexpr uint32_t kAttnMaxChunks = osmos_cuda ? 64u : 16u;  // 2048 = max topk (64x32 saturates 170-SM CUDA GPUs)
 constexpr uint32_t kAttnTileK = 4u;       // 4 keys/barrier (256 threads = 4 keys x 64 float4s; 8 KB LDS, 4x fewer syncs)
 
-template <bool FP8_KV, uint32_t kHQ>
+template <int KV_FMT, uint32_t kHQ>
 __global__ __launch_bounds__(256) void dsa_attn_split_kernel(const uint32_t* seq_of, const uint32_t* pos_of,
                                                              const int32_t* const* pages, uint32_t page_shift,
                                                              uint64_t kv_page_stride, const uint8_t* kv_base,
@@ -649,26 +689,49 @@ __global__ __launch_bounds__(256) void dsa_attn_split_kernel(const uint32_t* seq
 
   const uint32_t seq = seq_of[t];
   const int32_t* tsel = np ? (sel + (uint64_t) t * topk) : nullptr;
-  const uint32_t row_bytes = FP8_KV ? kFp8RowBytes : kBf16RowBytes;
+  const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
 
   for (uint32_t ki0 = k0; ki0 < k1; ki0 += kAttnTileK) {
     const uint32_t cnt = k1 - ki0 < kAttnTileK ? (k1 - ki0) : kAttnTileK;
     if (lb < cnt) {
       const uint32_t pos = tsel ? (uint32_t) tsel[ki0 + lb] : (ki0 + lb);
       const uint8_t* row = kv_base + paged_off(pages, seq, pos, page_shift, kv_page_stride, row_bytes);
-      if constexpr (FP8_KV) {
+      if constexpr (KV_FMT == M5_KV_FP8) {
         uint32_t k4, v4;
         __builtin_memcpy(&k4, row + ld4 * 4u, 4);
         __builtin_memcpy(&v4, row + 256u + ld4 * 4u, 4);
         const float* sc = (const float*) (row + 512u);
         const uint32_t g = ld4 >> 5;
         const float sk = sc[g], sv = sc[2u + g];
-        sh_k[lb][ld4] =
-            make_float4(rnd::e4m3_value_finite(k4 & 0xFFu) * sk, rnd::e4m3_value_finite((k4 >> 8) & 0xFFu) * sk,
-                        rnd::e4m3_value_finite((k4 >> 16) & 0xFFu) * sk, rnd::e4m3_value_finite(k4 >> 24) * sk);
-        sh_v[lb][ld4] =
-            make_float4(rnd::e4m3_value_finite(v4 & 0xFFu) * sv, rnd::e4m3_value_finite((v4 >> 8) & 0xFFu) * sv,
-                        rnd::e4m3_value_finite((v4 >> 16) & 0xFFu) * sv, rnd::e4m3_value_finite(v4 >> 24) * sv);
+        if constexpr (osmos_cuda) {
+          float kf0, kf1, kf2, kf3, vf0, vf1, vf2, vf3;
+          rnd::e4m3x2_to_f32((uint16_t) k4, kf0, kf1);
+          rnd::e4m3x2_to_f32((uint16_t) (k4 >> 16), kf2, kf3);
+          rnd::e4m3x2_to_f32((uint16_t) v4, vf0, vf1);
+          rnd::e4m3x2_to_f32((uint16_t) (v4 >> 16), vf2, vf3);
+          sh_k[lb][ld4] = make_float4(kf0 * sk, kf1 * sk, kf2 * sk, kf3 * sk);
+          sh_v[lb][ld4] = make_float4(vf0 * sv, vf1 * sv, vf2 * sv, vf3 * sv);
+        } else {
+          sh_k[lb][ld4] =
+              make_float4(rnd::e4m3_value_finite(k4 & 0xFFu) * sk, rnd::e4m3_value_finite((k4 >> 8) & 0xFFu) * sk,
+                          rnd::e4m3_value_finite((k4 >> 16) & 0xFFu) * sk, rnd::e4m3_value_finite(k4 >> 24) * sk);
+          sh_v[lb][ld4] =
+              make_float4(rnd::e4m3_value_finite(v4 & 0xFFu) * sv, rnd::e4m3_value_finite((v4 >> 8) & 0xFFu) * sv,
+                          rnd::e4m3_value_finite((v4 >> 16) & 0xFFu) * sv, rnd::e4m3_value_finite(v4 >> 24) * sv);
+        }
+      } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+        uint16_t k2, v2;
+        __builtin_memcpy(&k2, row + ld4 * 2u, 2);
+        __builtin_memcpy(&v2, row + 128u + ld4 * 2u, 2);
+        const _Float16* d16p = (const _Float16*) (row + 256u);
+        const uint32_t blk = ld4 >> 3;
+        const float dk = (float) d16p[blk], dv = (float) d16p[8u + blk];
+        sh_k[lb][ld4] = make_float4((float) ((int) (k2 & 0xFu) - 8) * dk, (float) ((int) ((k2 >> 4) & 0xFu) - 8) * dk,
+                                    (float) ((int) ((k2 >> 8) & 0xFu) - 8) * dk,
+                                    (float) ((int) ((k2 >> 12) & 0xFu) - 8) * dk);
+        sh_v[lb][ld4] = make_float4((float) ((int) (v2 & 0xFu) - 8) * dv, (float) ((int) ((v2 >> 4) & 0xFu) - 8) * dv,
+                                    (float) ((int) ((v2 >> 8) & 0xFu) - 8) * dv,
+                                    (float) ((int) ((v2 >> 12) & 0xFu) - 8) * dv);
       } else {
         uint2 k4, v4;
         __builtin_memcpy(&k4, row + ld4 * 8u, 8);
@@ -802,11 +865,27 @@ __device__ inline uint32_t bf16_x2_to_f16_x2(uint32_t b2) {
   return r;
 }
 
+__device__ inline uint4 decode_q4_x8_f16(uint32_t q8, float d) {
+  _Float16 h[8] = {
+      (_Float16) ((float) ((int) (q8 & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 4) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 8) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 12) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 16) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 20) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 24) & 0xFu) - 8) * d),
+      (_Float16) ((float) ((int) ((q8 >> 28) & 0xFu) - 8) * d),
+  };
+  uint4 r;
+  __builtin_memcpy(&r, h, 16);
+  return r;
+}
+
 __device__ inline bool dsa_dense2_pair(uint32_t t0, uint32_t n_tokens, const uint32_t* seq_of, const int32_t* npick) {
   return t0 + 1u < n_tokens && seq_of[t0] == seq_of[t0 + 1u] && (!npick || (npick[t0] == 0 && npick[t0 + 1u] == 0));
 }
 
-template <bool FP8_KV, uint32_t kHQ, bool SKIP_DENSE2 = false>
+template <int KV_FMT, uint32_t kHQ, bool SKIP_DENSE2 = false>
 __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32_t* __restrict__ seq_of,
                                                                     const uint32_t* __restrict__ pos_of,
                                                                     const int32_t* const* __restrict__ pages,
@@ -836,8 +915,13 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
   __shared__ __attribute__((aligned(32))) _Float16 sh_p[kHQ * kWmAttnPRow];
   __shared__ float sh_m[kHQ], sh_l[kHQ], sh_alpha[kHQ];
   __shared__ uint64_t sh_off[kWmAttnBK];
-  __shared__ float sh_sc[4u][kWmAttnBK];
-  __shared__ uint32_t sh_s2[4u][kWmAttnBK];
+  __shared__ union {
+    struct {
+      float sc[4u][kWmAttnBK];
+      uint32_t s2[4u][kWmAttnBK];
+    } fp8;
+    _Float16 q4d[16u][kWmAttnBK];
+  } sh_scale;
 
   const uint32_t wave = tid >> 5, lane = tid & 31u;
   const uint32_t wm = wave >> 2;  // 0 (HQ=16) or 0..1 (HQ=32)
@@ -866,7 +950,7 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
   const int32_t* tsel = np ? (sel + (uint64_t) t * topk) : nullptr;
   const int32_t* pg_tbl = pages[seq_of[t]];
   const uint32_t pg_mask = (1u << page_shift) - 1u;
-  const uint32_t row_bytes = FP8_KV ? kFp8RowBytes : kBf16RowBytes;
+  const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
 
   osmos_f8 o_acc[4] = {};
 
@@ -878,13 +962,25 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
         const uint64_t off = (uint64_t) (uint32_t) pg_tbl[pos >> page_shift] * kv_page_stride +
                              (uint64_t) (pos & pg_mask) * row_bytes;
         sh_off[tid] = off;
-        if constexpr (FP8_KV) {
+        if constexpr (KV_FMT == M5_KV_FP8) {
           const float4 sc = *(const float4*) (kv_base + off + 512u);
-          sh_sc[0][tid] = sc.x, sh_sc[1][tid] = sc.y, sh_sc[2][tid] = sc.z, sh_sc[3][tid] = sc.w;
-          sh_s2[0][tid] = fp8_kv_scale_s2(sc.x);
-          sh_s2[1][tid] = fp8_kv_scale_s2(sc.y);
-          sh_s2[2][tid] = fp8_kv_scale_s2(sc.z);
-          sh_s2[3][tid] = fp8_kv_scale_s2(sc.w);
+          sh_scale.fp8.sc[0][tid] = sc.x, sh_scale.fp8.sc[1][tid] = sc.y;
+          sh_scale.fp8.sc[2][tid] = sc.z, sh_scale.fp8.sc[3][tid] = sc.w;
+          sh_scale.fp8.s2[0][tid] = fp8_kv_scale_s2(sc.x);
+          sh_scale.fp8.s2[1][tid] = fp8_kv_scale_s2(sc.y);
+          sh_scale.fp8.s2[2][tid] = fp8_kv_scale_s2(sc.z);
+          sh_scale.fp8.s2[3][tid] = fp8_kv_scale_s2(sc.w);
+        } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+          const uint4 dk = *(const uint4*) (kv_base + off + 256u);
+          const uint4 dv = *(const uint4*) (kv_base + off + 272u);
+          _Float16 sk[8], sv[8];
+          __builtin_memcpy(sk, &dk, 16);
+          __builtin_memcpy(sv, &dv, 16);
+#pragma unroll
+          for (uint32_t b = 0u; b < 8u; b++) {
+            sh_scale.q4d[b][tid] = sk[b];
+            sh_scale.q4d[8u + b][tid] = sv[b];
+          }
         }
       } else {
         sh_off[tid] = ~0ull;
@@ -902,9 +998,9 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
         const uint64_t off = sh_off[ki];
         uint4 lo8 = make_uint4(0u, 0u, 0u, 0u), hi8 = make_uint4(0u, 0u, 0u, 0u);
         if (off != ~0ull) {
-          if constexpr (FP8_KV) {
+          if constexpr (KV_FMT == M5_KV_FP8) {
             const uint4 k16 = *(const uint4*) (kv_base + off + kh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_s2[kh][ki];
+            const uint32_t s2 = sh_scale.fp8.s2[kh][ki];
             if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
               const uint2 a0 = decode_fp8_x4_f16_fast(k16.x, s2);
               const uint2 a1 = decode_fp8_x4_f16_fast(k16.y, s2);
@@ -913,7 +1009,7 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
               lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
               hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
             } else {
-              const float sk = sh_sc[kh][ki];
+              const float sk = sh_scale.fp8.sc[kh][ki];
               const uint2 a0 = decode_fp8_x4_f16_slow(k16.x, sk);
               const uint2 a1 = decode_fp8_x4_f16_slow(k16.y, sk);
               const uint2 a2 = decode_fp8_x4_f16_slow(k16.z, sk);
@@ -921,6 +1017,11 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
               lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
               hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
             }
+          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+            const uint2 k8 = *(const uint2*) (kv_base + off + kh * 64u + d16 * 8u);
+            const float dk = (float) sh_scale.q4d[kh * 4u + (d16 >> 1)][ki];
+            lo8 = decode_q4_x8_f16(k8.x, dk);
+            hi8 = decode_q4_x8_f16(k8.y, dk);
           } else {
             const uint4 b0 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u);
             const uint4 b1 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u + 16u);
@@ -1017,9 +1118,9 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
         const uint64_t off = sh_off[ki];
         uint32_t w[8] = {};
         if (off != ~0ull) {
-          if constexpr (FP8_KV) {
+          if constexpr (KV_FMT == M5_KV_FP8) {
             const uint4 v16 = *(const uint4*) (kv_base + off + 256u + vh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_s2[2u + vh][ki];
+            const uint32_t s2 = sh_scale.fp8.s2[2u + vh][ki];
             if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
               const uint2 a0 = decode_fp8_x4_f16_fast(v16.x, s2);
               const uint2 a1 = decode_fp8_x4_f16_fast(v16.y, s2);
@@ -1028,7 +1129,7 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
               w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
               w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
             } else {
-              const float sv = sh_sc[2u + vh][ki];
+              const float sv = sh_scale.fp8.sc[2u + vh][ki];
               const uint2 a0 = decode_fp8_x4_f16_slow(v16.x, sv);
               const uint2 a1 = decode_fp8_x4_f16_slow(v16.y, sv);
               const uint2 a2 = decode_fp8_x4_f16_slow(v16.z, sv);
@@ -1036,6 +1137,12 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
               w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
               w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
             }
+          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+            const uint2 v8 = *(const uint2*) (kv_base + off + 128u + vh * 64u + d16 * 8u);
+            const float dv = (float) sh_scale.q4d[8u + vh * 4u + (d16 >> 1)][ki];
+            const uint4 lo = decode_q4_x8_f16(v8.x, dv), hi = decode_q4_x8_f16(v8.y, dv);
+            w[0] = lo.x, w[1] = lo.y, w[2] = lo.z, w[3] = lo.w;
+            w[4] = hi.x, w[5] = hi.y, w[6] = hi.z, w[7] = hi.w;
           } else {
             const uint4 b0 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u);
             const uint4 b1 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u + 16u);
@@ -1100,7 +1207,7 @@ __global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32
 
 // 2-token dense Flash-Attention for HQ=16 (2 x 16 = 32 Q-rows sharing K/V tiles, 8 waves / 256 threads):
 // 2x fewer KV loads, FP8 decodes, and LDS writes on dense tokens (pos < topk), 0-ULP identical to BT=1!
-template <bool FP8_KV>
+template <int KV_FMT>
 __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     const uint32_t* __restrict__ seq_of, const uint32_t* __restrict__ pos_of, const int32_t* const* __restrict__ pages,
     uint32_t page_shift, uint64_t kv_page_stride, const uint8_t* __restrict__ kv_base, const float* __restrict__ q,
@@ -1119,8 +1226,13 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
   __shared__ __attribute__((aligned(32))) _Float16 sh_p[kQRows * kWmAttnPRow];
   __shared__ float sh_m[kQRows], sh_l[kQRows], sh_alpha[kQRows];
   __shared__ uint64_t sh_off[kWmAttnBK];
-  __shared__ float sh_sc[4u][kWmAttnBK];
-  __shared__ uint32_t sh_s2[4u][kWmAttnBK];
+  __shared__ union {
+    struct {
+      float sc[4u][kWmAttnBK];
+      uint32_t s2[4u][kWmAttnBK];
+    } fp8;
+    _Float16 q4d[16u][kWmAttnBK];
+  } sh_scale;
 
   const uint32_t wave = tid >> 5, lane = tid & 31u;
   const uint32_t wm = wave >> 2;  // 0 = token t0, 1 = token t0 + 1
@@ -1149,7 +1261,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
   const uint32_t my_nkeys = wm ? n_keys1 : n_keys0;
   const int32_t* pg_tbl = pages[seq_of[t0]];
   const uint32_t pg_mask = (1u << page_shift) - 1u;
-  const uint32_t row_bytes = FP8_KV ? kFp8RowBytes : kBf16RowBytes;
+  const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
 
   osmos_f8 o_acc[4] = {};
 
@@ -1161,13 +1273,25 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
         const uint64_t off = (uint64_t) (uint32_t) pg_tbl[pos >> page_shift] * kv_page_stride +
                              (uint64_t) (pos & pg_mask) * row_bytes;
         sh_off[tid] = off;
-        if constexpr (FP8_KV) {
+        if constexpr (KV_FMT == M5_KV_FP8) {
           const float4 sc = *(const float4*) (kv_base + off + 512u);
-          sh_sc[0][tid] = sc.x, sh_sc[1][tid] = sc.y, sh_sc[2][tid] = sc.z, sh_sc[3][tid] = sc.w;
-          sh_s2[0][tid] = fp8_kv_scale_s2(sc.x);
-          sh_s2[1][tid] = fp8_kv_scale_s2(sc.y);
-          sh_s2[2][tid] = fp8_kv_scale_s2(sc.z);
-          sh_s2[3][tid] = fp8_kv_scale_s2(sc.w);
+          sh_scale.fp8.sc[0][tid] = sc.x, sh_scale.fp8.sc[1][tid] = sc.y;
+          sh_scale.fp8.sc[2][tid] = sc.z, sh_scale.fp8.sc[3][tid] = sc.w;
+          sh_scale.fp8.s2[0][tid] = fp8_kv_scale_s2(sc.x);
+          sh_scale.fp8.s2[1][tid] = fp8_kv_scale_s2(sc.y);
+          sh_scale.fp8.s2[2][tid] = fp8_kv_scale_s2(sc.z);
+          sh_scale.fp8.s2[3][tid] = fp8_kv_scale_s2(sc.w);
+        } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+          const uint4 dk = *(const uint4*) (kv_base + off + 256u);
+          const uint4 dv = *(const uint4*) (kv_base + off + 272u);
+          _Float16 sk[8], sv[8];
+          __builtin_memcpy(sk, &dk, 16);
+          __builtin_memcpy(sv, &dv, 16);
+#pragma unroll
+          for (uint32_t b = 0u; b < 8u; b++) {
+            sh_scale.q4d[b][tid] = sk[b];
+            sh_scale.q4d[8u + b][tid] = sv[b];
+          }
         }
       } else {
         sh_off[tid] = ~0ull;
@@ -1184,9 +1308,9 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
         const uint64_t off = sh_off[ki];
         uint4 lo8 = make_uint4(0u, 0u, 0u, 0u), hi8 = make_uint4(0u, 0u, 0u, 0u);
         if (off != ~0ull) {
-          if constexpr (FP8_KV) {
+          if constexpr (KV_FMT == M5_KV_FP8) {
             const uint4 k16 = *(const uint4*) (kv_base + off + kh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_s2[kh][ki];
+            const uint32_t s2 = sh_scale.fp8.s2[kh][ki];
             if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
               const uint2 a0 = decode_fp8_x4_f16_fast(k16.x, s2);
               const uint2 a1 = decode_fp8_x4_f16_fast(k16.y, s2);
@@ -1195,7 +1319,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
               lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
               hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
             } else {
-              const float sk = sh_sc[kh][ki];
+              const float sk = sh_scale.fp8.sc[kh][ki];
               const uint2 a0 = decode_fp8_x4_f16_slow(k16.x, sk);
               const uint2 a1 = decode_fp8_x4_f16_slow(k16.y, sk);
               const uint2 a2 = decode_fp8_x4_f16_slow(k16.z, sk);
@@ -1203,6 +1327,11 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
               lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
               hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
             }
+          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+            const uint2 k8 = *(const uint2*) (kv_base + off + kh * 64u + d16 * 8u);
+            const float dk = (float) sh_scale.q4d[kh * 4u + (d16 >> 1)][ki];
+            lo8 = decode_q4_x8_f16(k8.x, dk);
+            hi8 = decode_q4_x8_f16(k8.y, dk);
           } else {
             const uint4 b0 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u);
             const uint4 b1 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u + 16u);
@@ -1310,9 +1439,9 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
         const uint64_t off = ki < vlim ? sh_off[ki] : ~0ull;
         uint32_t w[8] = {};
         if (off != ~0ull) {
-          if constexpr (FP8_KV) {
+          if constexpr (KV_FMT == M5_KV_FP8) {
             const uint4 v16 = *(const uint4*) (kv_base + off + 256u + vh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_s2[2u + vh][ki];
+            const uint32_t s2 = sh_scale.fp8.s2[2u + vh][ki];
             if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
               const uint2 a0 = decode_fp8_x4_f16_fast(v16.x, s2);
               const uint2 a1 = decode_fp8_x4_f16_fast(v16.y, s2);
@@ -1321,7 +1450,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
               w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
               w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
             } else {
-              const float sv = sh_sc[2u + vh][ki];
+              const float sv = sh_scale.fp8.sc[2u + vh][ki];
               const uint2 a0 = decode_fp8_x4_f16_slow(v16.x, sv);
               const uint2 a1 = decode_fp8_x4_f16_slow(v16.y, sv);
               const uint2 a2 = decode_fp8_x4_f16_slow(v16.z, sv);
@@ -1329,6 +1458,12 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
               w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
               w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
             }
+          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
+            const uint2 v8 = *(const uint2*) (kv_base + off + 128u + vh * 64u + d16 * 8u);
+            const float dv = (float) sh_scale.q4d[8u + vh * 4u + (d16 >> 1)][ki];
+            const uint4 lo = decode_q4_x8_f16(v8.x, dv), hi = decode_q4_x8_f16(v8.y, dv);
+            w[0] = lo.x, w[1] = lo.y, w[2] = lo.z, w[3] = lo.w;
+            w[4] = hi.x, w[5] = hi.y, w[6] = hi.z, w[7] = hi.w;
           } else {
             const uint4 b0 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u);
             const uint4 b1 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u + 16u);
@@ -1395,16 +1530,21 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
 
 }  // namespace
 
-extern "C" bool m5_dsa_kv_store(const M5DsaBatch* b, const float* k, const float* v, uint32_t head_dim, bool fp8_kv,
+extern "C" bool m5_dsa_kv_store(const M5DsaBatch* b, const float* k, const float* v, uint32_t head_dim, M5KvFmt kv_fmt,
                                 void* stream) {
   if (!b || !b->n_tokens || !b->kv_base || !b->seq_of || !b->pos_of || !b->pages || !k || !v || head_dim != 256u)
     return false;
-  if (fp8_kv)
+  if (kv_fmt == M5_KV_FP8)
     dsa_kv_store_fp8_kernel<<<b->n_tokens, 128, 0, st(stream)>>>(b->seq_of, b->pos_of, b->pages, b->page_shift,
                                                                  b->kv_page_stride, b->kv_base, k, v);
-  else
+  else if (kv_fmt == M5_KV_BF16)
     dsa_kv_store_bf16_kernel<<<b->n_tokens, 256, 0, st(stream)>>>(b->seq_of, b->pos_of, b->pages, b->page_shift,
                                                                   b->kv_page_stride, b->kv_base, k, v);
+  else if (kv_fmt == M5_KV_Q4_0)
+    dsa_kv_store_q4_0_kernel<<<b->n_tokens, 256, 0, st(stream)>>>(b->seq_of, b->pos_of, b->pages, b->page_shift,
+                                                                  b->kv_page_stride, b->kv_base, k, v);
+  else
+    return false;
   return ok();
 }
 
@@ -1510,8 +1650,54 @@ extern "C" uint64_t m5_dsa_attn_scratch(uint32_t max_tokens, uint32_t n_heads, u
   return (uint64_t) max_tokens * kAttnMaxChunks * n_heads * (head_dim + 2u) * sizeof(float);
 }
 
+template <int KV_FMT>
+static bool launch_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* sel, const int32_t* npick,
+                            uint32_t n_heads, uint32_t topk, float scale, bool read, float* out, const Q4xX16* side,
+                            void* scratch, hipStream_t s) {
+  int32_t* q_ovf = b->overflow ? b->overflow : (side ? side->overflow : nullptr);
+  if (read) {
+    if (n_heads == 16u) {
+      const bool all_sparse = sel != nullptr && b->min_pos >= topk;
+      if (b->n_tokens >= 2u && !all_sparse) {
+        dsa_attn_wmma_dense2_kernel<KV_FMT><<<b->n_tokens / 2u, 256, 0, s>>>(
+            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
+            scale, out, side_of(side), q_ovf);
+        if (!ok()) return false;
+        if (!sel && b->n_seqs == 1u && (b->n_tokens & 1u) == 0u) return true;
+        dsa_attn_wmma_kernel<KV_FMT, 16u, true><<<b->n_tokens, 128, 0, s>>>(
+            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
+            topk, scale, out, side_of(side), q_ovf);
+      } else {
+        dsa_attn_wmma_kernel<KV_FMT, 16u, false><<<b->n_tokens, 128, 0, s>>>(
+            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
+            topk, scale, out, side_of(side), q_ovf);
+      }
+    } else {
+      dsa_attn_wmma_kernel<KV_FMT, 32u, false><<<b->n_tokens, 256, 0, s>>>(
+          b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
+          topk, scale, out, side_of(side), q_ovf);
+    }
+    return ok();
+  }
+  uint32_t eff_k = topk;
+  if (b->max_pos > 0u && b->max_pos + 1u < eff_k) eff_k = b->max_pos + 1u;
+  const uint32_t n_chunks = (eff_k + kAttnChunk - 1u) / kAttnChunk;
+  if (n_heads == 16u)
+    dsa_attn_split_kernel<KV_FMT, 16u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
+        b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
+        (float*) scratch);
+  else
+    dsa_attn_split_kernel<KV_FMT, 32u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
+        b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
+        (float*) scratch);
+  if (!ok()) return false;
+  dsa_attn_merge_kernel<<<dim3(n_heads, b->n_tokens), 256, 0, s>>>((const float*) scratch, n_chunks, out,
+                                                                   side_of(side));
+  return ok();
+}
+
 extern "C" bool m5_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* sel, const int32_t* npick,
-                            uint32_t n_heads, uint32_t head_dim, uint32_t topk, bool fp8_kv, bool read, float* out,
+                            uint32_t n_heads, uint32_t head_dim, uint32_t topk, M5KvFmt kv_fmt, bool read, float* out,
                             const Q4xX16* side, void* scratch, void* stream) {
   if (!b || !b->n_tokens || !b->kv_base || !b->seq_of || !b->pos_of || !b->pages || !q || (!read && !scratch) ||
       (sel && !npick) || (!out && (!side || !side->x16)) || !side_ok(side) || (n_heads != 16u && n_heads != 32u) ||
@@ -1519,75 +1705,11 @@ extern "C" bool m5_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* 
     return false;
   const float scale = 1.0f / sqrtf((float) head_dim);
   const hipStream_t s = st(stream);
-  int32_t* q_ovf = b->overflow ? b->overflow : (side ? side->overflow : nullptr);
-  if (read) {
-    if (n_heads == 16u) {
-      const bool all_sparse = sel != nullptr && b->min_pos >= topk;
-      if (b->n_tokens >= 2u && !all_sparse) {
-        if (fp8_kv)
-          dsa_attn_wmma_dense2_kernel<true><<<b->n_tokens / 2u, 256, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
-              scale, out, side_of(side), q_ovf);
-        else
-          dsa_attn_wmma_dense2_kernel<false><<<b->n_tokens / 2u, 256, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
-              scale, out, side_of(side), q_ovf);
-        if (!ok()) return false;
-        if (!sel && b->n_seqs == 1u && (b->n_tokens & 1u) == 0u) return true;
-        if (fp8_kv)
-          dsa_attn_wmma_kernel<true, 16u, true><<<b->n_tokens, 128, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side), q_ovf);
-        else
-          dsa_attn_wmma_kernel<false, 16u, true><<<b->n_tokens, 128, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side), q_ovf);
-      } else {
-        if (fp8_kv)
-          dsa_attn_wmma_kernel<true, 16u, false><<<b->n_tokens, 128, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side), q_ovf);
-        else
-          dsa_attn_wmma_kernel<false, 16u, false><<<b->n_tokens, 128, 0, s>>>(
-              b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-              topk, scale, out, side_of(side), q_ovf);
-      }
-    } else {
-      if (fp8_kv)
-        dsa_attn_wmma_kernel<true, 32u, false><<<b->n_tokens, 256, 0, s>>>(
-            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-            topk, scale, out, side_of(side), q_ovf);
-      else
-        dsa_attn_wmma_kernel<false, 32u, false><<<b->n_tokens, 256, 0, s>>>(
-            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
-            topk, scale, out, side_of(side), q_ovf);
-    }
-    return ok();
-  }
-  uint32_t eff_k = topk;
-  if (b->max_pos > 0u && b->max_pos + 1u < eff_k) eff_k = b->max_pos + 1u;
-  const uint32_t n_chunks = (eff_k + kAttnChunk - 1u) / kAttnChunk;
-  if (n_heads == 16u) {
-    if (fp8_kv)
-      dsa_attn_split_kernel<true, 16u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
-          b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
-          (float*) scratch);
-    else
-      dsa_attn_split_kernel<false, 16u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
-          b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
-          (float*) scratch);
-  } else {
-    if (fp8_kv)
-      dsa_attn_split_kernel<true, 32u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
-          b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
-          (float*) scratch);
-    else
-      dsa_attn_split_kernel<false, 32u><<<dim3(n_chunks, b->n_tokens), 256, 0, s>>>(
-          b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, topk, scale,
-          (float*) scratch);
-  }
-  if (!ok()) return false;
-  dsa_attn_merge_kernel<<<dim3(n_heads, b->n_tokens), 256, 0, s>>>((const float*) scratch, n_chunks, out,
-                                                                   side_of(side));
-  return ok();
+  if (kv_fmt == M5_KV_FP8)
+    return launch_dsa_attn<M5_KV_FP8>(b, q, sel, npick, n_heads, topk, scale, read, out, side, scratch, s);
+  if (kv_fmt == M5_KV_BF16)
+    return launch_dsa_attn<M5_KV_BF16>(b, q, sel, npick, n_heads, topk, scale, read, out, side, scratch, s);
+  if (kv_fmt == M5_KV_Q4_0)
+    return launch_dsa_attn<M5_KV_Q4_0>(b, q, sel, npick, n_heads, topk, scale, read, out, side, scratch, s);
+  return false;
 }
