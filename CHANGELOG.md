@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.34.4]: Pixtral 30L Vision Layer-29 SwiGLU Exact Power-of-Two Scaling ([#150](https://github.com/mrsirg97-rgb/libosmos/issues/150))
+
+Focused correctness and determinism fix for Mistral 5's shared Pixtral 30L vision encoder (`mmproj-m5-nano-bf16.gguf` and `mmproj-m5-flash-bf16.gguf`) when real images trigger activations past `f16` range (`65,504.0`). Thanks to [@TheSource81](https://github.com/TheSource81) for reporting [#150](https://github.com/mrsirg97-rgb/libosmos/issues/150)! Strictly **0-ULP bit-exact** with `v0.34.3` on every in-range image, **`0` VGPR/SGPR spills**, **`0` leaked GPU bytes**, and **0 ASan/LSan/UBSan/TSan findings**.
+
+### Root Cause
+
+- Mistral 5's Pixtral 30L ViT backbone contains massive-activation channels in `v.blk.29.ln2.weight` (`[1280]=11.6875`, `[484]=9.625`) feeding quadratic SwiGLU (`silu(g) * u`) on Layer 29, with theoretical ceilings up to `329,923` (`~5×` over IEEE-754 `f16` max `65,504.0`). On real chart and screenshot PNGs at the default `--vision-tokens 1024`, Layer 29 SwiGLU channel `5135` crosses `65,504.0` (e.g. `65,816.55`), tripping `vit_swiglu`'s strict `f16` range check (`vision: an activation past f16's range (refused)`).
+
+### Fix (`kernels/vit.hip`, `include/osmos/gpu/vit_ops.h`, `src/vision/`)
+
+- **Per-token exact IEEE-754 power-of-two scaling in `vit_swiglu` (`kernels/vit.hip`, `include/osmos/gpu/vit_ops.h`, `src/vision/{hip_vision.c,hip_vision_impl.h,hip_vision_muse.c}`):**
+  - Replaced `swiglu_vec_kernel` with 1-block-per-row `swiglu_row_kernel` (`85` VGPRs, `39` SGPRs, **`0` spills**, `16` waves/SIMD, 128-bit `float4` loads, 1-pass register cache for `xts <= 6144` and 2-pass fallback wider). For each token row `t`, computes `row_max` via `block_max<256>` over finite `|silu(g) * u|`: when `row_max <= 65,504.0f`, sets `row_scale[t] = 1.0f` (zero mantissa change); when `row_max > 65,504.0f`, derives the exact power-of-two exponent `k = ((bits(row_max) >> 23) & 0xff) - 141` mapping `row_max * 2^-k` into `[16,384, 32,768)` with full ~22-bit dual-`f16` precision.
+  - Guarded the scaled F32 product with `osmos_keep(vs)` before the `(_Float16)` cast so AMDGPU LLVM never fuses `(_Float16)(v * inv_s)` into `v_fma_mixlo_f16` (`0` occurrences), preserving exact 0-ULP parity with `v0.34.3` and CUDA across subnormal halfway ties.
+  - Multiplied by `row_scale[t]` in `vit_down_residual` (`down_dual_residual_kernel`: `233` VGPRs, `24` SGPRs, **`0` spills**) and unfused `vit_residual` (`residual_vec_kernel` / `residual_kernel`: `14–16` VGPRs, **`0` spills**) so fused and unfused paths stay 0-ULP bit-exact.
+  - Added `row_scale` (`n * sizeof(float)` for Pixtral, `0` otherwise) to `scratch_plan` (`SCRATCH_BUFS` `16 → 17`), keeping `osmos_vision_bytes` and `OsmosLedger` byte-exact (`0` leaked GPU bytes).
+- **Non-finite fail-closed hardening (`kernels/vit.hip`):**
+  - `vit_swiglu` still sets `*overflow` on any `NaN` or `±Inf` even when `row_scale != NULL`.
+  - Hardened `vit_rmsnorm` and `vit_layernorm` (`21–24` VGPRs, **`0` spills**) so non-finite `mean`/`var`/`ms`/`rstd` (e.g. `1e20^2 → +inf → rsqrt(+inf) = 0`) always trip `*overflow` rather than silently zeroing outputs.
+
+### Verification (`tests/gpu/test_vit_ops_gpu.hip`, `tests/gpu/test_m5_vision_gpu.hip`)
+
+- **0-ULP parity & speed vs `v0.34.3`:** 10/10 real chart PNGs (`docs/charts/*.png`) match `v0.34.3` FNV-1a hashes bit-for-bit (`same=true`, ~5–10 ms faster per encode via `float4` loads).
+- **Overflowing-token F32 oracle parity:** real `1200×900` chart hitting Layer 29 SwiGLU `65,816.55` encodes cleanly (`0-ULP` repeatable across interleaved multi-image calls) with `post_ln` **`cos=0.9999996`**, **`rel_rms=1.55e-5`**, **`max_abs=1.10e-6`** against an exact F32 Layer-29 reference.
+- **Tests, ledger & sanitizers:**
+  - `test_vit_ops_gpu` (new `swiglu_scaled` up to `2.5e6`, subnormal halfway-tie guard, fused == unfused 0-ULP, `norm_nonfinite`), `test_m5_vision_gpu` on both Mistral 5 Nano (`4.50 GiB` exact, golden `cos=1.000000 max_abs=0.00029`) and Mistral 5 Flash (`4.61 GiB` exact, golden `cos=1.000000 max_abs=0.00061`) including the self-contained Issue #150 regression, `test_vision_gpu` (Qwen4, `1,170,756,020 B` exact), `test_mg_vision_gpu` (Muse-Glimmer + 30B multimodal E2E), and `test_engine_ledger_gpu` (`0` leaked GPU bytes).
+  - `make tests`, `make asan` (ASan+LSan+UBSan), `make tsan` (0 races), `tests/api/test_api.py` (`253/253`), and `tools/install/test_install.py` (`113/113`).
+
 ## [0.34.3]: Multi-Stream Snappiness, TTFT / p50–p99 Tail Latency, Unified Memory Management & Pack Cleanup
 
 Cross-pack latency, memory-management, multi-stream scaling, and catalog-cleanup release benefiting every resident and streamed family. Delivers **`−42.4%` to `−59.1%` wall time** (`1.74×–2.45×`), **`−88.2%` to `−94.0%` p50 TTFT** (`8.5×–16.7×`), **`−65.8%` to `−74.9%` p95 TTFT**, **`−53.5%` to `−72.2%` p99/max TTFT**, and **100% (`28/28`) in-place cache hits** across 4-agent 64K-context workloads (`minicpm5`, `inkling-2-mini`, `muse-glimmer-1.5`, `nemochonk-nano --int4`), **`−7.3%` to `−21.9%`** wall time on constrained-RAM SSD slot thrashing, and **`+14.3%` to `+31.1%` `S=8` clean decode** / **`−70.6%` to `−87.2%` in-place TTFT** on multi-conversation SSD-slot throughput — while retiring 11 deprecated packs (keeping all engine/kernel/dialect/test code intact). Strictly **0-ULP bit-exact** (`plain == drafted`, `S=1..16`, `v0.34.2 == v0.34.3` across every benchmark), **`0` VGPR/SGPR spills**, **`0` leaked GPU bytes**, and **0 ASan/LSan/UBSan/TSan findings**.
