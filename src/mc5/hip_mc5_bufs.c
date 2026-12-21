@@ -267,7 +267,7 @@ bool mc5_stream_bufs_make(Mc5Forward *f, char *err)
   const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K, E = (uint64_t)g->n_experts;
   const uint64_t ecap = mc5_read_entries(n, g), scap = mc5_read_slots(n, g);
   const bool ok = (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) && (f->h_rcnt = malloc(ecap * 4)) &&
-                  (f->rkey = malloc(ecap * 8)) && (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
+                  (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
                   (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc((E + 1) * 4)) &&
                   (f->h_run = malloc(E * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
                   mc5_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && mc5_pinned(&f->bufs, &f->pin_idx, nk * 4) &&

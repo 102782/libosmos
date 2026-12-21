@@ -15,7 +15,7 @@
 static MoeHostScratch host_scratch(Hy4Forward *f)
 {
   return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
-                          f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
+                          f->h_estart, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
 }
 
 static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t *slots, MoeReadTab *out)

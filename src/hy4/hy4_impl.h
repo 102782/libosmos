@@ -141,7 +141,6 @@ struct Hy4Forward
 
   /* Streamed-MoE host/pinned buffers (allocated ONLY when !f->whole) */
   int32_t *h_rgidx, *h_rhidx, *h_rcnt, *h_sidx;
-  uint64_t *rkey;
   uint32_t *h_estart, *h_by, *h_run;
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin;

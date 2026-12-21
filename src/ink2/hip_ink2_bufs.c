@@ -414,7 +414,6 @@ bool ink2_stream_bufs_make(Ink2Forward *f, char *err)
     return gpu_fail_alloc(f->ledger, err, "GPU/pinned memory refused (streamed MoE staging)");
   f->m_at = malloc((E + 1) * sizeof *f->m_at);
   f->m_by = malloc(P * sizeof *f->m_by);
-  f->m_key = malloc(ink2_table_entries(P, E) * sizeof *f->m_key);
   f->m_ent = malloc(ink2_table_entries(P, E) * sizeof *f->m_ent);
   f->m_run = malloc(4 * E * sizeof *f->m_run);
   f->m_ex = malloc(E * sizeof *f->m_ex);
@@ -422,7 +421,7 @@ bool ink2_stream_bufs_make(Ink2Forward *f, char *err)
   f->m_gidx = malloc(ink2_table_slots(P, E) * 4);
   f->m_hidx = malloc(ink2_table_slots(P, E) * 4);
   f->m_build = malloc(tb);
-  if (!f->m_at || !f->m_by || !f->m_key || !f->m_ent || !f->m_run || !f->m_ex || !f->m_cold || !f->m_gidx ||
+  if (!f->m_at || !f->m_by || !f->m_ent || !f->m_run || !f->m_ex || !f->m_cold || !f->m_gidx ||
       !f->m_hidx || !f->m_build)
     return osmos_fail(err, "out of memory (streamed MoE tables)");
   return true;

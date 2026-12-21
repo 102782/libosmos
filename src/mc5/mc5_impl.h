@@ -84,7 +84,6 @@ struct Mc5Forward
   /* streamed-MoE host/pinned routing tables (allocated ONLY when !f->whole via mc5_stream_bufs_make) */
   uint32_t *h_estart, *h_by, *h_run;
   int32_t *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
-  uint64_t *rkey;
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin, *moe_dev;
   uint64_t moe_cap, moe_dev_cap;

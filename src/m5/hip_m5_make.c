@@ -284,7 +284,7 @@ void m5_stage_destroy_body(M5Forward *f)
   free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->slot), free(f->last_tok), free(f->last_spans), free(f->h_sidx), free(f->h_rcnt), free(f->rkey);
+  free(f->slot), free(f->last_tok), free(f->last_spans), free(f->h_sidx), free(f->h_rcnt);
   free(f->h_rgidx), free(f->h_rhidx), free(f->moe_build);
   free(f->h_estart), free(f->h_by), free(f->h_run), free(f->h_ent);
 }

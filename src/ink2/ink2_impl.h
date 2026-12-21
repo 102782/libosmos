@@ -211,7 +211,6 @@ struct Ink2Forward
   /* streamed-only MoE host/pinned/device staging (NULL when f->whole) */
   uint32_t *m_at, *m_by, *m_run;
   int32_t *m_gidx, *m_hidx;
-  uint64_t *m_key;
   MoeEntry *m_ent;
   const void *(*m_ex)[POOL_PARTS];
   bool *m_cold;

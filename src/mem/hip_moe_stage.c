@@ -104,7 +104,7 @@ static bool stage_read_impl(Membrane *mem, bool whole, const void *const *h_tab,
                             bool held, uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
 {
   uint32_t e_n = 0;
-  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n))
+  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, &e_n))
     return osmos_fail(err, "moe stage: failed to plan read entries");
   if (!(held ? moe_experts_finish(mem, whole, h_tab, ml, E, rt, sc->h_ex, err)
              : moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err)))

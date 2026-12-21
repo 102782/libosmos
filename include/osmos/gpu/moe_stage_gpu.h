@@ -39,7 +39,6 @@ typedef struct MoeHostScratch
   int32_t *pin_idx, *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
   float *pin_w;
   uint32_t *h_by, *h_run, *h_estart;
-  uint64_t *rkey;
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin, *moe_dev;
   uint64_t moe_cap;

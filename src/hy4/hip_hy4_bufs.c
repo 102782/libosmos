@@ -384,7 +384,7 @@ bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
   const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K;
   const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)g->n_experts);
   const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)g->n_experts);
-  const bool ok = (f->h_rcnt = malloc(ecap * 4)) && (f->rkey = malloc(ecap * 8)) &&
+  const bool ok = (f->h_rcnt = malloc(ecap * 4)) &&
                   (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
                   (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc(((size_t)g->n_experts + 1) * 4)) &&
                   (f->h_run = malloc((size_t)g->n_experts * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&

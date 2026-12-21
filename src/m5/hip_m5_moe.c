@@ -17,7 +17,7 @@
 static MoeHostScratch host_scratch(M5Forward *f)
 {
   return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
-                          f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
+                          f->h_estart, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
 }
 
 static void count_host_picks_buf(M5Forward *f, uint32_t moe_slot, const int32_t *idx, uint32_t nk, uint32_t E)

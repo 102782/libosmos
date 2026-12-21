@@ -104,6 +104,7 @@ typedef struct Eng
 {
   uint64_t draft_passes; /* the drafter's passes (OsmosStats' draft_passes) */
   uint32_t round_tokens; /* a decode round's most tokens: INK2_LOGIT_ROWS when whole, else (E - 1) / K */
+  uint32_t seed_window;  /* built drafter's seed window: DFlash2's sliding window, or MTP's native_ctx */
   Rounds rp;           /* the profile's rounds (OsmosOptions' profile) */
   Ink2Forward *f;
   Gguf *mg;        /* the drafter's file, or NULL */
@@ -169,7 +170,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->kv_bytes)
   {
     const uint64_t page_b = ink2_kv_page_bytes(&m->w->geo, o->kv_q8, e->mtp);
-    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+    if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
@@ -179,11 +180,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                           .kv_tokens = kv_tokens};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
-  const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
-  uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
-  if (!stream_r)
-    stream_r = 1;
-  e->round_tokens = ink2_forward_whole(e->f) ? max_r : (stream_r < step ? stream_r : step);
+  e->round_tokens =
+      osmos_round_tokens_for(ink2_forward_whole(e->f), m->w->geo.n_experts, m->w->geo.n_used, INK2_LOGIT_ROWS, step);
+  e->seed_window = e->df ? (uint32_t)e->df->geo.window : e->mtp ? (uint32_t)m->w->geo.native_ctx : 0u;
   return e;
 }
 
@@ -227,6 +226,7 @@ static void e_kept(const void *p, KeptView *k) { ink2_kept_view(((const Eng *)p)
 static bool e_apart(const void *p) { return ink2_forward_int8(((const Eng *)p)->f); }
 static bool e_whole(const void *p) { return ink2_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
+static uint32_t e_seed_window(const void *p) { return ((const Eng *)p)->seed_window; }
 
 static uint32_t e_block(const void *p)
 {
@@ -300,5 +300,5 @@ const OsmosFamily osmos_ink2 = {
     s_seed_all,
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
-    NULL, /* seed_window: facts.seed_window */
+    e_seed_window,
 };

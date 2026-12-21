@@ -65,6 +65,14 @@ AttnCoreDesc mg_glob_desc(const MgForward *f)
                         .page_size = KV_PAGE_TOKENS};
 }
 
+uint64_t mg_kv_page_bytes(const MgGeometry *g, MgKvType kv_type)
+{
+  if (!g || !g->n_global)
+    return 0;
+  return 2ull * (uint64_t)g->n_global * KV_PAGE_TOKENS *
+         mg_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim), kv_type);
+}
+
 bool mg_kv_make(MgForward *f, uint32_t kv_tokens, uint64_t kv_bytes, char *err)
 {
   const MgGeometry *g = &f->w->geo;
@@ -73,7 +81,7 @@ bool mg_kv_make(MgForward *f, uint32_t kv_tokens, uint64_t kv_bytes, char *err)
   if (kv_tokens && kv_bytes)
     return osmos_fail(err, "mg: both kv_tokens and kv_bytes given");
   const uint64_t row_b = mg_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim), f->kv_type);
-  const uint64_t page_b = 2ull * (uint64_t)g->n_global * KV_PAGE_TOKENS * row_b;
+  const uint64_t page_b = mg_kv_page_bytes(g, f->kv_type);
   if (kv_bytes && !kv_tokens_from_bytes(kv_bytes, page_b, &kv_tokens, err))
     return false;
   const uint32_t pages = kv_pages_for(kv_tokens ? kv_tokens : f->max_ctx, KV_PAGE_TOKENS);

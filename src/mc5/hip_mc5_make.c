@@ -158,7 +158,7 @@ void mc5_forward_destroy(Mc5Forward *f)
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
   free(f->joints), free(f->in_joint), free(f->w4_m), free(f->df_type), free(f->df_in_joint);
-  free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->rkey), free(f->h_rgidx), free(f->h_rhidx);
+  free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->h_rgidx), free(f->h_rhidx);
   free(f->moe_build), free(f->h_estart), free(f->h_run), free(f->h_ent);
   free(f);
 }
