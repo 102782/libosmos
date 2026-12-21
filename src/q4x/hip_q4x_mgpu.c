@@ -213,9 +213,11 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
     Q4xForward *s = calloc(1, sizeof *s);
     if (!s)
       return (void)hipSetDevice(f->device_id), osmos_fail(err, "out of memory (multi-GPU stage)");
-    f->stages[d] = s;
+    /* a stage is put in f->stages only once its ledger is made: teardown's body reads its weights (s->w) */
     if (!(s->stage_ledger = ledger_create(ledger_ram_kept(f->ledger), err)))
-      return (void)hipSetDevice(f->device_id), false;
+      return free(s), (void)hipSetDevice(f->device_id), false;
+    ledger_share_ram(s->stage_ledger, f->ledger);
+    f->stages[d] = s;
     s->w = w;
     s->max_ctx = f->max_ctx;
     s->max_tokens = f->max_tokens;

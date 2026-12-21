@@ -220,6 +220,8 @@ struct M5Forward
     void *exec;
   } mtp_graphs[M5_GRAPH_CAP];
   uint32_t n_mtp_graphs;
+  /* a capture or instantiate refused once: this stage runs eagerly from then on (the same kernels, the same bits) */
+  bool graphs_off;
 
   /* Multi-GPU pipeline layer split (single-GPU: is_primary=is_last=true, layer_lo=0, layer_hi=n_layers, n_stages=1) */
   int device_id;

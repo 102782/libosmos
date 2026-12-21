@@ -29,6 +29,8 @@ struct OsmosLedger
 {
   uint64_t room, taken, kept;   /* VRAM room/taken on discrete; shared room/taken on unified */
   uint64_t ram_room, ram_taken; /* discrete host RAM pool room/taken (0 on unified) */
+  OsmosLedger *ram_of;          /* a stage's: the primary whose host RAM pool it shares (NULL: its own) */
+  uint64_t ram_others;          /* a primary's: host RAM its sharing stages hold (in its room, not its taken) */
   int dev;                      /* discrete ledger's GPU id (-1: unified or synthetic test ledger) */
   bool read;                    /* its room this machine's (false: a test's, never read) */
   bool discrete;                /* true: VRAM and host RAM tracked independently */
@@ -170,8 +172,31 @@ void ledger_destroy(OsmosLedger *l)
 {
   if (!l)
     return;
+  if (l->ram_of) /* what it still holds given back to the shared count (its owner's leak, not the machine's) */
+    l->ram_of->ram_others -= l->ram_taken <= l->ram_of->ram_others ? l->ram_taken : l->ram_of->ram_others;
   free(l->e);
   free(l);
+}
+
+void ledger_share_ram(OsmosLedger *stage, OsmosLedger *primary)
+{
+  if (!stage || !primary || stage == primary || !stage->discrete || !primary->discrete || stage->ram_of)
+    return;
+  if (primary->ram_of)
+    primary = primary->ram_of;
+  stage->ram_of = primary;
+  primary->ram_others += stage->ram_taken;
+}
+
+/* the host RAM pool a ledger counts against: its primary's when shared */
+static OsmosLedger *ram_pool(const OsmosLedger *l) { return l->ram_of ? l->ram_of : (OsmosLedger *)l; }
+
+static void ram_give(OsmosLedger *l, uint64_t bytes)
+{
+  const uint64_t b = bytes <= l->ram_taken ? bytes : l->ram_taken;
+  l->ram_taken -= b;
+  if (l->ram_of)
+    l->ram_of->ram_others -= b <= l->ram_of->ram_others ? b : l->ram_of->ram_others;
 }
 
 bool ledger_is_discrete(const OsmosLedger *l) { return l && l->discrete; }
@@ -184,10 +209,12 @@ void ledger_read(OsmosLedger *l)
   if (l->discrete)
   {
     l->room = vram_now_dev(l->dev) + l->taken;
-    l->ram_room = ram_now(l->kept) + l->ram_taken;
+    l->ram_room = ram_now(l->kept) + l->ram_taken + l->ram_others;
   }
   else
     l->room = room_now(l->kept) + l->taken;
+  if (l->ram_of)
+    ledger_read(l->ram_of);
 }
 
 static void settle(OsmosLedger *l)
@@ -199,10 +226,12 @@ static void settle(OsmosLedger *l)
     uint64_t vf = 0, rf = 0;
     discrete_settled_dev(l->dev, l->kept, &vf, &rf);
     l->room = vf + l->taken;
-    l->ram_room = rf + l->ram_taken;
+    l->ram_room = rf + l->ram_taken + l->ram_others;
   }
   else
     l->room = room_settled(l->kept) + l->taken;
+  if (l->ram_of)
+    settle(l->ram_of);
 }
 
 static uint64_t pool_left(uint64_t room, uint64_t taken)
@@ -226,7 +255,11 @@ uint64_t ledger_ram_left(const OsmosLedger *l)
 {
   if (!l)
     return UINT64_MAX;
-  return l->discrete ? pool_left(l->ram_room, l->ram_taken) : pool_left(l->room, l->taken);
+  if (!l->discrete)
+    return pool_left(l->room, l->taken);
+  const OsmosLedger *r = ram_pool(l);
+  const uint64_t held = r->ram_taken + r->ram_others;
+  return held < r->ram_taken ? 0 : pool_left(r->ram_room, held);
 }
 
 uint64_t ledger_ram_left_settled(OsmosLedger *l)
@@ -315,7 +348,11 @@ static bool take_pool(OsmosLedger *l, size_t bytes, bool host)
     return false;
   }
   if (use_ram)
+  {
     l->ram_taken += bytes;
+    if (l->ram_of)
+      l->ram_of->ram_others += bytes;
+  }
   else
     l->taken += bytes;
   l->why[0] = 0; /* (a refusal said once: never another failure's) */
@@ -341,7 +378,7 @@ static void give_back(OsmosLedger *l, void *p)
     if (l->e[i].p == p)
     {
       if (l->discrete && l->e[i].host)
-        l->ram_taken -= l->e[i].bytes <= l->ram_taken ? l->e[i].bytes : l->ram_taken;
+        ram_give(l, l->e[i].bytes);
       else
         l->taken -= l->e[i].bytes <= l->taken ? l->e[i].bytes : l->taken;
       l->n--;
@@ -379,7 +416,7 @@ void ledger_unreserve_host(OsmosLedger *l, size_t bytes)
   if (!l)
     return;
   if (l->discrete)
-    l->ram_taken -= bytes <= l->ram_taken ? bytes : l->ram_taken;
+    ram_give(l, bytes);
   else
     l->taken -= bytes <= l->taken ? bytes : l->taken;
 }

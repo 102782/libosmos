@@ -155,7 +155,8 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     const uint32_t graph_pos =
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const bool swapped = (in_h != f->mtp_in_h);
-    const bool mtp_graph = ok && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
+    const bool mtp_graph = ok && !f->graphs_off && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
+    bool graphed = false;
     if (mtp_graph)
     {
       void *exec = NULL;
@@ -168,6 +169,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
         }
       if (exec)
       {
+        graphed = true;
         ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
       }
       else if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
@@ -188,17 +190,21 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
             f->n_mtp_graphs--;
           }
           f->mtp_graphs[f->n_mtp_graphs++] = (struct M5MtpGraphEntry){na, ix_bucket, swapped, (void *)ge};
+          graphed = true;
           ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
         }
-        else
-          ok = false;
         if (gr)
           (void)hipGraphDestroy(gr);
       }
-      else
-        ok = false;
+      /* a capture refused (nothing ran) - this forward's graphs off from now on, this draft eager */
+      if (!graphed)
+      {
+        f->graphs_off = true;
+        (void)hipGetLastError();
+        ok = true;
+      }
     }
-    else
+    if (!graphed)
 #endif
     {
       ok = ok && mtp_block(f, na, na, max_pos, in_h, out_h) &&

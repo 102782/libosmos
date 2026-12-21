@@ -168,13 +168,14 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const bool dense_kept = (kept == n);
   bool on_x = false;
   bool ok = m5_ctrl_sync(f);
+  bool graphed = false;
 
 #ifdef OSMOS_HAS_CUDA_GRAPHS
   const uint32_t ix_bucket = m5_ix_bucket(f, max_pos);
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
-  const bool use_graph = ok && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
+  const bool use_graph = ok && !f->graphs_off && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {
@@ -188,6 +189,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
       }
     if (exec)
     {
+      graphed = true;
       ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
     }
     else
@@ -214,21 +216,25 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
             f->n_graphs--;
           }
           f->graphs[f->n_graphs++] = (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, graph_head, (void *)ge};
+          graphed = true;
           ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
-        }
-        else
-        {
-          ok = false;
         }
         if (gr)
           (void)hipGraphDestroy(gr);
       }
-      else
+      /* a capture refused (nothing ran: a captured stream executes nothing) - this stage eager from now on, this
+         step too, from its start */
+      if (!graphed)
       {
-        ok = false;
+        f->graphs_off = true;
+        (void)hipGetLastError();
+        if (err)
+          err[0] = 0;
+        ok = true;
+        on_x = false;
       }
     }
-    if (ok && f->n_stages > 1u)
+    if (graphed && ok && f->n_stages > 1u)
     {
       ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, false, &on_x, err);
       if (ok && kept)
@@ -238,8 +244,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
       }
     }
   }
-  else
 #endif
+  if (!graphed)
   {
     ok = ok && embed_with_spans(f, n, spans, n_spans, err) && m5_layer_prep0(f, n, read, &on_x);
 

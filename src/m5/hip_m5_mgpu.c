@@ -175,9 +175,11 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
     M5Forward *s = calloc(1, sizeof *s);
     if (!s)
       return (void)hipSetDevice(f->device_id), osmos_fail(err, "out of memory (multi-GPU stage)");
-    f->stages[d] = s;
+    /* a stage is put in f->stages only once its ledger is made: teardown's body reads its weights (s->w) */
     if (!(s->stage_ledger = ledger_create(ledger_ram_kept(f->ledger), err)))
-      return (void)hipSetDevice(f->device_id), false;
+      return free(s), (void)hipSetDevice(f->device_id), false;
+    ledger_share_ram(s->stage_ledger, f->ledger);
+    f->stages[d] = s;
     m5_stage_init_fields(s, f->w, o, s->stage_ledger, o->devices[d], (int)layer_lo[d], (int)layer_hi[d], false,
                          d + 1u == f->n_stages);
     const bool ok = (hipStreamCreateWithFlags((hipStream_t *)&s->st, 0) == hipSuccess ||
@@ -395,7 +397,9 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     const uint32_t graph_pos =
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const uint32_t graph_max_len = n - n_seqs + 1u;
-    const bool stage_graph = ok && cur->whole && !read && !cur->probe && !cur->cpu;
+    const bool stage_graph = ok && !cur->graphs_off && cur->whole && !read && !cur->probe && !cur->cpu;
+    bool graphed = false;
+    const bool on_x0 = *on_x;
     if (stage_graph)
     {
       void *exec = NULL;
@@ -407,6 +411,7 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
         }
       if (exec)
       {
+        graphed = true;
         ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)cur->st) == hipSuccess;
       }
       else if (hipStreamBeginCapture((hipStream_t)cur->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
@@ -426,17 +431,22 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
             cur->n_graphs--;
           }
           cur->graphs[cur->n_graphs++] = (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, false, (void *)ge};
+          graphed = true;
           ok = hipGraphLaunch(ge, (hipStream_t)cur->st) == hipSuccess;
         }
-        else
-          ok = false;
         if (gr)
           (void)hipGraphDestroy(gr);
       }
-      else
-        ok = false;
+      /* a capture refused (nothing ran) - this stage eager from now on, this step's layers too */
+      if (!graphed)
+      {
+        cur->graphs_off = true;
+        (void)hipGetLastError();
+        ok = true;
+        *on_x = on_x0;
+      }
     }
-    else
+    if (!graphed)
 #endif
     {
       ok = ok && m5_layer_prep_at(cur, cur->layer_lo, n, read, on_x);

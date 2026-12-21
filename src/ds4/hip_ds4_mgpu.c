@@ -185,6 +185,7 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
     s->stages[0] = s;
     if (!(s->stage_ledger = ledger_create(f->ram_kept, err)))
       return (void)hipSetDevice(f->device_id), false;
+    ledger_share_ram(s->stage_ledger, f->ledger);
     s->ledger = s->stage_ledger;
     s->bufs.ledger = s->stage_ledger;
     s->w = f->w, s->g = f->g;

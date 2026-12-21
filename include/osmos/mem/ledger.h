@@ -27,6 +27,10 @@ OsmosLedger *ledger_create_discrete(uint64_t vram_room, uint64_t ram_room, uint6
 /* gone (what it still counts is its owner's leak) */
 void ledger_destroy(OsmosLedger *l);
 
+/* a multi-GPU stage's ledger: its host RAM pool the primary's (one machine's RAM, each stage's pinned buffers and KV
+   pages counted against it once); its VRAM its own GPU's, each ledger still holding (and saying) only its own bytes.
+   discrete ledgers only, before the stage's first allocation; the stage's destroyed before the primary's */
+void ledger_share_ram(OsmosLedger *stage, OsmosLedger *primary);
 /* true when VRAM and host RAM are independent physical pools (discrete GPU); false on unified APU */
 bool ledger_is_discrete(const OsmosLedger *l);
 /* host RAM kept free (--fill; FIT_RAM_FREE for a NULL ledger) */

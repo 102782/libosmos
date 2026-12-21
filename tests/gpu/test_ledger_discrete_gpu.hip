@@ -84,6 +84,46 @@ int main() {
     ledger_destroy(d);
   }
 
+  // 2b. Multi-GPU stages share one host RAM (2026-12-21): a stage ledger's host pool is its primary's - each stage's
+  //     pinned buffers and KV pages checked against the one machine's RAM, not each against all of it; each ledger
+  //     still holds (and reports) only its own bytes; VRAM stays per GPU
+  {
+    OsmosLedger* root = ledger_create_discrete(32 * GIB, 80 * GIB, 8 * GIB);
+    OsmosLedger* stage = ledger_create_discrete(32 * GIB, 80 * GIB, 8 * GIB);
+    CHECK(root != nullptr && stage != nullptr);
+    ledger_share_ram(stage, root);
+
+    CHECK(ledger_reserve_host(stage, 50 * GIB));
+    void* ps = (void*) 0x4000;
+    ledger_keep_host(stage, ps, 50 * GIB);
+    CHECK(ledger_ram_taken(stage) == 50 * GIB && ledger_ram_taken(root) == 0);
+    CHECK(ledger_ram_left(root) == 30 * GIB - FIT_HEADROOM);
+    CHECK(ledger_ram_left(stage) == 30 * GIB - FIT_HEADROOM);
+    CHECK(!ledger_reserve_host(root, 40 * GIB));   // 50 + 40 past the machine's 80: refused on either ledger
+    CHECK(!ledger_reserve_host(stage, 40 * GIB));
+    CHECK(ledger_reserve_host(root, 20 * GIB));
+    void* pr = (void*) 0x5000;
+    ledger_keep_host(root, pr, 20 * GIB);
+    CHECK(ledger_ram_left(stage) == 10 * GIB - FIT_HEADROOM);
+    CHECK(ledger_vram_left(stage) == 32 * GIB - FIT_HEADROOM);   // VRAM its own GPU's
+    CHECK(ledger_reserve(stage, 30 * GIB) && ledger_reserve(root, 30 * GIB));
+    ledger_unreserve(stage, 30 * GIB), ledger_unreserve(root, 30 * GIB);
+
+    ledger_release(stage, ps);
+    CHECK(ledger_ram_taken(stage) == 0);
+    CHECK(ledger_ram_left(root) == 60 * GIB - FIT_HEADROOM);
+    CHECK(ledger_reserve_host(stage, 5 * GIB));
+    ledger_unreserve_host(stage, 5 * GIB);
+    CHECK(ledger_ram_left(root) == 60 * GIB - FIT_HEADROOM);
+    // a stage gone with bytes still held: the shared count given them back (its owner's leak, not the machine's)
+    CHECK(ledger_reserve_host(stage, 7 * GIB));
+    ledger_destroy(stage);
+    CHECK(ledger_ram_left(root) == 60 * GIB - FIT_HEADROOM);
+    ledger_release(root, pr);
+    CHECK(ledger_ram_left(root) == 80 * GIB - FIT_HEADROOM);
+    ledger_destroy(root);
+  }
+
   // 3. Hardware device info & live ledger check
   const int ndev = gpu_device_count();
   if (ndev <= 0) return 77;
