@@ -1,9 +1,13 @@
 ---
 id: WIN-1
 title: ROCm 10.2 pip導入でhipInfoがgfx1151を認識
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-22T14:09:32Z'
+updated_date: '2026-12-22T14:56:14Z'
+field_updated_at:
+  status: '2026-12-22T14:56:14.380Z'
+  content: '2026-12-22T14:56:14.380Z'
 labels: []
 milestone: m-0
 dependencies: []
@@ -12,6 +16,9 @@ ordinal: 1000
 workflow_history:
   - at: '2026-12-22T14:09:33Z'
     status: To Do
+  - at: '2026-12-22T14:56:14Z'
+    from: To Do
+    status: In Progress
 ---
 
 ## Acceptance Criteria
@@ -19,3 +26,9 @@ workflow_history:
 - [ ] #1 Win11 25H2 + Adrenalin 26.11.2 以上
 - [ ] #2 hipInfo出力にRadeon 8060S/gfx1151
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+winver=26H2。matrix(2026-08-27時点)のSupport行は25H2で、26H2は未記載（matrixが古いだけ）。26H2+現行Adrenalinで実地確認に進む。残AC: Adrenalin 26.11.2以上確認 / hipInfoがgfx1151表示
+<!-- SECTION:NOTES:END -->
