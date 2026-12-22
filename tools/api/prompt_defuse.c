@@ -33,14 +33,19 @@ static void visit_leaves(Json *item, bool output, bool join_str, bool thk_text, 
       fn(out, ctx);
     else if (out->type == JSON_ARRAY)
       for (size_t i = 0; i < out->n; i++)
-        visit_leaves(out->item[i], false, true, false, fn, ctx);
+        visit_leaves(out->item[i], false, true, thk_text, fn, ctx);
     return;
   }
   const char *ty = json_str(item, "type");
   Json *txt = (Json *)json_get(item, "text");
   Json *thk = (Json *)json_get(item, "thinking");
   const bool thk_s = thk && thk->type == JSON_STRING, txt_s = txt && txt->type == JSON_STRING;
-  if (ty && !strcmp(ty, "thinking") && thk_s && !(thk_text && txt_s))
+  if (thk_text)
+  {
+    if (txt_s)
+      fn(txt, ctx);
+  }
+  else if (ty && !strcmp(ty, "thinking") && thk_s)
     fn(thk, ctx);
   else if (txt_s)
     fn(txt, ctx);
@@ -48,16 +53,17 @@ static void visit_leaves(Json *item, bool output, bool join_str, bool thk_text, 
     fn(thk, ctx);
 }
 
-/* a thinking part with both a "thinking" and a "text" string: the two views differ, so both are scanned */
-static bool has_thinking_text(const Json *arr)
+/* any part carrying a "thinking" string (with or without "text"): text-only renderers either emit its "text" or skip
+   the part, so the text view must be scanned independently of the thinking view */
+static bool has_thinking_part(const Json *arr)
 {
   for (size_t i = 0; i < arr->n; i++)
   {
     const Json *it = arr->item[i];
-    if (it->type != JSON_OBJECT || !is_jstr(json_get(it, "type"), "thinking"))
+    if (it->type != JSON_OBJECT)
       continue;
-    const Json *thk = json_get(it, "thinking"), *txt = json_get(it, "text");
-    if (thk && thk->type == JSON_STRING && txt && txt->type == JSON_STRING)
+    const Json *thk = json_get(it, "thinking");
+    if (thk && thk->type == JSON_STRING)
       return true;
   }
   return false;
@@ -202,7 +208,7 @@ static size_t defuse_parts_as(Json *arr, bool output, bool thk_text, const Token
 static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
 {
   size_t changed = defuse_parts_as(arr, false, false, t, oom);
-  if (!*oom && has_thinking_text(arr))
+  if (!*oom && has_thinking_part(arr))
     changed += defuse_parts_as(arr, false, true, t, oom);
   return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, false, t, oom) : 0);
 }
@@ -265,7 +271,7 @@ bool prompt_needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
   if (j->type == JSON_ARRAY)
   {
     if (parts_need_defuse(j, false, join_str, false, t) ||
-        (has_thinking_text(j) && parts_need_defuse(j, false, join_str, true, t)) ||
+        (has_thinking_part(j) && parts_need_defuse(j, false, join_str, true, t)) ||
         (has_output(j) && parts_need_defuse(j, true, join_str, false, t)))
       return true;
   }

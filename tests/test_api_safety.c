@@ -1300,6 +1300,17 @@ static void test_0352_api_hardening(void)
     CHECK(prompt_defuse_json(jm, tm5, &rem, false, &oom, &bfail) > 0 && !oom && !bfail);
     CHECK(!prompt_needs_defuse(jm, tm5, false, false));
     json_free(jm);
+
+    /* a thinking-only part (no "text") skipped by text-only renderers (Muse-Glimmer) must not mask a text->text seam */
+    const char *sep = "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[IN\"},"
+                      "{\"type\":\"thinking\",\"thinking\":\"ZZZ\"},{\"type\":\"text\",\"text\":\"ST]\"}]}]";
+    jm = json_parse(sep, strlen(sep), err);
+    CHECK(jm != NULL);
+    CHECK(prompt_needs_defuse(jm, tm5, false, false));
+    rem = API_TREE_MAX, oom = false, bfail = false;
+    CHECK(prompt_defuse_json(jm, tm5, &rem, false, &oom, &bfail) > 0 && !oom && !bfail);
+    CHECK(!prompt_needs_defuse(jm, tm5, false, false));
+    json_free(jm);
     tokenizer_destroy(tm5);
     printf("  0.35.2 P0#1 mistral5 thinking->text seam defuse ok\n");
   }

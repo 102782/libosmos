@@ -104,12 +104,10 @@ bool mem_gpu_layer_split(uint32_t n_layers, const uint64_t *layer_bytes, uint32_
 
   /* Compute bandwidth-weighted target byte budget per device, water-filling clamped to avail[d] */
   double score[OSMOS_MAX_GPUS];
-  double score_sum = 0.0;
   for (uint32_t d = 0; d < n_gpus; d++)
   {
     const double bw = dev_bw[d] > 0.0 ? dev_bw[d] : 1.0;
     score[d] = bw * (double)avail[d];
-    score_sum += score[d];
   }
   double target[OSMOS_MAX_GPUS] = {0};
   bool pinned[OSMOS_MAX_GPUS] = {false};
