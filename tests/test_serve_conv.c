@@ -39,6 +39,7 @@ static int g_marks = 0, g_marks_full = 0; /* points saved; of them, with the ful
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
 static int g_mark_load_calls = 0;
+static int g_save_calls = 0;
 
 bool gpu_alive(void) { return true; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
@@ -140,9 +141,16 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   return true;
 }
 
+static int32_t g_save_pos, g_save_end; /* the last whole state saved in RAM: where, and its prompt's end then */
+static bool g_save_seeded;             /* whether the last whole state saved had its full drafter window seeded */
+
 bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   (void)err;
+  g_save_calls++;
+  g_save_pos = s->pos, g_save_end = s->prompt_end;
+  const int32_t need_lo = s->pos > g_window ? s->pos - g_window : 0;
+  g_save_seeded = s->dlo <= need_lo && s->dhi >= s->pos;
   assert(bytes == sizeof(int32_t) * 2);
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   memcpy(out, v, sizeof v);
@@ -152,6 +160,7 @@ bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]
 bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
   (void)err;
+  g_save_calls++;
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   return sink(ctx, v, sizeof v);
 }
@@ -586,6 +595,288 @@ int main(void)
     }
     conv_destroy(&c2);
     eng.apart = true;
+  }
+
+  /* 16) 0.35.2 hardening: P1-4 conv_set_aside skips oseq_mark_load / oseq_save / eviction when already cached,
+         and P2-1 conv_continue skips eager oseq_mark_load on --no-slots switch and avoids double mark load on user branch */
+  {
+    /* P1-4: exact cached prefix already in Slots -> conv_set_aside touches recency without mark_load, save, or eviction */
+    eng.apart = true;
+    SlotsOptions so1 = {NULL, 1, 1 << 20, 0, 16, 0, 42, false};
+    Slots *sl1 = slots_create(&so1, err);
+    assert(sl1);
+    Server sv1 = {.e = &eng, .slots = sl1, .max_tokens = 64, .max_ctx = 4096};
+    Conv c16;
+    assert(conv_create(&c16, &sv1));
+    int32_t p16[30];
+    for (int i = 0; i < 30; i++)
+      p16[i] = 16000 + i;
+    assert(conv_continue(&c16, &sv1, p16, 30));
+    assert(conv_read(&c16, &sv1, G(p16), 30, 30, 0, false, &row));
+    append_decoded(&c16, 16999);
+    g_save_calls = 0;
+    conv_set_aside(&c16, &sv1);
+    assert(g_save_calls == 1 && slots_in_ram(sl1) == 1 && slots_evictions(sl1) == 0);
+    /* Re-read same prompt + decoded token: exact 29-token prompt already in Slots -> zero mark_load, zero save, zero evict */
+    assert(conv_restart(&c16, &sv1));
+    assert(conv_continue(&c16, &sv1, p16, 30));
+    assert(c16.held.n == 29 && !strcmp(c16.via, "slot"));
+    assert(conv_read(&c16, &sv1, G(p16), 1, 30, 0, false, &row));
+    append_decoded(&c16, 16998);
+    g_mark_load_calls = 0, g_save_calls = 0;
+    conv_set_aside(&c16, &sv1);
+    assert(g_mark_load_calls == 0 && g_save_calls == 0 && slots_evictions(sl1) == 0 && slots_in_ram(sl1) == 1);
+    conv_destroy(&c16);
+    slots_destroy(sl1);
+
+    /* P2-1a: --no-slots conversation switch after decoded turn must NOT call oseq_mark_load */
+    Server sv_ns = {.e = &eng, .slots = NULL, .max_tokens = 64, .max_ctx = 4096};
+    assert(conv_restart(&c, &sv_ns));
+    int32_t pa[24], pb[24];
+    for (int i = 0; i < 24; i++)
+      pa[i] = 17000 + i, pb[i] = 18000 + i;
+    assert(conv_continue(&c, &sv_ns, pa, 24));
+    assert(conv_read(&c, &sv_ns, G(pa), 24, 24, 12, false, &row));
+    append_decoded(&c, 17999);
+    g_mark_load_calls = 0;
+    assert(conv_continue(&c, &sv_ns, pb, 24));
+    assert(g_mark_load_calls == 0 && c.held.n == 0 && !strcmp(c.via, "none"));
+
+    /* P2-1b: branch/regenerate to c->user after decoded turn must call oseq_mark_load ONCE (not prompt then user) */
+    assert(conv_restart(&c, &sv_ns));
+    assert(conv_continue(&c, &sv_ns, pa, 24));
+    assert(conv_read(&c, &sv_ns, G(pa), 24, 24, 12, false, &row));
+    append_decoded(&c, 17999);
+    int32_t pa_branch[20];
+    memcpy(pa_branch, pa, 12 * sizeof(int32_t));
+    for (int i = 12; i < 20; i++)
+      pa_branch[i] = 19000 + i;
+    g_mark_load_calls = 0;
+    assert(conv_continue(&c, &sv_ns, pa_branch, 20));
+    assert(g_mark_load_calls == 1 && c.held.n == 12 && !strcmp(c.via, "user-point"));
+  }
+
+  /* 17) a start two conversations share (a client's system prompt and tools): the second reads it whole, stops where
+         they part - its prompt's end told there, in whatever pieces it is read, beside its mark - and keeps it; the
+         third takes it back. a start under slot-min past what is reused is not kept */
+  for (int apart = 0; apart < 2; apart++)
+    for (int split = 0; split < 3; split++)
+    {
+      eng.apart = apart;
+      Slots *s16 = slots_create(&so, err);
+      assert(s16);
+      Server v16 = sv;
+      v16.slots = s16, v16.slot_shared = true;
+      Conv k16;
+      assert(conv_create(&k16, &v16));
+      int32_t q[4][80];
+      for (int i = 0; i < 4; i++)
+        for (int t = 0; t < 80; t++)
+          q[i][t] = t < 40 ? 20000 + t : 21000 + 100 * i + t;
+      for (int t = 40; t < 50; t++)
+        q[3][t] = q[2][t]; /* the fourth leaves the third 10 tokens past the start: under slot-min */
+      for (int i = 0; i < 4; i++)
+      {
+        /* the mark past the start, or (the last split, from the second on) on it: that point then serves in place */
+        const uint32_t mark = split == 2 && i ? 40 : 60;
+        const char *via = i < 2 ? "none" : split == 2 ? "user-point" : "slot";
+        assert(conv_continue(&k16, &v16, q[i], 80));
+        assert(k16.held.n == (i < 2 ? 0u : 40u) && !strcmp(k16.via, via));
+        assert(k16.share == (i == 1 ? 40u : 0u));
+        assert(oseq_prompt(k16.s, conv_prompt_end(&k16, 80, mark)));
+        const uint32_t kept = slots_in_ram(s16);
+        g_save_pos = g_save_end = -1;
+        while (k16.held.n < 80)
+        {
+          const uint32_t left = 80 - k16.held.n, k = split && left > 30 ? 30 : left;
+          assert(conv_read(&k16, &v16, G(q[i]), k, 80, mark, true, &row));
+        }
+        assert(k16.share == 0 && k16.s->pos == 80 && k16.s->prompt_end == 80);
+        assert(slots_in_ram(s16) == kept + (i == 1));
+        assert(i != 1 || (g_save_pos == 40 && g_save_end == 40));
+        assert(k16.user.n == mark && k16.prompt.n == (apart ? 79u : 0u));
+      }
+      assert(slots_shared(s16, q[1], 80) >= 40 && slots_shared(s16, q[1] + 1, 79) == 0);
+
+      /* a longer start past one taken back: kept too */
+      int32_t r[2][90];
+      for (int i = 0; i < 2; i++)
+        for (int t = 0; t < 90; t++)
+          r[i][t] = t < 40 ? 20000 + t : t < 70 ? 22000 + t : 23000 + 100 * i + t;
+      assert(conv_restart(&k16, &v16));
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_continue(&k16, &v16, r[i], 90));
+        assert(k16.held.n == 40 && !strcmp(k16.via, "slot") && k16.share == (i ? 70u : 0u));
+        assert(oseq_prompt(k16.s, conv_prompt_end(&k16, 90, 0)));
+        assert(conv_read(&k16, &v16, G(r[i]), 50, 90, 0, true, &row));
+      }
+      uint32_t len = 0;
+      assert(slots_find(s16, r[1], 89, 40, &len) >= 0 && len == 70);
+
+      /* a prompt that ends one token past the start has nothing to keep there: its last token is read alone anyway */
+      Conv o16;
+      assert(conv_create(&o16, &v16) && conv_restart(&k16, &v16));
+      int32_t w[2][60];
+      for (int i = 0; i < 2; i++)
+        for (int t = 0; t < 60; t++)
+          w[i][t] = t < 40 ? 24000 + t : 25000 + 100 * i + t;
+      assert(conv_continue(&k16, &v16, w[0], 41));
+      conv_share_with(&k16, &v16, w[1], 60, w[0], 41);
+      assert(k16.held.n == 0 && k16.share == 0);
+
+      /* two lanes that share a start with each other, not with the store: both stop there, one keeps it */
+      Conv *two[2] = {&k16, &o16};
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_continue(two[i], &v16, w[i], 60) && two[i]->held.n == 0 && two[i]->share == 0);
+        conv_share_with(two[i], &v16, w[!i], 60, w[i], 60);
+        assert(two[i]->share == 40 && oseq_prompt(two[i]->s, conv_prompt_end(two[i], 60, 0)));
+      }
+      uint32_t ram = slots_in_ram(s16);
+      uint64_t gone = slots_evictions(s16);
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_read(two[i], &v16, G(w[i]), 60, 60, 0, true, &row) && two[i]->held.n == 60);
+        if (!i)
+          ram = slots_in_ram(s16), gone = slots_evictions(s16);
+      }
+      assert(slots_in_ram(s16) == ram && slots_evictions(s16) == gone);
+      assert(slots_find(s16, w[1], 59, 39, &len) >= 0 && len == 40);
+      conv_destroy(&o16);
+      conv_destroy(&k16);
+      slots_destroy(s16);
+    }
+  eng.apart = true;
+
+  /* 18) shared-start review fixes:
+         (a) conv_read_batch seeds drafter window before c->share and g->mark on preceding batched chunks
+         (b) conv_continue sets c->share on early-return reuse paths (user-point, held, rollback) & prompt.n == 0
+         (c) conv_cancel_read resets c->share and n <= 1 guards never underflow */
+  {
+    Slots *s18 = slots_create(&so, err);
+    assert(s18);
+    Server v18 = sv;
+    v18.slots = s18, v18.slot_shared = true, v18.window = 32;
+    g_window = 32;
+    Conv c1, c2;
+    assert(conv_create(&c1, &v18) && conv_create(&c2, &v18));
+
+    /* (a) batched prefill chunk [0, 40) before c->share = 60 (n = 120, window = 32) must seed [27, 40) */
+    int32_t b1[120], b2[20];
+    for (int t = 0; t < 120; t++)
+      b1[t] = 30000 + t;
+    for (int t = 0; t < 20; t++)
+      b2[t] = 31000 + t;
+    for (int mode = 0; mode < 2; mode++) /* 0: c->share = 60; 1: g->mark = 60 */
+    {
+      assert(conv_restart(&c1, &v18) && conv_restart(&c2, &v18));
+      c1.share = mode == 0 ? 60u : 0u;
+      const uint32_t mark1 = mode == 1 ? 60u : 0u;
+      assert(oseq_prompt(c1.s, conv_prompt_end(&c1, 120, mark1)) && oseq_prompt(c2.s, 20));
+      Gen g1 = {.ids = b1, .n = 120, .mark = mark1, .spec = 1};
+      Gen g2 = {.ids = b2, .n = 20, .spec = 1};
+      Conv *cs[2] = {&c1, &c2};
+      const Gen *gs[2] = {&g1, &g2};
+      const uint32_t ks[2] = {40, 20};
+      uint32_t rows[2] = {0, 0};
+      assert(conv_read_batch(cs, gs, ks, 2, &v18, rows, err));
+      assert(c1.held.n == 40 && c1.s->seeded && c1.s->dlo <= 27 && c1.s->dhi == 40);
+      g_save_pos = g_save_end = -1, g_save_seeded = false, g_marks = g_marks_full = 0;
+      assert(conv_read(&c1, &v18, &g1, 80, 120, mark1, true, &row));
+      assert(c1.held.n == 120 && c1.share == 0);
+      if (mode == 0)
+        assert(g_save_pos == 60 && g_save_end == 60 && g_save_seeded);
+      else
+        assert(g_marks >= 1 && g_marks_full >= 1);
+    }
+
+    /* (b1) user-point reuse (20) with longer shared start (60) past it: share_from still checkpoints 60 */
+    g_window = 0, v18.window = 0, eng.apart = true;
+    int32_t u1[80], u2[80];
+    for (int t = 0; t < 80; t++)
+      u1[t] = t < 60 ? 32000 + t : 33000 + t, u2[t] = t < 60 ? 32000 + t : 34000 + t;
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, u1, 80) && oseq_prompt(c1.s, conv_prompt_end(&c1, 80, 20)));
+    assert(conv_read(&c1, &v18, G(u1), 80, 80, 20, false, &row) && c1.user.n == 20);
+    append_decoded(&c1, 33999);
+    assert(conv_continue(&c1, &v18, u2, 80));
+    assert(c1.held.n == 20 && !strcmp(c1.via, "user-point") && c1.share == 60);
+    assert(oseq_prompt(c1.s, conv_prompt_end(&c1, 80, 20)));
+    assert(conv_read(&c1, &v18, G(u2), 60, 80, 20, false, &row) && c1.share == 0);
+    uint32_t slen = 0;
+    assert(slots_find(s18, u2, 79, 59, &slen) >= 0 && slen == 60);
+
+    /* (b2) warm held reuse (20) + longer shared start in Slots (60): share_from still checkpoints 60 */
+    int32_t h1[80], h2[80];
+    for (int t = 0; t < 80; t++)
+      h1[t] = t < 60 ? 35000 + t : 36000 + t, h2[t] = t < 60 ? 35000 + t : 37000 + t;
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, h1, 80) && oseq_prompt(c1.s, 80));
+    assert(conv_read(&c1, &v18, G(h1), 80, 80, 0, false, &row));
+    conv_set_aside(&c1, &v18); /* puts h1[0..79) in Slots */
+    eng.apart = false;
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, h2, 20) && oseq_prompt(c1.s, 20));
+    assert(conv_read(&c1, &v18, G(h2), 20, 20, 0, false, &row)); /* lane holds warm 20-token prefix */
+    assert(conv_continue(&c1, &v18, h2, 80));
+    assert(c1.held.n == 20 && !strcmp(c1.via, "held") && c1.share == 60);
+
+    /* (b3) rollback reuse (24 -> 20) + longer shared start in Slots (60): share_from still checkpoints 60 */
+    int32_t rb_p[24];
+    memcpy(rb_p, h2, 20 * sizeof(int32_t));
+    for (int t = 20; t < 24; t++)
+      rb_p[t] = 38000 + t;
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, rb_p, 24) && oseq_prompt(c1.s, 24));
+    assert(conv_read(&c1, &v18, G(rb_p), 24, 24, 0, false, &row));
+    g_reach = 8;
+    assert(conv_continue(&c1, &v18, h2, 80));
+    assert(c1.held.n == 20 && !strcmp(c1.via, "rollback") && c1.share == 60);
+    g_reach = 0;
+
+    /* (b4) reads_apart with prompt.n == 0 (mark save failed) + decoded token: k_share still sees full held */
+    eng.apart = true;
+    int32_t m1[80], m2[80];
+    for (int t = 0; t < 80; t++)
+      m1[t] = t < 60 ? 39000 + t : 40000 + t, m2[t] = t < 60 ? 39000 + t : 41000 + t;
+    assert(conv_restart(&c1, &v18));
+    g_fail_mark_save = true;
+    assert(conv_continue(&c1, &v18, m1, 80) && oseq_prompt(c1.s, 80));
+    assert(conv_read(&c1, &v18, G(m1), 80, 80, 0, false, &row) && c1.prompt.n == 0);
+    g_fail_mark_save = false;
+    append_decoded(&c1, 40999);
+    assert(conv_continue(&c1, &v18, m2, 80));
+    assert(c1.held.n == 0 && !strcmp(c1.via, "none") && c1.share == 60);
+
+    /* (b5) the conversation's own next turn: the prompt goes on past the lane's prompt into its reply, which is no start
+       two conversations share, however long the reply is. nothing to keep */
+    int32_t t1[80], t2[160];
+    for (int t = 0; t < 160; t++)
+      t2[t] = 42000 + t;
+    memcpy(t1, t2, sizeof t1);
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, t1, 80) && oseq_prompt(c1.s, 80));
+    assert(conv_read(&c1, &v18, G(t1), 80, 80, 0, false, &row) && c1.prompt.n == 79);
+    for (int t = 80; t < 140; t++)
+      append_decoded(&c1, t2[t]);
+    assert(conv_continue(&c1, &v18, t2, 160));
+    assert(c1.held.n == 79 && !strcmp(c1.via, "prompt-point") && c1.share == 0);
+
+    /* (c) conv_cancel_read clears c->share; n <= 1 guards never underflow; default slot_shared == false stays off */
+    assert(conv_cancel_read(&c1, &v18) && c1.share == 0);
+    conv_share_with(&c1, &v18, m1, 80, m2, 0);
+    conv_share_with(&c1, &v18, m1, 80, m2, 1);
+    assert(c1.share == 0 && conv_prompt_end(&c1, 0, 0) == 0 && conv_prompt_end(&c1, 1, 0) == 1);
+    Server v18_off = v18;
+    v18_off.slot_shared = false;
+    assert(conv_continue(&c1, &v18_off, h2, 80) && c1.share == 0);
+    conv_share_with(&c1, &v18_off, m1, 80, m2, 80);
+    assert(c1.share == 0);
+
+    conv_destroy(&c2);
+    conv_destroy(&c1);
+    slots_destroy(s18);
   }
 
   conv_destroy(&c);
