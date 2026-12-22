@@ -127,9 +127,9 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, uint64_t en
   uint64_t tot = info.free_bytes;
   if (has_devs)
   {
-    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane/vision + FIT_HEADROOM)
+    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane/vision + 2 GiB margin)
        - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
-    const uint64_t need = sat_add_u64(sat_add_u64(weight_est, lane_res), sat_add_u64(enc_reserve, FIT_HEADROOM));
+    const uint64_t need = sat_add_u64(sat_add_u64(weight_est, lane_res), sat_add_u64(enc_reserve, 2u * FIT_HEADROOM));
     if (is_auto && !gpu_auto_devices(need, devs, OSMOS_MAX_GPUS, &nd))
       nd = 0;
     uint64_t sum = 0;
@@ -142,7 +142,7 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, uint64_t en
     if (sum > 0)
       tot = sum;
   }
-  const uint64_t reserve = sat_add_u64(sat_add_u64(lane_res, enc_reserve), FIT_HEADROOM / 2u);
+  const uint64_t reserve = sat_add_u64(sat_add_u64(lane_res, enc_reserve), FIT_HEADROOM);
   return tot > reserve ? tot - reserve : 0;
 }
 
