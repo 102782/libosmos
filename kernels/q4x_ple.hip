@@ -18,6 +18,12 @@ constexpr float kDotFloor = 1e-6f; /* the gate's |dot| floor before its square r
 constexpr uint32_t kMaxHc = 8;
 constexpr uint32_t kPleCache = 10;  // up to 2560 dims kept in registers (zero second DRAM pass)
 
+// sigmoid(sign(x) * sqrt(max(|x|, floor))): a zero dot's sign 0 (gate one half), a NaN dot's NaN
+__device__ __forceinline__ float ple_gate_of(float x) {
+  const float ax = fabsf(x);
+  return sigmoid(x == 0.0f ? 0.0f : copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
+}
+
 
 // a thread a chunk (8 values) of a row, 2D (chunks, rows): avoids 64-bit div/mod
 template <quant::Type T>
@@ -55,8 +61,7 @@ __global__ __launch_bounds__(kThreads) void ple_gate_kernel(const float* key, co
     float dot = 0;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += key[at + d] * query[at + d];
     const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-    const float ax = fabsf(x);
-    const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
+    const float gv = ple_gate_of(x);
     if (!threadIdx.x) gate[(uint64_t) t * hc + s] = gv;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) gated[at + d] = value[(uint64_t) t * dim + d] * gv;
   }
@@ -103,8 +108,7 @@ __global__ __launch_bounds__(kThreads) void ple_gate_norm_kernel(
         if (d < dim) dot += (kv[i] * rk * wk[d]) * (qv[i] * rq * wq[d]);
       }
       const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-      const float ax = fabsf(x);
-      const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
+      const float gv = ple_gate_of(x);
       if (!threadIdx.x && gate) gate[(uint64_t) t * hc + s] = gv;
       float ssg = 0.0f;
 #pragma unroll
@@ -135,8 +139,7 @@ __global__ __launch_bounds__(kThreads) void ple_gate_norm_kernel(
     float dot = 0.0f;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += (kp[d] * rk * wk[d]) * (qp[d] * rq * wq[d]);
     const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-    const float ax = fabsf(x);
-    const float gv = sigmoid(copysignf(sqrtf(ax < kDotFloor ? kDotFloor : ax), x));
+    const float gv = ple_gate_of(x);
     if (!threadIdx.x && gate) gate[(uint64_t) t * hc + s] = gv;
     float ssg = 0.0f;
     for (uint32_t d = threadIdx.x; d < dim; d += kThreads) {

@@ -47,6 +47,24 @@ static void test_ple_nan_and_guards() {
   std::printf("  ple_gate / ple_gate_norm NaN propagation & eps guards: ok\n");
 }
 
+// a zero dot is sign(0) = 0 inside the sigmoid: the gate is exactly one half (the |dot| floor applies to the root only)
+static void test_ple_zero_dot_half() {
+  for (uint32_t dim : {64u, 2816u}) {
+    const uint32_t hc = 2;
+    std::vector<float> hk((size_t) hc * dim, 1.0f), hq((size_t) hc * dim, 0.0f), hv(dim, 1.0f), hw((size_t) hc * dim, 1.0f);
+    float *dk = dev_from(hk), *dq = dev_from(hq), *dv = dev_from(hv), *dw = dev_from(hw);
+    float *dg = dev_alloc<float>(hc), *dgated = dev_alloc<float>((size_t) hc * dim), *dnrm = dev_alloc<float>((size_t) hc * dim);
+    CHECK(q4x_ple_gate(dk, dq, dv, 1, hc, dim, dg, dgated, nullptr));
+    for (float g : host_of(dg, hc)) CHECK(g == 0.5f);
+    CHECK(q4x_ple_gate_norm(dk, dq, dv, dw, dw, dw, 1, hc, dim, kEps, dg, dgated, dnrm, nullptr));
+    for (float g : host_of(dg, hc)) CHECK(g == 0.5f);
+    CHECK(hipFree(dk) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dv) == hipSuccess &&
+          hipFree(dw) == hipSuccess && hipFree(dg) == hipSuccess && hipFree(dgated) == hipSuccess &&
+          hipFree(dnrm) == hipSuccess);
+  }
+  std::printf("  ple_gate / ple_gate_norm zero dot: gate exactly 0.5\n");
+}
+
 int main() {
   std::printf("[test_q4x_ple_gpu] start\n");
   int ndev = 0;
@@ -55,6 +73,7 @@ int main() {
     return 77;
   }
   test_ple_nan_and_guards();
+  test_ple_zero_dot_half();
   Ref probe;
   char err[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
   Gguf* g = gguf_create(home_path(kQwenFirst).c_str(), err);

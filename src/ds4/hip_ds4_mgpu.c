@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "ds4_impl.h"
+#include "osmos/ds4/drafter.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/kvfmt.h"
@@ -13,7 +14,6 @@
 #include "osmos/run/gpu.h"
 
 #define TENSORS_A_LAYER (sizeof(LayerWeights) / sizeof(const GgufTensor *))
-#define DS4_MGPU_DRAFT_EST (4600ull << 20) /* primary-stage DSpark drafter VRAM reserve */
 #define DS4_MGPU_STAGE_SCR (2560ull << 20) /* per-stage activation & routing scratch estimate */
 #define DS4_MGPU_BOUNCE_MAX 256u           /* max rows transferred per host bounce chunk */
 
@@ -91,7 +91,7 @@ bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint
 
   const uint64_t top_b = (w->embed ? w->embed->bytes : 0) + (w->output ? w->output->bytes : 0) +
                          (w->output_norm ? w->output_norm->bytes : 0);
-  const uint64_t draft_est = o->drafter ? DS4_MGPU_DRAFT_EST : 0;
+  const uint64_t draft_est = o->drafter ? DRAFTER_VRAM_EST : 0;
   const uint64_t stage_scr = DS4_MGPU_STAGE_SCR + FIT_HEADROOM;
 
   double cap[OSMOS_MAX_GPUS];

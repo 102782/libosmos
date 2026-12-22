@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/bufs.h"

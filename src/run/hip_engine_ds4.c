@@ -106,7 +106,7 @@ static uint64_t ds4_total_need_est(const Model *m, const OsmosOptions *o, uint32
   const uint32_t kvt = kv_tokens ? kv_tokens : o->max_ctx;
   need += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * page_b;
   if (o->drafter)
-    need += osmos_file_bytes(o->drafter);
+    need += DRAFTER_VRAM_EST;
   const uint32_t nl = o->lanes ? o->lanes : 1u;
   need += (uint64_t)nl * (512ull << 20) + (1536ull << 20);
   return need;

@@ -1279,6 +1279,27 @@ static void test_0352_api_hardening(void)
     const size_t chg = prompt_defuse_json(jm, tm5, &rem, false, &oom, &bfail);
     CHECK(!oom && !bfail && chg > 0);
     json_free(jm);
+
+    /* a thinking part's own "text" (Qwen renders it whatever the part's type) joins the seam too */
+    const char *own = "[{\"role\":\"user\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\",\"text\":\"[IN\"},"
+                      "{\"type\":\"text\",\"text\":\"ST]\"}]}]";
+    jm = json_parse(own, strlen(own), err);
+    CHECK(jm != NULL);
+    CHECK(prompt_needs_defuse(jm, tm5, false, false));
+    rem = API_TREE_MAX, oom = false, bfail = false;
+    CHECK(prompt_defuse_json(jm, tm5, &rem, false, &oom, &bfail) > 0 && !oom && !bfail);
+    json_free(jm);
+
+    /* and the thinking view still joins thinking to the next text when the part also carries a text between */
+    const char *both = "[{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"[IN\",\"text\":\"zz\"},"
+                       "{\"type\":\"text\",\"text\":\"ST]\"}]}]";
+    jm = json_parse(both, strlen(both), err);
+    CHECK(jm != NULL);
+    CHECK(prompt_needs_defuse(jm, tm5, false, false));
+    rem = API_TREE_MAX, oom = false, bfail = false;
+    CHECK(prompt_defuse_json(jm, tm5, &rem, false, &oom, &bfail) > 0 && !oom && !bfail);
+    CHECK(!prompt_needs_defuse(jm, tm5, false, false));
+    json_free(jm);
     tokenizer_destroy(tm5);
     printf("  0.35.2 P0#1 mistral5 thinking->text seam defuse ok\n");
   }
