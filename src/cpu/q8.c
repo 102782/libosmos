@@ -49,9 +49,25 @@ static INLINE uint64_t ld64(const uint8_t *p)
 static INLINE float f16(uint32_t bits)
 {
   const uint16_t b = (uint16_t)bits;
+#ifdef _MSC_VER /* MSVC's C mode has no _Float16: re-bias the exponent by hand (denormals normalized) */
+  union { uint32_t u; float f; } v;
+  const uint32_t s = (uint32_t)(b >> 15) << 31;
+  uint32_t em = b & 0x7FFFu;
+  if (em >= 0x7C00u) v.u = s | 0x7F800000u | ((em & 0x3FFu) << 13);
+  else if (em >= 0x0400u) v.u = s | (((em >> 10) + 112u) << 23) | ((em & 0x3FFu) << 13);
+  else if (em == 0) v.u = s;
+  else
+  {
+    uint32_t e = 113u;
+    while (!(em & 0x0400u)) { em <<= 1; e--; }
+    v.u = s | (e << 23) | ((em & 0x3FFu) << 13);
+  }
+  return v.f;
+#else
   _Float16 h;
   memcpy(&h, &b, sizeof h);
   return (float)h;
+#endif
 }
 
 /* two blocks' codes (64 values): magnitudes as bytes, the negative ones' mask; each half's 2s + 1 (block 0's two,
@@ -1254,7 +1270,7 @@ AVX512 static void round_rows(const float *x, uint32_t rows, uint32_t cols, uint
       }
       const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
       const __m512 inv = _mm512_set1_ps(lane_q8_inv(amax));
-      const int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+      enum { rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }; /* MSVC needs rn as a constant, not a variable */
       _mm_storeu_si128((__m128i *)qb, _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(a, inv), rn)));
       _mm_storeu_si128((__m128i *)(qb + GROUP),
                        _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(b, inv), rn)));

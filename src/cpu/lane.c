@@ -11,6 +11,20 @@
 #include "osmos/cpu/lane.h"
 #include "osmos/cpu/q8.h"
 
+/* (a*b)/d without overflow: GCC's 128-bit type, or MSVC's x64 intrinsics */
+#ifdef __SIZEOF_INT128__
+#define muldiv_u64(a, b, d) ((uint64_t) ((__uint128_t) (a) * (uint64_t) (b) / (uint64_t) (d)))
+#else
+#include <intrin.h>
+static inline uint64_t muldiv_u64_(uint64_t a, uint64_t b, uint64_t d)
+{
+  uint64_t hi, rem;
+  const uint64_t lo = _umul128(a, b, &hi);
+  return _udiv128(hi, lo, d, &rem);
+}
+#define muldiv_u64(a, b, d) muldiv_u64_((uint64_t) (a), (uint64_t) (b), (uint64_t) (d))
+#endif
+
 /* the pool: workers asleep between jobs (a condition), within one moving through its phases together (a spinning
    barrier: a phase is short) - x to int8; gate, up, the activation and its int8 rounding fused per 32-row block;
    down. each phase's rows split evenly over the workers, the experts' rows one range: any split the same bits */
@@ -66,8 +80,8 @@ static void fail(CpuLane *c) { __atomic_store_n(&c->failed, true, __ATOMIC_RELAX
 /* worker id's share of `total` items */
 static void share(int id, int n, uint64_t total, uint64_t *a, uint64_t *b)
 {
-  *a = (uint64_t)((__uint128_t)total * (uint64_t)id / (uint64_t)n);
-  *b = (uint64_t)((__uint128_t)total * (uint64_t)(id + 1) / (uint64_t)n);
+  *a = muldiv_u64(total, (uint64_t) id, (uint64_t) n);
+  *b = muldiv_u64(total, (uint64_t) (id + 1), (uint64_t) n);
 }
 
 /* expert rows a .. b of the experts' rows laid end to end (each `rows` long): fn on each expert's part */

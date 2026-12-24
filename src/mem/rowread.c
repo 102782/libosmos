@@ -10,6 +10,14 @@
 #include "fd_io.h"
 #include "osmos/mem/rowread.h"
 
+/* high 64 bits of a*b: GCC's 128-bit type, or MSVC's x64 intrinsic */
+#ifdef __SIZEOF_INT128__
+#define mulhi_u64(a, b) ((uint64_t) (((__uint128_t) (a) * (uint64_t) (b)) >> 64))
+#else
+#include <intrin.h>
+#define mulhi_u64(a, b) __umulh((uint64_t) (a), (uint64_t) (b))
+#endif
+
 #define ROWREAD_CACHE_WAYS 4
 #define ROWREAD_CACHE_STRIPES 256 /* power of 2: stripe = set & 255 (<0.4% collision across 64 workers) */
 
@@ -83,7 +91,7 @@ static inline uint64_t hash_off(uint64_t x)
 
 static inline uint64_t cache_set(const RowCache *c, uint64_t off)
 {
-  return (uint64_t)(((__uint128_t)hash_off(off) * c->n_sets) >> 64);
+  return mulhi_u64(hash_off(off), c->n_sets);
 }
 
 static inline uint8_t *slot_ptr(RowCache *c, uint64_t s, int w)

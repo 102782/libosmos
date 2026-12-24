@@ -7,6 +7,20 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+/* (a*b)/d without overflow: GCC's 128-bit type, or MSVC's x64 intrinsics */
+#ifdef __SIZEOF_INT128__
+#define muldiv_u64(a, b, d) ((uint64_t) ((__uint128_t) (a) * (uint64_t) (b) / (uint64_t) (d)))
+#else
+#include <intrin.h>
+static inline uint64_t muldiv_u64_(uint64_t a, uint64_t b, uint64_t d)
+{
+  uint64_t hi, rem;
+  const uint64_t lo = _umul128(a, b, &hi);
+  return _udiv128(hi, lo, d, &rem);
+}
+#define muldiv_u64(a, b, d) muldiv_u64_((uint64_t) (a), (uint64_t) (b), (uint64_t) (d))
+#endif
+
 typedef struct ParPool
 {
   pthread_mutex_t call_mu;
@@ -60,8 +74,8 @@ static void *worker_main(void *arg)
     seen = g_pool.gen;
     const CpuParFn fn = g_pool.fn;
     void *const ctx = g_pool.ctx;
-    const uint64_t r0 = (uint64_t)((__uint128_t)g_pool.rows * (w + 1) / g_pool.k);
-    const uint64_t r1 = (uint64_t)((__uint128_t)g_pool.rows * (w + 2) / g_pool.k);
+    const uint64_t r0 = muldiv_u64(g_pool.rows, w + 1, g_pool.k);
+    const uint64_t r1 = muldiv_u64(g_pool.rows, w + 2, g_pool.k);
     pthread_mutex_unlock(&g_pool.mu);
     g_in_par = true;
     fn(ctx, r0, r1);

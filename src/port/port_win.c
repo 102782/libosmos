@@ -1,0 +1,780 @@
+/* port_win.c — Windows implementations for the POSIX surface declared in
+ * src/port/port.h and the shadow headers (WIN-4).
+ * Compile with -Isrc/port; every caller gets port.h through the shadows. */
+#ifdef _WIN32
+
+#include "port.h"
+
+#include <ctype.h>
+#include <direct.h>
+#define _CRT_RAND_S
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "dirent.h"
+#include "sys/uio.h"
+#include "sys/socket.h"
+
+#define OSMOS_MAP_FAILED ((void *)-1)
+
+/* ------------------------------------------------------------------ */
+/* small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static void fill_stat(const struct __stat64 *s, struct osmos_stat *out)
+{
+  out->st_dev = (unsigned long long)s->st_dev;
+  out->st_ino = (unsigned long long)s->st_ino;
+  out->st_mode = (unsigned)s->st_mode;
+  out->st_uid = 0;
+  out->st_size = (long long)s->st_size;
+  out->st_mtime = (long long)s->st_mtime;
+  out->st_mtim.tv_sec = (time_t)s->st_mtime;
+  out->st_mtim.tv_nsec = 0;
+}
+
+/* Resolve (dirfd, rel) to a plain path in `out`. Returns NULL on failure. */
+static const char *resolve_at(int dirfd, const char *rel, char *out,
+                              size_t cap)
+{
+  if (rel[0] == '/' || rel[0] == '\\' || rel[1] == ':' || dirfd < 0)
+    return rel; /* absolute, or AT_FDCWD */
+  HANDLE h = (HANDLE)_get_osfhandle(dirfd);
+  if (h == INVALID_HANDLE_VALUE)
+    return NULL;
+  char full[PATH_MAX];
+  DWORD n = GetFinalPathNameByHandleA(h, full, sizeof full, 0);
+  if (n == 0 || n >= sizeof full)
+    return NULL;
+  const char *base = full;
+  if (strncmp(base, "\\\\?\\UNC", 7) == 0)
+    return NULL; /* UNC dirs unsupported here */
+  if (strncmp(base, "\\\\?\\", 4) == 0)
+    base += 4;
+  int w = _snprintf(out, cap, "%s\\%s", base, rel);
+  return (w > 0 && (size_t)w < cap) ? out : NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* open / close                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Translate our oflag (port.h values, MSVC-compatible low bits + OSMOS_*
+ * high bits) into CreateFileA pieces. Returns fd, or -1. */
+static int open_common(const char *path, int oflag, int mode)
+{
+  int special = oflag & (OSMOS_O_DIRECT | OSMOS_O_DIRECTORY |
+                         OSMOS_O_NOFOLLOW);
+  int base = oflag & ~(OSMOS_O_DIRECT | OSMOS_O_DIRECTORY | OSMOS_O_NOFOLLOW);
+
+  if (oflag & OSMOS_O_NOFOLLOW)
+  {
+    DWORD attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES &&
+        (attr & FILE_ATTRIBUTE_REPARSE_POINT))
+    {
+      errno = ELOOP;
+      return -1;
+    }
+  }
+
+  if (!special)
+    return _sopen(path, base, _SH_DENYNO, (mode & 0777) ? (mode & 0777) : 0666);
+
+  /* Special flags need a real CreateFileA handle. */
+  DWORD access = 0, disp = 0;
+  int rw = base & (O_RDWR | O_WRONLY);
+  if (rw == O_RDWR)
+    access = GENERIC_READ | GENERIC_WRITE;
+  else if (rw == O_WRONLY)
+    access = GENERIC_WRITE;
+  else
+    access = GENERIC_READ;
+
+  if ((base & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL))
+    disp = CREATE_NEW;
+  else if (base & O_CREAT)
+    disp = OPEN_ALWAYS;
+  else if (base & O_TRUNC)
+    disp = TRUNCATE_EXISTING;
+  else
+    disp = OPEN_EXISTING;
+
+  DWORD flags = FILE_FLAG_BACKUP_SEMANTICS; /* also allows directories */
+  if (oflag & OSMOS_O_DIRECT)
+    flags |= FILE_FLAG_NO_BUFFERING;
+
+  HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, disp, flags | FILE_FLAG_POSIX_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE)
+    return -1;
+
+  if ((base & O_TRUNC) && !(base & O_CREAT) && disp != TRUNCATE_EXISTING)
+    SetEndOfFile(h);
+
+  int osf = _O_NOINHERIT;
+  if (rw == O_RDWR)
+    osf = _O_RDWR | _O_NOINHERIT;
+  else if (rw == O_WRONLY)
+    osf = _O_WRONLY | _O_NOINHERIT;
+  else
+    osf = _O_RDONLY | _O_NOINHERIT;
+
+  int fd = _open_osfhandle((intptr_t)h, osf);
+  if (fd < 0)
+  {
+    CloseHandle(h);
+    return -1;
+  }
+  return fd;
+}
+
+int open(const char *path, int flags, ...)
+{
+  mode_t mode = 0;
+  if (flags & O_CREAT)
+  {
+    va_list ap;
+    va_start(ap, flags);
+    mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+  }
+  return open_common(path, flags, (int)mode);
+}
+
+int openat(int dirfd, const char *rel, int flags, ...)
+{
+  mode_t mode = 0;
+  if (flags & O_CREAT)
+  {
+    va_list ap;
+    va_start(ap, flags);
+    mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+  }
+  char buf[PATH_MAX];
+  const char *p = resolve_at(dirfd, rel, buf, sizeof buf);
+  if (!p)
+    return -1;
+  return open_common(p, flags, (int)mode);
+}
+
+int close(int fd) { return _close(fd); }
+
+/* ------------------------------------------------------------------ */
+/* fd I/O                                                              */
+/* ------------------------------------------------------------------ */
+
+ssize_t read(int fd, void *buf, size_t n)
+{
+  size_t done = 0;
+  while (done < n)
+  {
+    unsigned chunk = (n - done > UINT_MAX) ? UINT_MAX : (unsigned)(n - done);
+    int r = _read(fd, (char *)buf + done, chunk);
+    if (r < 0)
+      return (done > 0) ? (ssize_t)done : -1;
+    if (r == 0)
+      break; /* EOF */
+    done += (size_t)r;
+    break; /* POSIX read may return short; caller loops */
+  }
+  return (ssize_t)done;
+}
+
+ssize_t write(int fd, const void *buf, size_t n)
+{
+  size_t done = 0;
+  while (done < n)
+  {
+    unsigned chunk = (n - done > UINT_MAX) ? UINT_MAX : (unsigned)(n - done);
+    int r = _write(fd, (const char *)buf + done, chunk);
+    if (r < 0)
+      return (done > 0) ? (ssize_t)done : -1;
+    done += (size_t)r;
+    if ((size_t)r < chunk)
+      break;
+  }
+  return (ssize_t)done;
+}
+
+ssize_t pread(int fd, void *buf, size_t n, long long off)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return -1;
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof ov);
+  ov.Offset = (DWORD)(off & 0xFFFFFFFF);
+  ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFF);
+  unsigned got = 0;
+  unsigned chunk = (n > UINT_MAX) ? UINT_MAX : (unsigned)n;
+  if (!ReadFile(h, buf, chunk, &got, &ov))
+  {
+    DWORD e = GetLastError();
+    if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF)
+      return 0;
+    errno = (e == ERROR_IO_PENDING) ? EAGAIN : EIO;
+    return -1;
+  }
+  return (ssize_t)got;
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t n, long long off)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return -1;
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof ov);
+  ov.Offset = (DWORD)(off & 0xFFFFFFFF);
+  ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFF);
+  unsigned put = 0;
+  unsigned chunk = (n > UINT_MAX) ? UINT_MAX : (unsigned)n;
+  if (!WriteFile(h, buf, chunk, &put, &ov))
+  {
+    errno = EIO;
+    return -1;
+  }
+  return (ssize_t)put;
+}
+
+int fsync(int fd)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  return (h != INVALID_HANDLE_VALUE && FlushFileBuffers(h)) ? 0 : -1;
+}
+
+int ftruncate(int fd, long long len)
+{
+  return (_chsize_s(fd, (__int64)len) == 0) ? 0 : -1;
+}
+
+int dup(int fd) { return _dup(fd); }
+int dup2(int fd, int to) { return _dup2(fd, to); }
+
+/* ------------------------------------------------------------------ */
+/* stat family                                                         */
+/* ------------------------------------------------------------------ */
+
+int stat(const char *path, struct osmos_stat *st)
+{
+  struct __stat64 s;
+  if (_stat64(path, &s) != 0)
+    return -1;
+  fill_stat(&s, st);
+  return 0;
+}
+
+int lstat(const char *path, struct osmos_stat *st)
+{
+  struct __stat64 s;
+  if (_stat64(path, &s) != 0) /* Windows has no lstat: same as stat */
+    return -1;
+  fill_stat(&s, st);
+  return 0;
+}
+
+int fstat(int fd, struct osmos_stat *st)
+{
+  struct __stat64 s;
+  if (_fstat64(fd, &s) != 0)
+    return -1;
+  fill_stat(&s, st);
+  return 0;
+}
+
+int access(const char *path, int mode)
+{
+  return _access(path, mode == X_OK ? 4 /* read as proxy */ : mode);
+}
+
+int unlink(const char *path) { return _unlink(path); }
+int rmdir(const char *path) { return _rmdir(path); }
+
+int mkdir(const char *path, ...)
+{
+  return _mkdir(path); /* mode argument ignored (shadowed via osmos_mkdir) */
+}
+
+int fstatat(int dirfd, const char *rel, struct osmos_stat *st, int flags)
+{
+  char buf[PATH_MAX];
+  const char *p = resolve_at(dirfd, rel, buf, sizeof buf);
+  if (!p)
+    return -1;
+  return (flags & AT_SYMLINK_NOFOLLOW) ? lstat(p, st) : stat(p, st);
+}
+
+int faccessat(int dirfd, const char *rel, int mode, int flags)
+{
+  char buf[PATH_MAX];
+  const char *p = resolve_at(dirfd, rel, buf, sizeof buf);
+  if (!p)
+    return -1;
+  (void)flags;
+  return access(p, mode);
+}
+
+int unlinkat(int dirfd, const char *rel, int flags)
+{
+  char buf[PATH_MAX];
+  const char *p = resolve_at(dirfd, rel, buf, sizeof buf);
+  if (!p)
+    return -1;
+  return (flags & AT_REMOVEDIR) ? _rmdir(p) : _unlink(p);
+}
+
+int renameat(int odf, const char *oldp, int ndf, const char *newp)
+{
+  char a[PATH_MAX], b[PATH_MAX];
+  const char *pa = resolve_at(odf, oldp, a, sizeof a);
+  const char *pb = resolve_at(ndf, newp, b, sizeof b);
+  if (!pa || !pb)
+    return -1;
+  if (_access(pb, 0) == 0)
+    _unlink(pb); /* POSIX rename replaces; Windows rename does not */
+  return rename(pa, pb);
+}
+
+/* ------------------------------------------------------------------ */
+/* mmap                                                                */
+/* ------------------------------------------------------------------ */
+
+/* Registry so munmap knows whether a block is a file-mapping view (and can
+ * close the section handle) or a VirtualAlloc anonymous block. */
+struct map_ent
+{
+  void *base;
+  HANDLE section;
+  struct map_ent *next;
+};
+static CRITICAL_SECTION map_lock;
+static struct map_ent *map_list;
+static INIT_ONCE map_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK map_init(PINIT_ONCE o, PVOID *c, PVOID *r)
+{
+  (void)o; (void)c; (void)r;
+  InitializeCriticalSection(&map_lock);
+  return TRUE;
+}
+
+static void map_add(void *base, HANDLE section)
+{
+  struct map_ent *e = (struct map_ent *)malloc(sizeof *e);
+  if (!e)
+    return;
+  e->base = base;
+  e->section = section;
+  InitOnceExecuteOnce(&map_once, map_init, NULL, NULL);
+  EnterCriticalSection(&map_lock);
+  e->next = map_list;
+  map_list = e;
+  LeaveCriticalSection(&map_lock);
+}
+
+static HANDLE map_take(void *base)
+{
+  HANDLE sec = NULL;
+  InitOnceExecuteOnce(&map_once, map_init, NULL, NULL);
+  EnterCriticalSection(&map_lock);
+  struct map_ent **pp = &map_list;
+  while (*pp)
+  {
+    if ((*pp)->base == base)
+    {
+      struct map_ent *dead = *pp;
+      *pp = dead->next;
+      sec = dead->section;
+      free(dead);
+      break;
+    }
+    pp = &(*pp)->next;
+  }
+  LeaveCriticalSection(&map_lock);
+  return sec;
+}
+
+void *mmap(void *addr, size_t len, int prot, int flags, int fd, long long off)
+{
+  (void)addr;
+  if (flags & MAP_ANONYMOUS)
+  {
+    DWORD protect = PAGE_NOACCESS;
+    if (prot & PROT_WRITE)
+      protect = (prot & PROT_EXEC) ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    else if (prot & PROT_READ)
+      protect = (prot & PROT_EXEC) ? PAGE_EXECUTE_READ : PAGE_READONLY;
+    void *p = VirtualAlloc(NULL, len, MEM_COMMIT | MEM_RESERVE, protect);
+    return p ? p : OSMOS_MAP_FAILED;
+  }
+
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return OSMOS_MAP_FAILED;
+
+  DWORD protect = PAGE_WRITECOPY;
+  if (prot & PROT_WRITE)
+    protect = (flags & MAP_SHARED) ? PAGE_READWRITE : PAGE_WRITECOPY;
+  else if (prot & PROT_READ)
+    protect = PAGE_READONLY;
+
+  LARGE_INTEGER sz;
+  if (!GetFileSizeEx(h, &sz))
+    return OSMOS_MAP_FAILED;
+  if ((size_t)sz.QuadPart < len)
+  {
+    /* extend file to mapping length (POSIX behaviour) */
+    LARGE_INTEGER want;
+    want.QuadPart = (LONGLONG)len;
+    SetFilePointerEx(h, want, NULL, FILE_BEGIN);
+    SetEndOfFile(h);
+  }
+
+  HANDLE sec = CreateFileMappingA(h, NULL, protect, 0, 0, NULL);
+  if (!sec)
+    return OSMOS_MAP_FAILED;
+
+  SIZE_T view = 0; /* whole file/section when 0-ish; use len explicitly */
+  void *p = MapViewOfFile(sec,
+                          protect == PAGE_READWRITE ? FILE_MAP_WRITE
+                          : protect == PAGE_WRITECOPY ? FILE_MAP_COPY
+                                                      : FILE_MAP_READ,
+                          (DWORD)(off >> 32), (DWORD)(off & 0xFFFFFFFF), len);
+  if (!p)
+  {
+    CloseHandle(sec);
+    return OSMOS_MAP_FAILED;
+  }
+  map_add(p, sec);
+  return p;
+}
+
+int munmap(void *addr, size_t len)
+{
+  (void)len;
+  if (!addr || addr == OSMOS_MAP_FAILED)
+    return 0;
+  HANDLE sec = map_take(addr);
+  BOOL ok;
+  MEMORY_BASIC_INFORMATION mbi;
+  if (sec == NULL &&
+      VirtualQuery(addr, &mbi, sizeof mbi) && mbi.Type == MEM_PRIVATE)
+    ok = VirtualFree(addr, 0, MEM_RELEASE);
+  else
+    ok = UnmapViewOfFile(addr);
+  if (sec)
+    CloseHandle(sec);
+  return ok ? 0 : -1;
+}
+
+int madvise(void *addr, size_t len, int advice)
+{
+  (void)addr; (void)len; (void)advice; /* hints only on Windows */
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* flock                                                               */
+/* ------------------------------------------------------------------ */
+
+int flock(int fd, int op)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return -1;
+  OVERLAPPED ov;
+  memset(&ov, 0, sizeof ov);
+
+  if (op & LOCK_UN)
+    return UnlockFileEx(h, 0, 0xFFFFFFFF, 0xFFFFFFFF, &ov) ? 0 : -1;
+
+  DWORD flags = 0;
+  if (op & LOCK_EX)
+    flags |= LOCKFILE_EXCLUSIVE_LOCK;
+  if (op & LOCK_NB)
+    flags |= LOCKFILE_FAIL_IMMEDIATELY;
+  if (!LockFileEx(h, flags, 0, 0xFFFFFFFF, 0xFFFFFFFF, &ov))
+  {
+    errno = EWOULDBLOCK;
+    return -1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* misc POSIX                                                          */
+/* ------------------------------------------------------------------ */
+
+char *mkdtemp(char *tmpl)
+{
+  size_t n = strlen(tmpl);
+  if (n < 6 || strncmp(tmpl + n - 6, "XXXXXX", 6) != 0)
+  {
+    errno = EINVAL;
+    return NULL;
+  }
+  for (int tries = 0; tries < 1000; tries++)
+  {
+    for (size_t i = n - 6; i < n; i++)
+    {
+      unsigned r;
+      rand_s(&r);
+      tmpl[i] = (char)("0123456789abcdefghijklmnopqrstuvwxyz"[r % 36]);
+    }
+    if (_mkdir(tmpl) == 0)
+      return tmpl;
+    if (errno != EEXIST)
+      return NULL;
+  }
+  errno = EEXIST;
+  return NULL;
+}
+
+int getrandom(void *buf, size_t len, unsigned flags)
+{
+  (void)flags;
+  unsigned char *p = (unsigned char *)buf;
+  for (size_t i = 0; i < len; i++)
+  {
+    unsigned r;
+    if (rand_s(&r) != 0)
+      return -1;
+    p[i] = (unsigned char)(r & 0xFF);
+  }
+  return (int)len;
+}
+
+long sysconf(int name)
+{
+  if (name == _SC_NPROCESSORS_ONLN)
+    return (long)GetActiveProcessorCount((WORD)-1) /* ALL_PROCESSORS group */;
+  errno = EINVAL;
+  return -1;
+}
+
+int nanosleep(const struct timespec *req, struct timespec *rem)
+{
+  (void)rem;
+  if (!req)
+  {
+    errno = EFAULT;
+    return -1;
+  }
+  DWORD ms = (DWORD)(req->tv_sec * 1000 + (req->tv_nsec + 999999) / 1000000);
+  Sleep(ms);
+  return 0;
+}
+
+char *getcwd(char *buf, size_t cap)
+{
+  return _getcwd(buf, (int)cap);
+}
+
+const char *strsignal(int sig)
+{
+  static char buf[64];
+  _snprintf(buf, sizeof buf, "signal %d", sig);
+  return buf;
+}
+
+int sched_getaffinity(int pid, size_t cpusize, cpu_set_t *set)
+{
+  (void)pid; (void)cpusize;
+  DWORD_PTR procMask = 0, sysMask = 0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask))
+    return -1;
+  CPU_ZERO(set);
+  for (int i = 0; i < 64; i++)
+    if (procMask & ((DWORD_PTR)1 << i))
+      CPU_SET(i, set);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* dirent (shadow src/port/dirent.h)                                   */
+/* ------------------------------------------------------------------ */
+
+static DIR *dir_begin(const char *pattern, int fd)
+{
+  DIR *d = (DIR *)calloc(1, sizeof *d);
+  if (!d)
+    return NULL;
+  d->h = FindFirstFileA(pattern, &d->fd);
+  if (d->h == INVALID_HANDLE_VALUE)
+  {
+    free(d);
+    return NULL;
+  }
+  d->first = 1;
+  d->fd_of = fd;
+  return d;
+}
+
+DIR *opendir(const char *path)
+{
+  char pat[PATH_MAX];
+  int n = _snprintf(pat, sizeof pat, "%s\\*", path);
+  if (n < 0 || (size_t)n >= sizeof pat)
+  {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+  return dir_begin(pat, -1);
+}
+
+DIR *fdopendir(int fd)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return NULL;
+  char full[PATH_MAX];
+  DWORD n = GetFinalPathNameByHandleA(h, full, sizeof full, 0);
+  if (n == 0 || n >= sizeof full)
+    return NULL;
+  const char *base = full;
+  if (strncmp(base, "\\\\?\\", 4) == 0)
+    base += 4;
+  char pat[PATH_MAX];
+  int w = _snprintf(pat, sizeof pat, "%s\\*", base);
+  if (w < 0 || (size_t)w >= sizeof pat)
+    return NULL;
+  return dir_begin(pat, fd); /* closedir owns fd (POSIX) */
+}
+
+struct dirent *readdir(DIR *d)
+{
+  if (!d)
+    return NULL;
+  if (d->first)
+    d->first = 0; /* entry already held from FindFirstFileA */
+  else if (!FindNextFileA(d->h, &d->fd))
+    return NULL;
+  memset(&d->ent, 0, sizeof d->ent);
+  strncpy(d->ent.d_name, d->fd.cFileName, sizeof d->ent.d_name - 1);
+  d->ent.d_type =
+      (d->fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? DT_DIR : DT_REG;
+  return &d->ent;
+}
+
+int closedir(DIR *d)
+{
+  if (!d)
+    return -1;
+  int fd = d->fd_of;
+  FindClose(d->h);
+  free(d);
+  if (fd >= 0)
+    _close(fd);
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* dlfcn (shadow src/port/dlfcn.h)                                     */
+/* ------------------------------------------------------------------ */
+
+void *dlopen(const char *name, int flags)
+{
+  (void)flags;
+  HMODULE m = LoadLibraryA(name);
+  if (!m)
+  {
+    DWORD e = GetLastError();
+    char *msg = NULL;
+    FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
+                   NULL, e, 0, (LPSTR)&msg, 0, NULL);
+    /* stashed for dlerror() */
+    extern char osmos_dl_err[256];
+    _snprintf(osmos_dl_err, sizeof osmos_dl_err, "%s", msg ? msg : "LoadLibrary failed");
+    if (msg)
+      LocalFree(msg);
+  }
+  return (void *)m;
+}
+
+void *dlsym(void *handle, const char *sym)
+{
+  return (void *)GetProcAddress((HMODULE)handle, sym);
+}
+
+int dlclose(void *handle)
+{
+  return FreeLibrary((HMODULE)handle) ? 0 : -1;
+}
+
+char osmos_dl_err[256] = "";
+const char *dlerror(void)
+{
+  static char last[256];
+  if (osmos_dl_err[0])
+  {
+    strncpy(last, osmos_dl_err, sizeof last - 1);
+    last[sizeof last - 1] = 0;
+    osmos_dl_err[0] = 0;
+    return last;
+  }
+  return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* sockets (shadow src/port/sys/socket.h)                              */
+/* ------------------------------------------------------------------ */
+
+static INIT_ONCE wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK wsa_init(PINIT_ONCE o, PVOID *c, PVOID *r)
+{
+  (void)o; (void)c; (void)r;
+  WSADATA d;
+  WSAStartup(MAKEWORD(2, 2), &d);
+  return TRUE;
+}
+
+#undef socket /* call raw Winsock, not the osmos_socket macro */
+SOCKET osmos_socket(int af, int type, int proto)
+{
+  InitOnceExecuteOnce(&wsa_once, wsa_init, NULL, NULL);
+  int nonblock = (type & SOCK_NONBLOCK) != 0;
+  type &= ~(SOCK_NONBLOCK | SOCK_CLOEXEC);
+  SOCKET s = socket(af, type, proto);
+  if (s != INVALID_SOCKET && nonblock)
+  {
+    u_long one = 1;
+    ioctlsocket(s, FIONBIO, &one);
+  }
+  return s;
+}
+
+int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
+{
+  SOCKET s = accept((SOCKET)fd, addr, len);
+  if (s == INVALID_SOCKET)
+    return -1;
+  if (flags & SOCK_NONBLOCK)
+  {
+    u_long one = 1;
+    ioctlsocket(s, FIONBIO, &one);
+  }
+  return (int)s;
+}
+
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+  (void)flags;
+  size_t total = 0;
+  for (size_t i = 0; i < msg->msg_iovlen; i++)
+  {
+    int r = send((SOCKET)fd, (const char *)msg->msg_iov[i].iov_base,
+                 (int)msg->msg_iov[i].iov_len, 0);
+    if (r <= 0)
+      return (total > 0) ? (ssize_t)total : -1;
+    total += (size_t)r;
+  }
+  return (ssize_t)total;
+}
+
+#endif /* _WIN32 */
