@@ -4,6 +4,8 @@
 #ifdef _WIN32
 
 #include "port.h"
+#include "sys/wait.h" /* waitpid/WNOHANG live here in the port (WIN-4.2) */
+#include <stdbool.h>  /* engine_pump stub below (WIN-4.2) */
 
 #include <ctype.h>
 #include <direct.h>
@@ -777,4 +779,237 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
   return (ssize_t)total;
 }
 
+/* pipe2 as a loopback socketpair: libevt's poll shim is WSAPoll, which only sees sockets;
+   anonymous CreatePipe handles would poll as POLLNVAL (WIN-4.2). fds[0] reads, fds[1] writes. */
+int pipe2(int fds[2], int flags)
+{
+  SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (ls == INVALID_SOCKET)
+    return -1;
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t alen = (socklen_t)sizeof a;
+  SOCKET c = INVALID_SOCKET, r = INVALID_SOCKET;
+  if (bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 1) != 0 ||
+      getsockname(ls, (struct sockaddr *)&a, &alen) != 0 ||
+      (c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET ||
+      connect(c, (struct sockaddr *)&a, sizeof a) != 0 ||
+      (r = accept(ls, NULL, NULL)) == INVALID_SOCKET)
+  {
+    int wsa = WSAGetLastError();
+    if (r != INVALID_SOCKET) closesocket(r);
+    if (c != INVALID_SOCKET) closesocket(c);
+    closesocket(ls);
+    WSASetLastError(wsa);
+    errno = EIO;
+    return -1;
+  }
+  closesocket(ls);
+  if (flags & O_NONBLOCK)
+  {
+    u_long one = 1;
+    ioctlsocket(c, FIONBIO, &one);
+    ioctlsocket(r, FIONBIO, &one);
+  }
+  fds[0] = (int)r;
+  fds[1] = (int)c;
+  return 0;
+}
+
+/* shortcut: the only callers are engine.c's fork/exec path and its pipe flags; F_*FD are no-ops
+   (handle inheritance is decided at create time here) and F_SETFL is accepted but not applied —
+   revisit when the serve loop dispatches socket fds through read()/close() (WIN-5). */
+int fcntl(int fd, int cmd, ...)
+{
+  va_list ap;
+  va_start(ap, cmd);
+  long arg = va_arg(ap, long);
+  va_end(ap);
+  (void)arg;
+  switch (cmd)
+  {
+  case F_DUPFD:
+  case F_DUPFD_CLOEXEC:
+    return dup(fd);
+  case F_SETFD:
+  case F_GETFD:
+    return 0;
+  case F_SETFL:
+    return 0;
+  case F_GETFL:
+    return 0;
+  default:
+    errno = EINVAL;
+    return -1;
+  }
+}
+
+#ifdef _MSC_VER /* ---- UCRT-absent POSIX surface (WIN-4.2); mingw keeps its own CRT versions ---- */
+
+void *memmem(const void *hay, size_t hn, const void *needle, size_t nn)
+{
+  if (nn == 0)
+    return (void *)hay;
+  for (const unsigned char *p = (const unsigned char *)hay; hn >= nn; p++, hn--)
+    if (p[0] == ((const unsigned char *)needle)[0] && memcmp(p, needle, nn) == 0)
+      return (void *)p;
+  return NULL;
+}
+
+int unsetenv(const char *name)
+{
+  return _putenv_s(name, "") == 0 ? 0 : -1;
+}
+
+int mkostemp(char *tmpl, int flags)
+{
+  (void)flags; /* O_CLOEXEC: _open handles are non-inheritable by default here */
+  if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0)
+    return -1;
+  return _open(tmpl, _O_CREAT | _O_RDWR | _O_BINARY | _O_EXCL);
+}
+
+char *strtok_r(char *str, const char *delim, char **saveptr)
+{
+  if (str == NULL)
+    str = *saveptr;
+  str += strspn(str, delim);
+  if (*str == '\0')
+  {
+    *saveptr = str;
+    return NULL;
+  }
+  char *end = strpbrk(str, delim);
+  if (end != NULL)
+  {
+    *end = '\0';
+    *saveptr = end + 1;
+  }
+  else
+    *saveptr = str + strlen(str);
+  return str;
+}
+
+ssize_t readlink(const char *path, char *buf, size_t bufsiz)
+{
+  if (strcmp(path, "/proc/self/exe") != 0)
+  {
+    errno = EINVAL; /* only the self-exe link is used (tools/api/main.c) */
+    return -1;
+  }
+  char full[MAX_PATH];
+  DWORD n = GetModuleFileNameA(NULL, full, (DWORD)sizeof full);
+  if (n == 0 || n >= sizeof full)
+    return -1;
+  size_t len = strlen(full);
+  if (len > bufsiz)
+    len = bufsiz;
+  memcpy(buf, full, len);
+  return (ssize_t)len;
+}
+
+/* fork/exec engine spawn lands in WIN-5; engine_start() reports the failure and serve degrades. */
+pid_t fork(void)
+{
+  errno = ENOSYS;
+  return -1;
+}
+
+int kill(pid_t pid, int sig)
+{
+  HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+  if (h == NULL)
+  {
+    errno = ESRCH;
+    return -1;
+  }
+  TerminateProcess(h, (UINT)sig);
+  CloseHandle(h);
+  return 0;
+}
+
+struct osmos_qsort_r_pair
+{
+  int (*cmp)(const void *, const void *, void *);
+  void *arg;
+};
+
+static int __cdecl osmos_qsort_r_thunk(void *c, const void *a, const void *b)
+{
+  struct osmos_qsort_r_pair *p = (struct osmos_qsort_r_pair *)c;
+  return p->cmp(a, b, p->arg);
+}
+
+void qsort_r(void *base, size_t n, size_t sz,
+             int (*cmp)(const void *, const void *, void *), void *arg)
+{
+  struct osmos_qsort_r_pair p;
+  p.cmp = cmp;
+  p.arg = arg;
+  qsort_s(base, n, sz, osmos_qsort_r_thunk, &p);
+}
+
+/* shortcut: libevt's scheduler/engine.c defines create/add/pump AND run/stop/destroy, but tools/api
+   carries its own engine implementation for run/stop/destroy — linking both duplicates them (WIN-4.2).
+   We drop scheduler/engine.c from the exe link and give src/mem/reads.c these three here; reads' engine
+   is only touched on real inference requests, not on --help/--version. WIN-5 should resolve this the way
+   the Linux archive link intends (revisit when serve works end-to-end). */
+typedef struct osmos_libevt_engine osmos_libevt_engine_t;
+osmos_libevt_engine_t *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms);
+void *engine_add(void *engine, void *ctx, int priority);
+bool engine_pump(void *engine, int ms);
+
+osmos_libevt_engine_t *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms)
+{
+  (void)idle_fn; (void)idle_arg; (void)idle_ms;
+  return NULL;
+}
+
+void *engine_add(void *engine, void *ctx, int priority)
+{
+  (void)engine; (void)ctx; (void)priority;
+  return NULL;
+}
+
+bool engine_pump(void *engine, int ms)
+{
+  (void)engine; (void)ms;
+  return false;
+}
+
+int __builtin_cpu_init(void) { return 0; }
+int __builtin_cpu_supports(const char *feat) { (void)feat; return 0; }
+
+#endif /* _MSC_VER */
+
+pid_t waitpid(pid_t pid, int *status, int options)
+{
+  HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+  if (h == NULL)
+  {
+    errno = ECHILD;
+    return -1;
+  }
+  if (options & WNOHANG)
+  {
+    if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT)
+    {
+      CloseHandle(h);
+      return 0;
+    }
+  }
+  else
+    WaitForSingleObject(h, INFINITE);
+  DWORD code = 0;
+  if (!GetExitCodeProcess(h, &code))
+    code = 0xFF;
+  CloseHandle(h);
+  if (status != NULL)
+    *status = (int)(code << 8); /* exit code only; Windows has no WIFSIGNALED-style deaths here */
+  return pid;
+}
+
 #endif /* _WIN32 */
+

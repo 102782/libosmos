@@ -7,26 +7,58 @@
 /* Self-contained: MSVC's <signal.h> cannot be reached from here (this file
  * shadows it and cl has no #include_next). Numbers match UCRT where UCRT
  * defines the signal; the extras are POSIX-only and unused by UCRT. */
-#ifndef _INC_SIGNAL /* if UCRT's signal.h got in first, reuse its constants */
+#ifndef SIGKILL
+#define SIGKILL 9 /* POSIX-only (no UCRT equivalent); engine.c uses it in a message and via kill() (WIN-4.2) */
+#endif
+#ifndef SIGHUP
 #define SIGHUP 1
+#endif
+#ifndef SIGINT
 #define SIGINT 2
+#endif
+#ifndef SIGQUIT
 #define SIGQUIT 3
+#endif
+#ifndef SIGILL
 #define SIGILL 4
+#endif
+#ifndef SIGTRAP
 #define SIGTRAP 5
-#define SIGABRT_COMPAT 6
+#endif
+#ifndef SIGBUS
 #define SIGBUS 7
+#endif
+#ifndef SIGFPE
 #define SIGFPE 8
+#endif
+#ifndef SIGUSR1
 #define SIGUSR1 10
+#endif
+#ifndef SIGUSR2
 #define SIGUSR2 12
+#endif
+#ifndef SIGPIPE
 #define SIGPIPE 13
+#endif
+#ifndef SIGALRM
 #define SIGALRM 14
+#endif
+#ifndef SIGTERM
 #define SIGTERM 15
+#endif
+#ifndef SIGSTKFLT
 #define SIGSTKFLT 16
+#endif
+#ifndef SIGCHLD
 #define SIGCHLD 17
+#endif
+#ifndef SIGCONT
 #define SIGCONT 18
-#define SIGSTOP 19
+#endif
+#ifndef SIGTSTP
 #define SIGTSTP 20
-#define SIGBREAK 21
+#endif
+#ifndef SIGABRT
 #define SIGABRT 22
 #endif
 

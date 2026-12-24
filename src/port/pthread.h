@@ -240,8 +240,16 @@ static inline int osmos_attr_setaffinity_np(pthread_attr_t *a, size_t cpusize,
 #define pthread_cond_signal osmos_cond_signal
 #define pthread_cond_broadcast osmos_cond_broadcast
 #define pthread_cond_destroy osmos_cond_destroy
+
+/* condattr: clock choice is a no-op here (osmos_cond_timedwait is always monotonic) */
+typedef int pthread_condattr_t;
+static inline int pthread_condattr_init(pthread_condattr_t *a) { *a = 0; return 0; }
+static inline int pthread_condattr_setclock(pthread_condattr_t *a, int clock_id) { (void)a; (void)clock_id; return 0; }
+static inline int pthread_condattr_destroy(pthread_condattr_t *a) { (void)a; return 0; }
 #define pthread_create osmos_thread_create
 #define pthread_join osmos_thread_join
+#define pthread_attr_init osmos_attr_init
+#define pthread_attr_destroy osmos_attr_destroy
 #define pthread_once osmos_once
 
 #endif /* _WIN32 */

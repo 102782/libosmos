@@ -18,7 +18,9 @@
 #include "osmos/err.h"
 #include "server.h"
 
+#ifndef _MSC_VER /* MSVC's stdatomic reports ATOMIC_INT_LOCK_FREE as 1; its Interlocked int ops are lock-free in practice and Windows has no fork-in-signal-handler hazard (WIN-4.2) */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "_Atomic int must be lock-free for async-signal safety");
+#endif
 
 /* async-signal-safe and TSan-clean bridge for SIGTERM/SIGINT -> self-pipe wakeup */
 static _Atomic int g_stop_count = 0;

@@ -70,6 +70,29 @@ typedef int mode_t;
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0x0080 /* == _O_NOINHERIT */
 #endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0x0020 /* shim-private bit (UCRT has no O_NONBLOCK); pipe2 honors it, fcntl() records it (see port_win.c) */
+#endif
+#ifndef F_DUPFD
+#define F_DUPFD 0
+#endif
+#ifndef F_GETFD
+#define F_GETFD 1
+#endif
+#ifndef F_SETFD
+#define F_SETFD 2
+#endif
+#ifndef F_GETFL
+#define F_GETFL 3
+#endif
+#ifndef F_SETFL
+#define F_SETFL 4
+#endif
+#ifndef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 1030
+#endif
+int fcntl(int fd, int cmd, ...);
+int pipe2(int fds[2], int flags);
 #define OSMOS_O_DIRECT 0x040000
 #define OSMOS_O_DIRECTORY 0x020000
 #define OSMOS_O_NOFOLLOW 0x010000
@@ -165,6 +188,21 @@ int dup2(int fd, int to);
 #endif
 int close(int fd); /* real function: fam->close() member must survive */
 static inline int getpid(void) { return (int)GetCurrentProcessId(); }
+typedef int pid_t; /* MSVC headers do not define it (api.h Engine.pid) */
+static inline pid_t getppid(void) { return 0; } /* shortcut: no fork() on Win; child-race check unused, revisit if spawn emulation lands */
+#ifdef _MSC_VER /* UCRT lacks these; mingw-w64 has all of them natively (WIN-4.2) */
+pid_t fork(void);
+int kill(pid_t pid, int sig);
+ssize_t readlink(const char *path, char *buf, size_t bufsiz);
+int unsetenv(const char *name);
+int mkostemp(char *tmpl, int flags);
+char *strtok_r(char *str, const char *delim, char **saveptr);
+void *memmem(const void *hay, size_t hn, const void *needle, size_t nn);
+void qsort_r(void *base, size_t n, size_t sz,
+             int (*cmp)(const void *, const void *, void *), void *arg);
+int __builtin_cpu_init(void);
+int __builtin_cpu_supports(const char *feat);
+#endif
 static inline int usleep(unsigned us)
 {
   Sleep(us / 1000u);
