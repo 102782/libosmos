@@ -951,17 +951,14 @@ void qsort_r(void *base, size_t n, size_t sz,
   qsort_s(base, n, sz, osmos_qsort_r_thunk, &p);
 }
 
-/* shortcut: libevt's scheduler/engine.c defines create/add/pump AND run/stop/destroy, but tools/api
-   carries its own engine implementation for run/stop/destroy — linking both duplicates them (WIN-4.2).
-   We drop scheduler/engine.c from the exe link and give src/mem/reads.c these three here; reads' engine
-   is only touched on real inference requests, not on --help/--version. WIN-5 should resolve this the way
-   the Linux archive link intends (revisit when serve works end-to-end). */
-typedef struct osmos_libevt_engine osmos_libevt_engine_t;
-osmos_libevt_engine_t *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms);
-void *engine_add(void *engine, void *ctx, int priority);
-bool engine_pump(void *engine, int ms);
+/* shortcut: libevt scheduler/engine.c is dropped from the api exe link (its run/stop/destroy clash
+   LNK2005 with tools/api's own engine), but src/mem/reads.c still needs create/add/pump. These stubs
+   cover --help/--version; serve's real engine path is WIN-5 relink. Test builds link the real
+   scheduler/engine.c instead (see tools/win/build.py). */
+#ifdef _WIN32
+#include <stdbool.h>
 
-osmos_libevt_engine_t *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms)
+void *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms)
 {
   (void)idle_fn; (void)idle_arg; (void)idle_ms;
   return NULL;
@@ -978,6 +975,7 @@ bool engine_pump(void *engine, int ms)
   (void)engine; (void)ms;
   return false;
 }
+#endif /* _WIN32 */
 
 int __builtin_cpu_init(void) { return 0; }
 int __builtin_cpu_supports(const char *feat) { (void)feat; return 0; }

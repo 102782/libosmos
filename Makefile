@@ -5,13 +5,45 @@ CFLAGS = -Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O2 -g
 LDLIBS := -lpthread -lm
 
 AR := ar
-ARFLAGS := rcs
 
 SRC_DIR  := src
 TEST_DIR := tests
 OBJ_DIR  := build
 BIN_DIR  := bin
 LIB_DIR  := lib
+
+# the Windows host build (WIN-4.3): make WIN=1 api - cl with the flag set the WIN-4.1/.2 sweeps proved
+# (tools/win/build.py), its INCLUDE/LIB from vcvars in the environment. the GPU side (hipcc, HIP objects,
+# the GPU's tests) stays the Linux build's until WIN-5.
+# shortcut: DEPFLAGS' -MMD header tracking is gcc's, so a changed header misses a rebuild under WIN=1;
+# add /deps handling if that bites.
+WIN ?= 0
+ifeq ($(WIN),1)
+CC := cl
+AR := lib
+ARFLAGS := /NOLOGO
+AR_OUT := /OUT:
+DEPFLAGS :=
+CFLAGS = -nologo -std:c17 -W3 -utf-8 -experimental:c11atomics -D_USE_MATH_DEFINES -FIport.h \
+         -Iinclude -Isrc/model -Isrc/mem -Isrc/port -Ikernels
+LDLIBS := ws2_32.lib
+FPC :=      # cl never contracts across statements: the Linux build's -ffp-contract=off has no twin (WIN-5's parity tests check)
+CPU_ARCH := -arch:AVX512
+STB_CFLAGS := -Ithird_party/stb
+OBJOUT := -Fo
+EXELOUT := -Fe
+EXE := .exe
+LIB_LINK := $(LIB_DIR)/libosmos.a
+else
+ARFLAGS := rcs
+FPC := -ffp-contract=off
+CPU_ARCH := -mavx2 -mfma -mf16c
+STB_CFLAGS := -isystem third_party/stb -Wno-unused-function
+OBJOUT := -o
+EXELOUT := -o
+EXE :=
+LIB_LINK := -L$(LIB_DIR) -losmos
+endif
 
 # the host library is pure C; hip_*.c (the HIP runtime's C API) go into a library of their own, so no host test or
 # sanitizer run links HIP (and cuda_*.c into the CUDA build's: cuda.mk)
@@ -52,17 +84,17 @@ HIP_ARCH ?= gfx1151
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 TESTS := $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(wildcard $(TEST_DIR)/*.c))
 
-LIB := $(LIB_DIR)/libosmos.a
+LIBARCHIVE := $(LIB_DIR)/libosmos.a
 HIP_LIB := $(LIB_DIR)/libosmos_hip.a
 
-all: $(LIB)
+all: $(LIBARCHIVE)
 
-$(LIB): $(OBJS) $(EVT_OBJS) | $(LIB_DIR)
-	$(AR) $(ARFLAGS) $@ $(filter %.o,$^)
+$(LIBARCHIVE): $(OBJS) $(EVT_OBJS) | $(LIB_DIR)
+	$(AR) $(ARFLAGS) $(AR_OUT)$@ $(filter %.o,$^)
 
 $(OBJ_DIR)/libevt/%.o: $(LIBEVT)/src/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< $(OBJOUT)$@
 
 # made afresh: ar adds and replaces members, never drops one - an NPU=1 build's npu_xrt.o beside the stub after
 # NPU=0 (or the stub beside it) would be a duplicate symbol. NPU's value recorded: a change rebuilds the archive
@@ -80,22 +112,22 @@ $(OBJ_DIR)/npu/npu_xrt.o: $(SRC_DIR)/npu/npu_xrt.cpp
 	$(HIPCC) -O2 -Wall -Werror $(DEPFLAGS) -Iinclude -I$(SRC_DIR)/npu/include -c $< -o $@
 
 # the CPU lane (src/cpu) and LSA reference (src/lsa/lsa.c): no contraction but the fmaf they write (as the kernels')
-$(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$(KERNEL_DIR)
-$(OBJ_DIR)/lsa/lsa.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/cpu/%.o: override CFLAGS += $(FPC) $(CPU_ARCH) -I$(KERNEL_DIR)
+$(OBJ_DIR)/lsa/lsa.o: override CFLAGS += $(FPC)
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
-$(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
-$(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
+$(BIN_DIR)/test_cpu_q8: override CFLAGS += $(FPC) -I$(KERNEL_DIR)
+$(BIN_DIR)/test_cpu_lane: override CFLAGS += $(FPC) -I$(KERNEL_DIR)
 # the loop's CPU reference (src/recur/ref*.c): the bridge kernels' sums repeated bit for bit - no contraction but the
 # fmaf it writes, the kernels' shared headers (recur_math.h, lane.h). RECUR_BREAK=1 builds the loop's kernels and its
 # reference deliberately wrong (RECUR_BREAK_FOR_TEST): their parity tests must fail (into another OBJ_DIR/BIN_DIR/LIB_DIR)
 ifeq ($(RECUR_BREAK),1)
 RECUR_DEFS := -DRECUR_BREAK_FOR_TEST
 endif
-$(OBJ_DIR)/recur/%.o: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR) $(RECUR_DEFS)
+$(OBJ_DIR)/recur/%.o: override CFLAGS += $(FPC) -I$(KERNEL_DIR) $(RECUR_DEFS)
 $(OBJ_DIR)/kernels/recur_%.o: KERNEL_DEFS := $(RECUR_DEFS)
 # stb_image (third_party/stb, pinned: src/vision/image_stb.c) in its own object, its header a system one: its own code
 # not held to this library's warnings
-$(OBJ_DIR)/vision/image_stb.o: override CFLAGS += -isystem third_party/stb -Wno-unused-function
+$(OBJ_DIR)/vision/image_stb.o: override CFLAGS += $(STB_CFLAGS)
 # test_qtype: the lane contract's ids (lane.h)
 $(BIN_DIR)/test_qtype: override CFLAGS += -I$(KERNEL_DIR)
 
@@ -108,21 +140,21 @@ $(OBJ_DIR)/kernels/%.o: $(KERNEL_DIR)/%.hip
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< $(OBJOUT)$@
 
 # a test that counts the library's every allocation (tests/gpu/alloc_count.h): HIP's and HSA's allocators wrapped
 ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--wrap=hipHostFree,--wrap=hipHostRegister,--wrap=hipHostUnregister,--wrap=hsa_amd_memory_pool_allocate,--wrap=hsa_amd_memory_pool_free
 $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
-$(BIN_DIR)/gpu/%: $(TEST_DIR)/gpu/%.hip $(LIB) $(HIP_LIB)
+$(BIN_DIR)/gpu/%: $(TEST_DIR)/gpu/%.hip $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	@mkdir -p $(OBJ_DIR)/tests/gpu
 	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tests/gpu/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(HIP_RUNPATH) $(GPU_TEST_LINK) -o $@
 
 # the bench tools (tools/bench/*.hip): built with the GPU's tests, so a change to what they call fails the build, not a
 # bench run weeks later (0.7.1: nothing built them)
-$(BIN_DIR)/bench/%: tools/bench/%.hip tools/bench/bench_common.h $(LIB) $(HIP_LIB)
+$(BIN_DIR)/bench/%: tools/bench/%.hip tools/bench/bench_common.h $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	@mkdir -p $(OBJ_DIR)/tools/bench
 	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tools/bench/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
@@ -137,12 +169,12 @@ SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/s
 $(OBJ_DIR)/tools/serve/%.o: tools/serve/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
-$(SERVE): $(SERVE_OBJS) $(LIB) $(HIP_LIB)
+$(SERVE): $(SERVE_OBJS) $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	$(HIPCC) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 serve: $(SERVE)
 
-$(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIB) | $(BIN_DIR)
+$(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIBARCHIVE) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -Wl,--wrap=engine_create -o $@
 
 # osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
@@ -150,24 +182,24 @@ VISION := $(BIN_DIR)/osmos-vision
 $(OBJ_DIR)/tools/vision/%.o: tools/vision/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
-$(VISION): $(OBJ_DIR)/tools/vision/main.o $(LIB) $(HIP_LIB)
+$(VISION): $(OBJ_DIR)/tools/vision/main.o $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	$(HIPCC) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 vision: $(VISION)
 
 # osmos-api (tools/api): the engine as an OpenAI-compatible server - osmos-serve its child; host C only
-API := $(BIN_DIR)/osmos-api
+API := $(BIN_DIR)/osmos-api$(EXE)
 API_OBJS := $(patsubst tools/api/%.c,$(OBJ_DIR)/tools/api/%.o,$(wildcard tools/api/*.c))
 API_LIB_OBJS := $(filter-out $(OBJ_DIR)/tools/api/main.o,$(API_OBJS))
 $(OBJ_DIR)/tools/api/%.o: tools/api/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -Isrc/text -c $< -o $@
-$(API): $(API_OBJS) $(LIB)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Isrc/text -c $< $(OBJOUT)$@
+$(API): $(API_OBJS) $(LIBARCHIVE)
 	@mkdir -p $(dir $@)
-	$(CC) $(API_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+	$(CC) $(API_OBJS) $(LIB_LINK) $(LDLIBS) $(EXELOUT)$@
 api: $(API)
 
-$(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
+$(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIBARCHIVE) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_api_safety.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
 # osmos-api against a fake engine (tests/api: the protocol's, scripted)
@@ -178,13 +210,13 @@ api-test: $(API)
 # libggml-base built beside this checkout: cmake -S . -B build-ggml ... --target ggml-base)
 GGML ?= ../llama.cpp
 REQUANT := $(BIN_DIR)/requant_dspark
-$(REQUANT): tools/requant/requant_dspark.c $(LIB) $(GGML)/build-ggml/ggml/src/libggml-base.a
+$(REQUANT): tools/requant/requant_dspark.c $(LIBARCHIVE) $(GGML)/build-ggml/ggml/src/libggml-base.a
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -I$(GGML)/ggml/include $< $(LIB) $(GGML)/build-ggml/ggml/src/libggml-base.a -lstdc++ -lm -lpthread -o $@
+	$(CC) $(CFLAGS) -I$(GGML)/ggml/include $< $(LIBARCHIVE) $(GGML)/build-ggml/ggml/src/libggml-base.a -lstdc++ -lm -lpthread -o $@
 REQUANT_INK2 := $(BIN_DIR)/requant_ink2
-$(REQUANT_INK2): tools/requant/requant_ink2.c $(LIB) $(GGML)/build-ggml/ggml/src/libggml-base.a
+$(REQUANT_INK2): tools/requant/requant_ink2.c $(LIBARCHIVE) $(GGML)/build-ggml/ggml/src/libggml-base.a
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -I$(GGML)/ggml/include $< $(LIB) $(GGML)/build-ggml/ggml/src/libggml-base.a -lstdc++ -lm -lpthread -o $@
+	$(CC) $(CFLAGS) -I$(GGML)/ggml/include $< $(LIBARCHIVE) $(GGML)/build-ggml/ggml/src/libggml-base.a -lstdc++ -lm -lpthread -o $@
 REQUANT_INK2_MTP := $(BIN_DIR)/requant_ink2_mtp
 $(REQUANT_INK2_MTP): tools/requant/requant_ink2_mtp.c $(GGML)/build-ggml/ggml/src/libggml-base.a
 	@mkdir -p $(dir $@)
@@ -201,7 +233,7 @@ gpu-tests: $(GPU_TESTS)
 		$$t; rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ] || exit 1; \
 	done
 
-$(BIN_DIR)/%: $(TEST_DIR)/%.c $(LIB) | $(BIN_DIR)
+$(BIN_DIR)/%: $(TEST_DIR)/%.c $(LIBARCHIVE) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tests/$*.d $< -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
 $(OBJ_DIR) $(BIN_DIR) $(LIB_DIR):
