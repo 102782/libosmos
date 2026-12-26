@@ -37,5 +37,6 @@ WIN-5本体のAC#1を実行で満たすタスク。f16誤検知の出所はリ�
 - ledger_discrete: fit.c の fit_budget_for 分子が重み+0.5KV で spillsToRam 判定と不整合→0.75KV に修正（test_fit_gpu はモデル無し skip=exit0 のため実検証は ledger_discrete 側）。
 - npu_live: TheRock の hipHostRegister は Win32 VA に対して MAPPED/PORTABLE/0 全て invalid argument、通っても dev ptr がウィンドウ別アドレス（切り分け: build/probe_hipreg.hip → hostMalloc same=1 / VirtualAlloc same=0 / _aligned_malloc invalid）。host_slots を WIN では hipHostMalloc/hipHostFree に切替（host==device 同一性は維持、THP2MiB整列は Linux 約束なのでテスト側 CHECK を WIN で緩め）。
 - 付随修正: ps-build-run.ps1 が libosmos_hip.a を作っていなかった／.hip ホスト側の std::setvbuf・std::printf は MSVC ヘッダで未定義→無資格呼びに／test_ledger_gpu.hip line105 は Gufo 下で drift 254MiB と閾値256MiBに張付き flaky（閾値緩和検討）→値の printf 追加。
-- 残: attn_core inkling 72失敗（Q8/Q5「N tokens of N keys from 0」供給側疑い続投）／lfm3_safety は600sハング（warm で通る想定は崩れた、Gufo 競合か kernel 待ち疑い）／sleep flaky／SKIP95 はモデル導入判断待ち（~/Models/ud-iq1_m-1214 + calib16k.txt）。
+- 残: attn_core inkling 72失敗（Q8/Q5「N tokens of N keys from 0」供給側疑い続投）／sleep flaky／SKIP95 はモデル導入判断待ち（~/Models/ud-iq1_m-1214 + calib16k.txt、加えて lfm3_safety の model-backed 部は ~/Models/osmos1.7b/osmos1.7b-Q4_0.gguf を要求）。
+§追記 11:03 lfm3_safety は PASS（exit=0、実測~15分。600s前衛タイムアウトが早過ぎた。GPU競合下では timeout≥1200 で回す）。model-backed 部のみ osmos1.7b-Q4_0.gguf 欠如で skip 相当。
 <!-- SECTION:NOTES:END -->
