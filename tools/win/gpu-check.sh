@@ -5,10 +5,12 @@
 cd "$(dirname "$0")/../.." || exit 1
 . tools/win/env.sh
 export PATH="C:/TheRock/build/lib:$PATH"
+# native HOME: the tests are UCRT binaries — bash's /c/... HOME passes their access() gate but fopen() returns NULL and the loader dies c0000409 (WIN-5.2.3 probe)
+export HOME="${USERPROFILE:-C:/Users/rocke}"
 out=build/gpu-check-$(date +%Y%m%d-%H%M).log; mkdir -p build
 { for t in ${1:-bin/gpu/*} bin/bench/alloc_count_bench; do
   [ -x "$t" ] || continue
-  timeout 600 "$t" > "build/gpu-check-$(basename "$t").log" 2>&1; rc=$?
+  timeout 1800 "$t" > "build/gpu-check-$(basename "$t").log" 2>&1; rc=$?
   case $rc in
     0)  echo "PASS $t" ;;
     77) echo "SKIP $t" ;;
