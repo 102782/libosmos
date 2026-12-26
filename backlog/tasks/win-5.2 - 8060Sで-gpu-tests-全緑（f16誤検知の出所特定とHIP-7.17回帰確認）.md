@@ -4,9 +4,9 @@ title: 8060Sで gpu-tests 全緑（f16誤検知の出所特定とHIP 7.17回帰�
 status: To Do
 assignee: []
 created_date: '2026-12-25T14:14:03Z'
-updated_date: '2026-12-26T05:07:19Z'
+updated_date: '2026-12-26T10:01:32Z'
 field_updated_at:
-  content: '2026-12-26T05:07:19.448Z'
+  content: '2026-12-26T10:01:32.126Z'
 labels: []
 milestone: m-1
 dependencies:
@@ -44,4 +44,6 @@ WIN-5本体のAC#1を実行で満たすタスク。f16誤検知の出所はリ�
 §追記 11:03 lfm3_safety は PASS（exit=0、実測~15分。600s前衛タイムアウトが早過ぎた。GPU競合下では timeout≥1200 で回す）。model-backed 部のみ osmos1.7b-Q4_0.gguf 欠如で skip 相当。
 
 2026-12-26 11:50 attn_core inkling 72失敗の真因確定：出力は非ゼロ・決定的（正典 make WIN=1 と ad-hoc ビルドで FAIL 出力ビット一致、launch error 0、FPCフラグ無関係）。失敗は記録ハッシュ照合のみ（core72/apart19/mla19/latent11/qwen7/draft6 全滅）で、F64参照の許容誤差照合（deep16 worst 0.000897/span16/dec16 全85）は全緑→カーネルは無実。真因=tests/gpu/attn_core_test.h rnd() の Box-Muller が CRT の logf/cosf 依存で、Win(MSVC) と glibc で 1000サンプル中 278個(28%)が 1ULP 差（probe: hipcc vs WSL ctypes libm、評価順 log→cos は両者一致）。Linux ink2_fa 0.17.1 基準の金ハッシュは原理的に一致し得ない→ WIN-5.2.1 で修正。残=flaky(WIN-5.2.2)・モデル(WIN-5.2.3)。
+
+2026-12-26 状態引き継ぎ: WIN-5.2.1 Done (6132879a+33da377c、attn9テスト534/534緑、branch windows は未push=先生側ターミナルで)。次: WIN-5.2.2 sleep系flaky5閾値→WIN-5.2.3 osmos1.7b-Q4_0導入でSKIP消化→フル一式(≒347GB vs 残り350G)判断。ビルド/実行は build/ps-attn.ps1 (RECORD=1 でgolden再生成)、GPUはGufo占有・PATH=/c/TheRock/build/lib:/c/TheRock/build/bin
 <!-- SECTION:NOTES:END -->
