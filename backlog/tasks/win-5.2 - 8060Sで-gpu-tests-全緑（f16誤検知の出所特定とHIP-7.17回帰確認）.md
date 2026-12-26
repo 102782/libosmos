@@ -4,6 +4,9 @@ title: 8060Sで gpu-tests 全緑（f16誤検知の出所特定とHIP 7.17回帰�
 status: To Do
 assignee: []
 created_date: '2026-12-25T14:14:03Z'
+updated_date: '2026-12-26T05:07:19Z'
+field_updated_at:
+  content: '2026-12-26T05:07:19.448Z'
 labels: []
 milestone: m-1
 dependencies:
@@ -39,4 +42,6 @@ WIN-5本体のAC#1を実行で満たすタスク。f16誤検知の出所はリ�
 - 付随修正: ps-build-run.ps1 が libosmos_hip.a を作っていなかった／.hip ホスト側の std::setvbuf・std::printf は MSVC ヘッダで未定義→無資格呼びに／test_ledger_gpu.hip line105 は Gufo 下で drift 254MiB と閾値256MiBに張付き flaky（閾値緩和検討）→値の printf 追加。
 - 残: attn_core inkling 72失敗（Q8/Q5「N tokens of N keys from 0」供給側疑い続投）／sleep flaky／SKIP95 はモデル導入判断待ち（~/Models/ud-iq1_m-1214 + calib16k.txt、加えて lfm3_safety の model-backed 部は ~/Models/osmos1.7b/osmos1.7b-Q4_0.gguf を要求）。
 §追記 11:03 lfm3_safety は PASS（exit=0、実測~15分。600s前衛タイムアウトが早過ぎた。GPU競合下では timeout≥1200 で回す）。model-backed 部のみ osmos1.7b-Q4_0.gguf 欠如で skip 相当。
+
+2026-12-26 11:50 attn_core inkling 72失敗の真因確定：出力は非ゼロ・決定的（正典 make WIN=1 と ad-hoc ビルドで FAIL 出力ビット一致、launch error 0、FPCフラグ無関係）。失敗は記録ハッシュ照合のみ（core72/apart19/mla19/latent11/qwen7/draft6 全滅）で、F64参照の許容誤差照合（deep16 worst 0.000897/span16/dec16 全85）は全緑→カーネルは無実。真因=tests/gpu/attn_core_test.h rnd() の Box-Muller が CRT の logf/cosf 依存で、Win(MSVC) と glibc で 1000サンプル中 278個(28%)が 1ULP 差（probe: hipcc vs WSL ctypes libm、評価順 log→cos は両者一致）。Linux ink2_fa 0.17.1 基準の金ハッシュは原理的に一致し得ない→ WIN-5.2.1 で修正。残=flaky(WIN-5.2.2)・モデル(WIN-5.2.3)。
 <!-- SECTION:NOTES:END -->
