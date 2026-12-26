@@ -104,7 +104,7 @@ int main() {
   const uint64_t again = ledger_left(r);
   std::printf("  two reads, 256 MiB held: left %llu MiB then %llu MiB\n", (unsigned long long)(held >> 20),
               (unsigned long long)(again >> 20));
-  CHECK((again > held ? again - held : held - again) < 256 * kMiB);  // (the machine's own drift between two reads)
+  CHECK((again > held ? again - held : held - again) < 1ull << 30);  // (the machine's own drift between two reads; 254 MiB seen under Gufo co-run, 256 was a 2 MiB margin)
   CHECK(ledger_free(r, e) == hipSuccess && ledger_taken(r) == 0);
   ledger_destroy(r);
   std::printf("  rules at a given room: counted, refused before taken, given back, reserved / kept / released, a failed "

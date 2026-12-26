@@ -5,7 +5,17 @@
 #ifdef _WIN32
 #include <crtdbg.h>
 #include <windows.h>
+/* port.h #undefs windows.h's SAL IN/OUT/OPTIONAL (lfm3's `IN = KV * 64`); dbghelp's prototypes need them back */
+#pragma push_macro("IN")
+#pragma push_macro("OUT")
+#pragma push_macro("OPTIONAL")
+#define IN
+#define OUT
+#define OPTIONAL
 #include <dbghelp.h>
+#pragma pop_macro("OPTIONAL")
+#pragma pop_macro("OUT")
+#pragma pop_macro("IN")
 #include <intrin.h>
 #include <stdio.h>
 #pragma comment(lib, "dbghelp.lib")
