@@ -61,6 +61,10 @@ hipError_t __real_hipHostRegister(void* p, size_t b, unsigned int f);
 hipError_t __real_hipHostUnregister(void* p);
 hsa_status_t __real_hsa_amd_memory_pool_allocate(hsa_amd_memory_pool_t pool, size_t b, uint32_t f, void** p);
 hsa_status_t __real_hsa_amd_memory_pool_free(void* p);
+#ifdef _WIN32
+/* shortcut: WIN hip_slots uses hipHostMalloc (no hsa runtime lib); stub keeps the link */
+hsa_status_t __real_hsa_amd_memory_pool_free(void* p) { (void)p; return HSA_STATUS_SUCCESS; }
+#endif
 
 hipError_t __wrap_hipMalloc(void** p, size_t b) {
   const hipError_t r = __real_hipMalloc(p, b);

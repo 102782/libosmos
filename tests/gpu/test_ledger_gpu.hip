@@ -25,7 +25,9 @@ extern "C" {
 
 constexpr uint64_t kMiB = 1ull << 20;
 
+#include "win_crash_trace.h"
 int main() {
+  win_crash_trace();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_ledger_gpu] start\n");
   int ndev = 0;
@@ -100,6 +102,8 @@ int main() {
   const uint64_t held = ledger_left(r);
   ledger_read(r);
   const uint64_t again = ledger_left(r);
+  std::printf("  two reads, 256 MiB held: left %llu MiB then %llu MiB\n", (unsigned long long)(held >> 20),
+              (unsigned long long)(again >> 20));
   CHECK((again > held ? again - held : held - again) < 256 * kMiB);  // (the machine's own drift between two reads)
   CHECK(ledger_free(r, e) == hipSuccess && ledger_taken(r) == 0);
   ledger_destroy(r);

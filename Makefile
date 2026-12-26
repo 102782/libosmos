@@ -32,8 +32,25 @@ CPU_ARCH := -arch:AVX512
 STB_CFLAGS := -Ithird_party/stb
 OBJOUT := -Fo
 EXELOUT := -Fe
+HIP_EXELOUT := -o
 EXE := .exe
 LIB_LINK := $(LIB_DIR)/libosmos.a
+# WIN-5.1: the HIP side compiles through hipcc.exe too (cl chokes on hip's vector_size headers - probe 2026-12-25);
+# ROCM's default here is the full-SDK checkout - the pip shim's hipcc.exe exits 127 silently under sh (WIN-1).
+ROCM ?= C:/TheRock/build
+HIPCC_EXE := .exe
+# archives passed directly: lld-link won't resolve -l to the .a names (WIN-3), and hsa_* imports come out of
+# amdhip64.lib itself - there is no hsa-runtime64.lib here (WIN-2). -Xlinker is mandatory: with --offload-arch
+# set, the clang driver feeds every bare input (any .a/.lib) into the gfx device-compile action and chokes on
+# binary archives; ws2_32.lib covers the winsock imports of the engine objects linked into .hip tests (WIN-5.1)
+GPU_LINK = -Xlinker $(HIP_LIB) -Xlinker $(LIBARCHIVE) -Xlinker $(ROCM)/lib/amdhip64.lib -Xlinker ws2_32.lib
+# GNU ld's --wrap has no lld-link twin (imports resolve to amdhip64.lib's thunks): alias __real_* to those so the
+# ALLOC_COUNT tests link; whether they count is WIN-5.2's call (exit 77 with a reason is allowed)
+ALLOC_COUNT_WRAP := $(foreach s,hipMalloc hipFree hipHostMalloc hipHostFree hipHostRegister hipHostUnregister hsa_amd_memory_pool_allocate hsa_amd_memory_pool_free,-Xlinker /ALTERNATENAME:__real_$(s)=$(s))
+WRAP_ENGINE := -Xlinker /ALTERNATENAME:engine_create=__wrap_engine_create
+PTHREAD :=
+# hipcc is clang on both sides: the .hip tests take -include port.h for the UCRT shims
+GPU_TEST_CFLAGS := -O2 -std=gnu++17 -include port.h -Isrc/port -D_CRT_NONSTDC_NO_DEPRECATE -D_CRT_SECURE_NO_WARNINGS -D_USE_MATH_DEFINES
 else
 ARFLAGS := rcs
 FPC := -ffp-contract=off
@@ -41,8 +58,14 @@ CPU_ARCH := -mavx2 -mfma -mf16c
 STB_CFLAGS := -isystem third_party/stb -Wno-unused-function
 OBJOUT := -o
 EXELOUT := -o
+HIP_EXELOUT := -o
 EXE :=
 LIB_LINK := -L$(LIB_DIR) -losmos
+GPU_LINK = -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64
+ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--wrap=hipHostFree,--wrap=hipHostRegister,--wrap=hipHostUnregister,--wrap=hsa_amd_memory_pool_allocate,--wrap=hsa_amd_memory_pool_free
+WRAP_ENGINE := -Wl,--wrap=engine_create
+PTHREAD := -lpthread
+GPU_TEST_CFLAGS := -O2 -std=gnu++17
 endif
 
 # the host library is pure C; hip_*.c (the HIP runtime's C API) go into a library of their own, so no host test or
@@ -74,12 +97,12 @@ KERNEL_HDRS := $(wildcard $(KERNEL_DIR)/*.h)
 GPU_TESTS := $(patsubst $(TEST_DIR)/gpu/%.hip, $(BIN_DIR)/gpu/%, $(filter-out $(TEST_DIR)/gpu/test_mm_fp4_gpu.hip,$(wildcard $(TEST_DIR)/gpu/*.hip)))
 BENCH := $(patsubst tools/bench/%.hip, $(BIN_DIR)/bench/%, $(wildcard tools/bench/*.hip))
 ROCM ?= /opt/rocm
-HIPCC := $(ROCM)/bin/hipcc
+HIPCC := $(ROCM)/bin/hipcc$(HIPCC_EXE)
 # the HIP binaries find ROCm's libraries where they were built against (a RUNPATH: LD_LIBRARY_PATH still wins) - a
 # ROCm outside the system's library path (a vendored SDK, ROCM=...) runs as built, not only /opt/rocm's in ld.so.conf
 # -no-pie: the objects are not -fPIC, and ROCm 10.x's clang (TheRock) links PIE by default (ld.lld: relocation
 # R_X86_64_32 cannot be used against local symbol; recompile with -fPIC)
-HIP_RUNPATH := -Wl,-rpath,$(ROCM)/lib -Wl,--enable-new-dtags -no-pie
+HIP_RUNPATH := $(if $(filter 1,$(WIN)),,-Wl,-rpath,$(ROCM)/lib -Wl,--enable-new-dtags -no-pie)
 HIP_ARCH ?= gfx1151
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(SRCS))
 TESTS := $(patsubst $(TEST_DIR)/%.c, $(BIN_DIR)/%, $(wildcard $(TEST_DIR)/*.c))
@@ -100,7 +123,7 @@ $(OBJ_DIR)/libevt/%.o: $(LIBEVT)/src/%.c
 # NPU=0 (or the stub beside it) would be a duplicate symbol. NPU's value recorded: a change rebuilds the archive
 $(HIP_LIB): $(HIP_OBJS) $(KERNEL_OBJS) $(NPU_OBJS) $(OBJ_DIR)/npu.$(NPU) | $(LIB_DIR)
 	rm -f $@
-	$(AR) $(ARFLAGS) $@ $(filter %.o,$^)
+	$(AR) $(ARFLAGS) $(AR_OUT)$@ $(filter %.o,$^)
 
 $(OBJ_DIR)/npu.$(NPU):
 	@mkdir -p $(OBJ_DIR)
@@ -132,59 +155,70 @@ $(OBJ_DIR)/vision/image_stb.o: override CFLAGS += $(STB_CFLAGS)
 $(BIN_DIR)/test_qtype: override CFLAGS += -I$(KERNEL_DIR)
 
 # the host code that calls the HIP runtime (hip_*.c): its headers
+ifeq ($(WIN),1)
+# HIP objects build with hipcc (clang), not cl: cl cannot parse hip's vector_size headers (WIN-5.1 probe).
+# -ffp-contract=off: clang contracts by default, cl never does - Linux's FPC discipline for recur/cpu holds here
+$(HIP_OBJS): CC := $(HIPCC)
+$(HIP_OBJS): OBJOUT := -o
+$(HIP_OBJS): CFLAGS := -O2 -std=gnu17 -Wall -Wextra -Werror -ffp-contract=off -include port.h \
+                       -D_CRT_NONSTDC_NO_DEPRECATE -D_CRT_SECURE_NO_WARNINGS \
+                       -Iinclude -Isrc/model -Isrc/mem -Isrc/port -I$(LIBEVT)/include \
+                       -I$(ROCM)/include -D__HIP_PLATFORM_AMD__ -Isrc/run -I$(KERNEL_DIR)
+else
 $(HIP_OBJS): CFLAGS += -I$(ROCM)/include -D__HIP_PLATFORM_AMD__ -Isrc/run -I$(KERNEL_DIR)
+endif
 
 $(OBJ_DIR)/kernels/%.o: $(KERNEL_DIR)/%.hip
 	@mkdir -p $(dir $@)
-	$(HIPCC) -O2 -ffp-contract=off -Wall -Werror $(DEPFLAGS) $(KERNEL_DEFS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
+	$(HIPCC) -O2 -std=c++17 -D_USE_MATH_DEFINES -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE -ffp-contract=off -Wall -Werror $(DEPFLAGS) $(KERNEL_DEFS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< $(OBJOUT)$@
 
 # a test that counts the library's every allocation (tests/gpu/alloc_count.h): HIP's and HSA's allocators wrapped
-ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--wrap=hipHostFree,--wrap=hipHostRegister,--wrap=hipHostUnregister,--wrap=hsa_amd_memory_pool_allocate,--wrap=hsa_amd_memory_pool_free
+# (the wrap flags: ALLOC_COUNT_WRAP, set per side above - WIN-5.1)
 $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
 $(BIN_DIR)/gpu/%: $(TEST_DIR)/gpu/%.hip $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	@mkdir -p $(OBJ_DIR)/tests/gpu
-	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tests/gpu/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(HIP_RUNPATH) $(GPU_TEST_LINK) -o $@
+	$(HIPCC) $(GPU_TEST_CFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tests/gpu/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< $(GPU_LINK) $(NPU_LIBS) $(HIP_RUNPATH) $(GPU_TEST_LINK) $(HIP_EXELOUT)$@
 
 # the bench tools (tools/bench/*.hip): built with the GPU's tests, so a change to what they call fails the build, not a
 # bench run weeks later (0.7.1: nothing built them)
 $(BIN_DIR)/bench/%: tools/bench/%.hip tools/bench/bench_common.h $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	@mkdir -p $(OBJ_DIR)/tools/bench
-	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tools/bench/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
+	$(HIPCC) -O2 $(GPU_TEST_CFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tools/bench/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< $(GPU_LINK) $(NPU_LIBS) $(PTHREAD) $(HIP_RUNPATH) $(HIP_EXELOUT)$@
 
 bench: $(BENCH)
 
 # the server (tools/serve): the engine over stdin / stdout, maya's serve protocol; --parallel's loop libevt's (in
 # libosmos.a, as above)
-SERVE := $(BIN_DIR)/osmos-serve
+SERVE := $(BIN_DIR)/osmos-serve$(if $(filter 1,$(WIN)),$(EXE),)
 SERVE_OBJS := $(patsubst tools/serve/%.c,$(OBJ_DIR)/tools/serve/%.o,$(wildcard tools/serve/*.c))
 SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/serve/vision.o,$(SERVE_OBJS))
 $(OBJ_DIR)/tools/serve/%.o: tools/serve/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< $(OBJOUT)$@
 $(SERVE): $(SERVE_OBJS) $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
-	$(HIPCC) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
+	$(HIPCC) $(SERVE_OBJS) $(GPU_LINK) $(NPU_LIBS) $(PTHREAD) $(HIP_RUNPATH) $(HIP_EXELOUT)$@
 serve: $(SERVE)
 
 $(BIN_DIR)/test_serve_safety: $(TEST_DIR)/test_serve_safety.c $(SERVE_HOST_OBJS) $(LIBARCHIVE) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve -MF $(OBJ_DIR)/tests/test_serve_safety.d $< $(SERVE_HOST_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -Wl,--wrap=engine_create -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/serve $(if $(filter 1,$(WIN)),,-MF $(OBJ_DIR)/tests/test_serve_safety.d) $< $(SERVE_HOST_OBJS) $(LIB_LINK) $(LDLIBS) $(WRAP_ENGINE) $(EXELOUT)$@
 
 # osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
-VISION := $(BIN_DIR)/osmos-vision
+VISION := $(BIN_DIR)/osmos-vision$(if $(filter 1,$(WIN)),$(EXE),)
 $(OBJ_DIR)/tools/vision/%.o: tools/vision/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< $(OBJOUT)$@
 $(VISION): $(OBJ_DIR)/tools/vision/main.o $(LIBARCHIVE) $(HIP_LIB)
 	@mkdir -p $(dir $@)
-	$(HIPCC) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
+	$(HIPCC) $< $(GPU_LINK) $(NPU_LIBS) $(PTHREAD) $(HIP_RUNPATH) $(HIP_EXELOUT)$@
 vision: $(VISION)
 
 # osmos-api (tools/api): the engine as an OpenAI-compatible server - osmos-serve its child; host C only
@@ -200,7 +234,7 @@ $(API): $(API_OBJS) $(LIBARCHIVE)
 api: $(API)
 
 $(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIBARCHIVE) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_api_safety.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text $(if $(filter 1,$(WIN)),,-MF $(OBJ_DIR)/tests/test_api_safety.d) $< $(API_LIB_OBJS) $(LIB_LINK) $(LDLIBS) $(EXELOUT)$@
 
 # osmos-api against a fake engine (tests/api: the protocol's, scripted)
 api-test: $(API)
@@ -234,7 +268,7 @@ gpu-tests: $(GPU_TESTS)
 	done
 
 $(BIN_DIR)/%: $(TEST_DIR)/%.c $(LIBARCHIVE) | $(BIN_DIR)
-	$(CC) $(CFLAGS) $(DEPFLAGS) -MF $(OBJ_DIR)/tests/$*.d $< -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(DEPFLAGS) $(if $(filter 1,$(WIN)),,-MF $(OBJ_DIR)/tests/$*.d) $< $(LIB_LINK) $(LDLIBS) $(EXELOUT)$@
 
 $(OBJ_DIR) $(BIN_DIR) $(LIB_DIR):
 	mkdir -p $@

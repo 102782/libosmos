@@ -31,8 +31,15 @@ static inline uint64_t fnv_file(const char *path, uint64_t h)
   struct stat st;
   if (stat(path, &st) != 0)
     return fnv_u64(0, h);
-  const uint64_t id[] = {(uint64_t)st.st_size, (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_mtim.tv_sec,
-                         (uint64_t)st.st_mtim.tv_nsec};
+#ifdef _WIN32 /* UCRT struct stat has no st_mtim member; mtime is second-granular only */
+#define OSMOS_STAT_MTIME(st) ((uint64_t)(st).st_mtime)
+#define OSMOS_STAT_NSEC(st) 0
+#else
+#define OSMOS_STAT_MTIME(st) ((uint64_t)(st).st_mtim.tv_sec)
+#define OSMOS_STAT_NSEC(st) ((uint64_t)(st).st_mtim.tv_nsec)
+#endif
+  const uint64_t id[] = {(uint64_t)st.st_size, (uint64_t)st.st_dev, (uint64_t)st.st_ino, OSMOS_STAT_MTIME(st),
+                         OSMOS_STAT_NSEC(st)};
   return fnv(id, sizeof id, h);
 }
 

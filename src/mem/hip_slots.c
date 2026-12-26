@@ -1,13 +1,58 @@
 #include <hip/hip_runtime_api.h>
-#include <hsa/hsa.h>
-#include <hsa/hsa_ext_amd.h>
 
 #include <stdlib.h>
 
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/mem/hip_slots.h"
 
-/* the GPU's coarse-grained global pool, and the CPU agent its memory is opened to */
+#ifdef _WIN32
+
+/* shortcut: TheRock ships no hsa-runtime64 import lib on Windows, so the
+   coarse-pool path below cannot link. hipHostMalloc is host-visible by
+   construction; upgrade to the pool path when an hsa import lib appears. */
+
+struct HipSlots
+{
+  OsmosLedger *ledger; /* borrowed */
+};
+
+static void *alloc(uint64_t bytes, void *ctx)
+{
+  HipSlots *h = ctx;
+  void *p = NULL;
+  if (!ledger_reserve(h->ledger, bytes))
+    return NULL;
+  if (hipHostMalloc(&p, (size_t)bytes, hipHostMallocPortable) != hipSuccess)
+    return ledger_unreserve(h->ledger, bytes), NULL;
+  ledger_keep(h->ledger, p, bytes);
+  return p;
+}
+
+static void release(void *dev, void *ctx)
+{
+  HipSlots *h = ctx;
+  ledger_release(h->ledger, dev);
+  (void)hipHostFree(dev);
+}
+
+HipSlots *hip_slots_create(OsmosLedger *l, char err[OSMOS_ERR])
+{
+  HipSlots *h = calloc(1, sizeof *h);
+  if (!h)
+    return osmos_fail(err, "out of memory (the GPU's slots)"), NULL;
+  h->ledger = l;
+  return h;
+}
+
+void hip_slots_destroy(HipSlots *h) { free(h); }
+
+Slots hip_slots(HipSlots *h) { return (Slots){alloc, release, h}; }
+
+#else /* POSIX: the GPU's coarse-grained global pool, and the CPU agent its memory is opened to */
+
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+
 typedef struct Where
 {
   hsa_amd_memory_pool_t pool;
@@ -93,3 +138,5 @@ HipSlots *hip_slots_create(OsmosLedger *l, char err[OSMOS_ERR])
 void hip_slots_destroy(HipSlots *h) { free(h); }
 
 Slots hip_slots(HipSlots *h) { return (Slots){alloc, release, h}; }
+
+#endif

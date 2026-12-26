@@ -19,9 +19,15 @@ typedef struct osmos_dir
   int first;
   int fd_of; /* owned fd when created by fdopendir(), else -1 */
 } DIR;
+#ifdef __cplusplus
+extern "C" { /* C++ TUs must reach the C definitions in port_win.c */
+#endif
 DIR *opendir(const char *path);
 DIR *fdopendir(int fd);
 struct dirent *readdir(DIR *d);
 int closedir(DIR *d);
+#ifdef __cplusplus
+}
+#endif
 #endif
 #endif

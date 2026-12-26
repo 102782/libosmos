@@ -41,8 +41,15 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   /* 2 MiB-aligned THP backing for multi-MiB host slot regions, asked for only when the NPU reads them (huge_pages: its
      SVA walks the IOMMU's tables, 512x fewer on 2 MiB pages; measured -4% drag on 4 KiB): without it the GPU alone
      reads them, and the plain populated mapping below stays the default */
-  const uint64_t huge = 2ull << 20;
   void *m = MAP_FAILED;
+#ifdef _WIN32
+  (void) huge_pages;
+  /* WIN: TheRock's hipHostRegister hands back a windowed device pointer (build/probe_hipreg.hip), and the kernels
+     here assume host == device; only hipHostMalloc keeps that identity. THP is Linux's, alignment comes as it is */
+  if (hipHostMalloc(&m, h->bytes, hipHostMallocPortable) != hipSuccess)
+    m = MAP_FAILED;
+#else
+  const uint64_t huge = 2ull << 20;
   if (huge_pages && h->bytes >= huge && h->bytes <= UINT64_MAX - huge)
   {
     void *raw = mmap(NULL, h->bytes + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -83,6 +90,7 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   }
   if (m == MAP_FAILED)
     m = mmap(NULL, h->bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+#endif
   if (m == MAP_FAILED)
   {
     osmos_fail(err, "host slots: %llu bytes could not be mapped", (unsigned long long)h->bytes);
@@ -93,9 +101,17 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   h->base = m;
   ledger_keep_host(l, h->base, h->bytes), h->kept = true;
   void *dev = NULL;
-  if (hipHostRegister(h->base, h->bytes, hipHostRegisterMapped | hipHostRegisterPortable) != hipSuccess &&
-      hipHostRegister(h->base, h->bytes, hipHostRegisterMapped) != hipSuccess)
-    osmos_fail(err, "host slots: %llu bytes could not be registered with HIP", (unsigned long long)h->bytes);
+#ifdef _WIN32
+  hipError_t reg = hipSuccess; /* WIN: hipHostMalloc memory is device-resident at the same address already */
+#else
+  const unsigned flags_try[] = {hipHostRegisterMapped | hipHostRegisterPortable, hipHostRegisterMapped, 0u};
+  hipError_t reg = hipErrorInvalidValue;
+  for (unsigned i = 0; i < 3 && reg != hipSuccess; i++)
+    reg = hipHostRegister(h->base, h->bytes, flags_try[i]); /* WIN: TheRock rejects MAPPED on Win32 VA (WIN-5.2) */
+#endif
+  if (reg != hipSuccess)
+    osmos_fail(err, "host slots: %llu bytes could not be registered with HIP (%s)",
+               (unsigned long long)h->bytes, hipGetErrorString(reg));
   else if (h->registered = true, hipHostGetDevicePointer(&dev, h->base, 0) != hipSuccess || dev != h->base)
     osmos_fail(err, "host slots: the GPU's address of the memory is not the host's");
   else if (!(h->arena = arena_create(h->base, h->bytes)))
@@ -113,8 +129,12 @@ void host_slots_destroy(HostSlots *h)
   arena_destroy(h->arena);
   if (h->registered)
     (void)hipHostUnregister(h->base);
+#ifdef _WIN32
+  hipHostFree(h->base); /* WIN: the create side is hipHostMalloc (see above); munmap would corrupt the Win32 heap */
+#else
   if (h->base)
     munmap(h->base, h->bytes);
+#endif
   if (h->kept)
     ledger_release(h->ledger, h->base);
   free(h);

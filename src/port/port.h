@@ -1,14 +1,141 @@
 #ifndef OSMOS_PORT_H
 #define OSMOS_PORT_H
+#if defined(__HIP_DEVICE_COMPILE__)
+/* HIP device pass: host bodies are still parsed but never run; these stubs
+ * only need to compile. */
+#include <stddef.h>
+#include <stdio.h>
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+#ifdef __cplusplus
+extern "C" { /* .hip TUs are C++; keep these symbols C-linkage to match the C side */
+#endif
+#ifndef __clang_analyzer__
+typedef long long osmos_gfx_ssize_t;
+typedef long long osmos_gfx_off_t;
+#define ssize_t osmos_gfx_ssize_t
+#define off_t osmos_gfx_off_t
+#endif
+static inline ssize_t pread(int, void *, size_t, off_t) { return 0; }
+static inline ssize_t pwrite(int, const void *, size_t, off_t) { return 0; }
+static inline int fileno(FILE *) { return -1; }
+static inline int access(const char *, int) { return 0; }
+#define F_OK 0
+#define R_OK 4
+#define W_OK 2
+#define X_OK 4
+/* device pass parses the same headers (pthread shim etc.) as host; the real
+   windows.h parses fine here and nothing device-emitted links against it. */
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <time.h>
+#ifndef clock_gettime
+static inline int clock_gettime(int clk, struct timespec *tp)
+{
+  (void)clk;
+  tp->tv_sec = 0;
+  tp->tv_nsec = 0;
+  return 0;
+}
+#define clock_gettime clock_gettime
+#endif
+static inline int open(const char *, int, ...) { return -1; }
+static inline int close(int) { return 0; }
+static inline char *getenv(const char *) { return 0; }
+static inline int setenv(const char *, const char *, int) { return 0; }
+static inline int unsetenv(const char *) { return 0; }
+static inline int symlink(const char *, const char *) { return 0; }
+static inline int rmdir(const char *) { return 0; }
+static inline char *mkdtemp(char *t) { return t; }
+static inline int mkdir(const char *, int) { return 0; } /* device pass only parses host mkdir() calls */
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+#ifdef near
+#undef near /* windows.h legacy macros break identifiers like `near = 0` */
+#undef far
+#endif
+#ifdef IN
+#undef IN /* windows.h param annotations eat IN/OUT (lfm3's `IN = KV * 64`) */
+#undef OUT
+#undef OPTIONAL
+#endif
+#ifdef agent_ptr
+#undef agent_ptr /* synchapi.h eats hsa_ext_amd's `void** agent_ptr` param */
+#endif
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & 0170000) == 0040000)
+#endif
+static inline int getpid(void) { return (int)GetCurrentProcessId(); }
+static inline void usleep(unsigned us) { (void)us; }
+#ifndef O_DIRECT
+#define O_DIRECT 0x4000
+#endif
+#ifndef POSIX_FADV_DONTNEED
+#define POSIX_FADV_NORMAL 0
+#define POSIX_FADV_DONTNEED 4
+#endif
+static inline int ioctl(int fd, unsigned long cmd, ...)
+{
+  (void)fd;
+  (void)cmd;
+  return -1; /* shortcut: no FICLONE on Windows; callers fall back to copy */
+}
+#define PROT_NONE 0
+#define PROT_READ 1
+#define PROT_WRITE 2
+#define PROT_EXEC 4
+#define MAP_SHARED 0x01
+#define MAP_PRIVATE 0x02
+#define MAP_ANONYMOUS 0x20
+#define MAP_FAILED ((void *)-1)
+#define MAP_POPULATE 0x8000
+static inline void *mmap(void *, size_t, int, int, int, long long) { return MAP_FAILED; }
+static inline int munmap(void *, size_t) { return 0; }
+static inline int madvise(void *, size_t, int) { return 0; }
+static inline int posix_fadvise(int, long long, long long, int) { return 0; }
+/* shortcut: no hsa lib on WIN; hostbw's lock_to_pool call falls back (real decl comes from hsa_ext_amd.h) */
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#ifdef __cplusplus
+}
+#endif
+#elif defined(_WIN32)
+/* POSIX names the tests use; UCRT lacks them or prefixes with _ */
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & 0170000) == 0040000)
+#endif
+#ifndef getpid
+#define getpid _getpid
+#endif
+char *realpath(const char *path, char *resolved); /* shortcut: no symlink resolution; upgrade to GetFinalPathNameByHandleA if ever needed */
+int mkostemps(char *tmpl, int suffixlen, int flags);
+#ifndef O_DIRECT
+#define O_DIRECT 0x4000
+#endif
+#ifndef POSIX_FADV_DONTNEED
+#define POSIX_FADV_NORMAL 0
+#define POSIX_FADV_DONTNEED 4
+#endif
+static inline int ioctl(int fd, unsigned long cmd, ...)
+{
+  (void)fd;
+  (void)cmd;
+  return -1; /* shortcut: no FICLONE on Windows; callers fall back to copy */
+}
 /* Windows portability core for libosmos (WIN-4).
- * Pulled in by every src/port/*.h shadow header on Windows builds.
+ * Pulled in by every shadow header under src/port on Windows builds.
  * POSIX calls are real functions; where UCRT already claims a name with an
  * incompatible signature (read/write/stat/fstat/...), rename macros map the
  * POSIX spelling onto osmos_* implementations declared right below them.
  * O_* flag values are MSVC _O_*-compatible; POSIX-only extras use high bits. */
-#ifdef _WIN32
-
-#ifndef __GNUC__
+#ifdef __HIP_DEVICE_COMPILE__
+#define OSMOS_PORT_SKIPPED_ON_DEVICE 1
+#else
+#if !defined(__GNUC__) && !defined(__clang__) /* TheRock clang does NOT define __GNUC__ on MSVC targets */
 #define __attribute__(x) /* GCC attributes (format, etc.) are documentation-only here */
 #endif
 
@@ -16,9 +143,22 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef near
+#undef near /* windows.h legacy + sal.h param macros break identifiers (lfm3's IN, hsa_ext_amd's agent_ptr) */
+#undef far
+#endif
+#ifdef IN
+#undef IN
+#undef OUT
+#undef OPTIONAL
+#endif
+#ifdef agent_ptr
+#undef agent_ptr
+#endif
 #include <share.h>
 #include <fcntl.h>
 #include <io.h>
@@ -32,6 +172,21 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#if defined(__HIP__)
+/* UCRT declares clock_t clock(); HIP declares __device__ long long clock().
+ * Differing only in return type cannot be overloaded — rename HIP's spelling
+ * in HIP TUs. Host code uses std::chrono only, never bare clock(). */
+#define clock osmos_hip_clock
+#endif
+#ifdef near /* windows.h legacy macros collide with test variable names */
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+#ifdef __cplusplus
+extern "C" { /* the .hip tests are C++; their calls must reach the C definitions in port_win.c */
+#endif
 
 typedef int socklen_t;
 #ifndef SSIZE_T_DEFINED
@@ -126,6 +281,21 @@ int pipe2(int fds[2], int flags);
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
 #endif
+/* POSIX permission bits: UCRT spells them _S_* only */
+#ifndef S_IRUSR
+#define S_IRWXU 0700
+#define S_IRUSR 0400
+#define S_IWUSR 0200
+#define S_IXUSR 0100
+#define S_IRWXG 0070
+#define S_IRGRP 0040
+#define S_IWGRP 0020
+#define S_IXGRP 0010
+#define S_IRWXO 0007
+#define S_IROTH 0004
+#define S_IWOTH 0002
+#define S_IXOTH 0001
+#endif
 
 /* --- stat: UCRT struct stat has no timespec; wrap whole struct (rewrites stat() calls too) ---
  * port.h includes <sys/stat.h> above, so later source includes of it are guarded no-ops. */
@@ -172,6 +342,12 @@ ssize_t read(int fd, void *buf, size_t n);
 ssize_t write(int fd, const void *buf, size_t n);
 ssize_t pread(int fd, void *buf, size_t n, long long off);
 ssize_t pwrite(int fd, const void *buf, size_t n, long long off);
+
+/* POSIX large-file stdio: UCRT has only the _-prefixed i64 forms, and its sys/types off_t is a 32-bit long -
+   model shard offsets pass 2GB, so widen it for every WIN TU (-include port.h runs before them) (WIN-5.1) */
+#define off_t long long
+int fseeko(FILE *f, off_t off, int whence);
+off_t ftello(FILE *f);
 int fsync(int fd);
 int ftruncate(int fd, long long len);
 int fstat(int fd, struct stat *st);
@@ -195,13 +371,17 @@ pid_t fork(void);
 int kill(pid_t pid, int sig);
 ssize_t readlink(const char *path, char *buf, size_t bufsiz);
 int unsetenv(const char *name);
+int setenv(const char *name, const char *value, int overwrite);
+int symlink(const char *oldpath, const char *newpath);
 int mkostemp(char *tmpl, int flags);
 char *strtok_r(char *str, const char *delim, char **saveptr);
 void *memmem(const void *hay, size_t hn, const void *needle, size_t nn);
 void qsort_r(void *base, size_t n, size_t sz,
              int (*cmp)(const void *, const void *, void *), void *arg);
+#ifndef __clang__ /* clang ships these builtins (the windows-msvc target defines _MSC_VER too); the WIN-4.2 stubs are for cl */
 int __builtin_cpu_init(void);
 int __builtin_cpu_supports(const char *feat);
+#endif
 #endif
 static inline int usleep(unsigned us)
 {
@@ -297,6 +477,7 @@ int openat(int dirfd, const char *rel, int flags, ...);
 char *mkdtemp(char *tmpl);
 int getrandom(void *buf, size_t len, unsigned flags);
 #define _SC_NPROCESSORS_ONLN 85
+#define _SC_PAGESIZE 50 /* the name's value is ours alone (glibc's 30): sysconf below is the only reader */
 long sysconf(int name);
 int nanosleep(const struct timespec *req, struct timespec *rem);
 const char *strsignal(int sig);
@@ -344,5 +525,9 @@ static inline int clock_gettime(int clk, struct timespec *ts)
                                 : (long long)_InterlockedExchange((volatile long *)(p), (long)(v))))
 #endif
 
+#ifdef __cplusplus
+} /* extern "C" (WIN host decls) */
+#endif
+#endif /* __HIP_DEVICE_COMPILE__ (port skip) */
 #endif /* _WIN32 */
 #endif /* OSMOS_PORT_H */

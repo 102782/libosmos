@@ -1,6 +1,6 @@
 #ifndef OSMOS_PORT_UNISTD_H
 #define OSMOS_PORT_UNISTD_H
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__HIP_DEVICE_COMPILE__)
 #include "port.h"
 #define STDIN_FILENO 0
 #define STDOUT_FILENO 1

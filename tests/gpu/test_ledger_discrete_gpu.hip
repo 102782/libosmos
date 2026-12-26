@@ -20,7 +20,9 @@ extern "C" {
     }                                                                   \
   } while (0)
 
+#include "win_crash_trace.h"
 int main() {
+  win_crash_trace();
   const uint64_t GIB = 1ull << 30;
   printf("[test_ledger_discrete_gpu] start\n");
 

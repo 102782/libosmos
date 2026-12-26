@@ -9,6 +9,9 @@
 //    exercising both full 128-token and partial < 128 tail parts), batch-invariance (S=1 == S=2), and zero leaks.
 #include <hip/hip_runtime.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)  // MSVC: no S_ISDIR in sys/stat.h (src/port/port.h has it, but is off-path here)
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -87,7 +90,9 @@ static void test_thp_host_slots() {
   HostSlots* hs = host_slots_create(l, bytes, true, err);
   CHECK(hs);
   void* base = host_slots_base(hs);
-  CHECK(((uintptr_t) base & ((2ull << 20) - 1)) == 0);
+#ifndef _WIN32  // WIN: slots ride hipHostMalloc; THP's 2 MiB alignment is Linux's promise (WIN-5.2)
+  CHECK(((uintptr_t)base & ((2ull << 20) - 1)) == 0);
+#endif
   const uint64_t ahp = anon_huge_kb_at(base);
   std::printf("thp host_slots: base=%p bytes=%llu AnonHugePages=%llu kB\n", base,
               (unsigned long long) host_slots_bytes(hs), (unsigned long long) ahp);
@@ -456,7 +461,10 @@ static void test_lfm3_e2e_determinism(const char* model_path, const char* npu_di
   gguf_destroy(g);
 }
 
+#include "win_crash_trace.h"
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // WIN: keep debug output through abort()
+  win_crash_trace();
   int n = 0;
   if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return std::printf("no GPU: skipped\n"), 77;
   test_thp_host_slots();

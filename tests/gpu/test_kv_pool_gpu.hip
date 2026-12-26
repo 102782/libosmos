@@ -55,7 +55,9 @@ static bool src_read(void* ctx, void* out, uint64_t bytes) {
   return true;
 }
 
+#include "win_crash_trace.h"
 int main() {
+  win_crash_trace();
   int n = 0;
   if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return std::printf("no GPU: skipped\n"), 77;
   char err[OSMOS_ERR] = "";

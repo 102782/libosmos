@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <direct.h>
+#include <limits.h> /* PATH_MAX for realpath */
 #define _CRT_RAND_S
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -552,10 +553,19 @@ int getrandom(void *buf, size_t len, unsigned flags)
   return (int)len;
 }
 
+int fseeko(FILE *f, off_t off, int whence) { return _fseeki64(f, off, whence); }
+off_t ftello(FILE *f) { return _ftelli64(f); }
+
 long sysconf(int name)
 {
   if (name == _SC_NPROCESSORS_ONLN)
     return (long)GetActiveProcessorCount((WORD)-1) /* ALL_PROCESSORS group */;
+  if (name == _SC_PAGESIZE)
+    {
+      SYSTEM_INFO si;
+      GetSystemInfo(&si);
+      return (long)si.dwPageSize;
+    }
   errno = EINVAL;
   return -1;
 }
@@ -863,6 +873,19 @@ int unsetenv(const char *name)
   return _putenv_s(name, "") == 0 ? 0 : -1;
 }
 
+int setenv(const char *name, const char *value, int overwrite)
+{
+  if (!overwrite && getenv(name))
+    return 0;
+  return _putenv_s(name, value) == 0 ? 0 : -1;
+}
+
+int symlink(const char *oldpath, const char *newpath)
+{
+  /* UCRT has no _symlink import; Win32 direct. Requires privilege/developer mode at run time (WIN-5.2). */
+  return CreateSymbolicLinkA(newpath, oldpath, 0) ? 0 : -1;
+}
+
 int mkostemp(char *tmpl, int flags)
 {
   (void)flags; /* O_CLOEXEC: _open handles are non-inheritable by default here */
@@ -954,27 +977,33 @@ void qsort_r(void *base, size_t n, size_t sz,
 /* shortcut: libevt scheduler/engine.c is dropped from the api exe link (its run/stop/destroy clash
    LNK2005 with tools/api's own engine), but src/mem/reads.c still needs create/add/pump. These stubs
    cover --help/--version; serve's real engine path is WIN-5 relink. Test builds link the real
-   scheduler/engine.c instead (see tools/win/build.py). */
+   scheduler/engine.c instead (see tools/win/build.py). The engine_create/add/pump stubs that
+   lived here (WIN-4.2) are gone: engine.o is in libosmos.a now and lld rejects the pair. */
 #ifdef _WIN32
 #include <stdbool.h>
-
-void *engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms)
+/* COFF weak default (lld /alternatename via .drectve): reads.c needs
+   create/add/pump even in links that omit engine.o (api exe); links that
+   do pull engine.o resolve to the real symbols and never hit these. */
+void *port_engine_create(void (*idle_fn)(void *), void *idle_arg, int idle_ms)
 {
   (void)idle_fn; (void)idle_arg; (void)idle_ms;
   return NULL;
 }
 
-void *engine_add(void *engine, void *ctx, int priority)
+void *port_engine_add(void *engine, void *ctx, int priority)
 {
   (void)engine; (void)ctx; (void)priority;
   return NULL;
 }
 
-bool engine_pump(void *engine, int ms)
+bool port_engine_pump(void *engine, int ms)
 {
   (void)engine; (void)ms;
   return false;
 }
+#pragma comment(linker, "/alternatename:engine_create=port_engine_create")
+#pragma comment(linker, "/alternatename:engine_add=port_engine_add")
+#pragma comment(linker, "/alternatename:engine_pump=port_engine_pump")
 #endif /* _WIN32 */
 
 int __builtin_cpu_init(void) { return 0; }
@@ -1007,6 +1036,23 @@ pid_t waitpid(pid_t pid, int *status, int options)
   if (status != NULL)
     *status = (int)(code << 8); /* exit code only; Windows has no WIFSIGNALED-style deaths here */
   return pid;
+}
+
+char *realpath(const char *path, char *resolved)
+{
+  if (resolved == NULL || GetFullPathNameA(path, PATH_MAX, resolved, NULL) == 0)
+    return NULL;
+  return resolved; /* shortcut: canonical path only, symlinks unresolved; upgrade if R5-A needs it */
+}
+
+int mkostemps(char *tmpl, int suffixlen, int flags)
+{
+  const size_t len = strlen(tmpl);
+  if (len < (size_t)suffixlen + 7 || strstr(tmpl, "XXXXXX") == NULL)
+    return -1;
+  if (_mktemp_s(tmpl, len + 1) != 0)
+    return -1; /* _mktemp_s replaces the trailing XXXXXX, matching mkostemps' contract */
+  return _open(tmpl, _O_RDWR | _O_CREAT | _O_EXCL | ((flags & O_CLOEXEC) ? _O_NOINHERIT : 0), _S_IREAD | _S_IWRITE);
 }
 
 #endif /* _WIN32 */

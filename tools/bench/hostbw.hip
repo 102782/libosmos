@@ -71,7 +71,7 @@ static void lrw(void* p) { rw_k<<<1024, 256>>>((float4*)p, g_win / 16); }
 
 static hsa_agent_t g_cpu, g_gpu;
 static hsa_amd_memory_pool_t g_coarse;
-static bool g_has_coarse;
+static bool g_has_coarse = false;
 static hsa_status_t find_pool(hsa_amd_memory_pool_t p, void*) {
   hsa_amd_segment_t seg;
   uint32_t fl = 0;
@@ -119,9 +119,13 @@ int main(int argc, char** argv) {
   else std::printf("nc: hipHostMalloc refused\n");
   void* cm = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
   void* cg = nullptr;
+#ifdef _WIN32
+  std::printf("coarse: skipped (no hsa lib links on WIN)\n"); /* keep in sync with the coarse branch below */
+#else
   if (g_has_coarse && hsa_amd_memory_lock_to_pool(cm, kBytes, &g_gpu, 1, g_coarse, 0, &cg) == HSA_STATUS_SUCCESS)
     kinds.push_back({"coarse", cg, true}), std::printf("coarse: GPU address %s the host's\n", cg == cm ? "is" : "is not");
   else std::printf("coarse: hsa_amd_memory_lock_to_pool refused\n");
+#endif
   std::printf("%-9s %8s %9s %9s %12s  %s\n", "kind", "window", "write", "read", "read-write", "O_DIRECT read into it");
   for (const Kind& k : kinds) {
     const char* od = !k.host ? "-" : odirect(argv[1], k.name == std::string("coarse") ? cm : k.p) ? "ok" : "REFUSED";
