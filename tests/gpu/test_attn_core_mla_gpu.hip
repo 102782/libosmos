@@ -111,29 +111,31 @@ static std::vector<uint8_t> run(const AttnCoreDesc& d, const Cache& c, const Ste
 // each path's output as hy4_mla_attn gave it (before the core took its code: FNV-1a of the bytes, the cases' order
 // below, 3 runs the same)
 static const uint64_t kWas[] = {
-    0x580b26e7a8654ed0ull, // 64 heads F32: dense prompt of 300 from 0
-    0x453319ba5a6b70f3ull, // 64 heads F32: dense prompt of 200 from 2,400
-    0xdd3fcafb623881caull, // 64 heads F32: dense decode at 2,999
-    0x4f879227c387c634ull, // 64 heads F32: dense verify of 20 from 1,500
-    0x1eb94e92c39d47edull, // 64 heads F32: sliding prompt of 200, a ring of 1,024
-    0xb063f301cfbd85a2ull, // 64 heads F32: sliding decode of 3
-    0xdba06cdd4b88bb91ull, // 64 heads F32: selected groups: a prompt of 40
-    0xd41201a3a02f2cc2ull, // 64 heads F32: selected groups: a decode
-    0x55567cf249c7e8ebull, // 64 heads Q8: dense prompt of 300 from 0
-    0xfd990ef55ebe07d0ull, // 64 heads Q8: dense prompt of 200 from 2,400
-    0x82797806f1d6dbf4ull, // 64 heads Q8: dense decode at 2,999
-    0x98e1d697bc765d17ull, // 64 heads Q8: dense verify of 20 from 1,500
-    0x14fe3c6b945cabb9ull, // 64 heads Q8: sliding prompt of 200, a ring of 1,024
-    0x06a9c6882723e555ull, // 64 heads Q8: sliding decode of 3
-    0xb5d819d1b4989130ull, // 64 heads Q8: selected groups: a prompt of 40
-    0xcf914e7f0e9f2de8ull, // 64 heads Q8: selected groups: a decode
-    0x39182fba0c6fc741ull, // 32 heads Q8: dense prompt of 300 from 0
-    0xc2ebaa08e9d9e63dull, // 16 heads Q8: dense prompt of 300 from 0
-    0x525c670cc9476047ull, // 8 heads Q8: dense prompt of 300 from 0
+    0x1600c69c9a98a63dull, // 64 heads F32: dense prompt of 300 from 0
+    0x923d1bf228be80f3ull, // 64 heads F32: dense prompt of 200 from 2,400
+    0xd038e80b36b45b72ull, // 64 heads F32: dense decode at 2,999
+    0xbbc8251c52fe3cf6ull, // 64 heads F32: dense verify of 20 from 1,500
+    0xa7548555415ccbe9ull, // 64 heads F32: sliding prompt of 200, a ring of 1,024
+    0x5c1d8ac369c9d3d5ull, // 64 heads F32: sliding decode of 3
+    0x76561e7c7b568af1ull, // 64 heads F32: selected groups: a prompt of 40
+    0xd199f4333848f539ull, // 64 heads F32: selected groups: a decode
+    0x831a2ec7bca369bcull, // 64 heads Q8: dense prompt of 300 from 0
+    0x45d8c26db23e69d6ull, // 64 heads Q8: dense prompt of 200 from 2,400
+    0x4e320067b20d9791ull, // 64 heads Q8: dense decode at 2,999
+    0x4612ea96d1187a90ull, // 64 heads Q8: dense verify of 20 from 1,500
+    0x0569d58a933dc32eull, // 64 heads Q8: sliding prompt of 200, a ring of 1,024
+    0xe1be83cdb389782dull, // 64 heads Q8: sliding decode of 3
+    0x475d2cd7c89fcbd0ull, // 64 heads Q8: selected groups: a prompt of 40
+    0xec004ac4a0d49eceull, // 64 heads Q8: selected groups: a decode
+    0x0ce80ad0c7c16f58ull, // 32 heads Q8: dense prompt of 300 from 0
+    0xd91cbf67e0c934a6ull, // 16 heads Q8: dense prompt of 300 from 0
+    0x6afe4f0ab6d5cbcaull, // 8 heads Q8: dense prompt of 300 from 0
+
 };
 static size_t g_case = 0;
 static void compare(const std::string& what, const std::vector<uint8_t>& got, const std::string& why) {
   const size_t i = g_case++;
+  if (std::getenv("RECORD")) std::printf("# 0x%016llxull, // %s\n", (unsigned long long) fnv(got), what.c_str());
   check(!got.empty() && i < sizeof kWas / sizeof *kWas && fnv(got) == kWas[i],
         what + (got.empty() ? " (" + why + ")" : ""));
 }

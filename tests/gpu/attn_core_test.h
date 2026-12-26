@@ -50,12 +50,13 @@ static bool same(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
   return a.size() == b.size() && !std::memcmp(a.data(), b.data(), a.size());
 }
 
-// the inputs' own generator (an LCG, Box-Muller): the same values on any library, so the hashes below hold
+// the inputs' own generator (an LCG, a 4-sum Irwin-Hall): IEEE-only math, so the same bits on any library, and so the
+// hashes below hold (Box-Muller's logf/cosf were the one MSVC-vs-glibc ulp the recorded hashes tripped on)
 static uint32_t g_rng = 1017;
 static float uni() { return g_rng = g_rng * 1664525u + 1013904223u, ((float) (g_rng >> 8) + 0.5f) / 16777216.0f; }
 static std::vector<float> rnd(size_t n, float s) {
   std::vector<float> v(n);
-  for (auto& x : v) x = s * std::sqrt(-2.0f * std::log(uni())) * std::cos(6.2831853f * uni());
+  for (auto& x : v) x = s * (((uni() + uni()) + (uni() + uni())) - 2.0f) * 1.7320508f;
   return v;
 }
 // a buffer's FNV-1a (64-bit)

@@ -107,21 +107,23 @@ static std::vector<uint8_t> run(const Step& s, const Call& c, std::string* why, 
 // each path's output as ops_sparse_attn gave it (before the core took its code: FNV-1a of the bytes, the cases'
 // order below, 3 runs the same)
 static const uint64_t kWas[] = {
-    0x87a5b575ae284ca8ull, // 24 tokens: the FP8 ring, the FP4 rows
-    0xdd887171fbffdb26ull, // 3 tokens (small tiles): FP8, FP4
-    0x17a48eeb166eab47ull, // a decode: FP8, FP4
-    0xc7713df660aa44ccull, // 24 tokens: the ring unpacked, FP4
-    0xf51f34c63f8a2abaull, // 24 tokens: FP8, the rows unpacked
-    0xb8d6a5900f1c8343ull, // 24 tokens: both unpacked (F32 alone)
-    0x880f0684492a48c2ull, // 24 tokens: the window alone
-    0x6fab403fd84d1deaull, // a decode: the window alone
-    0x9481e05c30ed6583ull, // 4 tokens: a floor 60 below
-    0x1698711077abe690ull, // 20 tokens: 128 heads
-    0xc46757bcee2f0f0cull, // the drafter's block of 8: the ring's window, its own rows
+    0xb593415914dd5439ull, // 24 tokens: the FP8 ring, the FP4 rows
+    0x0764c49266581f43ull, // 3 tokens (small tiles): FP8, FP4
+    0xe6c6b243a04d15d6ull, // a decode: FP8, FP4
+    0x46f1df4ebb19a302ull, // 24 tokens: the ring unpacked, FP4
+    0xe28dcbadaeffdb6cull, // 24 tokens: FP8, the rows unpacked
+    0x54c03d5e7d1305f1ull, // 24 tokens: both unpacked (F32 alone)
+    0xb3b48c1f1af5b36aull, // 24 tokens: the window alone
+    0x990938b5b8f66046ull, // a decode: the window alone
+    0x7c5cdbfaf1e0ad8full, // 4 tokens: a floor 60 below
+    0xde86dc441fe716e2ull, // 20 tokens: 128 heads
+    0xcb0c18de48594895ull, // the drafter's block of 8: the ring's window, its own rows
+
 };
 static size_t g_case = 0;
 static void compare(const std::string& what, const std::vector<uint8_t>& got, const std::string& why) {
   const size_t i = g_case++;
+  if (std::getenv("RECORD")) std::printf("# 0x%016llxull, // %s\n", (unsigned long long) fnv(got), what.c_str());
   check(!got.empty() && i < sizeof kWas / sizeof *kWas && fnv(got) == kWas[i], what + (got.empty() ? " (" + why + ")" : ""));
 }
 

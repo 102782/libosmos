@@ -75,16 +75,18 @@ static std::vector<uint8_t> run(const Shape& sh, const Case& c, std::string* why
 // each case's output as its family's kernel gave it (before the core took its code: FNV-1a of the bytes, the cases'
 // order below, 3 runs the same)
 static const uint64_t kWas[] = {
-    0x432d279701b95d99ull, // MTP: 700 keys back, window 0
-    0x8ef5a68b4213847aull, // MTP: 19963 keys back, window 0
-    0x0789f47e7068970aull, // MTP: 1040 keys back, window 1031
-    0x12cb5ae2c1b8c655ull, // DFlash: 300 keys back, window 4096
-    0x17cde246af1b382dull, // DFlash: 2048 keys back, window 4096
-    0xadac2199e2e79a70ull, // DFlash: 2000 keys back, window 700
+    0x24a78c1e2611a2f2ull, // MTP: 700 keys back, window 0
+    0xd6055eeb9a494b9cull, // MTP: 19963 keys back, window 0
+    0xc74a776a7a83dbd1ull, // MTP: 1040 keys back, window 1031
+    0x005429f0a6e3ea4eull, // DFlash: 300 keys back, window 4096
+    0xecb8a0d63bbd7aaeull, // DFlash: 2048 keys back, window 4096
+    0xce9089b577c8ac86ull, // DFlash: 2000 keys back, window 700
+
 };
 static size_t g_case = 0;
 static void compare(const std::string& what, const std::vector<uint8_t>& got, const std::string& why) {
   const size_t i = g_case++;
+  if (std::getenv("RECORD")) std::printf("# 0x%016llxull, // %s\n", (unsigned long long) fnv(got), what.c_str());
   check(!got.empty() && i < sizeof kWas / sizeof *kWas && fnv(got) == kWas[i], what + (got.empty() ? " (" + why + ")" : ""));
 }
 

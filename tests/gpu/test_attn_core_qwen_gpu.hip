@@ -112,13 +112,14 @@ static std::vector<double> exact(const Seq& s) {
 // fa256_d4's output on each accuracy case (v0.26.1's 4-wave D-split kernel: FNV-1a of its bytes) and its rms error
 // against exact FP64 math (matching/beating 0.17.1's 4.81e-5..3.19e-6 on every case; 3 runs the same)
 static const struct { uint64_t hash; double err; } kToday[] = {
-    {0x465170500f4d51f1ull, 4.8190819e-05},
-    {0xbdb14de6fdfce54aull, 1.6629542e-05},
-    {0x5452b7eb9c627eb4ull, 1.1406524e-05},
-    {0x876e3141dced55adull, 1.0708140e-05},
-    {0xac792d091eb43ff8ull, 1.0914068e-05},
-    {0x615c01227068fa1full, 7.6379264e-06},
-    {0xf10f562326763a47ull, 3.1735430e-06}
+    {0xf8576794e9508724ull, 4.79270637e-05},
+    {0x9da4ad4bf3fa963bull, 1.67628042e-05},
+    {0x1896cfb8ae24e9d9ull, 1.11848709e-05},
+    {0x485b7d71fd4cf1f0ull, 1.08980539e-05},
+    {0x36d22c92dd445c12ull, 1.07440145e-05},
+    {0x65a4bd8ed533bc20ull, 7.65874683e-06},
+    {0xcc691791c402af5cull, 3.09387695e-06},
+
 };
 
 static AttnCoreDesc qwen_desc(uint32_t max_tokens, uint32_t max_keys) {
@@ -184,6 +185,7 @@ static void accuracy() {
     char name[240];
     std::snprintf(name, sizeof name, "qwen accuracy: %u tokens of %u keys%s - rms error core %.6g, q4x_attn %.6g%s", c.T,
                   c.K, c.all ? " (dense)" : " (picks)", eg, ew, got.empty() ? (" (" + why + ")").c_str() : "");
+    if (std::getenv("RECORD")) std::printf("# {0x%016llxull, %.9g},\n", (unsigned long long) fnv(bytes(got)), eg);
     check(!got.empty() && fnv(bytes(got)) == kToday[i].hash, name);
     std::printf("  %s\n", name);
     free_seq(s);

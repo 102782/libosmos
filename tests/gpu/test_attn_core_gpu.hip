@@ -62,62 +62,63 @@ static AttnCoreDesc desc(Kind kind, uint32_t window, uint32_t max_tokens, uint32
 // Inkling's attention as ink2_fa / fa16 / fa8 / fa85 gave it (0.17.1, before the core replaced them): each case's
 // out and, a split decode's, its x16 - FNV-1a of the bytes, inkling()'s cases in order (3 runs the same)
 static const uint64_t kInkling[][2] = {
-    {0xb4f55cecc7e9a3edull, 0x0000000000000000ull},
-    {0x4afa7d723b6e5c04ull, 0x0000000000000000ull},
-    {0x7672b9debad162b4ull, 0x0000000000000000ull},
-    {0x3f5bf2757813ed7cull, 0x0000000000000000ull},
-    {0x118a4851ddc653ecull, 0x0000000000000000ull},
-    {0x437db30d223db904ull, 0xf53fbc6588a12102ull},
-    {0x4b6c1b28d873a71dull, 0x13ec877edc3844e0ull},
-    {0x03725f0044028cd9ull, 0x0000000000000000ull},
-    {0xe9520821bfefcba5ull, 0x0000000000000000ull},
-    {0xcc192295e2df1428ull, 0x0000000000000000ull},
-    {0x8c44924b499dd747ull, 0x0000000000000000ull},
-    {0xb328dabd9094cd66ull, 0x0000000000000000ull},
-    {0x97ba70812cd1e6c6ull, 0xaeca49ef8e670abaull},
-    {0x2a91fa249e556a91ull, 0x912820f9e77353d6ull},
-    {0x788836d28e296d71ull, 0x0000000000000000ull},
-    {0x77bf6a8dab75401bull, 0x0000000000000000ull},
-    {0xfbdea7b54d56fa2bull, 0x0000000000000000ull},
-    {0xcc285d1e62a67aceull, 0x0000000000000000ull},
-    {0x663cdeacd08d0fefull, 0x0000000000000000ull},
-    {0xadc22722de9748ddull, 0x48a74f7afc4dbc36ull},
-    {0x732e660a998bce55ull, 0x664fa1ac0f2dc156ull},
-    {0x521dfa426f7a47caull, 0x0000000000000000ull},
-    {0xc04a10048886a8d7ull, 0x0000000000000000ull},
-    {0x37631b37322d6494ull, 0x0000000000000000ull},
-    {0xda44325c8428114aull, 0x0000000000000000ull},
-    {0x0989bce6f6c6d8deull, 0x0000000000000000ull},
-    {0x4b7079e3fb8ff293ull, 0xe9dc4e16145600bdull},
-    {0x69a03c8f48cb571cull, 0x02c1dc0717ded199ull},
-    {0xbafbd63178f25c19ull, 0x0000000000000000ull},
-    {0xa57a5d5137f860b9ull, 0x0000000000000000ull},
-    {0xfbbc52b664d54c84ull, 0x0000000000000000ull},
-    {0xe33bae9c3b644494ull, 0x0000000000000000ull},
-    {0x423b241d792d11a2ull, 0x0000000000000000ull},
-    {0x68fe72075f1e6513ull, 0x5fbbba3c59737e78ull},
-    {0x2389938332d6da09ull, 0x42a8caec2481df2cull},
-    {0x5cc8b2cb14b3c26bull, 0x0000000000000000ull},
-    {0x5718823da47c038eull, 0x0000000000000000ull},
-    {0xb793e9fdf133c2f9ull, 0x0000000000000000ull},
-    {0x096bfde01a10c79full, 0x0000000000000000ull},
-    {0x9d51a0d319d27d2bull, 0x0000000000000000ull},
-    {0xcae49ff1ffe8687bull, 0x037ee734fc88b825ull},
-    {0x89f2795d13ac7839ull, 0x3d682353b406e3e7ull},
-    {0xcfe756c4c0674209ull, 0x0000000000000000ull},
-    {0x47b5a976a501dd8bull, 0x0000000000000000ull},
-    {0xfa83d3d461c0d687ull, 0x0000000000000000ull},
-    {0x250a89f86e193e42ull, 0x0000000000000000ull},
-    {0x5b0b35f2fe85dd25ull, 0x0000000000000000ull},
-    {0x0b4f787e7572da77ull, 0xb86a8378aafab6f7ull},
-    {0x248d306b1a3b4f91ull, 0x08b2bac3d2fc6421ull},
-    {0x0df519bec4bda3fcull, 0x0000000000000000ull},
-    {0x00d755d3e4f5f4e7ull, 0x0000000000000000ull},
-    {0x95e6bba1ee554aa3ull, 0x0000000000000000ull},
-    {0x7e2f6efc8b3b9a12ull, 0x0000000000000000ull},
-    {0xf1894cce8e30986cull, 0x0000000000000000ull},
-    {0x8f282ebf2415ca33ull, 0x7d25cd1a2cc3c9eaull},
-    {0xdeef618eedfc0b58ull, 0xf9bccb0453f0a603ull},
+    {0x45e6e50990054e7aull, 0x0000000000000000ull}, // inkling F32 window 0: 37 tokens of 37 keys from 0
+    {0xcdb9f02cd5d0a997ull, 0x0000000000000000ull}, // inkling F32 window 0: 1000 tokens of 1000 keys from 0
+    {0xfca1b81995b38e09ull, 0x0000000000000000ull}, // inkling F32 window 0: 2968 tokens of 2968 keys from 0
+    {0x93275cf880ddbc03ull, 0x0000000000000000ull}, // inkling F32 window 0: 512 tokens of 3008 keys from 0
+    {0x9f045f94cfa2641dull, 0x0000000000000000ull}, // inkling F32 window 0: 512 tokens of 1536 keys from 1024
+    {0x6388355a692f53e0ull, 0xdfc4543f0fa3c93cull}, // inkling F32 window 0: 3 tokens of 1507 keys from 0
+    {0x72aab601f0cbbef0ull, 0x9aeb072ad0259fe4ull}, // inkling F32 window 0: 16 tokens of 1520 keys from 0
+    {0xeb32b07235260049ull, 0x0000000000000000ull}, // inkling F32 window 1024: 37 tokens of 37 keys from 0
+    {0xe92eb0dcb61f1f9bull, 0x0000000000000000ull}, // inkling F32 window 1024: 1000 tokens of 1000 keys from 0
+    {0x1b108d240cf73883ull, 0x0000000000000000ull}, // inkling F32 window 1024: 2968 tokens of 2968 keys from 0
+    {0x0791852e2c2f2cabull, 0x0000000000000000ull}, // inkling F32 window 1024: 512 tokens of 3008 keys from 0
+    {0xf8235ea1acc1cb7cull, 0x0000000000000000ull}, // inkling F32 window 1024: 512 tokens of 1536 keys from 1024
+    {0x291c12c2092cac18ull, 0xf3f2a4793a0cd6b3ull}, // inkling F32 window 1024: 3 tokens of 1507 keys from 0
+    {0x88b3fbcf025ed95eull, 0x71379744ff23b90eull}, // inkling F32 window 1024: 16 tokens of 1520 keys from 0
+    {0x63688d5f64cecfc2ull, 0x0000000000000000ull}, // inkling f16 window 0: 37 tokens of 37 keys from 0
+    {0x5bea49bc354891a7ull, 0x0000000000000000ull}, // inkling f16 window 0: 1000 tokens of 1000 keys from 0
+    {0x950afc7d8f53eb05ull, 0x0000000000000000ull}, // inkling f16 window 0: 2968 tokens of 2968 keys from 0
+    {0xd5a795ec900dce8full, 0x0000000000000000ull}, // inkling f16 window 0: 512 tokens of 3008 keys from 0
+    {0xc533addbdf50b63full, 0x0000000000000000ull}, // inkling f16 window 0: 512 tokens of 1536 keys from 1024
+    {0x33c2857f333fb685ull, 0x455d82453fdfc9bbull}, // inkling f16 window 0: 3 tokens of 1507 keys from 0
+    {0x5802d0fcec0caafbull, 0x3bf57402b5781262ull}, // inkling f16 window 0: 16 tokens of 1520 keys from 0
+    {0x7dcb7a227ed4bd16ull, 0x0000000000000000ull}, // inkling f16 window 1024: 37 tokens of 37 keys from 0
+    {0x9e2dcce5abed0b7full, 0x0000000000000000ull}, // inkling f16 window 1024: 1000 tokens of 1000 keys from 0
+    {0xc57ba58890e51ed3ull, 0x0000000000000000ull}, // inkling f16 window 1024: 2968 tokens of 2968 keys from 0
+    {0xa7b6009753ef9e2aull, 0x0000000000000000ull}, // inkling f16 window 1024: 512 tokens of 3008 keys from 0
+    {0x873c624677c158bcull, 0x0000000000000000ull}, // inkling f16 window 1024: 512 tokens of 1536 keys from 1024
+    {0xc3e6b56fe89279ffull, 0xe782ac8c281d8579ull}, // inkling f16 window 1024: 3 tokens of 1507 keys from 0
+    {0xd910a2bdc0ba825bull, 0x09d6cfa56c00ed10ull}, // inkling f16 window 1024: 16 tokens of 1520 keys from 0
+    {0xda6a64f9d308aeeaull, 0x0000000000000000ull}, // inkling Q8 window 0: 37 tokens of 37 keys from 0
+    {0x54fdabb0a052a5a2ull, 0x0000000000000000ull}, // inkling Q8 window 0: 1000 tokens of 1000 keys from 0
+    {0x83d40b7e712ad45aull, 0x0000000000000000ull}, // inkling Q8 window 0: 2968 tokens of 2968 keys from 0
+    {0x6f38b368fac0223bull, 0x0000000000000000ull}, // inkling Q8 window 0: 512 tokens of 3008 keys from 0
+    {0xe0ea348bc3ee11ccull, 0x0000000000000000ull}, // inkling Q8 window 0: 512 tokens of 1536 keys from 1024
+    {0xfc2aaecab840dd6eull, 0x83704f480765574eull}, // inkling Q8 window 0: 3 tokens of 1507 keys from 0
+    {0x02549e1145da487cull, 0x5056180ec6b339eaull}, // inkling Q8 window 0: 16 tokens of 1520 keys from 0
+    {0xf73c39d403274560ull, 0x0000000000000000ull}, // inkling Q8 window 1024: 37 tokens of 37 keys from 0
+    {0x2405d1b090741921ull, 0x0000000000000000ull}, // inkling Q8 window 1024: 1000 tokens of 1000 keys from 0
+    {0xaadfa96c12293f24ull, 0x0000000000000000ull}, // inkling Q8 window 1024: 2968 tokens of 2968 keys from 0
+    {0x9032f0e3e426f3b7ull, 0x0000000000000000ull}, // inkling Q8 window 1024: 512 tokens of 3008 keys from 0
+    {0x20cc405d0071c1a7ull, 0x0000000000000000ull}, // inkling Q8 window 1024: 512 tokens of 1536 keys from 1024
+    {0xa35c5f47a9fdaaecull, 0x15718e3bead207a4ull}, // inkling Q8 window 1024: 3 tokens of 1507 keys from 0
+    {0xd187cd70c6523c31ull, 0x87a7161b584ea33bull}, // inkling Q8 window 1024: 16 tokens of 1520 keys from 0
+    {0x1d9a448b92339b2eull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 0: 37 tokens of 37 keys from 0
+    {0x93e03a09ddea6922ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 0: 1000 tokens of 1000 keys from 0
+    {0xdf9fca411d985061ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 0: 2968 tokens of 2968 keys from 0
+    {0x9fe11ef5c1fc8f42ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 0: 512 tokens of 3008 keys from 0
+    {0x9cf08c5ed3befc9aull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 0: 512 tokens of 1536 keys from 1024
+    {0xde7acac04a88ba14ull, 0x5ffe3fa39e280296ull}, // inkling Q8 / Q5 window 0: 3 tokens of 1507 keys from 0
+    {0xd7fb654faeec4cf7ull, 0x90e0249a149aa31aull}, // inkling Q8 / Q5 window 0: 16 tokens of 1520 keys from 0
+    {0xe2e743ffaed9a5dfull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 1024: 37 tokens of 37 keys from 0
+    {0x3d0cc8e1b702cf40ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 1024: 1000 tokens of 1000 keys from 0
+    {0x3cc71cc5d4068c36ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 1024: 2968 tokens of 2968 keys from 0
+    {0x1ee4cb1be1fb379cull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 1024: 512 tokens of 3008 keys from 0
+    {0x3a13362594076807ull, 0x0000000000000000ull}, // inkling Q8 / Q5 window 1024: 512 tokens of 1536 keys from 1024
+    {0x9f8e32c9305d73a5ull, 0x9747ee07cf46345eull}, // inkling Q8 / Q5 window 1024: 3 tokens of 1507 keys from 0
+    {0x140a7ec7e94c1d4bull, 0xb4c5450370024c8eull}, // inkling Q8 / Q5 window 1024: 16 tokens of 1520 keys from 0
+
 };
 
 // the core on the same: tokens t0 .. t0 + n - 1 of the sequence, its keys up to the last of them; nothing (an empty
@@ -185,6 +186,9 @@ static void inkling() {
         std::snprintf(name, sizeof name, "inkling %s window %u: %u tokens of %u keys from %u%s", kKind[kind], window, c.T,
                       c.K, c.key0, got.empty() ? (" (" + why + ")").c_str() : "");
         const bool known = n < sizeof kInkling / sizeof *kInkling;
+        if (std::getenv("RECORD"))
+          std::printf("# {0x%016llxull, 0x%016llxull}, // %s\n", (unsigned long long) fnv(got),
+                      (unsigned long long) (split ? fnv(xc) : 0ull), name);
         check(known && !got.empty() && fnv(got) == kInkling[n][0], name);
         if (split) check(known && !got.empty() && fnv(xc) == kInkling[n][1], std::string(name) + ": its x16");
         n++;

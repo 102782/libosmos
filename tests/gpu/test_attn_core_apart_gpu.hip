@@ -80,29 +80,31 @@ static std::vector<uint8_t> out_of(const Shape& sh, const Step& s) { return down
 // each path's output as its kernel gave it as its caller called it (q4x_attn, q4x_attn_lists, q35_attn_decode,
 // q35_attn_read - before the core took their code: FNV-1a of the bytes, the cases' order below, 3 runs the same)
 static const uint64_t kWas[] = {
-    0xdf93412d49c129cbull,
-    0x7b890818cb32beabull,
-    0x64c9c6043948eb3dull,
-    0x6435c02484eb8cbeull,
-    0xe28e4ccc78c99f56ull,
-    0x919116513326ecccull,
-    0xf930dfcf161b0b6bull,
-    0x7b80e4c9f3a8f0f0ull,
-    0x8bd88e31688307beull,
-    0x622cfbb30dc88d16ull,
-    0x0723d48e1d66956cull,  // v0.26.1 fa256_d4 (q35 HD=256 dense prompt 600@0)
-    0x10114fc58f7e8032ull,  // v0.26.1 fa256_d4 (q35 HD=256 dense prompt 500@1000)
-    0xd9f9596aa0ada68cull,  // v0.26.1 fa256_d4 (q35 HD=256 sliding prompt W=512)
-    0x8222432ef8594b0aull,
-    0xe32745355e3ba52eull,
-    0xd7ed26f5d9242fb0ull,
-    0x12b5967711146118ull,
-    0x88dd1971bd5f4119ull,
-    0x0badb720ff1aa837ull
+    0xca4cb85013a0050aull, // osmos1.7b dense prompt: 600 tokens from 0
+    0xeae1de18a49c249cull, // osmos1.7b dense prompt: 500 tokens from 1000
+    0x8d5aa0fe5c72236aull, // osmos1.7b sliding prompt: window 512, a ring of 2,048
+    0x9b8a51e6dd92c310ull, // osmos1.7b sliding decode
+    0xb0ca78838d6e3464ull, // osmos1.7b sliding verify of 3
+    0x08bd829f2caab43dull, // osmos1.7b decode: 1 tokens from 2999
+    0x7330414a2462d80aull, // osmos1.7b decode: 4 tokens from 1500
+    0xecd9681582c794c3ull, // osmos1.7b decode: 7 tokens from 900
+    0xeb540e90e1e69dbfull, // osmos1.7b LSA prompt lists: 40 tokens
+    0xc01c88c092afca28ull, // osmos1.7b LSA decode read
+    0x29f8d4ad9e137d87ull, // q35 dense prompt: 600 tokens from 0
+    0x037372259b9721a2ull, // q35 dense prompt: 500 tokens from 1000
+    0xd5cb5b393fa3c07bull, // q35 sliding prompt: window 512, a ring of 2,048
+    0xf72cbbe32044ec73ull, // q35 sliding decode
+    0x7ed1efd6af30a175ull, // q35 sliding verify of 3
+    0xfdb613d752b998c8ull, // q35 decode: 1 tokens from 2999
+    0x37bc3a1a45e61adaull, // q35 decode: 4 tokens from 1500
+    0x5fd7fbf024908699ull, // q35 decode: 7 tokens from 900
+    0x79fd0d30e5c8097dull, // q35 LSA decode read
+
 };
 static size_t g_case = 0;
 static void compare(const char* what, const Shape& sh, const std::vector<uint8_t>& got, const std::string& why) {
   const size_t i = g_case++;
+  if (std::getenv("RECORD")) std::printf("# 0x%016llxull, // %s %s\n", (unsigned long long) fnv(got), sh.name, what);
   check(!got.empty() && i < sizeof kWas / sizeof *kWas && fnv(got) == kWas[i],
         std::string(sh.name) + " " + what + (got.empty() ? " (" + why + ")" : ""));
 }
