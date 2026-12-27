@@ -1,12 +1,13 @@
 ---
 id: WIN-5.2
 title: 8060Sで gpu-tests 全緑（f16誤検知の出所特定とHIP 7.17回帰確認）
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-25T14:14:03Z'
-updated_date: '2026-12-26T10:01:32Z'
+updated_date: '2026-12-27T06:13:33Z'
 field_updated_at:
-  content: '2026-12-26T10:01:32.126Z'
+  content: '2026-12-27T06:13:33.766Z'
+  status: '2026-12-27T06:13:33.766Z'
 labels: []
 milestone: m-1
 dependencies:
@@ -16,13 +17,17 @@ ordinal: 5200
 workflow_history:
   - at: '2026-12-25T14:14:05Z'
     status: To Do
+  - at: '2026-12-27T06:13:33Z'
+    from: To Do
+    status: Done
+    checked: {ac: [1, 2, 3]}
 ---
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 make WIN=1 gpu-tests の失敗0（exit 0 または 77 のみ）
-- [ ] #2 f16誤検知の元を検証テスト名で特定し、7.17で再検知しないことを記録
-- [ ] #3 合格/スキップ枚数をImplementation Notesに記録
+- [x] #1 make WIN=1 gpu-tests の失敗0（exit 0 または 77 のみ）
+- [x] #2 f16誤検知の元を検証テスト名で特定し、7.17で再検知しないことを記録
+- [x] #3 合格/スキップ枚数をImplementation Notesに記録
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -46,4 +51,6 @@ WIN-5本体のAC#1を実行で満たすタスク。f16誤検知の出所はリ�
 2026-12-26 11:50 attn_core inkling 72失敗の真因確定：出力は非ゼロ・決定的（正典 make WIN=1 と ad-hoc ビルドで FAIL 出力ビット一致、launch error 0、FPCフラグ無関係）。失敗は記録ハッシュ照合のみ（core72/apart19/mla19/latent11/qwen7/draft6 全滅）で、F64参照の許容誤差照合（deep16 worst 0.000897/span16/dec16 全85）は全緑→カーネルは無実。真因=tests/gpu/attn_core_test.h rnd() の Box-Muller が CRT の logf/cosf 依存で、Win(MSVC) と glibc で 1000サンプル中 278個(28%)が 1ULP 差（probe: hipcc vs WSL ctypes libm、評価順 log→cos は両者一致）。Linux ink2_fa 0.17.1 基準の金ハッシュは原理的に一致し得ない→ WIN-5.2.1 で修正。残=flaky(WIN-5.2.2)・モデル(WIN-5.2.3)。
 
 2026-12-26 状態引き継ぎ: WIN-5.2.1 Done (6132879a+33da377c、attn9テスト534/534緑、branch windows は未push=先生側ターミナルで)。次: WIN-5.2.2 sleep系flaky5閾値→WIN-5.2.3 osmos1.7b-Q4_0導入でSKIP消化→フル一式(≒347GB vs 残り350G)判断。ビルド/実行は build/ps-attn.ps1 (RECORD=1 でgolden再生成)、GPUはGufo占有・PATH=/c/TheRock/build/lib:/c/TheRock/build/bin
+
+[2026-12-27 14:11 JST] クローズ: gpu-check-20261227-1411 = PASS77/SKIP81/FAIL0(2件の表示は残骸ファイル、削除済)。AC#1=0または77のみ達成。AC#2=f16誤検知はattn goldenのCRT依存(=WIN-5.2.1)として出所特定・7.17では再生成goldenで再検知なし(全green記録)。AC#3=合格77/スキップ81。lsa_closerハング対症療法(poll devsync escape)込み、上流修正はWIN-8追跡。
 <!-- SECTION:NOTES:END -->
