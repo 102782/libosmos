@@ -1436,23 +1436,25 @@ static void test_lfm3_model_invariants() {
 }
 
 int main() {
+  setvbuf(stdout, NULL, _IONBF, 0);  // TEMP: locate hang
   printf("[test_lfm3_safety_gpu] start\n");
   int ndev = 0;
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
     printf("[test_lfm3_safety_gpu] skipped: no GPU\n");
     return 77;
   }
-  test_lfm3_null_guards();
-  test_kv_turn_safety();
-  test_shortconv_safety();
-  test_lsa_gpu_guards();
-  test_attn_core_and_q35_safety();
-  test_lsa_closer_safety();
-  test_wave_b_parity();
-  test_wave_c_parity();
-  test_wave_d_parity();
-  test_mv_swiglu_and_rms_tap_parity();
-  test_lfm3_model_invariants();
+#define MARK(f) do { printf("> " #f "\n"); f(); } while (0)
+  MARK(test_lfm3_null_guards);
+  MARK(test_kv_turn_safety);
+  MARK(test_shortconv_safety);
+  MARK(test_lsa_gpu_guards);
+  MARK(test_attn_core_and_q35_safety);
+  MARK(test_lsa_closer_safety);
+  MARK(test_wave_b_parity);
+  MARK(test_wave_c_parity);
+  MARK(test_wave_d_parity);
+  MARK(test_mv_swiglu_and_rms_tap_parity);
+  MARK(test_lfm3_model_invariants);
   printf("[test_lfm3_safety_gpu] ok\n");
   return 0;
 }

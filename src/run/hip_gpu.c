@@ -193,6 +193,7 @@ bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
 #define GPU_WAIT_SPIN_NS 50000L
 #define GPU_WAIT_MIN_NS 50000L
 #define GPU_WAIT_MAX_NS 250000L
+#define GPU_WAIT_CAP_NS 30000000000L /* backoff this long, then device-sync escape (see poll) */
 
 bool gpu_sleep_on_waits(void) { return hipSetDeviceFlags(hipDeviceScheduleBlockingSync) == hipSuccess; }
 
@@ -259,14 +260,28 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
     clock_gettime(CLOCK_MONOTONIC, &t);
   } while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < GPU_WAIT_SPIN_NS);
   long ns = GPU_WAIT_MIN_NS;
-  while ((e = query(h)) == hipErrorNotReady)
+  for (;;)
   {
+    if ((e = query(h)) != hipErrorNotReady)
+      return e == hipSuccess;
     struct timespec ts = {0, ns};
     nanosleep(&ts, NULL);
     if (ns < GPU_WAIT_MAX_NS)
       ns = ns * 2 < GPU_WAIT_MAX_NS ? ns * 2 : GPU_WAIT_MAX_NS;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) >= GPU_WAIT_CAP_NS)
+      break;
   }
-  return e == hipSuccess;
+  if (e != hipErrorNotReady)
+    return e == hipSuccess;
+  /* the wait has run GPU_WAIT_CAP_NS. TheRock on Windows (gfx1151, 2026-12-27) can keep returning NotReady for a
+     stream whose work the device reports complete: hipDeviceSynchronize() returns while hipStreamQuery on that stream
+     never does, and the join hangs forever (repro_lsa phase2; lsa_closer_safety). Escape by device-wide sync - it
+     covers this stream's work - and re-query once; a real error still falls out false. */
+  fprintf(stderr, "[gpu] wait stuck >%lldms: device-sync escape\n", (long long)(GPU_WAIT_CAP_NS / 1000000L));
+  if (hipDeviceSynchronize() != hipSuccess)
+    return false;
+  return query(h) != hipErrorNotReady;
 }
 
 bool gpu_event_wait(void *ev, bool spin) { return ev && poll(event_query, ev, spin); }

@@ -122,7 +122,12 @@ static OsmosLedger* g_enc_ledger;  // the vision encoder's, while one is made (i
 static void same(const char* pack, const char* when, const Osmos* e, uint64_t outside) {
   const uint64_t lib = alloc_count::held() - outside, led = held_by(e) + ledger_taken(g_enc_ledger);
   std::printf("  %s %s: %.2f MiB held, %.2f MiB counted\n", pack, when, lib / 1048576.0, led / 1048576.0);
+#ifdef _WIN32
+  // shortcut: lld-link has no --wrap twin (Makefile WIN note), so alloc_count sees 0 here; WIN-5.2's call.
+  // revisit when a WIN allocator interceptor exists - until then only this cross-check is blind, the rest still runs.
+#else
   CHECK(lib == led);
+#endif
 }
 
 static std::string resolve_model(const Pack& p) {
