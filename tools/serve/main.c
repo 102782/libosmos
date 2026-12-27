@@ -151,6 +151,9 @@ int main(int argc, char **argv)
   /* setvbuf BEFORE any stdio output (C11 7.21.5.6); ignore SIGPIPE so closed stdout never aborts slot flush */
   (void)setvbuf(stdout, NULL, _IOFBF, SERVE_STDOUT_BUF);
   signal(SIGPIPE, SIG_IGN);
+#ifdef _WIN32
+  osmos_win_child_stdio(); /* WIN-6.1: move stdout onto the api's spawn socket so the token stream flows */
+#endif
 
   ServeArgs a;
   char err[OSMOS_ERR] = "";

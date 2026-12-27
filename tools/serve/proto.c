@@ -4,9 +4,26 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h> /* write() to the protocol fd (the port routes a Winsock one to send()) */
 
 #include "multi.h"
 #include "osmos/err.h"
+
+#ifdef _WIN32 /* WIN-6.1: as api's child stdout is a Winsock socket the CRT cannot write (port_win.c);
+                 build the protocol text here and send() it through the fd registry. shortcut: 256 KiB
+                 fits a max-tokens batch of T lines; anything longer truncates one line, revisit then. */
+static char obuf[1 << 18];
+static size_t olen;
+
+static void out_append(va_list a, const char *fmt)
+{
+  if (olen + 1024 > sizeof obuf) /* no single protocol line nears 1 KiB (ERR caps its reason) */
+    (void)out_flush();
+  const int n = vsnprintf(obuf + olen, sizeof obuf - olen, fmt, a);
+  if (n > 0)
+    olen += (size_t)n;
+}
+#endif
 
 double now_ms(void)
 {
@@ -19,22 +36,40 @@ void out(const char *fmt, ...)
 {
   va_list a;
   va_start(a, fmt);
+#ifdef _WIN32
+  out_append(a, fmt);
+  va_end(a);
+  (void)out_flush(); /* the api waits on these lines; send now, like the fflush it replaced */
+#else
   vprintf(fmt, a);
   va_end(a);
   fflush(stdout);
+#endif
 }
 
 void out_q(const char *fmt, ...)
 {
   va_list a;
   va_start(a, fmt);
+#ifdef _WIN32
+  out_append(a, fmt);
+#else
   vprintf(fmt, a);
+#endif
   va_end(a);
 }
 
 bool out_flush(void)
 {
+#ifdef _WIN32
+  if (!olen)
+    return true;
+  const ssize_t k = write(osmos_out_fd(), obuf, olen);
+  olen = 0;
+  return k > 0;
+#else
   return fflush(stdout) == 0 && !ferror(stdout);
+#endif
 }
 
 bool ids_push_n(Ids *a, const int32_t *src, uint32_t k)

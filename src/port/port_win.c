@@ -63,6 +63,40 @@ static const char *resolve_at(int dirfd, const char *rel, char *out,
 }
 
 /* ------------------------------------------------------------------ */
+/* socket fd registry (WIN-6.1)                                        */
+/* ------------------------------------------------------------------ */
+
+/* pipe2/socket/accept4 hand out raw Winsock fds the CRT table does not know, so
+   read/write/close/fcntl must not route them through _read/_close. shortcut: 64 slots
+   (peak is engine pipes + wake pipes + api listen/accept), overflow stays unregistered. */
+static int g_sock_fds[64];
+static int g_sock_n;
+
+static bool osmos_is_sock(int fd)
+{
+  for (int i = 0; i < g_sock_n; i++)
+    if (g_sock_fds[i] == fd)
+      return true;
+  return false;
+}
+
+static void osmos_reg_sock(int fd)
+{
+  if (g_sock_n < (int)(sizeof g_sock_fds / sizeof g_sock_fds[0]))
+    g_sock_fds[g_sock_n++] = fd;
+}
+
+static void osmos_unreg_sock(int fd)
+{
+  for (int i = 0; i < g_sock_n; i++)
+    if (g_sock_fds[i] == fd)
+    {
+      g_sock_fds[i] = g_sock_fds[--g_sock_n];
+      return;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* open / close                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -166,7 +200,17 @@ int openat(int dirfd, const char *rel, int flags, ...)
   return open_common(p, flags, (int)mode);
 }
 
-int close(int fd) { return _close(fd); }
+int close(int fd)
+{
+  if (osmos_is_sock(fd))
+  {
+    if (getenv("OSMOS_SPAWN_IN")) /* wiring trace: only the spawn child, to its shared console */
+      fprintf(stderr, "osmos-wiring: child close sock fd=%d\n", fd);
+    osmos_unreg_sock(fd);
+    return closesocket((SOCKET)(INT_PTR)fd) == 0 ? 0 : -1;
+  }
+  return _close(fd);
+}
 
 /* ------------------------------------------------------------------ */
 /* fd I/O                                                              */
@@ -174,6 +218,8 @@ int close(int fd) { return _close(fd); }
 
 ssize_t read(int fd, void *buf, size_t n)
 {
+  if (osmos_is_sock(fd)) /* socketpair ends are not in the CRT fd table (WIN-6.1) */
+    return osmos_recv(fd, buf, n, 0);
   size_t done = 0;
   while (done < n)
   {
@@ -191,6 +237,8 @@ ssize_t read(int fd, void *buf, size_t n)
 
 ssize_t write(int fd, const void *buf, size_t n)
 {
+  if (osmos_is_sock(fd))
+    return osmos_send(fd, buf, n, 0);
   size_t done = 0;
   while (done < n)
   {
@@ -771,7 +819,126 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
     u_long one = 1;
     ioctlsocket(s, FIONBIO, &one);
   }
+  osmos_reg_sock((int)s);
   return (int)s;
+}
+
+/* ------------------------------------------------------------------ */
+/* engine spawn (WIN-6.1)                                              */
+/* ------------------------------------------------------------------ */
+
+/* fork() does not exist here: the api launches osmos-serve with CreateProcess and hands the
+   two socketpair ends over as env vars (a handle keeps its value across inheritance), which
+   keeps serve's poll()/read() on plain socket fds. shortcut: the env vars stay set for the
+   process lifetime (serve execs nothing); revisit if that ever changes. */
+static void append_arg_quoted(char **dst, const char *s)
+{
+  *(*dst)++ = '"';
+  for (const char *p = s; *p; p++)
+  {
+    if (*p == '"' || *p == '\\')
+      *(*dst)++ = '\\';
+    *(*dst)++ = *p;
+  }
+  *(*dst)++ = '"';
+  *(*dst)++ = ' ';
+  *(*dst) = '\0';
+}
+
+pid_t osmos_win_spawn(char *const argv[], int child_in, int child_out)
+{
+  InitOnceExecuteOnce(&wsa_once, wsa_init, NULL, NULL);
+  size_t len = 1;
+  for (char **a = argv; *a; a++)
+    len += 2 * strlen(*a) + 4;
+  char *cmd = malloc(len);
+  if (cmd == NULL)
+  {
+    errno = ENOMEM;
+    return -1;
+  }
+  cmd[0] = '\0';
+  char *p = cmd; /* append_arg_quoted advances p; cmd keeps the head */
+  for (char **a = argv; *a; a++)
+    append_arg_quoted(&p, *a);
+  cmd[strlen(cmd) - 1] = '\0'; /* drop the trailing space */
+
+  char val[32];
+  snprintf(val, sizeof val, "%d", child_in);
+  SetEnvironmentVariableA("OSMOS_SPAWN_IN", val);
+  snprintf(val, sizeof val, "%d", child_out);
+  SetEnvironmentVariableA("OSMOS_SPAWN_OUT", val);
+
+  SetHandleInformation((HANDLE)(INT_PTR)child_in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+  SetHandleInformation((HANDLE)(INT_PTR)child_out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  memset(&si, 0, sizeof si);
+  si.cb = sizeof si;
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = (HANDLE)(INT_PTR)child_in;
+  si.hStdOutput = (HANDLE)(INT_PTR)child_out;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  const BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+  if (!ok)
+  {
+    fprintf(stderr, "osmos-win-spawn: err=%lu cmd=%s\n", GetLastError(), cmd);
+    errno = EIO; /* the error text above carries GetLastError; _dosmaperr is msvcrt-internal (unlinked here) */
+    free(cmd);
+    return -1;
+  }
+  free(cmd);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess); /* waitpid()/kill() reopen by pid */
+  return (pid_t)pi.dwProcessId;
+}
+
+int osmos_stdin_fd(void)
+{
+  static int cached = -2;
+  if (cached == -2)
+  {
+    const char *v = getenv("OSMOS_SPAWN_IN");
+    if (v != NULL && *v != '\0')
+    {
+      cached = (int)strtol(v, NULL, 10);
+      osmos_reg_sock(cached); /* read()/close() take the recv()/closesocket() path */
+      fprintf(stderr, "osmos-wiring: child stdin fd=%d\n", cached);
+    }
+    else
+      cached = 0;
+  }
+  return cached;
+}
+
+int osmos_out_fd(void)
+{
+  static int cached = -2;
+  if (cached == -2)
+  {
+    const char *v = getenv("OSMOS_SPAWN_OUT");
+    if (v != NULL && *v != '\0')
+    {
+      cached = (int)strtol(v, NULL, 10);
+      osmos_reg_sock(cached); /* write()/close() take the send()/closesocket() path */
+    }
+    else
+      cached = 1;
+  }
+  return cached;
+}
+
+void osmos_win_child_stdio(void)
+{
+  osmos_stdin_fd();
+  const char *v = getenv("OSMOS_SPAWN_OUT");
+  if (v == NULL || *v == '\0')
+    return;
+  fprintf(stderr, "osmos-wiring: child stdout sock fd=%d\n", osmos_out_fd());
+  /* the CRT stdout is dead here: buffered WriteFile on a Winsock handle reports success but
+     sends nothing (ferror ends set, EINVAL) — proto.c writes the fd through the registry's
+     send() path instead, so nothing may printf protocol bytes to stdout. */
 }
 
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
@@ -827,6 +994,8 @@ int pipe2(int fds[2], int flags)
   }
   fds[0] = (int)r;
   fds[1] = (int)c;
+  osmos_reg_sock(fds[0]); /* WIN-6.1: read/write/close must not _read/_close these */
+  osmos_reg_sock(fds[1]);
   return 0;
 }
 
@@ -858,16 +1027,14 @@ ssize_t osmos_send(int fd, const void *buf, size_t len, int flags)
   return r;
 }
 
-/* shortcut: the only callers are engine.c's fork/exec path and its pipe flags; F_*FD are no-ops
-   (handle inheritance is decided at create time here) and F_SETFL is accepted but not applied —
-   revisit when the serve loop dispatches socket fds through read()/close() (WIN-5). */
+/* shortcut: F_*FD are no-ops (handle inheritance is decided at create time here);
+   F_SETFL drives real FIONBIO only for registry sockets (WIN-6.1), files ignore it. */
 int fcntl(int fd, int cmd, ...)
 {
   va_list ap;
   va_start(ap, cmd);
   long arg = va_arg(ap, long);
   va_end(ap);
-  (void)arg;
   switch (cmd)
   {
   case F_DUPFD:
@@ -877,6 +1044,11 @@ int fcntl(int fd, int cmd, ...)
   case F_GETFD:
     return 0;
   case F_SETFL:
+    if (osmos_is_sock(fd))
+    {
+      u_long nb = (arg & O_NONBLOCK) ? 1 : 0;
+      return ioctlsocket((SOCKET)(INT_PTR)fd, FIONBIO, &nb) == 0 ? 0 : -1;
+    }
     return 0;
   case F_GETFL:
     return 0;

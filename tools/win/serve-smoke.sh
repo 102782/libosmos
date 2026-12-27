@@ -24,17 +24,22 @@ SRV=$!
 trap '[ "$KEEP" = 1 ] || kill $SRV 2>/dev/null' EXIT
 
 echo "waiting /health (モデルロードで 1-2 分かかります)..."
-for i in $(seq 1 120); do
+for i in $(seq 1 300); do   # 600s: 17.9GiB のウェイトは冷だと 240s を越える
   sleep 2
   kill -0 $SRV 2>/dev/null || { echo "server died (rc?): see $LOG:"; tail -20 "$LOG"; exit 1; }
   curl -sf "http://127.0.0.1:8091/health" >/dev/null && { echo "healthy after $((i*2))s"; break; }
-  [ "$i" = 120 ] && { echo "TIMEOUT waiting /health"; tail -20 "$LOG"; exit 1; }
+  [ "$i" = 300 ] && { echo "TIMEOUT waiting /health"; tail -20 "$LOG"; exit 1; }
 done
 
 echo "--- chat smoke (1+1 は?) ---"
+# MSYS bash は native curl.exe へ argv を ACP(CP932) 変換で渡すので、UTF-8 の -d は文字化けする。
+# body はファイル経由 (--data-binary @) で素通しする。
+BODY=build/chat-body.json   # mktemp の /tmp は native curl から見えない（build/ は cd 済み）
+printf '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"1+1は？一言で。"}],"max_tokens":256}' > "$BODY"
 curl -s http://127.0.0.1:8091/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"1+1は？一言で。"}],"max_tokens":32}' | tail -c 1200
+  --data-binary "@$BODY" | tail -c 1200
+rm -f "$BODY"
 echo
 if [ "$KEEP" = 1 ]; then
   trap - EXIT

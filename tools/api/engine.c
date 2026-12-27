@@ -200,8 +200,12 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
   pthread_mutex_init(&e->mu, NULL);
   pthread_mutex_init(&e->wmu, NULL);
   e->spec = spec, e->next_rid = 1;
+#ifdef _WIN32
+  e->pid = osmos_win_spawn(argv, in[0], out[1]); /* WIN-6.1: CreateProcess; serve gets the ends via OSMOS_SPAWN_* */
+#else
   const pid_t ppid = getpid();
   e->pid = fork();
+#endif
   if (e->pid < 0)
   {
     const int se = errno;
@@ -209,6 +213,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu);
     return osmos_fail(err, "fork: %s", strerror(se));
   }
+#ifndef _WIN32 /* WIN-6.1: the CreateProcess child starts fresh; only the POSIX fork child rewrites its stdio here */
   if (e->pid == 0)
   {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
@@ -229,6 +234,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     fprintf(stderr, "osmos-api: %s: %s\n", argv[0], strerror(errno));
     _exit(127);
   }
+#endif
   close(in[0]), close(out[1]);
   /* non-blocking write-end so bounded poll() writes never deadlock on a full pipe */
   const int fl = fcntl(in[1], F_GETFL, 0);

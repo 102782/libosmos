@@ -599,5 +599,9 @@ int serve_multi_fd(Server *sv, Conv *lanes, int n, bool framed, int in_fd, bool 
 
 int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
 {
+#ifdef _WIN32 /* WIN-6.1: api passes the prompt socketpair end via OSMOS_SPAWN_IN (raw socket fd) */
+  return serve_multi_fd(sv, lanes, n, framed, osmos_stdin_fd(), true);
+#else
   return serve_multi_fd(sv, lanes, n, framed, STDIN_FILENO, true);
+#endif
 }

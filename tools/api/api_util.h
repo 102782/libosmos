@@ -30,10 +30,19 @@ static inline bool api_fd_closed(int fd)
     return false;
   char c;
   ssize_t k;
+#ifdef _WIN32
+  /* winsock recv reports WSAEWOULDBLOCK via WSAGetLastError, not CRT errno (11) —
+     comparing errno here would flag every live socket as closed (WIN-6.2) */
+  do
+    k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  while (k < 0 && WSAGetLastError() == WSAEINTR);
+  return k == 0 || (k < 0 && WSAGetLastError() != WSAEWOULDBLOCK);
+#else
   do
     k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
   while (k < 0 && errno == EINTR);
   return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+#endif
 }
 
 static inline int64_t api_now_ms(void)

@@ -366,6 +366,12 @@ int close(int fd); /* real function: fam->close() member must survive */
 static inline int getpid(void) { return (int)GetCurrentProcessId(); }
 typedef int pid_t; /* MSVC headers do not define it (api.h Engine.pid) */
 static inline pid_t getppid(void) { return 0; } /* shortcut: no fork() on Win; child-race check unused, revisit if spawn emulation lands */
+/* WIN-6.1 engine spawn (port_win.c): CreateProcess replacement for fork+exec; serve picks the
+   passed socketpair ends up via the OSMOS_SPAWN_IN/OUT env vars the spawn sets. */
+pid_t osmos_win_spawn(char *const argv[], int child_in, int child_out);
+void osmos_win_child_stdio(void);
+int osmos_stdin_fd(void);
+int osmos_out_fd(void); /* protocol stdout end: the OSMOS_SPAWN_OUT socket as an api child, else fd 1 */
 #ifdef _MSC_VER /* UCRT lacks these; mingw-w64 has all of them natively (WIN-4.2) */
 pid_t fork(void);
 int kill(pid_t pid, int sig);
