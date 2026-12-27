@@ -1,9 +1,13 @@
 ---
 id: WIN-5.1
 title: hipリンク経路のWindows化（-l形式・hsa-runtime64インポートlib・HIP_RUNPATH・--wrap代替）
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-25T14:13:54Z'
+updated_date: '2026-12-27T07:06:13Z'
+field_updated_at:
+  status: '2026-12-27T07:06:13.707Z'
+  content: '2026-12-27T07:06:13.707Z'
 labels: []
 milestone: m-1
 dependencies: []
@@ -12,13 +16,17 @@ ordinal: 5100
 workflow_history:
   - at: '2026-12-25T14:13:56Z'
     status: To Do
+  - at: '2026-12-27T07:06:13Z'
+    from: To Do
+    status: Done
+    checked: {ac: [1, 2, 3]}
 ---
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 make WIN=1 で libosmos_hip.a がビルドできる
-- [ ] #2 tests/gpu/*.hip 158枚（test_mm_fp4除く）のリンクが bin/gpu/ まで通る
-- [ ] #3 ALLOC_COUNT_WRAP の2テスト（engine_ledger・vision）が /ALTERNATENAME で通るか、スキップ(77)理由をメモ
+- [x] #1 make WIN=1 で libosmos_hip.a がビルドできる
+- [x] #2 tests/gpu/*.hip 158枚（test_mm_fp4除く）のリンクが bin/gpu/ まで通る
+- [x] #3 ALLOC_COUNT_WRAP の2テスト（engine_ledger・vision）が /ALTERNATENAME で通るか、スキップ(77)理由をメモ
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -40,4 +48,6 @@ Makefile 150行頃の gpu ルールが Linux 前提: -L/-l 形式、-lhsa-runtim
 - port_win.c: `realpath`（GetFullPathNameA。shortcut: シンボリンク未解決、必要なら GetFinalPathNameByHandleA へ）と `mkostemps`（_mktemp_s+_open）追加。
 - 結果: `make -k -j8 WIN=1 gpu-build bench` → exit 0 / Error 1 ゼロ / bin/gpu 158・bin/bench 31。`make WIN=1 serve api vision` → osmos-serve.exe / osmos-api.exe / osmos-vision.exe 揃う。
 - スモーク: test_sleep_gpu は GPU 稼働だが `share < 0.1` チェックが Windows の待ち時間特性で失敗（チューニング項目）。test_lfm3_safety_gpu は 420s 超で未完（TheRock 初回起動のカーネルコンパイルが遅い可能性、未調査）。
+
+[2026-12-27 JST クローズ確認] AC#1: lib/libosmos_hip.a 12/27 13:33 実在(make WIN=1)。AC#2: bin/gpu 158枚(test_mm_fp4除く)リンク済み・gpu-build リンクエラー0。AC#3: /ALTERNATENAME 代替は Makefile 47-50 (ALLOC_COUNT_WRAP + WRAP_ENGINE、WIN側) に入る済み。engine_ledger PASS(14:11 log)。vision系4 SKIPはリンク通過後のモデルゲート理由。本タスクは WIN-5.2.4 の全面再リンクで実質完了済み、AC検証のみ残っていた。
 <!-- SECTION:NOTES:END -->
