@@ -22,5 +22,10 @@ SOCKET osmos_socket(int af, int type, int proto);
 #define socket(a, b, c) osmos_socket(a, b, c)
 int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags);
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags);
+/* Winsock recv/send reject Linux msg_flags; translate the ones the api tools use (WIN-6 smoke). */
+ssize_t osmos_recv(int fd, void *buf, size_t len, int flags);
+ssize_t osmos_send(int fd, const void *buf, size_t len, int flags);
+#define recv(f, b, l, fl) osmos_recv(f, b, l, fl)
+#define send(f, b, l, fl) osmos_send(f, b, l, fl)
 #endif
 #endif

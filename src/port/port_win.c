@@ -793,6 +793,8 @@ ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
    anonymous CreatePipe handles would poll as POLLNVAL (WIN-4.2). fds[0] reads, fds[1] writes. */
 int pipe2(int fds[2], int flags)
 {
+  /* raw socket() above skips osmos_socket's WSAStartup (win6.log: pipe2 fail with errno 0) */
+  InitOnceExecuteOnce(&wsa_once, wsa_init, NULL, NULL);
   SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (ls == INVALID_SOCKET)
     return -1;
@@ -826,6 +828,34 @@ int pipe2(int fds[2], int flags)
   fds[0] = (int)r;
   fds[1] = (int)c;
   return 0;
+}
+
+#undef recv /* the sys/socket.h macro would recurse into osmos_recv below */
+ssize_t osmos_recv(int fd, void *buf, size_t len, int flags)
+{
+  int f = flags & ~MSG_DONTWAIT; /* nonblocking is set via ioctlsocket at socket creation */
+  if (flags & MSG_PEEK)
+    f |= MSG_PEEK;
+  ssize_t r = recv((SOCKET)fd, (char *)buf, (int)len, f);
+  if (r < 0)
+  {
+    const int w = WSAGetLastError();
+    errno = (w == WSAEWOULDBLOCK) ? EWOULDBLOCK : EIO;
+  }
+  return r;
+}
+
+#undef send /* same for osmos_send below */
+ssize_t osmos_send(int fd, const void *buf, size_t len, int flags)
+{
+  (void)flags; /* MSG_NOSIGNAL has no Winsock meaning */
+  const int r = send((SOCKET)fd, (const char *)buf, (int)len, 0);
+  if (r < 0)
+  {
+    const int w = WSAGetLastError();
+    errno = (w == WSAEWOULDBLOCK) ? EWOULDBLOCK : EIO;
+  }
+  return r;
 }
 
 /* shortcut: the only callers are engine.c's fork/exec path and its pipe flags; F_*FD are no-ops
