@@ -350,10 +350,20 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (ok && f->whole)
   {
     const void **tab = experts_ready_tab(f->ex.mem, L, E, Q4X_GROUP_TENSORS);
+    hipError_t cp = hipSuccess;
     ok = (tab && q4x_alloc(f, &f->exp_tab, tab_bytes) &&
-          hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess) ||
-         osmos_fail(err, "GPU memory refused (the experts' table)%s%s", ledger_why(f->ledger)[0] ? ": " : "",
-                    ledger_why(f->ledger)); /* (why set: the ledger refused it; why empty: hipMalloc/hipMemcpy themselves did) */
+          (cp = hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice)) == hipSuccess);
+    if (!ok) /* WIN-11: which leg (readiness table / hipMalloc / hipMemcpy), its bytes, the ledger's why, the real free at refusal */
+    {
+      size_t free_b = 0, total_b = 0;
+      hipMemGetInfo(&free_b, &total_b);
+      const char *why = ledger_why(f->ledger);
+      osmos_fail(err, "the experts' table refused at %s: %.2f MiB asked, hipMemGetInfo %.2f free of %.2f GiB%s%s",
+                 !tab ? "the readiness table" : !f->exp_tab ? "hipMalloc" : "hipMemcpy",
+                 (double)tab_bytes / (1024.0 * 1024.0), (double)free_b / (1024.0 * 1024.0 * 1024.0),
+                 (double)total_b / (1024.0 * 1024.0 * 1024.0), why[0] ? " — " : "", why);
+      (void)cp;
+    }
     free(tab);
   }
   else if (ok) /* streamed: a step's tables the host's (q4x_moe), staged compact via MoeStage */
