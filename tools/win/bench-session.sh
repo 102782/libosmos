@@ -28,11 +28,11 @@ OUT=build/ab-$(date +%Y%m%d-%H%M)-$(basename "$URL" | tr -dc 'a-z0-9').log; SRV=
 fi
 
 echo "waiting health (モデルロードで 1-2 分かかります)..."
-for i in $(seq 1 300); do
+for i in $(seq 1 ${WAIT:-300}); do
   sleep 2
   [ -n "$SRV" ] && { kill -0 $SRV 2>/dev/null || { echo "server died, see $OUT:"; tail -20 "$OUT"; exit 1; }; }
-  curl -sf "${URL%/}/$( [ -n "$BASE_URL" ] && echo models || echo health )" >/dev/null && { echo "healthy after $((i*2))s"; break; }
-  [ "$i" = 300 ] && { echo "TIMEOUT waiting health"; tail -20 "$OUT"; exit 1; }
+  curl -sf "$([ -n "$BASE_URL" ] && echo "${URL%/}/models" || echo "${URL%/v1}/health" )" >/dev/null && { echo "healthy after $((i*2))s"; break; }
+  [ "$i" = "${WAIT:-300}" ] && { echo "TIMEOUT waiting health"; tail -20 "$OUT"; exit 1; }
 done
 
 BODY=build/win7-body.json   # mktemp の /tmp は native curl から見えない（build/ は cd 済み）
