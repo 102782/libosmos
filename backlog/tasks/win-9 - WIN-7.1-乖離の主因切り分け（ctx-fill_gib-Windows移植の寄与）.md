@@ -27,7 +27,7 @@ WIN-7 で実測 48 tok/s は公称 106 tok/s（128GB 機・1M all-resident）の
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 ctx 2048/8192/32768 の greedy 512tok デコード tok/s を docs/10_調査記録.md に記録
+- [ ] #1 ctx 4096/8192/32768 の greedy 512tok デコード tok/s を docs/10_調査記録.md に記録（※2048 は osmos-api の --ctx 下限 4096 に抵触するため 4096 に変更）
 - [ ] #2 fill_gib 3→8（ctx 32768）の decode tok/s を記録
 - [ ] #3 ctx / fill_gib / 移植・硬件差の各寄与を根拠付きで docs に明記（Linux 直実測不可ならその旨も）
 <!-- AC:END -->

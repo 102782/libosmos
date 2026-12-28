@@ -5,11 +5,15 @@
 # 公称環境は 128GB Strix Halo の 1M all-resident (23.1GiB)。本機は 32GB なので osmos.json 通り ctx=32768 での実測になる。
 set -u
 cd "$(dirname "$0")/../.."
-CTX=32768; TOKS=512; ROUNDS=2
+# WIN-9 用: 環境変数で上書き可（CTX=2048 bash tools/win/bench-session.sh …）
+CTX=${CTX:-32768}; TOKS=${TOKS:-512}; ROUNDS=${ROUNDS:-2}; FILL=${FILL:-}
 . tools/win/env.sh
 CFG="C:/models/osmos/muse-glimmer-1.5/osmos.json"
-OUT="build/win7-bench-$(date +%Y%m%d-%H%M).log"
+# FILL 指定時は osmos.json の写し（fill_gib のみ差替。shard は絶対パスなので置き場自由）
+[ -n "$FILL" ] && { mkdir -p build; sed -E "s/(\"fill_gib\"[: ]*)[0-9.]+/\1$FILL/" "$CFG" > "build/osmos-fill$FILL.json"; CFG="build/osmos-fill$FILL.json"; }
+OUT="build/win7-bench-$(date +%Y%m%d-%H%M)_ctx${CTX}${FILL:+_fill${FILL}}.log"
 API="./bin/osmos-api.exe --config $CFG --engine ./bin/osmos-serve.exe --port 8091 --ctx $CTX"
+echo "== bench ctx=$CTX toks=$TOKS rounds=$ROUNDS fill=${FILL:-osmos.json}"
 
 $API > "$OUT" 2>&1 &
 SRV=$!
