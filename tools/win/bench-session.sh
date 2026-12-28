@@ -7,35 +7,42 @@ set -u
 cd "$(dirname "$0")/../.."
 # WIN-9 用: 環境変数で上書き可（CTX=2048 bash tools/win/bench-session.sh …）
 CTX=${CTX:-32768}; TOKS=${TOKS:-512}; ROUNDS=${ROUNDS:-2}; FILL=${FILL:-}
+# エンジン A/B 用: BASE_URL 指定時は起動済みサーバ（gufo 等）へ打つだけ。MODEL はそのサーバの id
+BASE_URL=${BASE_URL:-}; MODEL=${MODEL:-osmos-muse-glimmer-1.5}
 . tools/win/env.sh
 CFG="C:/models/osmos/muse-glimmer-1.5/osmos.json"
 # FILL 指定時は osmos.json の写し（fill_gib のみ差替。shard は絶対パスなので置き場自由）
 [ -n "$FILL" ] && { mkdir -p build; sed -E "s/(\"fill_gib\"[: ]*)[0-9.]+/\1$FILL/" "$CFG" > "build/osmos-fill$FILL.json"; CFG="build/osmos-fill$FILL.json"; }
 OUT="build/win7-bench-$(date +%Y%m%d-%H%M)_ctx${CTX}${FILL:+_fill${FILL}}.log"
 API="./bin/osmos-api.exe --config $CFG --engine ./bin/osmos-serve.exe --port 8091 --ctx $CTX"
-echo "== bench ctx=$CTX toks=$TOKS rounds=$ROUNDS fill=${FILL:-osmos.json}"
+URL="${BASE_URL:-http://127.0.0.1:8091/v1}"
+echo "== bench url=$URL model=$MODEL ctx=$CTX toks=$TOKS rounds=$ROUNDS fill=${FILL:-osmos.json}"
 
+if [ -z "$BASE_URL" ]; then
 $API > "$OUT" 2>&1 &
 SRV=$!
 # shortcut: bash の $! は MSYS PID で taskkill の Windows PID とずれるので画像名掃除（並列 osmos 起動中は使わない）
 trap 'taskkill /IM osmos-api.exe /F /T >/dev/null 2>&1; taskkill /IM osmos-serve.exe /F /T >/dev/null 2>&1' EXIT
+else
+OUT=build/ab-$(date +%Y%m%d-%H%M)-$(basename "$URL" | tr -dc 'a-z0-9').log; SRV=""
+fi
 
-echo "waiting /health (モデルロードで 1-2 分かかります)..."
+echo "waiting health (モデルロードで 1-2 分かかります)..."
 for i in $(seq 1 300); do
   sleep 2
-  kill -0 $SRV 2>/dev/null || { echo "server died, see $OUT:"; tail -20 "$OUT"; exit 1; }
-  curl -sf http://127.0.0.1:8091/health >/dev/null && { echo "healthy after $((i*2))s"; break; }
-  [ "$i" = 300 ] && { echo "TIMEOUT waiting /health"; tail -20 "$OUT"; exit 1; }
+  [ -n "$SRV" ] && { kill -0 $SRV 2>/dev/null || { echo "server died, see $OUT:"; tail -20 "$OUT"; exit 1; }; }
+  curl -sf "${URL%/}/$( [ -n "$BASE_URL" ] && echo models || echo health )" >/dev/null && { echo "healthy after $((i*2))s"; break; }
+  [ "$i" = 300 ] && { echo "TIMEOUT waiting health"; tail -20 "$OUT"; exit 1; }
 done
 
 BODY=build/win7-body.json   # mktemp の /tmp は native curl から見えない（build/ は cd 済み）
 # warmup: 初回パスページ・prefix コストを落としてから計る
-printf '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}' > "$BODY"
-curl -s http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' --data-binary "@$BODY" >/dev/null
+printf '{"model":"%s","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}' "$MODEL" > "$BODY"
+curl -s "$URL/chat/completions" -H 'Content-Type: application/json' --data-binary "@$BODY" >/dev/null
 
 for r in $(seq 1 "$ROUNDS"); do
-  printf '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"Write a Python function that merges two sorted lists into one sorted list, with docstring and type hints. Then explain its time complexity in one paragraph."}],"max_tokens":%d,"temperature":0}' "$TOKS" > "$BODY"
-  RESP=$(curl -s -w '\n%{time_total}' http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' --data-binary "@$BODY")
+  printf '{"model":"%s","messages":[{"role":"user","content":"Write a Python function that merges two sorted lists into one sorted list, with docstring and type hints. Then explain its time complexity in one paragraph."}],"max_tokens":%d,"temperature":0}' "$MODEL" "$TOKS" > "$BODY"
+  RESP=$(curl -s -w '\n%{time_total}' "$URL/chat/completions" -H 'Content-Type: application/json' --data-binary "@$BODY")
   T=$(echo "$RESP" | tail -1); J=$(echo "$RESP" | head -n -1)
   CT=$(echo "$J" | grep -o '"completion_tokens": *[0-9]*' | head -1 | grep -o '[0-9]*$')
   if [ -n "$CT" ]; then
@@ -45,5 +52,5 @@ for r in $(seq 1 "$ROUNDS"); do
   fi
 done
 rm -f "$BODY"
-grep -iE "fit|gib" "$OUT" | tail -5   # ロード時のメモリ fit 行（公称 23.1GiB との比較材料。ctx32K なので縮む）
+[ -f "$OUT" ] && grep -iE "fit|gib" "$OUT" | tail -5   # ロード時のメモリ fit 行（公称 23.1GiB との比較材料。ctx32K なので縮む）
 echo "== bench done log=$OUT"
