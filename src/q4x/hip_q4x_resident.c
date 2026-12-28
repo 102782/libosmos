@@ -352,7 +352,8 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
     const void **tab = experts_ready_tab(f->ex.mem, L, E, Q4X_GROUP_TENSORS);
     ok = (tab && q4x_alloc(f, &f->exp_tab, tab_bytes) &&
           hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice) == hipSuccess) ||
-         osmos_fail(err, "GPU memory refused (the experts' table)");
+         osmos_fail(err, "GPU memory refused (the experts' table)%s%s", ledger_why(f->ledger)[0] ? ": " : "",
+                    ledger_why(f->ledger)); /* (why set: the ledger refused it; why empty: hipMalloc/hipMemcpy themselves did) */
     free(tab);
   }
   else if (ok) /* streamed: a step's tables the host's (q4x_moe), staged compact via MoeStage */
