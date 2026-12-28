@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# WIN-7: muse-glimmer-1.5 単一ストリーム greedy デコードの実測（README 公称 106 tok/s greedy coding session との乖離評価）
+# 先生の PowerShell で（gufo を閉じてから）:
+#   & "C:\Program Files\Git\bin\bash.exe" -lc "cd ~/ghq/github.com/102782/libosmos && bash tools/win/bench-session.sh"
+# 公称環境は 128GB Strix Halo の 1M all-resident (23.1GiB)。本機は 32GB なので osmos.json 通り ctx=32768 での実測になる。
+set -u
+cd "$(dirname "$0")/../.."
+CTX=32768; TOKS=512; ROUNDS=2
+. tools/win/env.sh
+CFG="C:/models/osmos/muse-glimmer-1.5/osmos.json"
+OUT="build/win7-bench-$(date +%Y%m%d-%H%M).log"
+API="./bin/osmos-api.exe --config $CFG --engine ./bin/osmos-serve.exe --port 8091 --ctx $CTX"
+
+$API > "$OUT" 2>&1 &
+SRV=$!
+# shortcut: bash の $! は MSYS PID で taskkill の Windows PID とずれるので画像名掃除（並列 osmos 起動中は使わない）
+trap 'taskkill /IM osmos-api.exe /F /T >/dev/null 2>&1; taskkill /IM osmos-serve.exe /F /T >/dev/null 2>&1' EXIT
+
+echo "waiting /health (モデルロードで 1-2 分かかります)..."
+for i in $(seq 1 300); do
+  sleep 2
+  kill -0 $SRV 2>/dev/null || { echo "server died, see $OUT:"; tail -20 "$OUT"; exit 1; }
+  curl -sf http://127.0.0.1:8091/health >/dev/null && { echo "healthy after $((i*2))s"; break; }
+  [ "$i" = 300 ] && { echo "TIMEOUT waiting /health"; tail -20 "$OUT"; exit 1; }
+done
+
+BODY=build/win7-body.json   # mktemp の /tmp は native curl から見えない（build/ は cd 済み）
+# warmup: 初回パスページ・prefix コストを落としてから計る
+printf '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}' > "$BODY"
+curl -s http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' --data-binary "@$BODY" >/dev/null
+
+for r in $(seq 1 "$ROUNDS"); do
+  printf '{"model":"osmos-muse-glimmer-1.5","messages":[{"role":"user","content":"Write a Python function that merges two sorted lists into one sorted list, with docstring and type hints. Then explain its time complexity in one paragraph."}],"max_tokens":%d,"temperature":0}' "$TOKS" > "$BODY"
+  RESP=$(curl -s -w '\n%{time_total}' http://127.0.0.1:8091/v1/chat/completions -H 'Content-Type: application/json' --data-binary "@$BODY")
+  T=$(echo "$RESP" | tail -1); J=$(echo "$RESP" | head -n -1)
+  CT=$(echo "$J" | grep -o '"completion_tokens": *[0-9]*' | head -1 | grep -o '[0-9]*$')
+  if [ -n "$CT" ]; then
+    awk -v c="$CT" -v t="$T" -v r="$r" 'BEGIN{printf "round %d: %d tok / %.1f s = %.1f tok/s\n", r, c, t, c/t}'
+  else
+    echo "round $r: completion_tokens _PARSE_FAIL（response tail）"; echo "$J" | tail -c 400
+  fi
+done
+rm -f "$BODY"
+grep -iE "fit|gib" "$OUT" | tail -5   # ロード時のメモリ fit 行（公称 23.1GiB との比較材料。ctx32K なので縮む）
+echo "== bench done log=$OUT"
