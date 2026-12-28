@@ -12,7 +12,8 @@ static inline bool fd_pread_full(int fd, void *dst, uint64_t len, uint64_t off)
   uint64_t got = 0;
   while (got < len)
   {
-    const ssize_t n = pread(fd, (uint8_t *)dst + got, (size_t)(len - got), (off_t)(off + got));
+    const ssize_t n =
+        pread(fd, (uint8_t *)dst + got, (size_t)(len - got), (long long)(off + got)); /* long long: off_t is 32-bit on MSVC */
     if (n < 0)
     {
       if (errno == EINTR)

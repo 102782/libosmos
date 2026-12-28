@@ -95,7 +95,7 @@ static bool read_part(const PoolRange *r, uint8_t *dst)
   uint64_t got = 0;
   while (got < r->bytes)
   {
-    const ssize_t n = pread(r->fd, dst + got, (size_t)(r->bytes - got), (off_t)(r->offset + got));
+    const ssize_t n = pread(r->fd, dst + got, (size_t)(r->bytes - got), (long long)(r->offset + got)); /* long long: off_t is 32-bit on MSVC */
     if (n == 0) /* the file's end inside the range (a direct read's aligned range around a file's last bytes): whole */
     {
       struct stat st;

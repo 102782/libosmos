@@ -55,7 +55,7 @@ static bool pread_all(int fd, void *buf, size_t n, off_t off)
   size_t done = 0;
   while (done < n)
   {
-    const ssize_t r = pread(fd, p + done, n - done, off + (off_t)done);
+    const ssize_t r = pread(fd, p + done, n - done, off + (long long)done); /* long long: off_t is 32-bit on MSVC */
     if (r < 0)
     {
       if (errno == EINTR)

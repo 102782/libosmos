@@ -10,7 +10,7 @@ CTX=${CTX:-32768}; TOKS=${TOKS:-512}; ROUNDS=${ROUNDS:-2}; FILL=${FILL:-}
 # エンジン A/B 用: BASE_URL 指定時は起動済みサーバ（gufo 等）へ打つだけ。MODEL はそのサーバの id
 BASE_URL=${BASE_URL:-}; MODEL=${MODEL:-osmos-muse-glimmer-1.5}
 . tools/win/env.sh
-CFG="C:/models/osmos/muse-glimmer-1.5/osmos.json"
+CFG=${CFG:-"C:/models/osmos/muse-glimmer-1.5/osmos.json"}
 # FILL 指定時は osmos.json の写し（fill_gib のみ差替。shard は絶対パスなので置き場自由）
 [ -n "$FILL" ] && { mkdir -p build; sed -E "s/(\"fill_gib\"[: ]*)[0-9.]+/\1$FILL/" "$CFG" > "build/osmos-fill$FILL.json"; CFG="build/osmos-fill$FILL.json"; }
 OUT="build/win7-bench-$(date +%Y%m%d-%H%M)_ctx${CTX}${FILL:+_fill${FILL}}.log"
