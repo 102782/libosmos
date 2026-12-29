@@ -12,6 +12,22 @@ int main(int argc, char **argv)
   printf("flags=%u\n", flags);
   void *dev = NULL, *pin = NULL, *dpin = NULL;
   if (hipMalloc(&dev, 1 << 20) != hipSuccess) { printf("setup hipMalloc failed\n"); return 1; }
+  if (atoi(argv[1]) == 2) /* device-side slots: '2 19' = one hipMalloc 19 GiB + CPU write + copy (the WIN-11 fix candidate) */
+  {
+    void *p[8], *h = malloc(1 << 20); double sz[8]; hipError_t a[8]; int n = 0;
+    char *list = strdup(argv[2]), *tok = strtok(list, ",");
+    for (; tok && n < 8; tok = strtok(NULL, ","))
+      sz[n] = atof(tok), a[n] = hipMalloc(&p[n], (size_t)(sz[n] * 1073741824.0)), ++n;
+    for (int i = 0; i < n; i++)
+    {
+      printf("dev %d (%.1f GiB): alloc %s\n", i, sz[i], hipGetErrorName(a[i]));
+      if (a[i] != hipSuccess) continue;
+      *(volatile char *)p[i] = 'x'; /* segfault here = hipMalloc ptr not CPU-writable = slab fill can't target it */
+      printf("dev %d: cpu write ok, copy %s\n", i, hipGetErrorName(hipMemcpy(h, p[i], 1 << 20, hipMemcpyDeviceToHost)));
+    }
+    printf("sync: %s\n", hipGetErrorName(hipDeviceSynchronize()));
+    return 0;
+  }
   if (argc > 2) /* simultaneous chunks ("5,5,5"): alive below 8 GiB each is only a workaround if this lives */
   {
     void *p[8]; double sz[8]; hipError_t a[8]; int n = 0;
