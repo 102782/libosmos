@@ -7,6 +7,8 @@ set -u
 cd "$(dirname "$0")/../.."
 # WIN-9 用: 環境変数で上書き可（CTX=2048 bash tools/win/bench-session.sh …）
 CTX=${CTX:-32768}; TOKS=${TOKS:-512}; ROUNDS=${ROUNDS:-2}; FILL=${FILL:-}
+# WIN-11: Win は hipMalloc へ CPU 書込不可 & ピン留め累計8GiB壁 → experts は discrete ルート（VRAM 常駐+H2D）が正。env のまま上書き可（無効化は OSMO_DISCRETE= ）
+export OSMO_DISCRETE=${OSMO_DISCRETE-1}
 # エンジン A/B 用: BASE_URL 指定時は起動済みサーバ（gufo 等）へ打つだけ。MODEL はそのサーバの id
 BASE_URL=${BASE_URL:-}; MODEL=${MODEL:-osmos-muse-glimmer-1.5}
 . tools/win/env.sh
