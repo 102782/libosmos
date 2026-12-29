@@ -350,7 +350,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (ok && f->whole)
   {
     const void **tab = experts_ready_tab(f->ex.mem, L, E, Q4X_GROUP_TENSORS);
-    hipError_t cp = hipSuccess;
+    hipError_t cp = hipSuccess, pre = hipDeviceSynchronize(); /* WIN-11 probe: was the queue alive before the copy? */
     /* WIN-11: the sync small H2D rides the fill kernel, whose command submission dies right after the 19 GiB of
        pinned host slots (PAL -5/-28). The async engine (SDMA) is the attempted way past it. */
     ok = (tab && q4x_alloc(f, &f->exp_tab, tab_bytes) &&
@@ -362,9 +362,10 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
       hipMemGetInfo(&free_b, &total_b);
       const char *why = ledger_why(f->ledger);
       osmos_fail(err,
-                 "the experts' table refused at %s: %.2f MiB asked, hip says %s, hipMemGetInfo %.2f free of %.2f GiB%s%s",
+                 "the experts' table refused at %s: %.2f MiB asked, hip says %s, queue before the copy: %s, "
+                 "hipMemGetInfo %.2f free of %.2f GiB%s%s",
                  !tab ? "the readiness table" : !f->exp_tab ? "hipMalloc" : "hipMemcpy",
-                 (double)tab_bytes / (1024.0 * 1024.0), hipGetErrorString(cp),
+                 (double)tab_bytes / (1024.0 * 1024.0), hipGetErrorString(cp), hipGetErrorString(pre),
                  (double)free_b / (1024.0 * 1024.0 * 1024.0),
                  (double)total_b / (1024.0 * 1024.0 * 1024.0), why[0] ? " — " : "", why);
     }
