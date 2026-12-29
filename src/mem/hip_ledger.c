@@ -117,7 +117,8 @@ OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
   l->kept = ram_kept, l->read = true, l->dev = -1;
   int dev = 0;
   GpuDeviceInfo info;
-  if (hipGetDevice(&dev) == hipSuccess && gpu_device_info(dev, &info) && !info.integrated)
+  const bool force = getenv("OSMO_DISCRETE") != NULL; /* WIN-11: Windows cannot CPU-write hipMalloc, so the pinned host slots hit the 8 GiB driver wall; treat a big carve-out APU as discrete */
+  if (hipGetDevice(&dev) == hipSuccess && (force || (gpu_device_info(dev, &info) && !info.integrated)))
   {
     l->discrete = true;
     l->dev = dev;
