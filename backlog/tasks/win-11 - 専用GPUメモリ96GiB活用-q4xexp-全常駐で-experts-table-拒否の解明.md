@@ -18,9 +18,9 @@ workflow_history:
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 gufo停止下で budget_gib>=40 の全常駐が ledger_why 付き拒否の生数値付きで再現できる
-- [ ] #2 拒否が台帳RAM側かhipMalloc実失敗か切り分け済み（ログ/テスト根拠つき）
-- [ ] #3 解明結果と打ち手をタスクノートに記録、解けた場合は全常駐で起動→bench再計測
+- [x] #1 gufo停止下で budget_gib>=40 の全常駐が ledger_why 付き拒否の生数値付きで再現できる
+- [x] #2 拒否が台帳RAM側かhipMalloc実失敗か切り分け済み（ログ/テスト根拠つき）
+- [x] #3 解明結果と打ち手をタスクノートに記録、解けた場合は全常駐で起動→bench再計測
 <!-- AC:END -->
 
 ## Implementation Notes
@@ -36,4 +36,5 @@ workflow_history:
 2026-12-29 チャンクモード (c0b1526e) 実行中に **ドライバ自体が落ちる**（AMD Graphics Tools が driver timeout を検出・incident 作成、PC 再起動）。System イベントログには amd/dxgkrnl/Display/Live 系イベントゼロ（このマシンでは WDDM リセットが System ログに残らない）。次: 再起動後に `probe-pinned 1 4,4,4,4` → `1 8,8` で単一マッピング上限か累計上限かを確定させ、勝ち筋（スロット分割 vs hipMalloc デバイス側スロット）を決める。
 2026-12-29 再起動後 `probe-pinned 1 4,4,4,4`: 4×4GiB の alloc は全成功、最初の devptr/copy で**ハング**（ドライバ落ちなし、手動終了）。単一 8GiB 成功との合わせ技で**壁は累計 8GiB（ピン留め登録合計）**と判定 → チャンク分割は勝ち筋にならない。次候補は experts スロットの hipMalloc デバイス側化（e1958785 に device モード: `probe-pinned 2 19` = 19GiB 一括 hipMalloc + CPU書込 + D2Hコピー）。
 2026-12-29 device モード probe: `hipMalloc 19GiB alloc hipSuccess` → **CPU 書き込みで access violation (0xC0000005)** = Windows では hipMalloc 領域へ CPU 書込不可 → 「ピン留め host スロット + CPU memcpy fill」は Win では原理的に使えない（累計8GiB壁とも二重に不利）。一方コードベースには discrete 用ルート（pageable staging → H2D upload、CPU はスロット非接触）が既にある。→ **f061a3db: 台帳に OSMO_DISCRETE env ノブ**（carve-out 大きい APU を discrete 扱いにする診断用）。次: `OSMO_DISCRETE=1 bash tools/win/win11-repro.sh`（gufo 停止）で全常駐起動→bench 再計測（AC#3）。
+2026-12-29 13:30 **OSMO_DISCRETE=1 repro 通った**（budget 64、gufo 停止、win7-bench-20261229-1330_ctx32768.log）: healthy 34s、**round1 30.3 / round2 34.6 tok/s**（基準 streamed budget20 = 28、+23%）。refusal ゼロ。全常駐自体は serve 静か目（residency 行なし）なので「refusal ゼロ＋budget 64＋速度向上」からの推定。解決の形: **Windows は hipMalloc へ CPU 書込不可なので discrete ルート（pageable stage→H2D upload）が正**。恒久化の設計判断（carve-out 大きめ APU で自動有効 vs env のまま）だけ残る。ベンチの待ち時間短縮のため次回以降 WAIT 調整可。
 <!-- SECTION:NOTES:END -->
