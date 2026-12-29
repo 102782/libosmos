@@ -351,8 +351,11 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   {
     const void **tab = experts_ready_tab(f->ex.mem, L, E, Q4X_GROUP_TENSORS);
     hipError_t cp = hipSuccess;
+    /* WIN-11: the sync small H2D rides the fill kernel, whose command submission dies right after the 19 GiB of
+       pinned host slots (PAL -5/-28). The async engine (SDMA) is the attempted way past it. */
     ok = (tab && q4x_alloc(f, &f->exp_tab, tab_bytes) &&
-          (cp = hipMemcpy(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice)) == hipSuccess);
+          (cp = hipMemcpyAsync(f->exp_tab, tab, tab_bytes, hipMemcpyHostToDevice, f->s2)) == hipSuccess &&
+          (cp = hipStreamSynchronize(f->s2)) == hipSuccess);
     if (!ok) /* WIN-11: which leg (readiness table / hipMalloc / hipMemcpy), its bytes, the ledger's why, the real free at refusal */
     {
       size_t free_b = 0, total_b = 0;
