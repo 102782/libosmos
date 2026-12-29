@@ -40,12 +40,14 @@ done
 BODY=build/win7-body.json   # mktemp の /tmp は native curl から見えない（build/ は cd 済み）
 # warmup: 初回パスページ・prefix コストを落としてから計る
 printf '{"model":"%s","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"temperature":0}' "$MODEL" > "$BODY"
-curl -s "$URL/chat/completions" -H 'Content-Type: application/json' --data-binary "@$BODY" >/dev/null
+curl -s "$URL/chat/completions" -H 'Content-Type: application/json' --data-binary "@$BODY" > build/win7-warmup-resp.json
+python -c "import json;print(json.load(open('build/win7-warmup-resp.json'))['choices'][0]['message']['content'])" 2>/dev/null || true
 
 for r in $(seq 1 "$ROUNDS"); do
   printf '{"model":"%s","messages":[{"role":"user","content":"Write a Python function that merges two sorted lists into one sorted list, with docstring and type hints. Then explain its time complexity in one paragraph."}],"max_tokens":%d,"temperature":0}' "$MODEL" "$TOKS" > "$BODY"
   RESP=$(curl -s -w '\n%{time_total}' "$URL/chat/completions" -H 'Content-Type: application/json' --data-binary "@$BODY")
   T=$(echo "$RESP" | tail -1); J=$(echo "$RESP" | head -n -1)
+  echo "$J" > "build/win7-resp-$r.json"   # 生成本文を確認用に保存
   CT=$(echo "$J" | grep -o '"completion_tokens": *[0-9]*' | head -1 | grep -o '[0-9]*$')
   if [ -n "$CT" ]; then
     awk -v c="$CT" -v t="$T" -v r="$r" 'BEGIN{printf "round %d: %d tok / %.1f s = %.1f tok/s\n", r, c, t, c/t}'
