@@ -54,8 +54,10 @@ for r in $(seq 1 "$ROUNDS"); do
   fi
 done
 rm -f "$BODY"
-# WIN-10: ラウンド完了直後（trap の kill 前）に常駐メモリを撮る（gufo 計測は BASE_URL 経由で同じ手順）
-powershell -NoProfile -Command 'Get-Process osmos-serve,osmos-api,gufo -ErrorAction SilentlyContinue | Select-Object Name,WorkingSet64,PrivateMemorySize64' 2>/dev/null
-powershell -NoProfile -Command 'try { (Get-Counter "\GPU Dedicated Memory\*").CounterSamples | Select-Object InstanceName,CookedValue } catch { "GPU counter 無し" }' 2>/dev/null
+# WIN-10: ラウンド完了直後（trap の kill 前）に常駐メモリを撮る。stdout が消せてもログに残す
+{ echo "== WIN-10 capture $(date +%H:%M:%S)"
+  powershell -NoProfile -Command 'Get-Process osmos-serve,osmos-api,gufo -ErrorAction SilentlyContinue | Select-Object Name,WorkingSet64,PrivateMemorySize64 | Format-Table -AutoSize'
+  powershell -NoProfile -Command 'try { (Get-Counter "\GPU Dedicated Memory\*").CounterSamples | Select-Object InstanceName,CookedValue | Format-Table -AutoSize } catch { "GPU counter NA" }'
+} >> "$OUT" 2>&1
 [ -f "$OUT" ] && grep -iE "fit|gib" "$OUT" | tail -5   # ロード時のメモリ fit 行（公称 23.1GiB との比較材料。ctx32K なので縮む）
 echo "== bench done log=$OUT"
