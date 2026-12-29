@@ -358,11 +358,12 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
       size_t free_b = 0, total_b = 0;
       hipMemGetInfo(&free_b, &total_b);
       const char *why = ledger_why(f->ledger);
-      osmos_fail(err, "the experts' table refused at %s: %.2f MiB asked, hipMemGetInfo %.2f free of %.2f GiB%s%s",
+      osmos_fail(err,
+                 "the experts' table refused at %s: %.2f MiB asked, hip says %s, hipMemGetInfo %.2f free of %.2f GiB%s%s",
                  !tab ? "the readiness table" : !f->exp_tab ? "hipMalloc" : "hipMemcpy",
-                 (double)tab_bytes / (1024.0 * 1024.0), (double)free_b / (1024.0 * 1024.0 * 1024.0),
+                 (double)tab_bytes / (1024.0 * 1024.0), hipGetErrorString(cp),
+                 (double)free_b / (1024.0 * 1024.0 * 1024.0),
                  (double)total_b / (1024.0 * 1024.0 * 1024.0), why[0] ? " — " : "", why);
-      (void)cp;
     }
     free(tab);
   }
