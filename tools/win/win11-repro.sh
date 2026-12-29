@@ -4,5 +4,6 @@
 set -u
 cd "$(dirname "$0")/../.."
 mkdir -p build
-sed 's/"budget_gib": *20/"budget_gib": 64/' "C:/models/qwen4-35b/osmos.json" > build/osmos-budget64.json
-CFG=build/osmos-budget64.json MODEL=qwen4 WAIT=${WAIT:-240} bash tools/win/bench-session.sh
+B=${OSMO_BUDGET:-64}
+sed 's/"budget_gib": *20/"budget_gib": '"$B"'/' "C:/models/qwen4-35b/osmos.json" > build/osmos-budget$B.json
+CFG=build/osmos-budget$B.json MODEL=qwen4 WAIT=${WAIT:-240} bash tools/win/bench-session.sh
