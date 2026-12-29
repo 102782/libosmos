@@ -8,7 +8,7 @@
 
 int main(void)
 {
-  const double sizes[] = {2, 8, 14, 15, 16, 17, 19};
+  const double sizes[] = {2, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19};
   void *dev = NULL, *pin = NULL, *dpin = NULL;
   if (hipMalloc(&dev, 1 << 20) != hipSuccess) { printf("setup hipMalloc failed\n"); return 1; }
   for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i)
