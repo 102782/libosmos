@@ -6,15 +6,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-int main(void)
+int main(int argc, char **argv)
 {
-  const double sizes[] = {2, 8, 10, 11, 12, 13, 14, 15, 16, 17, 19};
+  unsigned flags = argc > 1 ? (unsigned)atoi(argv[1]) : hipHostMallocPortable;
+  printf("flags=%u\n", flags);
+  const double sizes[] = {8, 9, 10, 12, 19};
   void *dev = NULL, *pin = NULL, *dpin = NULL;
   if (hipMalloc(&dev, 1 << 20) != hipSuccess) { printf("setup hipMalloc failed\n"); return 1; }
   for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i)
   {
     size_t bytes = (size_t)(sizes[i] * 1024.0 * 1024.0 * 1024.0);
-    hipError_t a = hipHostMalloc(&pin, bytes, hipHostMallocPortable);
+    hipError_t a = hipHostMalloc(&pin, bytes, flags);
     hipError_t g = a == hipSuccess ? hipHostGetDevicePointer(&dpin, pin, 0) : hipErrorUnknown;
     hipError_t c = g == hipSuccess ? hipMemcpy(dev, pin, 1 << 20, hipMemcpyHostToDevice) : hipErrorUnknown;
     hipError_t s = c == hipSuccess ? hipDeviceSynchronize() : hipErrorUnknown;
