@@ -10,9 +10,23 @@ int main(int argc, char **argv)
 {
   unsigned flags = argc > 1 ? (unsigned)atoi(argv[1]) : hipHostMallocPortable;
   printf("flags=%u\n", flags);
-  const double sizes[] = {8, 9, 10, 12, 19};
   void *dev = NULL, *pin = NULL, *dpin = NULL;
   if (hipMalloc(&dev, 1 << 20) != hipSuccess) { printf("setup hipMalloc failed\n"); return 1; }
+  if (argc > 2) /* simultaneous chunks ("5,5,5"): alive below 8 GiB each is only a workaround if this lives */
+  {
+    void *p[8]; double sz[8]; hipError_t a[8]; int n = 0;
+    char *list = strdup(argv[2]), *tok = strtok(list, ",");
+    for (; tok && n < 8; tok = strtok(NULL, ","))
+      sz[n] = atof(tok), a[n] = hipHostMalloc(&p[n], (size_t)(sz[n] * 1073741824.0), flags), ++n;
+    for (int i = 0; i < n; i++)
+      printf("chunk %d (%.1f GiB): alloc %s\n", i, sz[i], hipGetErrorName(a[i]));
+    for (int i = 0; i < n; i++)
+      printf("chunk %d: devptr %s, copy %s\n", i, hipGetErrorName(hipHostGetDevicePointer(&dpin, p[i], 0)),
+             hipGetErrorName(hipMemcpy(dev, p[i], 1 << 20, hipMemcpyHostToDevice)));
+    printf("sync: %s\n", hipGetErrorName(hipDeviceSynchronize()));
+    return 0;
+  }
+  const double sizes[] = {8, 9, 10, 12, 19};
   for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i)
   {
     size_t bytes = (size_t)(sizes[i] * 1024.0 * 1024.0 * 1024.0);
