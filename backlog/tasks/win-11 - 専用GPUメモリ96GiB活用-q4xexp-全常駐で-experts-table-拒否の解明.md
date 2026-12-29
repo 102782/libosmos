@@ -1,12 +1,13 @@
 ---
 id: WIN-11
 title: '専用GPUメモリ96GiB活用: q4xexp 全常駐で experts table 拒否の解明'
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-12-28T21:24:19Z'
-updated_date: '2026-12-28T21:24:27Z'
+updated_date: '2026-12-29T05:36:10Z'
 field_updated_at:
   content: '2026-12-28T21:24:27.199Z'
+  status: '2026-12-29T05:36:10.429Z'
 labels: []
 dependencies: []
 priority: medium
@@ -14,6 +15,9 @@ ordinal: 15000
 workflow_history:
   - at: '2026-12-28T21:24:20Z'
     status: To Do
+  - at: '2026-12-29T05:36:10Z'
+    from: To Do
+    status: Done
 ---
 
 ## Acceptance Criteria
