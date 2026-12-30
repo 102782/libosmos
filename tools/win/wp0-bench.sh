@@ -8,12 +8,12 @@ cd "$(dirname "$0")/../.."
 mkdir -p build
 SUM="build/wp0-summary-$(date +%Y%m%d-%H%M).log"
 
-run() { # $1=ラベル $2=構成固有env（VAR=v 形式の残り引数）
+run() { # $1=ラベル $2..=構成固有env。ROUNDS=3 は全構成共通
   local label="$1"; shift
   echo "" | tee -a "$SUM"
   echo "== [$label] start $(date +%H:%M:%S) $*" | tee -a "$SUM"
   local log="build/wp0-$label-$(date +%Y%m%d-%H%M%S).log"
-  env OSMO_WAIT_STATS=1 "$@" bash tools/win/bench-session.sh >"$log" 2>&1
+  env OSMO_WAIT_STATS=1 ROUNDS=3 "$@" bash tools/win/bench-session.sh >"$log" 2>&1
   local rc=$?
   grep -E "^round |TIMEOUT|server died" "$log" | tee -a "$SUM"
   # wait-stats はサーバログ（$OUT=build/win7-bench-*）側に出る。taskkill /F なので atexit 分は無く、256回ごと dumps の末尾が最終値

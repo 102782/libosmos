@@ -243,7 +243,8 @@ static hipError_t stream_query(void *h) { return hipStreamQuery((hipStream_t)h);
    sleep 256 回ごとにも dump（無 LOCK の benign race、カウントのみ）。 */
 static struct
 {
-  long spins, quick, sleeps, req_ns, act_ns;
+  long spins, quick, sleeps;
+  long long req_ns, act_ns; /* long は Win で 32bit: sleep 実時間の合計が溢れて負になった */
 } wst;
 static int wst_on = -1;
 static void wst_dump(void)
@@ -268,8 +269,8 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
   wst_init();
   if (spin)
   {
-    if (wst_on)
-      wst.spins++;
+    if (wst_on && (++wst.spins & 255) == 0)
+      wst_dump(); /* spin 経路（q4x）は sleeps が進まない。taskkill /F でも直近値が残る */
     while ((e = query(h)) == hipErrorNotReady)
     {
 #if defined(__x86_64__) || defined(__i386__)
