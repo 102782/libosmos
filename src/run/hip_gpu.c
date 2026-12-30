@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h> /* WIN-13.1 一時計測用（getenv/atexit）。WP4 削除時に一緒に消す */
 #include <string.h>
 #include <time.h>
 
@@ -237,12 +238,38 @@ void gpu_event_destroy(void *ev)
 static hipError_t event_query(void *h) { return hipEventQuery((hipEvent_t)h); }
 static hipError_t stream_query(void *h) { return hipStreamQuery((hipStream_t)h); }
 
+/* WIN-13.1(WP0) 一時計測 (OSMO_WAIT_STATS=1): spin 回数 / 50us 内完了 / sleep 回数和 要求 vs 実時間。
+   WP4 完了後に docs/10_調査記録.md へ記録して削除。shortcut: taskkill /F では atexit が走らないので
+   sleep 256 回ごとにも dump（無 LOCK の benign race、カウントのみ）。 */
+static struct
+{
+  long spins, quick, sleeps, req_ns, act_ns;
+} wst;
+static int wst_on = -1;
+static void wst_dump(void)
+{
+  fprintf(stderr, "[wait-stats] spins=%ld quick50us=%ld sleeps=%ld sleep_req=%.3fs sleep_act=%.3fs\n", wst.spins,
+          wst.quick, wst.sleeps, (double)wst.req_ns / 1e9, (double)wst.act_ns / 1e9);
+}
+static void wst_init(void)
+{
+  if (wst_on < 0)
+  {
+    wst_on = getenv("OSMO_WAIT_STATS") != NULL;
+    if (wst_on)
+      atexit(wst_dump);
+  }
+}
+
 /* poll query(h) until it is no longer not-ready: spin, or the first GPU_WAIT_SPIN_NS spun then the backoff */
 static bool poll(hipError_t (*query)(void *), void *h, bool spin)
 {
   hipError_t e;
+  wst_init();
   if (spin)
   {
+    if (wst_on)
+      wst.spins++;
     while ((e = query(h)) == hipErrorNotReady)
     {
 #if defined(__x86_64__) || defined(__i386__)
@@ -256,7 +283,11 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
   do
   {
     if ((e = query(h)) != hipErrorNotReady)
+    {
+      if (wst_on)
+        wst.quick++;
       return e == hipSuccess;
+    }
     clock_gettime(CLOCK_MONOTONIC, &t);
   } while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < GPU_WAIT_SPIN_NS);
   long ns = GPU_WAIT_MIN_NS;
@@ -264,11 +295,20 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
   {
     if ((e = query(h)) != hipErrorNotReady)
       return e == hipSuccess;
-    struct timespec ts = {0, ns};
+    struct timespec ts = {0, ns}, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     nanosleep(&ts, NULL);
     if (ns < GPU_WAIT_MAX_NS)
       ns = ns * 2 < GPU_WAIT_MAX_NS ? ns * 2 : GPU_WAIT_MAX_NS;
     clock_gettime(CLOCK_MONOTONIC, &t);
+    if (wst_on)
+    {
+      wst.sleeps++;
+      wst.req_ns += ts.tv_nsec;
+      wst.act_ns += (t.tv_sec - t1.tv_sec) * 1000000000L + (t.tv_nsec - t1.tv_nsec);
+      if ((wst.sleeps & 255) == 0)
+        wst_dump();
+    }
     if ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) >= GPU_WAIT_CAP_NS)
       break;
   }
