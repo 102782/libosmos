@@ -107,8 +107,8 @@ static void osmos_unreg_sock(int fd)
 static int open_common(const char *path, int oflag, int mode)
 {
   int special = oflag & (OSMOS_O_DIRECT | OSMOS_O_DIRECTORY |
-                         OSMOS_O_NOFOLLOW);
-  int base = oflag & ~(OSMOS_O_DIRECT | OSMOS_O_DIRECTORY | OSMOS_O_NOFOLLOW);
+                         OSMOS_O_NOFOLLOW | OSMOS_O_PREAD);
+  int base = (oflag & ~special) | _O_BINARY;
 
   if (oflag & OSMOS_O_NOFOLLOW)
   {
@@ -146,11 +146,20 @@ static int open_common(const char *path, int oflag, int mode)
   DWORD flags = FILE_FLAG_BACKUP_SEMANTICS; /* also allows directories */
   if (oflag & OSMOS_O_DIRECT)
     flags |= FILE_FLAG_NO_BUFFERING;
+  if (oflag & (OSMOS_O_DIRECT | OSMOS_O_PREAD)) /* pread from many threads: a synchronous handle serialises them */
+    flags |= FILE_FLAG_OVERLAPPED;
 
   HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          NULL, disp, flags | FILE_FLAG_POSIX_SEMANTICS, NULL);
   if (h == INVALID_HANDLE_VALUE)
+  {
+    const DWORD e = GetLastError();
+    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT
+            : e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS  ? EEXIST
+            : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ? EACCES
+                                                                    : EIO;
     return -1;
+  }
 
   if ((base & O_TRUNC) && !(base & O_CREAT) && disp != TRUNCATE_EXISTING)
     SetEndOfFile(h);
@@ -255,7 +264,8 @@ ssize_t write(int fd, const void *buf, size_t n)
   return (ssize_t)done;
 }
 
-ssize_t pread(int fd, void *buf, size_t n, long long off)
+/* positioned I/O: works on synchronous and overlapped handles; the event is this call's own, so threads may share fd */
+static ssize_t pio(int fd, void *buf, size_t n, long long off, bool wr)
 {
   HANDLE h = (HANDLE)_get_osfhandle(fd);
   if (h == INVALID_HANDLE_VALUE)
@@ -264,37 +274,27 @@ ssize_t pread(int fd, void *buf, size_t n, long long off)
   memset(&ov, 0, sizeof ov);
   ov.Offset = (DWORD)(off & 0xFFFFFFFF);
   ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFF);
-  unsigned got = 0;
-  unsigned chunk = (n > UINT_MAX) ? UINT_MAX : (unsigned)n;
-  if (!ReadFile(h, buf, chunk, &got, &ov))
-  {
-    DWORD e = GetLastError();
-    if (e == ERROR_BROKEN_PIPE || e == ERROR_HANDLE_EOF)
-      return 0;
-    errno = (e == ERROR_IO_PENDING) ? EAGAIN : EIO;
-    return -1;
-  }
-  return (ssize_t)got;
+  if (!(ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL)))
+    return errno = EIO, -1;
+  const DWORD chunk = n > 0x40000000u ? 0x40000000u : (DWORD)n; /* 1 GiB: a short count, still sector-aligned */
+  DWORD got = 0, e = 0;
+  if (!(wr ? WriteFile(h, buf, chunk, NULL, &ov) : ReadFile(h, buf, chunk, NULL, &ov)))
+    e = GetLastError();
+  if ((e == 0 || e == ERROR_IO_PENDING))
+    e = GetOverlappedResult(h, &ov, &got, TRUE) ? 0 : GetLastError();
+  CloseHandle(ov.hEvent);
+  if (e == 0)
+    return (ssize_t)got;
+  if (!wr && (e == ERROR_HANDLE_EOF || e == ERROR_BROKEN_PIPE))
+    return 0;
+  LARGE_INTEGER size; /* unbuffered: the unaligned offset of the file's own end is refused, where Linux reads 0 */
+  if (!wr && e == ERROR_INVALID_PARAMETER && GetFileSizeEx(h, &size) && off >= size.QuadPart)
+    return 0;
+  errno = e == ERROR_INVALID_PARAMETER ? EINVAL : EIO; /* EINVAL: an unaligned read of an O_DIRECT fd, as Linux */
+  return -1;
 }
-
-ssize_t pwrite(int fd, const void *buf, size_t n, long long off)
-{
-  HANDLE h = (HANDLE)_get_osfhandle(fd);
-  if (h == INVALID_HANDLE_VALUE)
-    return -1;
-  OVERLAPPED ov;
-  memset(&ov, 0, sizeof ov);
-  ov.Offset = (DWORD)(off & 0xFFFFFFFF);
-  ov.OffsetHigh = (DWORD)((off >> 32) & 0xFFFFFFFF);
-  unsigned put = 0;
-  unsigned chunk = (n > UINT_MAX) ? UINT_MAX : (unsigned)n;
-  if (!WriteFile(h, buf, chunk, &put, &ov))
-  {
-    errno = EIO;
-    return -1;
-  }
-  return (ssize_t)put;
-}
+ssize_t pread(int fd, void *buf, size_t n, long long off) { return pio(fd, buf, n, off, false); }
+ssize_t pwrite(int fd, const void *buf, size_t n, long long off) { return pio(fd, (void *)buf, n, off, true); }
 
 int fsync(int fd)
 {

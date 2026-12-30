@@ -58,7 +58,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   for (int i = 0; i < m->n_fds; i++)
     m->fds[i] = -1;
   for (int i = 0; i < m->n_fds; i++)
-    if ((m->fds[i] = open(m->g->paths[i], O_RDONLY)) < 0)
+    if ((m->fds[i] = open(m->g->paths[i], O_RDONLY | O_PREAD)) < 0)
       return osmos_fail(err, "a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
   const Hy4Geometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"hy_v4_flash", (uint32_t)geo->n_vocab, geo->native_ctx, HY4_LOGIT_ROWS, 0, true,

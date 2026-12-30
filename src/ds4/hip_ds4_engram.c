@@ -38,7 +38,7 @@ int fwd_engram_fd(const Forward *f, const Weights *w)
   if (!f->eg_layers)
     return -1;
   if (w->engram || !w->geo.engram_own)
-    return w->engram && w->engram->n_files > 0 ? open(w->engram->paths[0], O_RDONLY | O_CLOEXEC) : -1;
+    return w->engram && w->engram->n_files > 0 ? open(w->engram->paths[0], O_RDONLY | O_CLOEXEC | O_PREAD) : -1;
   int file = -1;
   for (int l = 0; l < f->n_layers; l++)
   {

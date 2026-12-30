@@ -427,7 +427,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return dspark_index_destroy(dix), forward_destroy(f), NULL;
   bool ok = true, direct = true;
   for (int i = 0; ok && i < w->n_files; i++)
-    ok = (f->fds[i] = open(w->paths[i], O_RDONLY)) >= 0 &&
+    ok = (f->fds[i] = open(w->paths[i], O_RDONLY | O_PREAD)) >= 0 &&
          (direct = (f->dfds[i] = open(w->paths[i], O_RDONLY | O_DIRECT)) >= 0);
   char eerr[OSMOS_ERR] = "";
   if (!ok && !direct)

@@ -569,7 +569,7 @@ bool q4x_ple_stream(Q4xForward *f, char *err)
                         : f->w->model;
   const uint64_t rows = (uint64_t)f->max_tokens * f->w->geo.ple_heads;
   const uint64_t rb = q4x_ple_row_bytes(f);
-  f->ple_fd = open(src->paths[t->file], O_RDONLY);
+  f->ple_fd = open(src->paths[t->file], O_RDONLY | O_PREAD);
   if (f->ple_fd < 0 || !rb || rb > UINT32_MAX ||
       !(f->ple_read = rowread_create_cached(Q4X_ROW_THREADS, (uint32_t)rb, ROWREAD_CACHE_DEFAULT)) ||
       !(f->ple_off = malloc(rows * 8)) || !q4x_pinned(f, &f->ple_stage, rows * rb) ||

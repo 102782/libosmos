@@ -116,9 +116,6 @@ static inline int posix_fadvise(int, long long, long long, int) { return 0; }
 #endif
 char *realpath(const char *path, char *resolved); /* shortcut: no symlink resolution; upgrade to GetFinalPathNameByHandleA if ever needed */
 int mkostemps(char *tmpl, int suffixlen, int flags);
-#ifndef O_DIRECT
-#define O_DIRECT 0x4000
-#endif
 #ifndef POSIX_FADV_DONTNEED
 #define POSIX_FADV_NORMAL 0
 #define POSIX_FADV_DONTNEED 4
@@ -254,6 +251,8 @@ int pipe2(int fds[2], int flags);
 #define OSMOS_O_DIRECT 0x040000
 #define OSMOS_O_DIRECTORY 0x020000
 #define OSMOS_O_NOFOLLOW 0x010000
+#define OSMOS_O_PREAD 0x080000 /* pread-only fd: overlapped handle */
+#define O_PREAD OSMOS_O_PREAD  /* 設計指示書 WP3 変更2。Linux では 0x80000==O_CLOEXEC(02000000) で無害 */
 #ifndef O_DIRECT
 #define O_DIRECT OSMOS_O_DIRECT
 #endif

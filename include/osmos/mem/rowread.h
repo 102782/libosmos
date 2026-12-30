@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef O_PREAD
+#define O_PREAD 0 /* device compiles of this header (rowread.c is the host implementation) */
+#endif
+
 #define ROWREAD_MAX_THREADS 256
 #define ROWREAD_TAKE 16 /* rows a worker takes at a time at most: few trips to the shared counter, a batch's ends even */
 /* 128 MiB: empirically derived marginal-gain knee (~30% DS4 / ~52% Qwen4 hit rate, ~1.9 GiB OS page-cache eq.) */
