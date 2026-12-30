@@ -1,0 +1,11 @@
+{
+  "pack": "qwen4-35b-a3b",
+  "served_name": "qwen4",
+  "model": "C:/models/qwen4-35b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "engram": "C:/models/qwen4-35b/engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+  "stream_ngram": true,
+  "max_context": 32768,
+  "max_tokens": 4096,
+  "budget_gib": 64,
+  "fill_gib": 0
+}

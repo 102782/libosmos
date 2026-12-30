@@ -15,6 +15,8 @@ run() { # $1=ラベル $2..=構成固有env。ROUNDS=3 は全構成共通
   local log="build/wp0-$label-$(date +%Y%m%d-%H%M%S).log"
   env OSMO_WAIT_STATS=1 ROUNDS=3 "$@" bash tools/win/bench-session.sh >"$log" 2>&1
   local rc=$?
+  # WIN-13.2/WP1(AC3): 生成テキストを構成別に退避（上書きされる build/win7-resp-*.json を保持）
+  for f in build/win7-resp-*.json; do [ -f "$f" ] && cp "$f" "build/text-$label-$(basename "$f" .json).txt"; done
   grep -E "^round |TIMEOUT|server died" "$log" | tee -a "$SUM"
   # wait-stats はサーバログ（$OUT=build/win7-bench-*）側に出る。taskkill /F なので atexit 分は無く、256回ごと dumps の末尾が最終値
   local srv
