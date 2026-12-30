@@ -1,12 +1,12 @@
 ---
 id: WIN-13.3
 title: WP2 onceとCPU機能判定（S-7, S-3, L-3）
-status: In Progress
+status: Done
 assignee: []
 created_date: '2026-12-30T07:21:53Z'
-updated_date: '2026-12-30T13:16:07Z'
+updated_date: '2026-12-30T20:36:16Z'
 field_updated_at:
-  status: '2026-12-30T13:09:18.518Z'
+  status: '2026-12-30T20:36:16.931Z'
   content: '2026-12-30T13:16:07.794Z'
 labels: []
 dependencies:
@@ -21,6 +21,9 @@ workflow_history:
     status: In Progress
   - at: '2026-12-30T13:16:07Z'
     checked: {ac: [1, 2, 3]}
+  - at: '2026-12-30T20:36:16Z'
+    from: In Progress
+    status: Done
 ---
 
 ## Acceptance Criteria
