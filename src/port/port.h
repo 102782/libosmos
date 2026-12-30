@@ -104,6 +104,9 @@ static inline int posix_fadvise(int, long long, long long, int) { return 0; }
 }
 #endif
 #elif defined(_WIN32)
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma fp_contract(off) /* WIN-13.2/WP1: MSVC 既定の乗算加算融合を無効化（Linux の -ffp-contract=off と揃える） */
+#endif
 /* POSIX names the tests use; UCRT lacks them or prefixes with _ */
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m) & 0170000) == 0040000)

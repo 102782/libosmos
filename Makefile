@@ -24,7 +24,12 @@ AR := lib
 ARFLAGS := /NOLOGO
 AR_OUT := /OUT:
 DEPFLAGS :=
-CFLAGS = -nologo -std:c17 -W3 -utf-8 -experimental:c11atomics -D_USE_MATH_DEFINES -FIport.h \
+# WIN-13.2/WP1（変更4）: cl には -MMD 相当が無い。ヘッダが変わったら全ホストオブジェクトを再ビルドする
+# （/sourceDependencies の変換仕組みは作らない。再ビルド時間が問題になった時点で検討）。
+ifeq ($(WIN),1)
+$(OBJS) $(EVT_OBJS) $(SERVE_OBJS) $(API_OBJS): $(shell find include src tools/api tools/serve -name '*.h')
+endif
+CFLAGS = -nologo -O2 -fp:precise -std:c17 -W3 -utf-8 -experimental:c11atomics -D_USE_MATH_DEFINES -FIport.h \
          -Iinclude -Isrc/model -Isrc/mem -Isrc/port -Ikernels
 LDLIBS := ws2_32.lib
 FPC :=      # cl never contracts across statements: the Linux build's -ffp-contract=off has no twin (WIN-5's parity tests check)

@@ -25,7 +25,11 @@
 /* the pairs' 2s + 1 bytes (pair k's at 4 k: block 2 k's two halves, then block 2 k + 1's) to the float lanes: lane
    e's half h is byte 2 perm(e) + h - 16 bytes of first halves, then 16 of second */
 #define SCALE_BYTES 0x0C080400, 0x0E0A0602, 0x1C181410, 0x1E1A1612, 0x0D090501, 0x0F0B0703, 0x1D191511, 0x1F1B1713
+#if defined(_MSC_VER) && !defined(__clang__)
+#define INLINE __forceinline /* port.h empties __attribute__ under cl */
+#else
 #define INLINE __attribute__((always_inline)) inline
+#endif
 #define AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx512vbmi,bmi2")))
 
 static INLINE uint32_t ld16(const uint8_t *p)
@@ -49,20 +53,8 @@ static INLINE uint64_t ld64(const uint8_t *p)
 static INLINE float f16(uint32_t bits)
 {
   const uint16_t b = (uint16_t)bits;
-#ifdef _MSC_VER /* MSVC's C mode has no _Float16: re-bias the exponent by hand (denormals normalized) */
-  union { uint32_t u; float f; } v;
-  const uint32_t s = (uint32_t)(b >> 15) << 31;
-  uint32_t em = b & 0x7FFFu;
-  if (em >= 0x7C00u) v.u = s | 0x7F800000u | ((em & 0x3FFu) << 13);
-  else if (em >= 0x0400u) v.u = s | (((em >> 10) + 112u) << 23) | ((em & 0x3FFu) << 13);
-  else if (em == 0) v.u = s;
-  else
-  {
-    uint32_t e = 113u;
-    while (!(em & 0x0400u)) { em <<= 1; e--; }
-    v.u = s | (e << 23) | ((em & 0x3FFu) << 13);
-  }
-  return v.f;
+#if defined(_MSC_VER) && !defined(__clang__) /* cl has no _Float16: F16C, which -arch:AVX512 implies */
+  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b)));
 #else
   _Float16 h;
   memcpy(&h, &b, sizeof h);

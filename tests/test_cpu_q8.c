@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <immintrin.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,9 +25,13 @@ static uint32_t ld16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] 
 static float f16(uint32_t bits)
 {
   const uint16_t b = (uint16_t)bits;
+#if defined(_MSC_VER) && !defined(__clang__)
+  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(b)));
+#else
   _Float16 h;
   memcpy(&h, &b, sizeof h);
   return (float)h;
+#endif
 }
 static size_t block_bytes(uint32_t type) { return qtype_info(type)->bytes; }
 

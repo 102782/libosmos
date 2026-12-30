@@ -15,7 +15,7 @@ env = dict(os.environ,
            LIB=";".join([MSVC + "/lib/x64"] + [SDK + "/Lib/" + SDKV + s for s in ("/ucrt/x64", "/um/x64")]))
 INCS = ["-Iinclude", "-Isrc/model", "-Isrc/mem", "-Isrc/port", "-Ikernels",
         "-Ithird_party/libevt/include", "-Ithird_party/stb", "-Itools/api", "-Isrc/text"]
-FLAGS = ["-c", "-nologo", "-std:c17", "-W3", "-utf-8", "-experimental:c11atomics", "-D_USE_MATH_DEFINES", "-FIport.h"]
+FLAGS = ["-c", "-nologo", "-O2", "-fp:precise", "-std:c17", "-W3", "-utf-8", "-experimental:c11atomics", "-D_USE_MATH_DEFINES", "-FIport.h"]
 
 def sh(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True, encoding="cp932", errors="replace", env=env)
@@ -28,7 +28,11 @@ def compile_all(files):
         obj = ODIR + "/" + f[:-2].replace("/", "_").replace("\\", "_") + ".obj"
         arch = ["-arch:AVX512"] if os.path.basename(f) in ("q8.c", "lane.c", "par.c") else []
         rc, out = sh([BIN + "/cl.exe"] + FLAGS + arch + INCS + ["-Fo" + obj, f])
-        (objs if rc == 0 else fails).append(obj if rc == 0 else (f, out[:400]))
+        # WIN-13.2/WP1（L-8）: fails は dict なので .append() は失敗時に必ず AttributeError を投げて原因を隠した
+        if rc == 0:
+            objs.append(obj)
+        else:
+            fails[f] = out[:400]
     print("objs:", len(objs), "fails:", len(fails))
     for f, out in list(fails.items())[:3]:
         print("FAIL", f, "\n", out)
