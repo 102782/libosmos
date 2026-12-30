@@ -17,6 +17,8 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <intrin.h>  /* __cpuid/__cpuidex/_xgetbv (WIN-13.3/S-3) */
+#include <string.h>  /* strcmp in __builtin_cpu_supports */
 
 #include "dirent.h"
 #include "sys/uio.h"
@@ -1209,7 +1211,26 @@ bool port_engine_pump(void *engine, int ms)
 #endif /* _WIN32 */
 
 int __builtin_cpu_init(void) { return 0; }
-int __builtin_cpu_supports(const char *feat) { (void)feat; return 0; }
+/* WIN-13.3/S-3: cl lacks the gcc runtime probe; read CPUID here (callers cache via pthread_once). */
+int __builtin_cpu_supports(const char *feat)
+{
+  int r1[4], r7[4];
+  __cpuid(r1, 0);
+  if (r1[0] < 7)
+    return 0;
+  __cpuid(r1, 1);
+  __cpuidex(r7, 7, 0);
+  if (strcmp(feat, "bmi2") == 0)
+    return (r7[1] >> 8) & 1;
+  if (!((r1[2] >> 27) & 1) || (_xgetbv(0) & 0xE6) != 0xE6)
+    return 0; /* OSXSAVE off or OS does not preserve ZMM state */
+  static const struct { const char *name; int reg, bit; } t[] = {
+      {"avx512f", 1, 16}, {"avx512dq", 1, 17}, {"avx512bw", 1, 30}, {"avx512vl", 1, 31}, {"avx512vbmi", 2, 1}, {"avx512vnni", 2, 11}};
+  for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
+    if (strcmp(feat, t[i].name) == 0)
+      return (r7[t[i].reg] >> t[i].bit) & 1;
+  return 0;
+}
 
 #endif /* _MSC_VER */
 

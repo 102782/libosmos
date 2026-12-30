@@ -42,8 +42,8 @@ typedef struct
   GROUP_AFFINITY aff;
   int has_aff;
 } pthread_attr_t;
-typedef int pthread_once_t;
-#define PTHREAD_ONCE_INIT 0
+typedef INIT_ONCE pthread_once_t;
+#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
 
 static inline int osmos_mutex_init(pthread_mutex_t *m, const void *a)
 {
@@ -178,14 +178,17 @@ static inline int osmos_thread_join(pthread_t t, void **ret)
   return 0;
 }
 
+static BOOL CALLBACK osmos_once_trampoline(PINIT_ONCE o, PVOID p, PVOID *c)
+{
+  (void)o, (void)c;
+  (*(void (**)(void))p)();
+  return TRUE;
+}
+
 static inline int osmos_once(pthread_once_t *once, void (*init)(void))
 {
-  /* INIT_ONCE is zero-initialised == PTHREAD_ONCE_INIT */
   static_assert(sizeof(pthread_once_t) <= sizeof(INIT_ONCE), "once size");
-  if (InitOnceExecuteOnce((PINIT_ONCE)once,
-                          (PINIT_ONCE_FN)init, NULL, NULL))
-    return 0;
-  return EBUSY;
+  return InitOnceExecuteOnce(once, osmos_once_trampoline, (PVOID)&init, NULL) ? 0 : EINVAL;
 }
 
 /* sigmask: Windows has no signal masking for our threads; ignore. */
