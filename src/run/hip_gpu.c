@@ -195,6 +195,18 @@ bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
 #define GPU_WAIT_MIN_NS 50000L
 #define GPU_WAIT_MAX_NS 250000L
 #define GPU_WAIT_CAP_NS 30000000000L /* backoff this long, then device-sync escape (see poll) */
+/* WIN-13.5(WP4) spin 区間スイープ: GPU_WAIT_SPIN_NS env で上書き可（採用値決定後、既定に残すか削除）。
+ * shortcut: 初回呼出時のみ読む。変更不要ならこのまま据え置き */
+static long gpu_wait_spin_ns(void)
+{
+  static long v = 0;
+  if (!v)
+  {
+    const char *e = getenv("GPU_WAIT_SPIN_NS");
+    v = e ? atol(e) : GPU_WAIT_SPIN_NS;
+  }
+  return v;
+}
 
 bool gpu_sleep_on_waits(void) { return hipSetDeviceFlags(hipDeviceScheduleBlockingSync) == hipSuccess; }
 
@@ -290,7 +302,7 @@ static bool poll(hipError_t (*query)(void *), void *h, bool spin)
       return e == hipSuccess;
     }
     clock_gettime(CLOCK_MONOTONIC, &t);
-  } while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < GPU_WAIT_SPIN_NS);
+  } while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < gpu_wait_spin_ns());
   long ns = GPU_WAIT_MIN_NS;
   for (;;)
   {

@@ -13,19 +13,10 @@
 
 typedef HANDLE osmos_thread_t;
 
-typedef struct
-{
-  CRITICAL_SECTION cs;
-} osmos_mutex_t;
-typedef osmos_mutex_t *pthread_mutex_t;
-#define PTHREAD_MUTEX_INITIALIZER NULL
-
-typedef struct
-{
-  CONDITION_VARIABLE cv;
-} osmos_cond_t;
-typedef osmos_cond_t *pthread_cond_t;
-#define PTHREAD_COND_INITIALIZER NULL
+typedef SRWLOCK pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+typedef CONDITION_VARIABLE pthread_cond_t;
+#define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
 
 typedef HANDLE pthread_t;
 typedef void *(*osmos_thread_start)(void *);
@@ -45,102 +36,32 @@ typedef struct
 typedef INIT_ONCE pthread_once_t;
 #define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
 
-static inline int osmos_mutex_init(pthread_mutex_t *m, const void *a)
-{
-  (void)a;
-  osmos_mutex_t *x = (osmos_mutex_t *)malloc(sizeof *x);
-  if (!x)
-    return ENOMEM;
-  InitializeCriticalSection(&x->cs);
-  *m = x;
-  return 0;
-}
-static inline int osmos_mutex_lock_slow(pthread_mutex_t *m)
-{
-  if (!*m)
-    osmos_mutex_init(m, NULL);
-  EnterCriticalSection(&(*m)->cs);
-  return 0;
-}
-static inline int osmos_mutex_lock(pthread_mutex_t *m)
-{
-  return *m ? (EnterCriticalSection(&(*m)->cs), 0) : osmos_mutex_lock_slow(m);
-}
-static inline int osmos_mutex_trylock(pthread_mutex_t *m)
-{
-  if (!*m && osmos_mutex_init(m, NULL) != 0)
-    return ENOMEM;
-  return TryEnterCriticalSection(&(*m)->cs) ? 0 : EBUSY;
-}
-static inline int osmos_mutex_unlock(pthread_mutex_t *m)
-{
-  LeaveCriticalSection(&(*m)->cs);
-  return 0;
-}
-static inline int osmos_mutex_destroy(pthread_mutex_t *m)
-{
-  if (*m)
-  {
-    DeleteCriticalSection(&(*m)->cs);
-    free(*m);
-    *m = NULL;
-  }
-  return 0;
-}
+static inline int osmos_mutex_init(pthread_mutex_t *m, const void *a) { (void)a; InitializeSRWLock(m); return 0; }
+static inline int osmos_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(m); return 0; }
+static inline int osmos_mutex_trylock(pthread_mutex_t *m) { return TryAcquireSRWLockExclusive(m) ? 0 : EBUSY; }
+static inline int osmos_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive(m); return 0; }
+static inline int osmos_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
 
-static inline int osmos_cond_init(pthread_cond_t *c, const void *a)
-{
-  (void)a;
-  osmos_cond_t *x = (osmos_cond_t *)malloc(sizeof *x);
-  if (!x)
-    return ENOMEM;
-  InitializeConditionVariable(&x->cv);
-  *c = x;
-  return 0;
-}
+static inline int osmos_cond_init(pthread_cond_t *c, const void *a) { (void)a; InitializeConditionVariable(c); return 0; }
 static inline int osmos_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
 {
-  if (!*c && osmos_cond_init(c, NULL) != 0)
-    return ENOMEM;
-  SleepConditionVariableCS(&(*c)->cv, &(*m)->cs, INFINITE);
-  return 0;
+  return SleepConditionVariableSRW(c, m, INFINITE, 0) ? 0 : EINVAL;
 }
-static inline int osmos_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m,
-                                       const struct timespec *ts)
+static inline int osmos_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *ts)
 {
-  if (!*c && osmos_cond_init(c, NULL) != 0)
-    return ENOMEM;
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
-  long long ms = (long long)(ts->tv_sec - now.tv_sec) * 1000 +
-                 (ts->tv_nsec - now.tv_nsec) / 1000000;
-  if (ms < 0)
-    ms = 0;
-  if (!SleepConditionVariableCS(&(*c)->cv, &(*m)->cs, (DWORD)ms))
-    return (GetLastError() == ERROR_TIMEOUT) ? ETIMEDOUT : EINVAL;
-  return 0;
+  const long long ns = (long long)(ts->tv_sec - now.tv_sec) * 1000000000ll + (ts->tv_nsec - now.tv_nsec);
+  long long ms = ns > 0 ? (ns + 999999) / 1000000 : 0; /* round up: never spin through the last millisecond */
+  if (ms >= INFINITE)
+    ms = INFINITE - 1;
+  if (SleepConditionVariableSRW(c, m, (DWORD)ms, 0))
+    return 0;
+  return GetLastError() == ERROR_TIMEOUT ? ETIMEDOUT : EINVAL;
 }
-static inline int osmos_cond_signal(pthread_cond_t *c)
-{
-  if (*c)
-    WakeConditionVariable(&(*c)->cv);
-  return 0;
-}
-static inline int osmos_cond_broadcast(pthread_cond_t *c)
-{
-  if (*c)
-    WakeAllConditionVariable(&(*c)->cv);
-  return 0;
-}
-static inline int osmos_cond_destroy(pthread_cond_t *c)
-{
-  if (*c)
-  {
-    free(*c);
-    *c = NULL;
-  }
-  return 0;
-}
+static inline int osmos_cond_signal(pthread_cond_t *c) { WakeConditionVariable(c); return 0; }
+static inline int osmos_cond_broadcast(pthread_cond_t *c) { WakeAllConditionVariable(c); return 0; }
+static inline int osmos_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }
 
 static DWORD WINAPI osmos_thread_trampoline(LPVOID p)
 {
@@ -158,15 +79,21 @@ static inline int osmos_thread_create(pthread_t *t, const pthread_attr_t *a,
   b->fn = fn;
   b->arg = arg;
   b->ret = NULL;
-  HANDLE h = CreateThread(NULL, 0, osmos_thread_trampoline, b, 0, NULL);
+  HANDLE h = CreateThread(NULL, 0, osmos_thread_trampoline, b, CREATE_SUSPENDED, NULL);
   if (!h)
   {
     free(b);
     return EAGAIN;
   }
-  if (a && a->has_aff)
-    SetThreadGroupAffinity(h, &a->aff, NULL);
+  if (a && a->has_aff && !SetThreadGroupAffinity(h, &a->aff, NULL))
+  {
+    TerminateThread(h, 0); /* never ran: still suspended */
+    CloseHandle(h);
+    free(b);
+    return EINVAL;
+  }
   *t = h;
+  ResumeThread(h);
   return 0;
 }
 static inline int osmos_thread_join(pthread_t t, void **ret)
@@ -216,17 +143,13 @@ static inline int osmos_attr_destroy(pthread_attr_t *a)
 static inline int osmos_attr_setaffinity_np(pthread_attr_t *a, size_t cpusize,
                                             const void *cpuset_bits)
 {
-  /* cpuset is a cpu_set_t bitset (64-bit words); map first set CPU into a
-   * GROUP_AFFINITY mask (single-group assumption, fits 8060S). */
-  const unsigned long *bits = (const unsigned long *)cpuset_bits;
-  a->aff.Group = 0;
-  a->aff.Mask = 0;
+  const unsigned long *bits = (const unsigned long *)cpuset_bits; /* 32-bit words here; the HIP device pass has no cpu_set_t */
+  memset(&a->aff, 0, sizeof a->aff);
   for (int i = 0; i < 64 && i < (int)(cpusize * 8); i++)
-    if (bits[0] & (1ul << i))
-    {
-      a->aff.Mask |= ((KAFFINITY)1) << i;
-      break;
-    }
+    if (bits[i / 32] >> (i % 32) & 1ul)
+      a->aff.Mask |= (KAFFINITY)1 << i;
+  if (!a->aff.Mask)
+    return EINVAL;
   a->has_aff = 1;
   return 0;
 }

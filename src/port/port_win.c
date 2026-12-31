@@ -628,8 +628,23 @@ int nanosleep(const struct timespec *req, struct timespec *rem)
     errno = EFAULT;
     return -1;
   }
-  DWORD ms = (DWORD)(req->tv_sec * 1000 + (req->tv_nsec + 999999) / 1000000);
-  Sleep(ms);
+  if (req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L)
+  {
+    errno = EINVAL;
+    return -1;
+  }
+  const long long ticks = (long long)req->tv_sec * 10000000ll + (req->tv_nsec + 99) / 100; /* 100 ns units */
+  if (ticks == 0)
+    return 0;
+  HANDLE t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  LARGE_INTEGER due;
+  due.QuadPart = -ticks; /* negative: relative */
+  if (t && SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE))
+    WaitForSingleObject(t, INFINITE);
+  else
+    Sleep((DWORD)((ticks + 9999) / 10000)); /* before Windows 10 1803 */
+  if (t)
+    CloseHandle(t);
   return 0;
 }
 

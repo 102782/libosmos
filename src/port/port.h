@@ -172,6 +172,9 @@ static inline int ioctl(int fd, unsigned long cmd, ...)
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h> /* __iso_volatile_*, _ReadWriteBarrier (WIN-13.5/WP4 atomics) */
+#endif
 #if defined(__HIP__)
 /* UCRT declares clock_t clock(); HIP declares __device__ long long clock().
  * Differing only in return type cannot be overloaded — rename HIP's spelling
@@ -391,10 +394,11 @@ int __builtin_cpu_init(void);
 int __builtin_cpu_supports(const char *feat);
 #endif
 #endif
+int nanosleep(const struct timespec *req, struct timespec *rem);
 static inline int usleep(unsigned us)
 {
-  Sleep(us / 1000u);
-  return 0;
+  const struct timespec ts = {(time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L};
+  return nanosleep(&ts, NULL);
 }
 static inline unsigned int sleep(unsigned s)
 {
@@ -496,7 +500,17 @@ char *getcwd(char *buf, size_t cap);
 #define CLOCK_REALTIME 0
 static inline int clock_gettime(int clk, struct timespec *ts)
 {
-  (void)clk;
+  if (clk == CLOCK_MONOTONIC)
+  {
+    static LARGE_INTEGER hz; /* constant since boot: a racing first call writes the same value */
+    LARGE_INTEGER c;
+    if (!hz.QuadPart)
+      QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&c);
+    ts->tv_sec = (time_t)(c.QuadPart / hz.QuadPart);
+    ts->tv_nsec = (long)(c.QuadPart % hz.QuadPart * 1000000000ll / hz.QuadPart);
+    return 0;
+  }
   FILETIME ft;
   GetSystemTimePreciseAsFileTime(&ft);
   ULARGE_INTEGER u;
@@ -521,16 +535,33 @@ static inline int clock_gettime(int clk, struct timespec *ts)
 #define OSMOS_IA_1(fn, p, v) ((sizeof(*(p)) == 1) ? (long long)fn##8((volatile signed char *)(p), (signed char)(v)) \
                              : (sizeof(*(p)) == 8) ? fn##64((volatile long long *)(p), (long long)(v)) \
                                                    : (long long)fn((volatile long *)(p), (long)(v)))
-#define __atomic_load_n(p, order) OSMOS_IA_1(_InterlockedExchangeAdd, p, 0)
+static __forceinline long long osmos_atomic_load(const volatile void *p, size_t n)
+{
+  const long long v = n == 1   ? __iso_volatile_load8((const volatile __int8 *)p)
+                      : n == 8 ? __iso_volatile_load64((const volatile __int64 *)p)
+                               : __iso_volatile_load32((const volatile __int32 *)p);
+  _ReadWriteBarrier();
+  return v;
+}
+static __forceinline void osmos_atomic_store(volatile void *p, long long v, size_t n)
+{
+  _ReadWriteBarrier();
+  if (n == 1)
+    __iso_volatile_store8((volatile __int8 *)p, (__int8)v);
+  else if (n == 8)
+    __iso_volatile_store64((volatile __int64 *)p, v);
+  else
+    __iso_volatile_store32((volatile __int32 *)p, (__int32)v);
+}
+#define __atomic_load_n(p, order) osmos_atomic_load((p), sizeof(*(p)))
 #define __atomic_fetch_add(p, v, order) OSMOS_IA_1(_InterlockedExchangeAdd, p, v)
-#define __atomic_fetch_sub(p, v, order) OSMOS_IA_1(_InterlockedExchangeAdd, p, -(long)(v))
-#define __atomic_add_fetch(p, v, order) (OSMOS_IA_1(_InterlockedExchangeAdd, p, v) + (long)(v))
-#define __atomic_sub_fetch(p, v, order) (OSMOS_IA_1(_InterlockedExchangeAdd, p, -(long)(v)) - (long)(v))
+#define __atomic_fetch_sub(p, v, order) OSMOS_IA_1(_InterlockedExchangeAdd, p, -(long long)(v))
+#define __atomic_add_fetch(p, v, order) (OSMOS_IA_1(_InterlockedExchangeAdd, p, v) + (long long)(v))
+#define __atomic_sub_fetch(p, v, order) (OSMOS_IA_1(_InterlockedExchangeAdd, p, -(long long)(v)) - (long long)(v))
 #define __atomic_exchange_n(p, v, order) OSMOS_IA_1(_InterlockedExchange, p, v)
 #define __atomic_store_n(p, v, order) \
-  ((void)((sizeof(*(p)) == 1) ? (long long)_InterlockedExchange8((volatile signed char *)(p), (signed char)(v)) \
-          : (sizeof(*(p)) == 8) ? _InterlockedExchange64((volatile long long *)(p), (long long)(v)) \
-                                : (long long)_InterlockedExchange((volatile long *)(p), (long)(v))))
+  ((order) == __ATOMIC_SEQ_CST ? (void)__atomic_exchange_n(p, v, order) \
+                               : osmos_atomic_store((p), (long long)(v), sizeof(*(p))))
 #endif
 
 #ifdef __cplusplus
