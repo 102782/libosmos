@@ -1,7 +1,7 @@
 ---
 id: WIN-13.5
 title: WP4 時計・待機・同期（S-1, S-6, M-3, M-4, M-5, L-7）
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-12-30T07:21:56Z'
 labels: []
