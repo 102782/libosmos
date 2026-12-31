@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import synth_gguf
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-API = os.path.join(ROOT, "bin", "osmos-api")
+API = os.path.join(ROOT, "bin", "osmos-api" + (".exe" if os.name == "nt" else ""))
 FAKE = os.path.join(ROOT, "tests", "api", "fake_engine.py")
 _SYNTH_DIR = tempfile.mkdtemp(prefix="osmos-api-synth-")
 atexit.register(lambda: shutil.rmtree(_SYNTH_DIR, ignore_errors=True))
@@ -551,6 +551,15 @@ class Api(Served, unittest.TestCase):
             got = s.recv(4096)
             s.close()
             self.assertTrue(got.startswith(b"HTTP/1.1 400"), (head, got[:60]))
+
+    def test_6g_65_connections(self):  # WIN-13.6 (WP5/M-2): the win port's socket registry held 64 slots, so the
+        self.ready()                   # 65th accepted conn stayed unregistered and its read went to the CRT
+        conns = [socket.create_connection(("127.0.0.1", self.port)) for _ in range(65)]
+        try:
+            self.assertEqual(self.get("/health")[0], 200)
+        finally:
+            for s in conns:
+                s.close()
 
     def test_6i_idle_connections(self):  # 0.7.1: connections that send nothing are closed past API_IDLE_S, not held
         self.ready()                      # forever (API_CONNS of them shut every client out, /health too)

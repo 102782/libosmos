@@ -385,6 +385,7 @@ int unsetenv(const char *name);
 int setenv(const char *name, const char *value, int overwrite);
 int symlink(const char *oldpath, const char *newpath);
 int mkostemp(char *tmpl, int flags);
+int mkstemp(char *tmpl);
 char *strtok_r(char *str, const char *delim, char **saveptr);
 void *memmem(const void *hay, size_t hn, const void *needle, size_t nn);
 void qsort_r(void *base, size_t n, size_t sz,

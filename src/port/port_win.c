@@ -69,33 +69,48 @@ static const char *resolve_at(int dirfd, const char *rel, char *out,
 /* ------------------------------------------------------------------ */
 
 /* pipe2/socket/accept4 hand out raw Winsock fds the CRT table does not know, so
-   read/write/close/fcntl must not route them through _read/_close. shortcut: 64 slots
-   (peak is engine pipes + wake pipes + api listen/accept), overflow stays unregistered. */
-static int g_sock_fds[64];
+   read/write/close/fcntl must not route them through _read/_close. 256 slots cover the api
+   server peak (128 conns + listener + pipes); overflow closes the socket and returns EMFILE.
+   SRWLOCK: api threads check is_sock on every I/O (shared) while accept/close register (exclusive). */
+static SRWLOCK g_sock_lock = SRWLOCK_INIT;
+static int g_sock_fds[256];
 static int g_sock_n;
 
 static bool osmos_is_sock(int fd)
 {
+  bool found = false;
+  AcquireSRWLockShared(&g_sock_lock);
   for (int i = 0; i < g_sock_n; i++)
     if (g_sock_fds[i] == fd)
-      return true;
-  return false;
+    {
+      found = true;
+      break;
+    }
+  ReleaseSRWLockShared(&g_sock_lock);
+  return found;
 }
 
-static void osmos_reg_sock(int fd)
+static bool osmos_reg_sock(int fd)
 {
-  if (g_sock_n < (int)(sizeof g_sock_fds / sizeof g_sock_fds[0]))
+  bool ok;
+  AcquireSRWLockExclusive(&g_sock_lock);
+  ok = g_sock_n < (int)(sizeof g_sock_fds / sizeof g_sock_fds[0]);
+  if (ok)
     g_sock_fds[g_sock_n++] = fd;
+  ReleaseSRWLockExclusive(&g_sock_lock);
+  return ok;
 }
 
 static void osmos_unreg_sock(int fd)
 {
+  AcquireSRWLockExclusive(&g_sock_lock);
   for (int i = 0; i < g_sock_n; i++)
     if (g_sock_fds[i] == fd)
     {
       g_sock_fds[i] = g_sock_fds[--g_sock_n];
       return;
     }
+  ReleaseSRWLockExclusive(&g_sock_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -836,7 +851,12 @@ int accept4(int fd, struct sockaddr *addr, socklen_t *len, int flags)
     u_long one = 1;
     ioctlsocket(s, FIONBIO, &one);
   }
-  osmos_reg_sock((int)s);
+  if (!osmos_reg_sock((int)s))
+  {
+    closesocket(s);
+    errno = EMFILE;
+    return -1;
+  }
   return (int)s;
 }
 
@@ -961,16 +981,20 @@ void osmos_win_child_stdio(void)
 ssize_t sendmsg(int fd, const struct msghdr *msg, int flags)
 {
   (void)flags;
-  size_t total = 0;
-  for (size_t i = 0; i < msg->msg_iovlen; i++)
+  WSABUF bufs[16];
+  const size_t n = msg->msg_iovlen < 16 ? msg->msg_iovlen : 16;
+  for (size_t i = 0; i < n; i++)
   {
-    int r = send((SOCKET)fd, (const char *)msg->msg_iov[i].iov_base,
-                 (int)msg->msg_iov[i].iov_len, 0);
-    if (r <= 0)
-      return (total > 0) ? (ssize_t)total : -1;
-    total += (size_t)r;
+    bufs[i].buf = (CHAR *)msg->msg_iov[i].iov_base;
+    bufs[i].len = (ULONG)msg->msg_iov[i].iov_len;
   }
-  return (ssize_t)total;
+  ULONG sent = 0;
+  if (WSASend((SOCKET)fd, bufs, (ULONG)n, &sent, 0, NULL, NULL) != 0)
+  {
+    errno = (WSAGetLastError() == WSAEWOULDBLOCK) ? EWOULDBLOCK : EIO;
+    return -1;
+  }
+  return (ssize_t)sent; /* 16 バッファ超はショートカウントで呼び出し元（send_iov）に回す */
 }
 
 /* pipe2 as a loopback socketpair: libevt's poll shim is WSAPoll, which only sees sockets;
@@ -1003,6 +1027,9 @@ int pipe2(int fds[2], int flags)
     return -1;
   }
   closesocket(ls);
+  BOOL nodelay = TRUE; /* 小書き込みが Nagle + delayed ACK で数十 ms 並ぶ事因を消す（WP5/L-1） */
+  setsockopt(c, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof nodelay);
+  setsockopt(r, IPPROTO_TCP, TCP_NODELAY, (const char *)&nodelay, sizeof nodelay);
   if (flags & O_NONBLOCK)
   {
     u_long one = 1;
@@ -1011,9 +1038,21 @@ int pipe2(int fds[2], int flags)
   }
   fds[0] = (int)r;
   fds[1] = (int)c;
-  osmos_reg_sock(fds[0]); /* WIN-6.1: read/write/close must not _read/_close these */
-  osmos_reg_sock(fds[1]);
+  if (!osmos_reg_sock(fds[0]) || !osmos_reg_sock(fds[1])) /* shortcut: あふれ時は閉じて EMFILE（登録残り 1 枠は枯渇中のみ、実害なし） */
+  {
+    closesocket(c);
+    closesocket(r);
+    errno = EMFILE;
+    return -1;
+  }
   return 0;
+}
+
+int socketpair(int domain, int type, int protocol, int fds[2])
+{
+  (void)domain;
+  (void)protocol;
+  return pipe2(fds, (type & SOCK_NONBLOCK) ? O_NONBLOCK : 0); /* loopback TCP pair: both ends full duplex */
 }
 
 #undef recv /* the sys/socket.h macro would recurse into osmos_recv below */
@@ -1111,6 +1150,11 @@ int mkostemp(char *tmpl, int flags)
   if (_mktemp_s(tmpl, strlen(tmpl) + 1) != 0)
     return -1;
   return _open(tmpl, _O_CREAT | _O_RDWR | _O_BINARY | _O_EXCL);
+}
+
+int mkstemp(char *tmpl)
+{
+  return mkostemp(tmpl, 0);
 }
 
 char *strtok_r(char *str, const char *delim, char **saveptr)
