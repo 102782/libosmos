@@ -569,7 +569,10 @@ bool q4x_ple_stream(Q4xForward *f, char *err)
                         : f->w->model;
   const uint64_t rows = (uint64_t)f->max_tokens * f->w->geo.ple_heads;
   const uint64_t rb = q4x_ple_row_bytes(f);
-  f->ple_fd = open(src->paths[t->file], O_RDONLY | O_PREAD);
+  /* 計測(2026-12-31 Strix Halo 構成C): O_PREAD の overlapped ハンドルは ple の
+     行読み 64スレッドで round3 18.6 tok/s（同期ハンドルの 19.7 から -5%、再現済）。
+     行単位の小読みでは ReadFile+OVERLAPPED の固定費が勝つため同期のまま。 */
+  f->ple_fd = open(src->paths[t->file], O_RDONLY);
   if (f->ple_fd < 0 || !rb || rb > UINT32_MAX ||
       !(f->ple_read = rowread_create_cached(Q4X_ROW_THREADS, (uint32_t)rb, ROWREAD_CACHE_DEFAULT)) ||
       !(f->ple_off = malloc(rows * 8)) || !q4x_pinned(f, &f->ple_stage, rows * rb) ||
