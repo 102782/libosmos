@@ -1052,8 +1052,11 @@ static void test_0313_engine_wedged_quit_and_metrics(void)
 {
   Engine e;
   char err[OSMOS_ERR] = "";
-  /* Child prints READY 4096 and sleeps without reading stdin (simulates wedged osmos-serve) */
-  char *argv[] = {"/bin/sh", "-c", "printf 'READY 4096\\n'; exec sleep 30", NULL};
+#ifdef _MSC_VER /* CreateProcess can't run /bin/sh nor printf/sleep: our READY-then-idle stub stands in */
+  char *argv[] = {"build/stub_engine.exe", NULL};
+#else
+  char *argv[] = {"/bin/sh", "-c", "printf 'READY 4096\\n'; exec sleep 30", NULL}; /* prints READY 4096, sleeps without reading stdin (wedged osmos-serve) */
+#endif
   CHECK(engine_start(&e, argv, false, -1, err));
   for (int i = 0; i < 200 && !engine_ready(&e, NULL); i++)
     usleep(10 * 1000);
