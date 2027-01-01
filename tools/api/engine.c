@@ -235,7 +235,8 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     _exit(127);
   }
 #endif
-  close(in[0]), close(out[1]);
+  close(in[0]);
+  close(out[1]);
   /* non-blocking write-end so bounded poll() writes never deadlock on a full pipe */
   const int fl = fcntl(in[1], F_GETFL, 0);
   if (fl >= 0)

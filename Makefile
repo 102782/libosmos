@@ -238,6 +238,12 @@ $(API): $(API_OBJS) $(LIBARCHIVE)
 	$(CC) $(API_OBJS) $(LIB_LINK) $(LDLIBS) $(EXELOUT)$@
 api: $(API)
 
+# WIN probe engine (api smoke without a GPU): needs only the port layer, not libosmos
+stub: $(OBJ_DIR)/stub_engine$(EXE)
+$(OBJ_DIR)/stub_engine$(EXE): tools/win/stub_engine.c $(OBJ_DIR)/port/port_win.o
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Isrc -Isrc/port $< $(OBJ_DIR)/port/port_win.o $(LDLIBS) $(EXELOUT)$@
+
 $(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIBARCHIVE) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text $(if $(filter 1,$(WIN)),,-MF $(OBJ_DIR)/tests/test_api_safety.d) $< $(API_LIB_OBJS) $(LIB_LINK) $(LDLIBS) $(EXELOUT)$@
 

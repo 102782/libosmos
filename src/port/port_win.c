@@ -108,6 +108,7 @@ static void osmos_unreg_sock(int fd)
     if (g_sock_fds[i] == fd)
     {
       g_sock_fds[i] = g_sock_fds[--g_sock_n];
+      ReleaseSRWLockExclusive(&g_sock_lock);
       return;
     }
   ReleaseSRWLockExclusive(&g_sock_lock);
@@ -230,8 +231,6 @@ int close(int fd)
 {
   if (osmos_is_sock(fd))
   {
-    if (getenv("OSMOS_SPAWN_IN")) /* wiring trace: only the spawn child, to its shared console */
-      fprintf(stderr, "osmos-wiring: child close sock fd=%d\n", fd);
     osmos_unreg_sock(fd);
     return closesocket((SOCKET)(INT_PTR)fd) == 0 ? 0 : -1;
   }
